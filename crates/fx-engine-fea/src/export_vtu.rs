@@ -12,14 +12,18 @@
 //!
 //! A thermal result writes its temperature as `Temperature_C` and its heat-flux magnitude as
 //! `HeatFlux_W_m2` (plus the `HeatFlux_Vector_W_m2` vector when the worker sent its components).
+//!
+//! A nonlinear static result (Phase 4A) writes its final state (the last frame: every converged
+//! load increment's frame before it is history, not a mode) with the equivalent plastic strain as
+//! `PlasticStrain_PEEQ` and the contact pressure as `ContactPressure_Pa`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
-    FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField,
+    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN,
+    FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField,
 };
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
@@ -62,6 +66,10 @@ pub const VTU_TEMPERATURE: &str = "Temperature_C";
 pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
 /// Point-data name of the heat-flux vector (W/m²).
 pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
+/// Point-data name of the equivalent plastic strain (dimensionless).
+pub const VTU_PLASTIC_STRAIN: &str = "PlasticStrain_PEEQ";
+/// Point-data name of the contact pressure (Pa).
+pub const VTU_CONTACT_PRESSURE: &str = "ContactPressure_Pa";
 
 /// The point-data name of a field: `von_mises_avg` in `Pa` is `von_mises_avg_pa`; the thermal
 /// fields have fixed names ([`VTU_TEMPERATURE`], [`VTU_HEAT_FLUX`]).
@@ -69,6 +77,8 @@ fn field_array_name(name: &str, unit: &str) -> String {
     match name {
         FIELD_TEMPERATURE => return VTU_TEMPERATURE.to_owned(),
         FIELD_HEAT_FLUX_MAG => return VTU_HEAT_FLUX.to_owned(),
+        FIELD_PLASTIC_STRAIN => return VTU_PLASTIC_STRAIN.to_owned(),
+        FIELD_CONTACT_PRESSURE => return VTU_CONTACT_PRESSURE.to_owned(),
         _ => {}
     }
     let unit = array_name(unit).to_ascii_lowercase();
@@ -154,6 +164,16 @@ fn write_mode_arrays(out: &mut String, frame: &SurfaceFrame, mode: usize, nv: us
 /// # Errors
 /// The field's arrays disagree in length.
 pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
+    surface_vtu_string_with(field, false)
+}
+
+/// [`surface_vtu_string`] of a nonlinear static result when `nonlinear`: its final state (the
+/// last frame) is written, and no frame is taken for a mode shape.
+///
+/// # Errors
+/// The field's arrays disagree in length.
+pub fn surface_vtu_string_with(field: &WireSurfaceField, nonlinear: bool) -> Result<String, String> {
+    let shown = if nonlinear { field.frames.len().saturating_sub(1) } else { 0 };
     let nv = field.positions_m.len();
     let nt = field.tri_indices.len();
     if field.tri_face.len() != nt {
@@ -162,7 +182,7 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
     if field.tri_indices.iter().flatten().any(|&i| i as usize >= nv) {
         return Err("surface field triangle index out of bounds".into());
     }
-    let frame = field.frame0();
+    let frame = field.frame(shown);
     let node_fields: Vec<_> =
         frame.map(|f| f.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect()).unwrap_or_default();
     let has_vm = node_fields.iter().any(|f| f.name == FIELD_VON_MISES_AVG);
@@ -171,7 +191,7 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
         .iter()
         .filter_map(|name| node_fields.iter().find(|f| f.name == *name).copied())
         .collect();
-    let unavg = field.field(0, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
+    let unavg = field.field(shown, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
 
     let mut out = String::with_capacity(64 + nv * 80 + nt * 40);
     out.push_str("<?xml version=\"1.0\"?>\n");
@@ -194,7 +214,7 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
     }
     out.push_str(">\n");
     open_array(&mut out, "Float32", "Displacement", 3);
-    let disp = field.displacements_m();
+    let disp = frame.map_or(&[][..], |f| f.displacements_m.as_slice());
     for i in 0..nv {
         let u = disp.get(i).copied().unwrap_or([0.0; 3]);
         u.iter().for_each(|c| push_f32(&mut out, *c));
@@ -215,7 +235,7 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
         close_array(&mut out);
     }
     let mut used = Vec::new();
-    for (idx, frame) in field.frames.iter().enumerate() {
+    for (idx, frame) in field.frames.iter().enumerate().filter(|_| !nonlinear) {
         if let Some(mode) = frame_mode_number(field, idx) {
             write_mode_arrays(&mut out, frame, mode, nv, &mut used);
         }
@@ -278,7 +298,16 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<usize, String> {
 /// # Errors
 /// The field is inconsistent or the file could not be written.
 pub fn write_surface_vtu(field: &WireSurfaceField, path: &Path) -> Result<usize, String> {
-    let text = surface_vtu_string(field)?;
+    write_surface_vtu_with(field, false, path)
+}
+
+/// [`write_surface_vtu`] of a nonlinear static result when `nonlinear` (see
+/// [`surface_vtu_string_with`]).
+///
+/// # Errors
+/// The field is inconsistent or the file could not be written.
+pub fn write_surface_vtu_with(field: &WireSurfaceField, nonlinear: bool, path: &Path) -> Result<usize, String> {
+    let text = surface_vtu_string_with(field, nonlinear)?;
     write_file(path, text.as_bytes())
 }
 
@@ -332,7 +361,7 @@ pub fn export_study_vtu(
     }
     let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
-    let bytes = write_surface_vtu(field, &path).map_err(SolveFailure::plain)?;
+    let bytes = write_surface_vtu_with(field, done.summary.nonlinear.is_some(), &path).map_err(SolveFailure::plain)?;
     Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash })
 }
 
@@ -586,5 +615,58 @@ mod tests {
         assert_eq!(array(&xml, "Displacement").len(), 12);
         assert_eq!(field_array_name(FIELD_TEMPERATURE, "°C"), VTU_TEMPERATURE);
         assert_eq!(field_array_name(FIELD_HEAT_FLUX_MAG, "W/m²"), VTU_HEAT_FLUX);
+    }
+
+    /// A nonlinear result: two thinned increments (`λ = …`, displacement and contact pressure
+    /// only), then the final state with every field, plastic strain included.
+    fn nonlinear_field() -> WireSurfaceField {
+        let node = |name: &str, unit: &str, values: Vec<f32>| NamedScalarField {
+            name: name.into(),
+            unit: unit.into(),
+            location: FieldLocation::Node,
+            min_val: values.iter().copied().fold(f32::INFINITY, f32::min),
+            max_val: values.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            values,
+        };
+        let mut sf = field();
+        let mut last = sf.frames.remove(0);
+        last.label = "λ = 1.00".into();
+        last.displacements_m = vec![[0.0; 3], [9e-4, 0.0, 0.0], [0.0; 3], [8e-4, 0.0, 0.0]];
+        last.fields.push(node(FIELD_PLASTIC_STRAIN, "", vec![0.0, 0.012, 0.0, 0.004]));
+        last.fields.push(node(FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, 3e7, 2e7]));
+        let increment = |lf: f32| SurfaceFrame {
+            label: format!("λ = {lf:.2}"),
+            displacements_m: vec![[0.0, 0.0, 0.0], [lf * 9e-4, 0.0, 0.0], [0.0; 3], [lf * 8e-4, 0.0, 0.0]],
+            max_displacement_m: lf * 9e-4,
+            fields: vec![node(FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, lf * 3e7, lf * 2e7])],
+        };
+        sf.frames = vec![increment(0.25), increment(0.5), last];
+        sf
+    }
+
+    #[test]
+    fn nonlinear_surface_vtu_writes_the_final_state_with_plastic_strain_and_contact_pressure() {
+        let sf = nonlinear_field();
+        let xml = surface_vtu_string_with(&sf, true).unwrap();
+        assert_eq!(array(&xml, VTU_PLASTIC_STRAIN), ["0", "0.012", "0", "0.004"]);
+        assert_eq!(array(&xml, VTU_CONTACT_PRESSURE), ["0", "0", "30000000", "20000000"]);
+        assert_eq!(array(&xml, "Displacement")[3], "0.0009", "the final increment's displacement is written");
+        assert!(xml.contains("Scalars=\"von_mises_avg_pa\""));
+        assert_eq!(array(&xml, "von_mises_unavg_cell_pa"), ["13000000", "11000000"]);
+        assert!(!xml.contains("Mode_"), "load increments are not mode shapes");
+        assert_eq!(field_array_name(FIELD_PLASTIC_STRAIN, ""), VTU_PLASTIC_STRAIN);
+        assert_eq!(field_array_name(FIELD_CONTACT_PRESSURE, "Pa"), VTU_CONTACT_PRESSURE);
+        // Read as an ordinary field, the first frame is written (and the old behaviour holds).
+        assert_eq!(surface_vtu_string(&field()).unwrap(), surface_vtu_string_with(&field(), false).unwrap());
+        // An empty nonlinear field still writes a well-formed file.
+        let mut empty = sf.clone();
+        empty.frames.clear();
+        let xml = surface_vtu_string_with(&empty, true).unwrap();
+        assert!(xml.trim_end().ends_with("</VTKFile>"));
+        let dir = std::env::temp_dir().join(format!("fx-vtu-nonlinear-{}", std::process::id()));
+        let path = dir.join("nl.vtu");
+        let n = write_surface_vtu_with(&sf, true, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

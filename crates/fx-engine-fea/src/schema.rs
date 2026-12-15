@@ -1,8 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, WireAnalysisType, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
-    WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, WireAnalysisType, WireConstraint, WireContact, WireLimits, WireLoad, WireMaterial,
+    WireMeshSettings, WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,9 @@ pub struct SimStudyCreateParams {
     /// `{"kind":"modal","modes":6,"min_hz":..,"max_hz":..}` for natural frequencies, or
     /// `{"kind":"buckle","modes":4,"shift":..}` for linear buckling load factors, or
     /// `{"kind":"thermal"}` for steady heat conduction, or
-    /// `{"kind":"thermal_stress","reference_temp_c":20.0}` for thermally loaded static stress.
+    /// `{"kind":"thermal_stress","reference_temp_c":20.0}` for thermally loaded static stress, or
+    /// `{"kind":"nonlinear_static","nonlinear_geometry":true,"initial_increment":0.25,"max_increments":40,"line_search":false}`
+    /// for an incremental Newton solve with plasticity and contact.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
     /// Bodies of a tied multi-body study, keyed by definition and occurrence path (order is the
@@ -112,6 +114,9 @@ pub struct SimStudyCreateParams {
     /// Bonded ties between faces of different `bodies`.
     #[serde(default)]
     pub ties: Option<Vec<WireTie>>,
+    /// Unilateral contact pairs between faces of different `bodies` (nonlinear static only).
+    #[serde(default)]
+    pub contacts: Option<Vec<WireContact>>,
 }
 
 /// Result returned by `sim.study.create`.
@@ -147,8 +152,8 @@ pub struct SimStudyUpdateParams {
     pub loads: Option<Vec<WireLoad>>,
     #[serde(default)]
     pub limits: Option<WireLimits>,
-    /// Switch between static, modal, linear buckling, thermal and thermal stress analysis, or
-    /// change their settings.
+    /// Switch between static, modal, linear buckling, thermal, thermal stress and nonlinear static
+    /// analysis, or change their settings.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
     /// Replace the multi-body study's bodies (an empty list makes it single-body again).
@@ -157,6 +162,9 @@ pub struct SimStudyUpdateParams {
     /// Replace the bonded ties.
     #[serde(default)]
     pub ties: Option<Vec<WireTie>>,
+    /// Replace the unilateral contact pairs (nonlinear static only).
+    #[serde(default)]
+    pub contacts: Option<Vec<WireContact>>,
 }
 
 /// Result returned by `sim.study.update`.

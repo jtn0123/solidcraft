@@ -37,6 +37,10 @@ pub struct ProbeReadout {
     pub temperature_c: Option<f32>,
     /// Heat flux magnitude (W/m²) of a thermal or thermal stress result.
     pub heat_flux_w_m2: Option<f32>,
+    /// Equivalent plastic strain (%) of a nonlinear static result.
+    pub plastic_strain_pct: Option<f32>,
+    /// Contact pressure (MPa) of a nonlinear static result with contact pairs.
+    pub contact_pressure_mpa: Option<f32>,
 }
 
 /// A probed surface node.
@@ -107,6 +111,8 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
         safety_factor,
         temperature_c: at(ResultQuantity::TemperatureC),
         heat_flux_w_m2: at(ResultQuantity::HeatFluxWm2),
+        plastic_strain_pct: at(ResultQuantity::PlasticStrain),
+        contact_pressure_mpa: at(ResultQuantity::ContactPressure),
     }
 }
 

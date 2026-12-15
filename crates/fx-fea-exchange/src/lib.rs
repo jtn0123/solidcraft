@@ -234,6 +234,7 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
     }
 
     Some(WireMaterial {
+        hardening_modulus_pa: None,
         name: mat.name.0.clone(),
         young_pa: young_pa?,
         poisson: poisson?,

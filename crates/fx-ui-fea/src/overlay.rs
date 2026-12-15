@@ -15,8 +15,8 @@ use std::collections::hash_map::Entry;
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE,
-    FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField,
+    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX,
+    FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField,
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{AnalysisMode, ScalarPalette};
@@ -61,6 +61,10 @@ pub enum ResultQuantity {
     TemperatureC,
     /// Heat flux magnitude (W/m²), from a thermal or thermal stress solve.
     HeatFluxWm2,
+    /// Equivalent plastic strain (PEEQ, shown in %), from a nonlinear static solve.
+    PlasticStrain,
+    /// Contact pressure (MPa), from a nonlinear static solve with contact pairs.
+    ContactPressure,
 }
 
 impl ResultQuantity {
@@ -77,6 +81,8 @@ impl ResultQuantity {
         ResultQuantity::DisplacementZMm,
         ResultQuantity::TemperatureC,
         ResultQuantity::HeatFluxWm2,
+        ResultQuantity::PlasticStrain,
+        ResultQuantity::ContactPressure,
     ];
 
     /// The frame-0 field name written by `fea-worker` (the safety factor derives from von Mises).
@@ -93,6 +99,8 @@ impl ResultQuantity {
             ResultQuantity::DisplacementZMm => FIELD_DISP_Z,
             ResultQuantity::TemperatureC => FIELD_TEMPERATURE,
             ResultQuantity::HeatFluxWm2 => FIELD_HEAT_FLUX_MAG,
+            ResultQuantity::PlasticStrain => FIELD_PLASTIC_STRAIN,
+            ResultQuantity::ContactPressure => FIELD_CONTACT_PRESSURE,
         }
     }
 
@@ -110,6 +118,8 @@ impl ResultQuantity {
             ResultQuantity::DisplacementZMm => "Displacement Uz",
             ResultQuantity::TemperatureC => "Temperature",
             ResultQuantity::HeatFluxWm2 => "Heat Flux |q|",
+            ResultQuantity::PlasticStrain => "Plastic Strain (PEEQ)",
+            ResultQuantity::ContactPressure => "Contact Pressure",
         }
     }
 
@@ -128,31 +138,39 @@ impl ResultQuantity {
             ResultQuantity::DisplacementZMm => "Uz",
             ResultQuantity::TemperatureC => "Temperature",
             ResultQuantity::HeatFluxWm2 => "Heat Flux",
+            ResultQuantity::PlasticStrain => "Plastic Strain",
+            ResultQuantity::ContactPressure => "Contact Press.",
         }
     }
 
     #[must_use]
     pub const fn unit(self) -> &'static str {
         match self {
-            ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
-                "MPa"
-            }
+            ResultQuantity::VonMisesAvgMpa
+            | ResultQuantity::VonMisesUnavgMpa
+            | ResultQuantity::PrincipalMaxMpa
+            | ResultQuantity::PrincipalMinMpa
+            | ResultQuantity::ContactPressure => "MPa",
             ResultQuantity::SafetyFactor => "",
+            ResultQuantity::PlasticStrain => "%",
             ResultQuantity::TemperatureC => "°C",
             ResultQuantity::HeatFluxWm2 => "W/m²",
             _ => "mm",
         }
     }
 
-    /// Multiplier from the wire unit (Pa, m, °C or W/m²) to the display unit (MPa, mm, °C or W/m²);
-    /// the safety factor is computed in its display form.
+    /// Multiplier from the wire unit (Pa, m, °C, W/m² or a strain) to the display unit (MPa, mm,
+    /// °C, W/m² or %); the safety factor is computed in its display form.
     #[must_use]
     pub const fn scale(self) -> f32 {
         match self {
-            ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
-                1e-6
-            }
+            ResultQuantity::VonMisesAvgMpa
+            | ResultQuantity::VonMisesUnavgMpa
+            | ResultQuantity::PrincipalMaxMpa
+            | ResultQuantity::PrincipalMinMpa
+            | ResultQuantity::ContactPressure => 1e-6,
             ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::SafetyFactor => 1.0,
+            ResultQuantity::PlasticStrain => 100.0,
             _ => 1e3,
         }
     }
@@ -178,6 +196,13 @@ impl ResultQuantity {
         !self.is_thermal()
     }
 
+    /// A quantity only a nonlinear static solve writes (plastic strain, contact pressure): offered
+    /// only when the result carries its field.
+    #[must_use]
+    pub const fn is_nonlinear(self) -> bool {
+        matches!(self, ResultQuantity::PlasticStrain | ResultQuantity::ContactPressure)
+    }
+
     /// A stress quantity (MPa).
     #[must_use]
     pub const fn is_stress(self) -> bool {
@@ -198,8 +223,12 @@ impl ResultQuantity {
     #[must_use]
     pub const fn default_palette(self) -> ScalarPalette {
         match self {
-            ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::DisplacementMagMm => ScalarPalette::Turbo,
-            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 => ScalarPalette::Inferno,
+            ResultQuantity::VonMisesAvgMpa
+            | ResultQuantity::VonMisesUnavgMpa
+            | ResultQuantity::DisplacementMagMm
+            | ResultQuantity::ContactPressure => ScalarPalette::Turbo,
+            // Yielded zones glow hot.
+            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::PlasticStrain => ScalarPalette::Inferno,
             ResultQuantity::DisplacementXMm
             | ResultQuantity::DisplacementYMm
             | ResultQuantity::DisplacementZMm
@@ -406,8 +435,9 @@ impl BodyYields {
     }
 }
 
-/// Which frame of a surface field is shown: frame 0 of a static solve, or one mode of a modal or
-/// linear buckling solve (frame `idx` is mode `idx + 1`).
+/// Which frame of a surface field is shown: frame 0 of a static solve, one mode of a modal or
+/// linear buckling solve (frame `idx` is mode `idx + 1`), or one converged load increment of a
+/// nonlinear static solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameSel {
     pub idx: usize,
@@ -423,6 +453,12 @@ impl FrameSel {
     #[must_use]
     pub const fn mode(idx: usize) -> Self {
         Self { idx, is_mode: true }
+    }
+
+    /// Converged load increment `idx` of a nonlinear static solve (a physical result).
+    #[must_use]
+    pub const fn increment(idx: usize) -> Self {
+        Self { idx, is_mode: false }
     }
 }
 
@@ -852,6 +888,13 @@ pub fn auto_deform_scale_for_frame(field: &WireSurfaceField, frame_idx: usize) -
         return physical_deform_scale(field, max_u);
     }
     bounding_span_m(field).map_or(1.0, |span| (0.08 * span / NORMALISED_PEAK).clamp(1e-9, 10_000.0))
+}
+
+/// [`auto_deform_scale`] for physical frame `frame_idx` (a nonlinear load increment): never read
+/// as a normalised mode shape, whatever its peak.
+#[must_use]
+pub fn auto_deform_scale_physical(field: &WireSurfaceField, frame_idx: usize) -> f32 {
+    physical_deform_scale(field, field.frame(frame_idx).map_or(0.0, |f| f.max_displacement_m))
 }
 
 /// The largest bounding-box extent of `points`, when they have one.

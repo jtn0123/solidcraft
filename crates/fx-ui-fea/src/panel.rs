@@ -5,9 +5,9 @@ use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, FeaStudyBody, WireAnalysisType, WireBucklingSummary, WireConstraint, WireError, WireErrorCode,
-    WireFaceRef, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary, WireStressJumpStats,
-    WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, FeaStudyBody, WireAnalysisType, WireBucklingSummary, WireConstraint, WireContact, WireError,
+    WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary,
+    WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -16,7 +16,7 @@ use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{
-    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, auto_deform_scale, auto_deform_scale_for_frame, banded_rgb,
+    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, auto_deform_scale_for_frame, banded_rgb, quantity_available,
     quantity_available_with,
 };
 use crate::pins::{ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
@@ -83,6 +83,7 @@ const MATERIAL_PRESETS: &[MaterialPreset] = &[
 fn preset_material(idx: usize) -> WireMaterial {
     let p = MATERIAL_PRESETS.get(idx).unwrap_or(&MATERIAL_PRESETS[0]);
     WireMaterial {
+        hardening_modulus_pa: None,
         name: p.label.to_owned(),
         young_pa: p.young_pa,
         poisson: p.poisson,
@@ -295,6 +296,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::Buckling => "Create a linear buckling study on the body, using its CAD material",
             StudyKind::Thermal => "Create a steady thermal study on the body, using its CAD material",
             StudyKind::ThermalStress => "Create a thermal stress study (heat, then the stress of the expansion), using its CAD material",
+            StudyKind::Nonlinear => "Create a nonlinear static study (large deformation, plasticity, contact) on the body, using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -351,13 +353,14 @@ fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress"];
+const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
 pub const BUCKLING_STUDY_NAME: &str = "Buckling Study";
 pub const THERMAL_STUDY_NAME: &str = "Thermal Study";
 pub const THERMAL_STRESS_STUDY_NAME: &str = "Thermal Stress Study";
+pub const NONLINEAR_STUDY_NAME: &str = "Nonlinear Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -368,6 +371,7 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::Buckling => BUCKLING_STUDY_NAME,
         StudyKind::Thermal => THERMAL_STUDY_NAME,
         StudyKind::ThermalStress => THERMAL_STRESS_STUDY_NAME,
+        StudyKind::Nonlinear => NONLINEAR_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -886,6 +890,9 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         if study.analysis.uses_thermal() {
             show_thermal_material(ui, info.material.as_ref().unwrap_or(&study.material), study.analysis.is_thermal_stress());
         }
+        if study.analysis.is_nonlinear() {
+            hint(ui, "Plasticity: untick Use CAD material to set a hardening modulus (the CAD material solves elastic).");
+        }
     } else {
         ui.label(RichText::new(describe(&study.material)).size(t.font_small).color(t.text));
         ui.horizontal_wrapped(|ui| {
@@ -899,6 +906,62 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         if study.analysis.uses_thermal() {
             edit_thermal_material(study, ui, actions);
         }
+        if study.analysis.is_nonlinear() {
+            edit_plasticity(study, ui, actions);
+        }
+    }
+}
+
+/// Default hardening modulus when plasticity is switched on: this fraction of Young's modulus.
+pub const DEFAULT_HARDENING_FRACTION: f64 = 0.01;
+
+/// The override material with plasticity on (`H` = [`DEFAULT_HARDENING_FRACTION`] of `E`) or
+/// off. `None` when plasticity cannot start (no yield strength) or nothing changes.
+#[must_use]
+pub fn with_plasticity(m: &WireMaterial, on: bool) -> Option<WireMaterial> {
+    if on == m.hardening_modulus_pa.is_some() || (on && !m.yield_pa.is_some_and(|y| y.is_finite() && y > 0.0)) {
+        return None;
+    }
+    let mut next = m.clone();
+    next.hardening_modulus_pa = on.then_some(DEFAULT_HARDENING_FRACTION * m.young_pa).filter(|h| h.is_finite());
+    Some(next)
+}
+
+/// The override material's plasticity for a nonlinear study: a toggle, then the hardening
+/// modulus `H` in GPa (0 = perfectly plastic) once yielding starts at `σy`.
+fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let m = &study.material;
+    let has_yield = m.yield_pa.is_some_and(|y| y.is_finite() && y > 0.0);
+    let mut next: Option<WireMaterial> = None;
+    ui.push_id(("fx_fea_plasticity", &study.id), |ui| {
+        ui.horizontal(|ui| {
+            let mut on = m.hardening_modulus_pa.is_some();
+            let resp = ui
+                .add_enabled(has_yield, egui::Checkbox::new(&mut on, "Plasticity"))
+                .backing_on_hover_text("Yield at the material's yield strength, then harden linearly with modulus H (bilinear, isotropic)");
+            if resp.changed() {
+                next = with_plasticity(m, on);
+            }
+            if let Some(h) = m.hardening_modulus_pa {
+                ui.label(RichText::new("H:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("Hardening modulus: the stress-strain slope after yield (0 = perfectly plastic)");
+                let top = if m.young_pa.is_finite() && m.young_pa > 0.0 { m.young_pa * 0.999e-9 } else { 1e3 };
+                let mut gpa = if h.is_finite() { h * 1e-9 } else { 0.0 };
+                let resp = ui.add(egui::DragValue::new(&mut gpa).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa"));
+                if edit_done(&resp) && gpa.is_finite() && gpa * 1e9 != h {
+                    let mut m2 = m.clone();
+                    m2.hardening_modulus_pa = Some((gpa * 1e9).max(0.0));
+                    next = Some(m2);
+                }
+            }
+        });
+    });
+    if !has_yield {
+        hint(ui, "Plasticity needs a yield strength in the material.");
+    }
+    if let Some(m) = next {
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "material": m})));
     }
 }
 
@@ -1077,6 +1140,11 @@ fn show_study_editor(
     if study.bodies.len() >= 2 {
         ui.add_space(t.space_4);
         show_ties_section(st, session, study, &picks, ui, actions);
+        if study.analysis.is_nonlinear() || !study.contacts.is_empty() {
+            ui.add_space(t.space_4);
+            show_contacts_section(st, session, study, &picks, ui, actions);
+        }
+        show_pair_suggestions(st, study, ui, actions);
     }
 
     // Shared face picker status
@@ -1403,6 +1471,15 @@ pub fn without_body(study: &FeaStudy, index: usize) -> FeaStudy {
         remap(&mut tie.secondary);
         !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body))
     });
+    next.contacts.retain_mut(|c| {
+        remap(&mut c.main);
+        remap(&mut c.secondary);
+        !c.main.is_empty() && !c.secondary.is_empty() && c.main.iter().all(|m| c.secondary.iter().all(|s| s.body != m.body))
+    });
+    if next.bodies.len() < 2 {
+        // Contact pairs need two bodies.
+        next.contacts.clear();
+    }
     if let Some(first) = next.bodies.first() {
         next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.clone() };
     }
@@ -1418,6 +1495,7 @@ fn bodies_update(next: &FeaStudy) -> (String, Value) {
             "body": next.body,
             "bodies": next.bodies,
             "ties": next.ties,
+            "contacts": next.contacts,
             "constraints": next.constraints,
             "loads": next.loads,
             "mesh": next.mesh,
@@ -1498,13 +1576,132 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
     }
 }
 
-/// Whether a suggestion is already a confirmed tie of `study`.
+/// Whether a suggestion is already a confirmed tie or contact pair of `study`.
 fn suggestion_confirmed(study: &FeaStudy, s: &WireTieSuggestion) -> bool {
-    study.ties.iter().any(|tie| {
-        let same = tie.main.contains(&s.main) && tie.secondary.contains(&s.secondary);
-        let swapped = tie.main.contains(&s.secondary) && tie.secondary.contains(&s.main);
+    let pairs = study.ties.iter().map(|t| (&t.main, &t.secondary)).chain(study.contacts.iter().map(|c| (&c.main, &c.secondary)));
+    pairs.into_iter().any(|(main, secondary)| {
+        let same = main.contains(&s.main) && secondary.contains(&s.secondary);
+        let swapped = main.contains(&s.secondary) && secondary.contains(&s.main);
         same || swapped
     })
+}
+
+/// A contact pair from a suggestion (frictionless), named after the pairs `study` has.
+#[must_use]
+pub fn contact_from_suggestion(study: &FeaStudy, s: &WireTieSuggestion) -> WireContact {
+    let taken: Vec<&str> = study.contacts.iter().map(|c| c.name.as_str()).collect();
+    WireContact {
+        name: next_name("Contact", &taken),
+        main: vec![s.main.clone()],
+        secondary: vec![s.secondary.clone()],
+        friction: 0.0,
+        penalty_scale: None,
+    }
+}
+
+/// A manual contact pair from picks across at least two bodies: the first body's faces are the
+/// main side, every other picked face the secondary side.
+#[must_use]
+pub fn contact_from_picks(study: &FeaStudy, picks: &Picks) -> Option<WireContact> {
+    let first = *picks.bodies().first()?;
+    let main: Vec<WireFaceRef> = picks.refs.iter().filter(|r| r.body == first).cloned().collect();
+    let secondary: Vec<WireFaceRef> = picks.refs.iter().filter(|r| r.body != first).cloned().collect();
+    if main.is_empty() || secondary.is_empty() {
+        return None;
+    }
+    let taken: Vec<&str> = study.contacts.iter().map(|c| c.name.as_str()).collect();
+    Some(WireContact { name: next_name("Contact", &taken), main, secondary, friction: 0.0, penalty_scale: None })
+}
+
+/// Largest friction coefficient the panel offers (the engine accepts `0..=2`).
+const MAX_PANEL_FRICTION: f64 = 2.0;
+
+/// The Contact Pairs section of a multi-body nonlinear study: each pair (hover to see it, its
+/// friction coefficient μ, remove), Suggest Contacts (the same touching-face search as ties),
+/// and a manual pair from picked faces.
+fn show_contacts_section(st: &mut State, session: &Session, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let labels = body_labels(study);
+    ui.label(RichText::new("Contact Pairs").strong().size(t.font_small).color(t.text_dim));
+    if !study.analysis.is_nonlinear() {
+        ui.label(RichText::new("Contact pairs solve only in a Nonlinear study.").size(t.font_small).color(t.warning));
+    } else if study.contacts.is_empty() {
+        hint(
+            ui,
+            "Contact lets faces press together and separate (no pulling, no passing through): suggest pairs, or pick faces on two bodies and add one.",
+        );
+    }
+    let mut next = study.contacts.clone();
+    let mut changed = false;
+    let mut remove: Option<usize> = None;
+    for (i, c) in study.contacts.iter().enumerate() {
+        let main: Vec<String> = c.main.iter().map(|r| ref_label(&labels, r)).collect();
+        let secondary: Vec<String> = c.secondary.iter().map(|r| ref_label(&labels, r)).collect();
+        let desc = format!("{}: {} ⇄ {}", c.name, main.join(", "), secondary.join(", "));
+        let row = ui.push_id(("fx_fea_contact", i), |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").backing_on_hover_text("Remove this contact pair").clicked() {
+                        remove = Some(i);
+                    }
+                    let mut mu = if c.friction.is_finite() { c.friction } else { 0.0 };
+                    let resp = ui
+                        .add(egui::DragValue::new(&mut mu).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ "))
+                        .backing_on_hover_text("Coulomb friction coefficient (0 = frictionless)");
+                    if edit_done(&resp)
+                        && mu.is_finite()
+                        && mu != c.friction
+                        && let Some(slot) = next.get_mut(i)
+                    {
+                        slot.friction = mu.clamp(0.0, MAX_PANEL_FRICTION);
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).truncate());
+                    });
+                });
+            })
+        });
+        if row.response.contains_pointer() {
+            st.hovered_contact_idx = Some(i);
+        }
+    }
+    if let Some(i) = remove
+        && i < next.len()
+    {
+        next.remove(i);
+        changed = true;
+    }
+    if changed {
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "contacts": next})));
+    }
+    if !study.analysis.is_nonlinear() {
+        return;
+    }
+    let manual = contact_from_picks(study, picks);
+    ui.horizontal(|ui| {
+        let busy = st.is_suggesting();
+        if ui
+            .add_enabled(!busy, egui::Button::new("Suggest Contacts"))
+            .backing_on_hover_text("Find facing faces between the study's bodies (the study is not changed until you confirm)")
+            .clicked()
+        {
+            st.start_suggest_job(session, study.clone(), fx_fea_types::default_suggest_tolerance_m());
+        }
+        if ui
+            .add_enabled(manual.is_some(), egui::Button::new("+ Contact"))
+            .backing_on_hover_text("Make the picked faces a contact pair: the first body's faces against the other body's")
+            .clicked()
+            && let Some(c) = manual.clone()
+        {
+            let mut next = study.contacts.clone();
+            next.push(c);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "contacts": next})));
+        }
+        if busy {
+            ui.spinner();
+        }
+    });
 }
 
 /// A confirmed tie from a suggestion, named after the ties `study` has.
@@ -1585,6 +1782,13 @@ fn show_ties_section(st: &mut State, session: &Session, study: &FeaStudy, picks:
             ui.spinner();
         }
     });
+}
+
+/// The touching-face suggestions of the last search, each confirmed one by one: as a bonded tie,
+/// or (in a nonlinear study) as a contact pair.
+fn show_pair_suggestions(st: &State, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let labels = body_labels(study);
     if st.tie_suggestions_study.as_deref() != Some(study.id.as_str()) {
         return;
     }
@@ -1599,6 +1803,8 @@ fn show_ties_section(st: &mut State, session: &Session, study: &FeaStudy, picks:
         return;
     }
     let mut confirm: Option<WireTie> = None;
+    let mut confirm_contact: Option<WireContact> = None;
+    let nonlinear = study.analysis.is_nonlinear();
     for (k, s) in open.iter().enumerate() {
         ui.push_id(("fx_fea_tie_suggestion", k), |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1613,6 +1819,9 @@ fn show_ties_section(st: &mut State, session: &Session, study: &FeaStudy, picks:
                 if ui.small_button("Confirm").backing_on_hover_text("Add this tie to the study").clicked() {
                     confirm = Some(tie_from_suggestion(study, s));
                 }
+                if nonlinear && ui.small_button("Contact").backing_on_hover_text("Add these faces as a contact pair instead of a tie").clicked() {
+                    confirm_contact = Some(contact_from_suggestion(study, s));
+                }
             });
         });
     }
@@ -1620,6 +1829,11 @@ fn show_ties_section(st: &mut State, session: &Session, study: &FeaStudy, picks:
         let mut next = study.ties.clone();
         next.push(tie);
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "ties": next})));
+    }
+    if let Some(c) = confirm_contact {
+        let mut next = study.contacts.clone();
+        next.push(c);
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "contacts": next})));
     }
 }
 
@@ -1638,10 +1852,13 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         let mut idx = current.index();
         let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| study_type_chips(ui, &mut idx)).inner;
         if changed && StudyKind::from_index(idx) != current {
-            let analysis = StudyKind::from_index(idx).default_analysis();
-            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+            actions.push(("sim.study.update".to_owned(), kind_switch_params(study, StudyKind::from_index(idx))));
         }
     });
+    if let WireAnalysisType::NonlinearStatic { .. } = &study.analysis {
+        show_nonlinear_settings(study, ui, actions);
+        return;
+    }
     if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
         show_buckle_settings(study, *modes, *shift, ui, actions);
         return;
@@ -1690,6 +1907,58 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
     }
     if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
         ui.label(RichText::new("The material has no density: set one to compute mass and frequencies.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// The `sim.study.update` params switching `study` to `kind` (its default settings). Contact
+/// pairs solve only in a nonlinear study, so leaving one drops them in the same update.
+#[must_use]
+pub fn kind_switch_params(study: &FeaStudy, kind: StudyKind) -> Value {
+    let mut params = json!({"id": study.id, "analysis": kind.default_analysis()});
+    if kind != StudyKind::Nonlinear && !study.contacts.is_empty() {
+        params["contacts"] = json!([]);
+    }
+    params
+}
+
+/// The nonlinear static settings: large deformation, line search, the first load step (as a
+/// percentage of the full load) and the most increments.
+fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search } = study.analysis else {
+        return;
+    };
+    let mut next = (nonlinear_geometry, initial_increment, max_increments, line_search);
+    ui.push_id(("fx_fea_nonlinear", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut next.0, "Large Deform.")
+                .backing_on_hover_text("Follow the changing shape (large displacements and rotations), not only the starting one");
+            ui.checkbox(&mut next.3, "Line Search").backing_on_hover_text("Damp each Newton step when it would overshoot (slower, more robust)");
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Step:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("First load increment, as a share of the full load (smaller steps after a cut-back)");
+            let mut pct = if initial_increment.is_finite() { initial_increment * 100.0 } else { 25.0 };
+            let resp = ui.add(egui::DragValue::new(&mut pct).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %"));
+            if edit_done(&resp) && pct.is_finite() {
+                next.1 = (pct / 100.0).clamp(0.01, 1.0);
+            }
+            ui.label(RichText::new("Max Steps:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Most load increments, cut-backs included");
+            let mut n = max_increments;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_NONLINEAR_INCREMENTS));
+            if edit_done(&resp) {
+                next.2 = n.clamp(1, fx_engine_fea::MAX_NONLINEAR_INCREMENTS);
+            }
+        });
+    });
+    if next != (nonlinear_geometry, initial_increment, max_increments, line_search) {
+        let analysis =
+            WireAnalysisType::NonlinearStatic { nonlinear_geometry: next.0, initial_increment: next.1, max_increments: next.2, line_search: next.3 };
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+    }
+    if study.constraints.is_empty() || study.loads.is_empty() {
+        hint(ui, "A nonlinear study needs supports and at least one load, applied in increments.");
     }
 }
 
@@ -2035,6 +2304,9 @@ fn show_solve_bar(
                 StudyKind::Buckling => "Mesh, solve the preload and extract buckling load factors and mode shapes in fea-worker",
                 StudyKind::Thermal => "Mesh and solve steady heat conduction (temperatures and heat flux) in fea-worker",
                 StudyKind::ThermalStress => "Mesh, solve the temperatures, then the stress of the thermal expansion in fea-worker",
+                StudyKind::Nonlinear => {
+                    "Mesh and solve nonlinear static FEA in load increments (large deformation, plasticity, contact) in fea-worker"
+                }
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -2044,7 +2316,8 @@ fn show_solve_bar(
                     let why = match kind {
                         StudyKind::Modal => "Needs a material density",
                         StudyKind::Buckling if crate::needs_mass(study) && !study.constraints.is_empty() => "Needs a material density",
-                        StudyKind::Static | StudyKind::Buckling => "Add >=1 support & >=1 load",
+                        StudyKind::Nonlinear if !study.contacts.is_empty() && !study.is_multibody() => "Contact pairs need two bodies",
+                        StudyKind::Static | StudyKind::Buckling | StudyKind::Nonlinear => "Add >=1 support & >=1 load",
                         StudyKind::Thermal | StudyKind::ThermalStress if !crate::has_heat_sink(study) => "Add a Temperature or Convection",
                         StudyKind::Thermal | StudyKind::ThermalStress => "Add >=1 support",
                     };
@@ -2224,6 +2497,9 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         }
         return;
     }
+    if let Some(nl) = &sum.nonlinear {
+        show_nonlinear_results(st, ui, nl, value_color, is_up_to_date && res.surface_field.is_some());
+    }
     let headline_sf = headline_safety_factor(st);
     let sf_text = match headline_sf {
         HeadlineSafetyFactor::Value(sf) => format!("  (SF {sf:.2})"),
@@ -2269,7 +2545,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Deform:").size(t.font_small).color(t.text_dim));
                 if ui.small_button("Auto").clicked() {
-                    st.deform_scale = auto_deform_scale(sf);
+                    st.deform_scale = st.auto_deform_scale_now();
                     *rebuild_overlay_needed = true;
                 }
                 if ui.small_button("0x").clicked() {
@@ -2284,7 +2560,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
                 st.deform_scale = scale_f64 as f32;
                 *rebuild_overlay_needed = true;
             }
-            if st.deform_scale > 0.0 {
+            if st.deform_scale > 0.0 && !st.is_nonlinear_result() {
                 show_load_ramp_bar(st, ui);
             }
 
@@ -2394,12 +2670,17 @@ const AUTO_MODE_PCT: f32 = 8.0;
 pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
     let frame = st.active_frame();
     let (thermal_only, thermal) = (st.is_thermal_only_result(), st.has_thermal_result());
+    let field = st.last_result.as_ref().and_then(|r| r.surface_field.as_ref());
     ResultQuantity::ALL
         .iter()
         .copied()
         .filter(|q| {
             if frame.is_mode {
                 q.is_displacement()
+            } else if q.is_nonlinear() {
+                // Plastic strain and contact pressure: only when the solve wrote their field (in
+                // any increment; a frame without it disables the chip).
+                field.is_some_and(|sf| (0..sf.frames.len()).any(|k| quantity_available(sf, crate::overlay::FrameSel::increment(k), *q)))
             } else if thermal_only {
                 q.is_thermal()
             } else if *q == ResultQuantity::SafetyFactor {
@@ -2648,6 +2929,173 @@ fn show_load_ramp_bar(st: &mut State, ui: &mut egui::Ui) {
             st.set_anim_phase((deg / 360.0) as f32);
         }
     });
+}
+
+/// The nonlinear static results card: convergence, the largest plastic strain, the contact
+/// pairs' table, the load–displacement curve and (when `scrub`) the increment scrubber.
+fn show_nonlinear_results(st: &mut State, ui: &mut egui::Ui, nl: &WireNonlinearSummary, value_color: Color32, scrub: bool) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Nonlinear Static").strong().size(t.font_small).color(t.text));
+    for (text, warn) in nonlinear_result_lines(nl) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    if !nl.contacts.is_empty() {
+        egui::Grid::new("fx_fea_contact_table").num_columns(4).spacing([t.space_6, t.space_2]).striped(true).show(ui, |ui| {
+            for head in ["Name", "Closed", "Pressure MPa", "Force N"] {
+                ui.label(RichText::new(head).size(t.font_small).strong().color(t.text_dim));
+            }
+            ui.end_row();
+            for row in contact_table_rows(nl) {
+                for cell in row {
+                    ui.label(RichText::new(cell).size(t.font_small).color(value_color));
+                }
+                ui.end_row();
+            }
+        });
+    }
+    if nl.history.is_empty() {
+        return;
+    }
+    let selected = st.active_history_index();
+    draw_load_curve(ui, &nl.history, selected);
+    if scrub {
+        show_increment_bar(st, ui, &nl.history);
+    }
+}
+
+/// The nonlinear results' text lines and whether each is a warning: convergence (with the load
+/// reached when short of the full load) and the largest plastic strain.
+#[must_use]
+pub fn nonlinear_result_lines(nl: &WireNonlinearSummary) -> Vec<(String, bool)> {
+    let mut lines =
+        vec![(format!("Converged: {} increments ({} iters, {} cutbacks)", nl.converged_increments, nl.total_iterations, nl.cutbacks), false)];
+    if nl.final_load_factor.is_finite() && nl.final_load_factor < 1.0 - 1e-9 {
+        lines.push((format!("Stopped at {:.0}% of the full load (λ = {:.3})", nl.final_load_factor * 100.0, nl.final_load_factor), true));
+    }
+    let peeq = if nl.max_plastic_strain.is_finite() { nl.max_plastic_strain.max(0.0) } else { 0.0 };
+    let elastic = if peeq > 0.0 { "" } else { " (elastic)" };
+    lines.push((format!("Max Plastic Strain: {:.2}%{elastic}", peeq * 100.0), false));
+    if !nl.nonlinear_geometry {
+        lines.push(("Small deformation (large deformation off)".to_owned(), false));
+    }
+    lines
+}
+
+/// The contact table's rows: name, closed nodes of all, peak pressure (MPa) and normal force (N).
+#[must_use]
+pub fn contact_table_rows(nl: &WireNonlinearSummary) -> Vec<[String; 4]> {
+    nl.contacts
+        .iter()
+        .map(|c| {
+            let total = c.closed_nodes.saturating_add(c.open_nodes);
+            [c.name.clone(), format!("{}/{}", c.closed_nodes, total), fmt_num(c.max_pressure_pa * 1e-6), fmt_num(c.normal_force_n)]
+        })
+        .collect()
+}
+
+/// Size of the inline load–displacement chart (points).
+pub const LOAD_CURVE_SIZE: Vec2 = Vec2::new(240.0, 110.0);
+/// Inner margin of the chart's plot area (points).
+const LOAD_CURVE_PAD: f32 = 14.0;
+
+/// The load–displacement curve's points inside `rect`: the unloaded origin, then one per
+/// converged increment (X = max displacement, Y = load factor λ, rising upwards). Non-finite
+/// values sit at zero.
+#[must_use]
+pub fn load_curve_points(history: &[WireIncrementPoint], rect: Rect) -> Vec<egui::Pos2> {
+    let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let x_max = history.iter().map(|p| finite(p.max_displacement_m)).fold(0.0, f64::max);
+    let y_max = history.iter().map(|p| finite(p.load_factor)).fold(1.0, f64::max);
+    let x_span = if x_max > 0.0 { x_max } else { 1.0 };
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let at = |d: f64, lambda: f64| {
+        let fx = (finite(d) / x_span) as f32;
+        let fy = (finite(lambda) / y_max) as f32;
+        pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+    };
+    std::iter::once(at(0.0, 0.0)).chain(history.iter().map(|p| at(p.max_displacement_m, p.load_factor))).collect()
+}
+
+/// The inline load–displacement chart (theme colours only): axes, the curve with a dot per
+/// increment, and the shown increment's dot highlighted.
+fn draw_load_curve(ui: &mut egui::Ui, history: &[WireIncrementPoint], selected: Option<usize>) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(LOAD_CURVE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    let points = load_curve_points(history, rect);
+    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, t.accent)));
+    for p in points.iter().skip(1) {
+        painter.circle_filled(*p, 1.8, t.accent);
+    }
+    if let Some(p) = selected.and_then(|i| points.get(i + 1)) {
+        painter.circle_filled(*p, 4.0, t.warning);
+        painter.circle_stroke(*p, 4.0, Stroke::new(1.0, t.text));
+    }
+    let small = egui::FontId::proportional(t.font_small);
+    let x_max_mm = history.iter().map(|p| p.max_displacement_m).filter(|v| v.is_finite()).fold(0.0, f64::max) * 1e3;
+    painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, "λ", small.clone(), t.text_dim);
+    painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("{} mm", fmt_num(x_max_mm)), small, t.text_dim);
+    resp.backing_on_hover_text("Load factor λ against the largest displacement, one dot per converged increment");
+}
+
+/// The increment scrubber of a nonlinear result: Play / Pause, speed chips, the load factor
+/// reached, and a slider over the converged increments (the final one by default).
+fn show_increment_bar(st: &mut State, ui: &mut egui::Ui, history: &[WireIncrementPoint]) {
+    let t = Tokens::get();
+    let frames = st.increment_frame_count();
+    if frames == 0 {
+        return;
+    }
+    let idx = st.active_increment_idx();
+    let point = st.active_history_index();
+    ui.horizontal_wrapped(|ui| {
+        if frames > 1 {
+            let (label, tip) =
+                if st.anim_playing { ("Pause", "Hold the increment shown") } else { ("Play", "Step through the converged load increments") };
+            if ui.button(label).backing_on_hover_text(tip).clicked() {
+                st.set_anim_playing(!st.anim_playing);
+                ui.ctx().request_repaint();
+            }
+            for (text, k) in SPEED_CHOICES {
+                let speed = crate::DEFAULT_ANIM_SPEED_HZ * k;
+                let on = (st.anim_speed_hz - speed).abs() < 1e-4;
+                if ui.selectable_label(on, RichText::new(text).size(t.font_small)).backing_on_hover_text("Playback speed").clicked() {
+                    st.anim_speed_hz = speed;
+                }
+            }
+        }
+        let lambda = point.and_then(|i| history.get(i)).map_or(f64::NAN, |p| p.load_factor);
+        ui.label(RichText::new(increment_label(idx, frames, lambda)).size(t.font_small).color(t.text_dim));
+    });
+    if frames < 2 {
+        return;
+    }
+    let mut step = (idx + 1) as f64;
+    let slider_opts = Slider { format: format_increment, ..Default::default() };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Increment:").size(t.font_small).color(t.text_dim));
+        if solidcraft_ui_kit::slider(ui, &mut step, 1.0..=frames as f64, slider_opts).changed() && step.is_finite() {
+            st.set_anim_playing(false);
+            st.set_active_increment((step.round().max(1.0) as usize).saturating_sub(1));
+        }
+    });
+}
+
+/// The scrubber's label: the increment shown of all and the load factor λ it reached.
+#[must_use]
+pub fn increment_label(idx: usize, frames: usize, lambda: f64) -> String {
+    let lambda = if lambda.is_finite() { format!("{lambda:.3}") } else { "—".to_owned() };
+    format!("Increment {}/{frames}  λ = {lambda}", idx + 1)
+}
+
+fn format_increment(v: f64) -> String {
+    format!("{:.0}", v.round())
 }
 
 /// A small rounded label in theme colours.
@@ -3040,6 +3488,12 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
             r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value)
         };
         line(ui, "Safety factor", sf);
+        if let Some(peeq) = r.plastic_strain_pct {
+            line(ui, "Plastic strain (PEEQ)", fmt_quantity(ResultQuantity::PlasticStrain, false, peeq));
+        }
+        if let Some(p) = r.contact_pressure_mpa {
+            line(ui, "Contact pressure", fmt_quantity(ResultQuantity::ContactPressure, false, p));
+        }
         if thermal {
             thermal_line(ui);
         }
@@ -3626,5 +4080,160 @@ mod tests {
         }
         assert_eq!(default_study_name(StudyKind::ThermalStress), THERMAL_STRESS_STUDY_NAME);
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+    }
+
+    // ----- Phase 4A: nonlinear static -----
+
+    #[test]
+    fn nonlinear_study_card_renders_settings_plasticity_contacts_and_results_without_actions() {
+        let (mut s, live) = two_instance_session();
+        let (a, b) = (&live[0], &live[1]);
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let bodies = json!([{"key": a.key, "label": "Block"}, {"key": b.key, "label": "Block (Part:2)"}]);
+        let contact =
+            WireContact { name: "Contact 1".into(), main: vec![r(0, "F3:+y")], secondary: vec![r(1, "F3:-y")], friction: 0.1, penalty_scale: None };
+        let material = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "yield_pa": 250e6, "hardening_modulus_pa": 2e9});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "nl", "name": NONLINEAR_STUDY_NAME, "bodies": bodies, "material": material, "analysis": {"kind": "nonlinear_static"},
+                "contacts": [contact.clone()],
+                "constraints": [{"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F3:-z"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Push", "face_refs": [{"body": 1, "face": "F3:+y"}], "force_n": [0.0, -100.0, 0.0]}]}),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert!(study.is_multibody() && study.analysis.is_nonlinear() && !study.use_cad_material);
+        assert!(crate::study_readiness(&study, None).is_ok());
+
+        // Setup: settings, plasticity, contact pairs and suggestions draw without acting.
+        let mut st = State { open: true, selected_study_id: Some("nl".into()), ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        st.tie_suggestions_study = Some("nl".into());
+        st.tie_suggestions = vec![
+            WireTieSuggestion {
+                main: r(1, "F3:-y"),
+                secondary: r(0, "F3:+y"),
+                main_body_id: "1".into(),
+                secondary_body_id: "0".into(),
+                gap_m: 0.0,
+                overlap_area_m2: 1e-4,
+                exact: true,
+            },
+            WireTieSuggestion {
+                main: r(0, "F3:+x"),
+                secondary: r(1, "F3:+x"),
+                main_body_id: "0".into(),
+                secondary_body_id: "1".into(),
+                gap_m: 5e-5,
+                overlap_area_m2: 1e-5,
+                exact: false,
+            },
+        ];
+        assert!(suggestion_confirmed(&study, &st.tie_suggestions[0]), "a confirmed contact pair is not suggested again");
+        assert!(!suggestion_confirmed(&study, &st.tie_suggestions[1]));
+        assert!(frame(&mut st, &s).is_empty());
+        let from_suggestion = contact_from_suggestion(&study, &st.tie_suggestions[1]);
+        assert_eq!(from_suggestion.name, "Contact 2");
+        assert_eq!((from_suggestion.friction, from_suggestion.penalty_scale), (0.0, None));
+        let picks = Picks { names: vec!["F3:+y".into(), "F3:-y".into()], refs: vec![r(0, "F3:+y"), r(1, "F3:-y")], labels: body_labels(&study) };
+        let manual = contact_from_picks(&study, &picks).unwrap();
+        assert_eq!((manual.main, manual.secondary), (vec![r(0, "F3:+y")], vec![r(1, "F3:-y")]));
+        assert!(contact_from_picks(&study, &Picks { refs: vec![r(0, "F3:+y")], ..picks.clone() }).is_none());
+        // Every suggested or picked pair passes the engine's validation.
+        let mut next = study.clone();
+        next.contacts.extend([from_suggestion, contact_from_picks(&study, &picks).map(|c| WireContact { name: "Contact 3".into(), ..c }).unwrap()]);
+        s.execute("sim.study.update", &json!({"id": "nl", "contacts": next.contacts})).unwrap();
+
+        // Switching away from Nonlinear drops the contact pairs in the same, accepted update.
+        let params = kind_switch_params(&next, StudyKind::Static);
+        assert_eq!(params["contacts"], json!([]));
+        assert!(kind_switch_params(&next, StudyKind::Nonlinear).get("contacts").is_none());
+        assert!(kind_switch_params(&study_without_contacts(&next), StudyKind::Modal).get("contacts").is_none());
+        // Dropping a body drops its contact pairs (they need two bodies).
+        let fewer = without_body(&next, 1);
+        assert!(fewer.contacts.is_empty());
+        let (cmd, params) = bodies_update(&fewer);
+        assert_eq!(params["contacts"], json!([]));
+        s.execute(&cmd, &params).unwrap();
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "static"}})).unwrap();
+
+        // Results: the nonlinear card, contacts table, curve and scrubber; scrubbing and playing send nothing.
+        let mut st = crate::tests_support::armed_nonlinear_state(&s, "nl", &a.world_name);
+        assert!(frame(&mut st, &s).is_empty());
+        st.set_active_increment(1);
+        st.set_anim_playing(true);
+        st.probe_mode = true;
+        st.quantity = ResultQuantity::ContactPressure;
+        st.rebuild_overlay();
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.active_increment, Some(1), "drawing keeps the chosen increment");
+
+        // The new-study row with Nonlinear chosen.
+        let mut st = State { open: true, draft_kind: StudyKind::Nonlinear, ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(default_study_name(StudyKind::Nonlinear), NONLINEAR_STUDY_NAME);
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+        assert_eq!(STUDY_TYPES.get(StudyKind::Nonlinear.index()), Some(&"Nonlinear"));
+    }
+
+    fn study_without_contacts(study: &FeaStudy) -> FeaStudy {
+        FeaStudy { contacts: Vec::new(), ..study.clone() }
+    }
+
+    #[test]
+    fn plasticity_toggles_a_default_hardening_only_with_a_yield_strength() {
+        let steel = preset_material(0);
+        assert!(steel.yield_pa.is_some() && steel.hardening_modulus_pa.is_none());
+        let on = with_plasticity(&steel, true).unwrap();
+        assert_eq!(on.hardening_modulus_pa, Some(DEFAULT_HARDENING_FRACTION * steel.young_pa));
+        assert!(with_plasticity(&on, true).is_none(), "already on: nothing to change");
+        assert_eq!(with_plasticity(&on, false).unwrap().hardening_modulus_pa, None);
+        assert!(with_plasticity(&steel, false).is_none());
+        let brittle = WireMaterial { yield_pa: None, ..steel.clone() };
+        assert!(with_plasticity(&brittle, true).is_none(), "no yield strength, no plasticity");
+        // The default passes the engine's material check on a nonlinear study.
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "nl", "name": "NL", "body": "Bar", "material": on, "analysis": {"kind": "nonlinear_static"}}))
+            .unwrap();
+        let mut st = State { open: true, selected_study_id: Some("nl".into()), ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        // Following the CAD material: the plasticity editor gives way to a hint.
+        s.execute("sim.study.update", &json!({"id": "nl", "use_cad_material": true})).unwrap();
+        assert!(frame(&mut st, &s).is_empty());
+    }
+
+    #[test]
+    fn nonlinear_result_text_table_curve_and_scrubber_label() {
+        let nl = crate::tests_support::sample_nonlinear_summary();
+        let lines = nonlinear_result_lines(&nl);
+        assert_eq!(lines[0], ("Converged: 4 increments (13 iters, 1 cutbacks)".to_owned(), false));
+        assert_eq!(lines[1], ("Max Plastic Strain: 1.20%".to_owned(), false));
+        assert_eq!(lines.len(), 2);
+        let partial = WireNonlinearSummary { final_load_factor: 0.6, max_plastic_strain: 0.0, nonlinear_geometry: false, ..nl.clone() };
+        let lines = nonlinear_result_lines(&partial);
+        assert_eq!(lines[1], ("Stopped at 60% of the full load (λ = 0.600)".to_owned(), true));
+        assert_eq!(lines[2].0, "Max Plastic Strain: 0.00% (elastic)");
+        assert_eq!(lines[3].0, "Small deformation (large deformation off)");
+        let hostile = WireNonlinearSummary { final_load_factor: f64::NAN, max_plastic_strain: f64::INFINITY, ..nl.clone() };
+        assert_eq!(nonlinear_result_lines(&hostile)[1].0, "Max Plastic Strain: 0.00% (elastic)");
+
+        assert_eq!(contact_table_rows(&nl), vec![["Contact 1".to_owned(), "30/40".to_owned(), "30".to_owned(), "1000".to_owned()]]);
+
+        // The curve: origin at the plot's lower left, the full load at its upper right.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), LOAD_CURVE_SIZE);
+        let points = load_curve_points(&nl.history, rect);
+        assert_eq!(points.len(), nl.history.len() + 1);
+        assert_eq!(points[0], pos2(14.0, 96.0));
+        assert_eq!(points[4], pos2(226.0, 14.0));
+        assert_eq!(points[2], pos2(120.0, 55.0));
+        let bad: Vec<WireIncrementPoint> = [f64::NAN, f64::NEG_INFINITY, -2.0]
+            .iter()
+            .map(|v| WireIncrementPoint { load_factor: *v, max_displacement_m: *v, max_von_mises_pa: *v, reaction_force_mag_n: *v, iterations: 0 })
+            .collect();
+        assert!(load_curve_points(&bad, rect).iter().all(|p| *p == pos2(14.0, 96.0)), "non-finite points sit at the origin");
+        assert_eq!(load_curve_points(&[], rect), vec![pos2(14.0, 96.0)]);
+
+        assert_eq!(increment_label(2, 3, 1.0), "Increment 3/3  λ = 1.000");
+        assert_eq!(increment_label(0, 3, f64::NAN), "Increment 1/3  λ = —");
     }
 }

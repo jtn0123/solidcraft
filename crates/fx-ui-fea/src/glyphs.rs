@@ -9,6 +9,11 @@
 //! body) and its bonded ties: the main faces in the accent colour, the secondary faces in the
 //! success colour, joined by a link between the two patches.
 //!
+//! A nonlinear study's contact pairs (Phase 4A) draw their main faces in the warning colour and
+//! their secondary faces in the accent colour, each with an arrow pressing into the face along
+//! its normal (the two arrows oppose each other across the interface) and a gap tick of two
+//! parallel bars between the patches.
+//!
 //! Thermal studies (Phase 3D) add a thermometer for a prescribed temperature, a wavy arrow for a
 //! heat flux, drifting air waves for convection and a small sun for volumetric heat generation.
 
@@ -44,6 +49,10 @@ pub enum GlyphKind {
     TieMain,
     /// A bonded tie's secondary faces.
     TieSecondary,
+    /// A contact pair's main faces.
+    ContactMain,
+    /// A contact pair's secondary faces.
+    ContactSecondary,
     /// A prescribed temperature (thermal studies).
     Temperature,
     /// A heat flux into (or out of) faces.
@@ -69,6 +78,8 @@ impl GlyphKind {
         GlyphKind::Centrifugal,
         GlyphKind::TieMain,
         GlyphKind::TieSecondary,
+        GlyphKind::ContactMain,
+        GlyphKind::ContactSecondary,
         GlyphKind::Temperature,
         GlyphKind::HeatFlux,
         GlyphKind::Convection,
@@ -101,6 +112,8 @@ pub struct Hovered {
     pub load: Option<usize>,
     /// The hovered confirmed tie row.
     pub tie: Option<usize>,
+    /// The hovered contact-pair row.
+    pub contact: Option<usize>,
 }
 
 /// Cache identity for [`SetupGlyphs`].
@@ -923,17 +936,55 @@ pub fn study_on_body(study: &FeaStudy, body: u32) -> FeaStudy {
         }
     }
     out.ties.clear();
+    out.contacts.clear();
     out.bodies.clear();
     out
 }
 
-/// Highlight one side of every tie on `body` and return each drawn side's patch centroid as
-/// `(tie index, main side, centroid)`.
-fn tie_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, body: u32, hovered: Hovered, out: &mut SetupGlyphs) -> Vec<(usize, bool, [f32; 3])> {
-    let mut centroids = Vec::new();
+/// One face pair drawn across bodies: a bonded tie or a contact pair.
+struct PairItem<'s> {
+    main: &'s [WireFaceRef],
+    secondary: &'s [WireFaceRef],
+    /// Glyph kinds of the main and secondary sides.
+    kinds: (GlyphKind, GlyphKind),
+    hovered: bool,
+    contact: bool,
+}
+
+/// Where one drawn side of a pair item sits: its patch centroid and mean outward normal.
+struct SideMark {
+    item: usize,
+    main: bool,
+    centroid: [f32; 3],
+    normal: Option<[f32; 3]>,
+}
+
+/// The bonded ties, then the contact pairs, of `study` as pair items (in that order).
+fn pair_items(study: &FeaStudy, hovered: Hovered) -> Vec<PairItem<'_>> {
+    let ties = study.ties.iter().enumerate().map(|(i, t)| PairItem {
+        main: &t.main,
+        secondary: &t.secondary,
+        kinds: (GlyphKind::TieMain, GlyphKind::TieSecondary),
+        hovered: hovered.tie == Some(i),
+        contact: false,
+    });
+    let contacts = study.contacts.iter().enumerate().map(|(i, c)| PairItem {
+        main: &c.main,
+        secondary: &c.secondary,
+        kinds: (GlyphKind::ContactMain, GlyphKind::ContactSecondary),
+        hovered: hovered.contact == Some(i),
+        contact: true,
+    });
+    ties.chain(contacts).collect()
+}
+
+/// Highlight the sides on `body` of every pair item and mark each: a small cross for a tie side,
+/// an arrow pressing into the face for a contact side. Returns each drawn side's mark.
+fn pair_side_glyphs(mesh: &BodyMesh<'_>, items: &[PairItem<'_>], body: u32, out: &mut SetupGlyphs) -> Vec<SideMark> {
+    let mut marks = Vec::new();
     let diag = mesh_diagonal(mesh);
     if !(diag.is_finite() && diag > 0.0) {
-        return centroids;
+        return marks;
     }
     let lift = 0.003 * diag;
     let mut by_face: Vec<Vec<usize>> = vec![Vec::new(); mesh.face_names.len()];
@@ -942,9 +993,9 @@ fn tie_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, body: u32, hovered: Hovered
             list.push(ti);
         }
     }
-    for (i, tie) in study.ties.iter().enumerate() {
-        let hov = hovered.tie == Some(i);
-        for (side, kind, main) in [(&tie.main, GlyphKind::TieMain, true), (&tie.secondary, GlyphKind::TieSecondary, false)] {
+    for (i, item) in items.iter().enumerate() {
+        let hov = item.hovered;
+        for (side, kind, main) in [(item.main, item.kinds.0, true), (item.secondary, item.kinds.1, false)] {
             let names: Vec<String> = side.iter().filter(|r| r.body == body).map(|r| r.face.clone()).collect();
             if names.is_empty() {
                 continue;
@@ -966,18 +1017,39 @@ fn tie_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, body: u32, hovered: Hovered
                     out.highlights.push(GlyphTri { p: [a.0, b.0, c.0], n: [a.1, b.1, c.1], kind, hovered: hov });
                 }
             }
-            if let Some(p) = patch(mesh, &tris) {
+            let Some(p) = patch(mesh, &tris) else { continue };
+            let normal = p.mean_normal();
+            if item.contact {
+                // An arrow pressing into the face along its normal: the two sides' arrows oppose.
+                let n = normal.unwrap_or([0.0, 0.0, 1.0]);
+                let len = 0.08 * diag;
+                arrow(add(p.centroid, scale(n, len)), p.centroid, 0.3 * len, 0.15 * len, kind, hov, &mut out.lines);
+            } else {
                 // A small cross marks each side's patch so a tie reads even without highlights.
                 let r = 0.03 * diag;
-                let (u, v) = p.mean_normal().map_or(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), basis);
+                let (u, v) = normal.map_or(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), basis);
                 for d in [u, v] {
                     out.lines.push(GlyphLine { a: sub(p.centroid, scale(d, r)), b: add(p.centroid, scale(d, r)), kind, hovered: hov });
                 }
-                centroids.push((i, main, p.centroid));
             }
+            marks.push(SideMark { item: i, main, centroid: p.centroid, normal });
         }
     }
-    centroids
+    marks
+}
+
+/// A contact pair's gap tick between its main patch at `a` and secondary patch at `b`: two
+/// parallel bars across the gap, one per side's colour. `fallback` orients it when the patches
+/// meet (the main face's normal).
+fn gap_tick(a: [f32; 3], b: [f32; 3], fallback: Option<[f32; 3]>, size: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let Some(d) = unit3(sub(b, a)).or_else(|| fallback.and_then(unit3)) else { return };
+    let (u, _) = basis(d);
+    let mid = scale(add(a, b), 0.5);
+    let half_gap = 0.25 * size;
+    for (offset, kind) in [(-half_gap, GlyphKind::ContactMain), (half_gap, GlyphKind::ContactSecondary)] {
+        let c = add(mid, scale(d, offset));
+        out.push(GlyphLine { a: sub(c, scale(u, size)), b: add(c, scale(u, size)), kind, hovered });
+    }
 }
 
 /// The diagonal of a mesh's bounding box.
@@ -994,11 +1066,14 @@ fn mesh_diagonal(mesh: &BodyMesh<'_>) -> f32 {
 }
 
 /// Glyphs of `study` over the bodies `meshes` (in study body order): each body's own items and
-/// tie sides, then a link between every tie's main and secondary patches.
+/// tie and contact sides, then a link between every tie's main and secondary patches and a gap
+/// tick between every contact pair's.
 #[must_use]
 pub fn build_multibody_glyphs(meshes: &[Option<BodyMesh<'_>>], study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
     let mut out = SetupGlyphs::default();
-    let mut centroids = Vec::new();
+    let items = pair_items(study, hovered);
+    let mut marks = Vec::new();
+    let mut size = 0.0f32;
     for (b, mesh) in meshes.iter().enumerate() {
         let (Some(mesh), Ok(body)) = (mesh, u32::try_from(b)) else { continue };
         let g = build_setup_glyphs(mesh, &study_on_body(study, body), hovered);
@@ -1009,16 +1084,22 @@ pub fn build_multibody_glyphs(meshes: &[Option<BodyMesh<'_>>], study: &FeaStudy,
                 out.missing_faces.push(name);
             }
         }
-        centroids.extend(tie_glyphs(mesh, study, body, hovered, &mut out));
+        let diag = mesh_diagonal(mesh);
+        if diag.is_finite() {
+            size = size.max(0.03 * diag);
+        }
+        marks.extend(pair_side_glyphs(mesh, &items, body, &mut out));
     }
-    for (i, _) in study.ties.iter().enumerate() {
-        let hov = hovered.tie == Some(i);
-        let main = centroids.iter().find(|(t, m, _)| *t == i && *m).map(|c| c.2);
-        let secondary = centroids.iter().find(|(t, m, _)| *t == i && !*m).map(|c| c.2);
-        if let (Some(a), Some(b)) = (main, secondary) {
-            let mid = scale(add(a, b), 0.5);
-            out.lines.push(GlyphLine { a, b: mid, kind: GlyphKind::TieMain, hovered: hov });
-            out.lines.push(GlyphLine { a: mid, b, kind: GlyphKind::TieSecondary, hovered: hov });
+    for (i, item) in items.iter().enumerate() {
+        let main = marks.iter().find(|m| m.item == i && m.main);
+        let secondary = marks.iter().find(|m| m.item == i && !m.main);
+        let (Some(a), Some(b)) = (main, secondary) else { continue };
+        if item.contact {
+            gap_tick(a.centroid, b.centroid, a.normal, size, item.hovered, &mut out.lines);
+        } else {
+            let mid = scale(add(a.centroid, b.centroid), 0.5);
+            out.lines.push(GlyphLine { a: a.centroid, b: mid, kind: item.kinds.0, hovered: item.hovered });
+            out.lines.push(GlyphLine { a: mid, b: b.centroid, kind: item.kinds.1, hovered: item.hovered });
         }
     }
     out.lines.retain(|l| finite3(l.a) && finite3(l.b));
@@ -1084,6 +1165,8 @@ fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
         GlyphKind::Centrifugal => tk.sketch_accent,
         GlyphKind::TieMain => tk.accent,
         GlyphKind::TieSecondary => tk.form_success,
+        GlyphKind::ContactMain => tk.warning,
+        GlyphKind::ContactSecondary => tk.accent,
         // Warm hues for heat in, a cool one for the air carrying it away.
         GlyphKind::Temperature => tk.axis_x,
         GlyphKind::HeatFlux => tk.figure_axis_x,
@@ -1262,12 +1345,14 @@ mod tests {
 
     fn study(constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> FeaStudy {
         FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "s".into(),
             name: "S".into(),
             body: "Body1".into(),
             material: WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -1328,7 +1413,7 @@ mod tests {
         assert!(g.lines.iter().all(|l| !l.hovered));
 
         // Hovering the tie row marks only the tie hot, and it draws brighter.
-        let hot = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered { bc: None, load: None, tie: Some(0) });
+        let hot = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered { bc: None, load: None, tie: Some(0), contact: None });
         assert!(hot.lines.iter().filter(|l| matches!(l.kind, GlyphKind::TieMain | GlyphKind::TieSecondary)).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Support).all(|l| !l.hovered));
         let (mut cold_sc, mut hot_sc) = (GpuScene::default(), GpuScene::default());
@@ -1345,6 +1430,79 @@ mod tests {
         s.ties[0].main = vec![r(0, "F99")];
         let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
         assert_eq!(g.missing_faces, vec!["F99".to_owned()]);
+    }
+
+    #[test]
+    fn contact_glyphs_press_opposing_arrows_into_both_faces_with_a_gap_tick() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireContact, WireFaceRef};
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        // The second body sits on top of the first (its -z face on the first's +z face).
+        let pos_b: Vec<[f32; 3]> = pos.iter().map(|p| [p[0], p[1], p[2] + 10.0]).collect();
+        let a = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let b = BodyMesh { positions: &pos_b, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let body = |path: u64| FeaStudyBody {
+            key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
+            label: format!("Block {path}"),
+            use_cad_material: false,
+            material: None,
+            mesh: None,
+        };
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let mut s = study(Vec::new(), Vec::new());
+        s.bodies = vec![body(2), body(4)];
+        s.analysis = fx_fea_types::WireAnalysisType::nonlinear_default();
+        s.contacts =
+            vec![WireContact { name: "Contact 1".into(), main: vec![r(0, "F5")], secondary: vec![r(1, "F4")], friction: 0.0, penalty_scale: None }];
+        assert!(study_on_body(&s, 0).contacts.is_empty(), "contacts draw once, across bodies");
+
+        let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
+        // Each side: 2 highlight triangles, a 5-line arrow (shaft and 4 fins) and one gap-tick bar.
+        assert_eq!(g.count(GlyphKind::ContactMain), (6, 2));
+        assert_eq!(g.count(GlyphKind::ContactSecondary), (6, 2));
+        assert_eq!(g.count(GlyphKind::TieMain), (0, 0));
+        assert!(g.missing_faces.is_empty());
+        // The arrows press into the shared face (z = 10) from either side.
+        let on_face = |z: f32| (z - 10.0).abs() < 0.5;
+        assert!(g.lines.iter().any(|l| l.kind == GlyphKind::ContactMain && l.a[2] > 10.5 && on_face(l.b[2])), "main presses down");
+        assert!(g.lines.iter().any(|l| l.kind == GlyphKind::ContactSecondary && l.a[2] < 9.5 && on_face(l.b[2])), "secondary presses up");
+        assert!(
+            g.highlights
+                .iter()
+                .filter(|t| matches!(t.kind, GlyphKind::ContactMain | GlyphKind::ContactSecondary))
+                .all(|t| t.p.iter().all(|p| on_face(p[2])))
+        );
+        // The gap tick: across a closed gap the bars straddle the shared face along its normal,
+        // the main side's below and the secondary side's above.
+        let flat = |k: GlyphKind| g.lines.iter().filter(|l| l.kind == k && (l.a[2] - l.b[2]).abs() < 1e-4).map(|l| l.a[2]).collect::<Vec<_>>();
+        assert!(flat(GlyphKind::ContactMain).iter().any(|z| *z < 10.0 && *z > 9.0), "{:?}", flat(GlyphKind::ContactMain));
+        assert!(flat(GlyphKind::ContactSecondary).iter().any(|z| *z > 10.0 && *z < 11.0), "{:?}", flat(GlyphKind::ContactSecondary));
+        assert!(g.lines.iter().all(|l| !l.hovered));
+
+        // Hovering the contact row marks only the contact hot; hovering a tie row does not.
+        let hot = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered { contact: Some(0), ..Hovered::default() });
+        assert!(hot.lines.iter().all(|l| l.hovered) && hot.highlights.iter().all(|t| t.hovered));
+        let tie_hot = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered { tie: Some(0), ..Hovered::default() });
+        assert!(tie_hot.lines.iter().all(|l| !l.hovered));
+        let mut sc = GpuScene::default();
+        draw_setup_glyphs(&hot, &mut sc, false);
+        assert_eq!(sc.glass.len() / solidcraft_viewport_gpu::view::TRI_SIZE, 3 * 4, "a hovered contact lights both of its faces");
+
+        // Colours: warning for the main side, accent for the secondary.
+        let tk = Tokens::get();
+        assert_eq!((kind_color(&tk, GlyphKind::ContactMain), kind_color(&tk, GlyphKind::ContactSecondary)), (tk.warning, tk.accent));
+        // A missing body draws one side and no tick; a missing face is reported.
+        let g = build_multibody_glyphs(&[Some(a), None], &s, Hovered::default());
+        assert_eq!((g.count(GlyphKind::ContactMain), g.count(GlyphKind::ContactSecondary)), ((5, 2), (0, 0)));
+        s.contacts[0].secondary = vec![r(1, "F77")];
+        let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
+        assert_eq!(g.missing_faces, vec!["F77".to_owned()]);
+        // Gap tick orientation never fails: coincident centroids with no normal still draw nothing bad.
+        let mut out = Vec::new();
+        gap_tick([0.0; 3], [0.0; 3], None, 1.0, false, &mut out);
+        assert!(out.is_empty());
+        gap_tick([0.0; 3], [0.0, 0.0, 2.0], None, 1.0, false, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|l| finite3(l.a) && finite3(l.b)));
     }
 
     #[test]
@@ -1386,7 +1544,7 @@ mod tests {
         assert!(h.p.iter().all(|p| p[0] < 0.0));
 
         // Hovering the load row marks only its glyphs hot.
-        let hot = build_setup_glyphs(&mesh, &s, Hovered { bc: None, load: Some(0), tie: None });
+        let hot = build_setup_glyphs(&mesh, &s, Hovered { bc: None, load: Some(0), tie: None, contact: None });
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Force).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Support).all(|l| !l.hovered));
 
@@ -1502,7 +1660,11 @@ mod tests {
         assert!(g.lines.iter().all(|l| l.a.iter().chain(l.b.iter()).all(|v| v.is_finite())));
         // Every support and load kind has its own colour.
         let tk = Tokens::get();
-        let setup: Vec<GlyphKind> = GlyphKind::ALL.iter().copied().filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary)).collect();
+        let setup: Vec<GlyphKind> = GlyphKind::ALL
+            .iter()
+            .copied()
+            .filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary | GlyphKind::ContactMain | GlyphKind::ContactSecondary))
+            .collect();
         let colours: Vec<_> = setup.iter().map(|k| kind_color(&tk, *k)).collect();
         for (i, c) in colours.iter().enumerate() {
             assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", setup[i]);
@@ -1513,7 +1675,7 @@ mod tests {
         assert_eq!(kind_color(&tk, GlyphKind::TieSecondary), tk.form_success);
         assert_ne!(tk.accent, tk.form_success);
         // Hovering the bearing row marks only its glyphs hot.
-        let hot = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered { bc: None, load: Some(1), tie: None });
+        let hot = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered { bc: None, load: Some(1), tie: None, contact: None });
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Bearing).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Remote).all(|l| !l.hovered));
     }
@@ -1593,13 +1755,17 @@ mod tests {
 
         // Thermal kinds have their own colours, distinct from every support and load.
         let tk = Tokens::get();
-        let setup: Vec<GlyphKind> = GlyphKind::ALL.iter().copied().filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary)).collect();
+        let setup: Vec<GlyphKind> = GlyphKind::ALL
+            .iter()
+            .copied()
+            .filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary | GlyphKind::ContactMain | GlyphKind::ContactSecondary))
+            .collect();
         let colours: Vec<_> = setup.iter().map(|k| kind_color(&tk, *k)).collect();
         for (i, c) in colours.iter().enumerate() {
             assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", setup[i]);
         }
         // Hovering the convection row marks only its glyphs hot.
-        let hot = build_setup_glyphs(&mesh, &thermal_study(false), Hovered { bc: None, load: Some(2), tie: None });
+        let hot = build_setup_glyphs(&mesh, &thermal_study(false), Hovered { bc: None, load: Some(2), tie: None, contact: None });
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Convection).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Temperature).all(|l| !l.hovered));
 

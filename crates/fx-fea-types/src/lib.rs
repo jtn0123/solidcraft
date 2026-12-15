@@ -100,6 +100,10 @@ pub struct WireJob {
     /// Bonded (mortar) ties between faces of different bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<WireTie>,
+    /// Unilateral (frictional penalty) contact pairs between faces of different bodies
+    /// (Phase 4A, nonlinear static only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<WireContact>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -144,6 +148,34 @@ pub enum WireAnalysisType {
         #[serde(default = "default_reference_temp_c")]
         reference_temp_c: f64,
     },
+    /// Incremental-iterative (Newton–Raphson) static solve with optional large deformation,
+    /// elastic–plastic materials and unilateral contact (Phase 4A).
+    NonlinearStatic {
+        /// Large-deformation (total Lagrangian) kinematics.
+        #[serde(default = "default_true")]
+        nonlinear_geometry: bool,
+        /// First load increment as a fraction of the full load (0..=1).
+        #[serde(default = "default_initial_increment")]
+        initial_increment: f64,
+        /// Maximum number of load increments, cut-backs included.
+        #[serde(default = "default_max_increments")]
+        max_increments: u32,
+        /// Backtracking line search on each Newton step.
+        #[serde(default)]
+        line_search: bool,
+    },
+}
+
+/// Default first load increment of a nonlinear static study (fraction of the full load).
+#[must_use]
+pub fn default_initial_increment() -> f64 {
+    0.25
+}
+
+/// Default maximum number of load increments of a nonlinear static study.
+#[must_use]
+pub fn default_max_increments() -> u32 {
+    40
 }
 
 /// Default stress-free reference temperature of a thermal-stress study (degrees Celsius).
@@ -201,10 +233,27 @@ impl WireAnalysisType {
         self.is_thermal() || self.is_thermal_stress()
     }
 
+    /// `true` for [`WireAnalysisType::NonlinearStatic`] (Phase 4A).
+    #[must_use]
+    pub fn is_nonlinear(&self) -> bool {
+        matches!(self, Self::NonlinearStatic { .. })
+    }
+
+    /// A nonlinear static study with the default increment settings.
+    #[must_use]
+    pub fn nonlinear_default() -> Self {
+        Self::NonlinearStatic {
+            nonlinear_geometry: default_true(),
+            initial_increment: default_initial_increment(),
+            max_increments: default_max_increments(),
+            line_search: false,
+        }
+    }
+
     /// `true` when the study solves displacements and stresses (every kind but pure thermal).
     #[must_use]
     pub fn uses_structural(&self) -> bool {
-        !self.is_thermal()
+        !self.is_thermal() || self.is_nonlinear()
     }
 }
 
@@ -334,6 +383,10 @@ pub struct WireMaterial {
     /// Material reference (stress-free) temperature in degrees Celsius (Phase 3D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_temp_c: Option<f64>,
+    /// Linear isotropic hardening modulus `H` in pascals for von Mises plasticity (Phase 4A;
+    /// `0.0` = perfectly plastic). Only nonlinear static studies use it; needs `yield_pa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_modulus_pa: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -710,6 +763,20 @@ pub struct WireTie {
     pub position_tolerance_m: Option<f64>,
 }
 
+/// Unilateral (no-tension) penalty contact between two body surfaces (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireContact {
+    pub name: String,
+    pub main: Vec<WireFaceRef>,
+    pub secondary: Vec<WireFaceRef>,
+    /// Coulomb friction coefficient (`0.0` = frictionless).
+    #[serde(default)]
+    pub friction: f64,
+    /// Multiplier on the automatic penalty stiffness (`None` = 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_scale: Option<f64>,
+}
+
 /// Per-body result summary for multi-body assemblies (zero cross-body stress averaging).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireBodySummary {
@@ -879,6 +946,55 @@ pub struct WireResultSummary {
     /// Steady thermal results (Phase 3D); absent for non-thermal solves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<WireThermalSummary>,
+    /// Nonlinear static results (Phase 4A); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<WireNonlinearSummary>,
+}
+
+/// One converged load increment of a nonlinear static solve (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireIncrementPoint {
+    /// Fraction of the full applied load reached (0..=1).
+    pub load_factor: f64,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub reaction_force_mag_n: f64,
+    /// Newton iterations this increment took to converge.
+    pub iterations: usize,
+}
+
+/// Per-pair result of a unilateral contact (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireContactSummary {
+    pub name: String,
+    /// Secondary nodes in contact at the final increment.
+    pub closed_nodes: usize,
+    /// Secondary nodes that stayed open (a gap) at the final increment.
+    pub open_nodes: usize,
+    pub max_pressure_pa: f64,
+    /// Total normal contact force in newtons.
+    pub normal_force_n: f64,
+    /// Largest remaining penalty penetration in metres.
+    pub max_penetration_m: f64,
+}
+
+/// Nonlinear static results block of [`WireResultSummary`] (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireNonlinearSummary {
+    pub nonlinear_geometry: bool,
+    pub converged_increments: usize,
+    pub total_iterations: usize,
+    pub cutbacks: usize,
+    /// Load factor of the last converged increment (`1.0` when the full load was reached).
+    pub final_load_factor: f64,
+    /// Largest equivalent plastic strain (PEEQ, dimensionless).
+    pub max_plastic_strain: f64,
+    /// One point per converged increment. The surface frames are these increments (thinned
+    /// evenly to at most [`MAX_SURFACE_FRAMES`], each labelled `λ = …`); the last frame is the
+    /// final state and carries every field.
+    pub history: Vec<WireIncrementPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<WireContactSummary>,
 }
 
 /// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
@@ -1014,6 +1130,10 @@ pub const FIELD_HEAT_FLUX_MAG: &str = "heat_flux_mag";
 pub const FIELD_HEAT_FLUX_X: &str = "heat_flux_x";
 pub const FIELD_HEAT_FLUX_Y: &str = "heat_flux_y";
 pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
+/// Phase 4A nonlinear surface fields: equivalent plastic strain (PEEQ, dimensionless) and
+/// contact pressure (Pa).
+pub const FIELD_PLASTIC_STRAIN: &str = "plastic_strain";
+pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
 
 /// Where the values of a [`NamedScalarField`] live on the surface mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1458,6 +1578,10 @@ pub struct FeaStudy {
     /// [`FeaStudy::bodies`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<WireTie>,
+    /// Unilateral contact pairs between faces of different bodies (Phase 4A, nonlinear static
+    /// only); each [`WireFaceRef::body`] indexes [`FeaStudy::bodies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<WireContact>,
 }
 
 impl FeaStudy {
@@ -1535,11 +1659,7 @@ pub fn compute_staleness_keys_with_material(
 ) -> StalenessKeys {
     let mesh_hash = hash_stage("mesh", geometry_hash, &study.mesh);
     let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(effective_material, &study.constraints));
-    let solve_hash = if study.analysis.is_static() {
-        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
-    } else {
-        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
-    };
+    let solve_hash = solve_stage_hash(&stiffness_hash, study, solver_fingerprint);
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
 }
 
@@ -1565,12 +1685,20 @@ pub fn compute_multibody_staleness_keys(
     let body_meshes: Vec<Option<&WireMeshSettings>> = study.bodies.iter().map(|b| b.mesh.as_ref()).collect();
     let mesh_hash = hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes));
     let stiffness_hash = hash_stage("stiffness-multi", &mesh_hash, &(effective_materials, &study.constraints, &study.ties));
-    let solve_hash = if study.analysis.is_static() {
-        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
-    } else {
-        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
-    };
+    let solve_hash = solve_stage_hash(&stiffness_hash, study, solver_fingerprint);
     StalenessKeys { geometry_hash, mesh_hash, stiffness_hash, solve_hash }
+}
+
+/// The `solve` stage: loads (and the analysis kind for non-static studies). Contact pairs join
+/// the payload only when present, so studies without contacts keep their Phase 3 keys.
+fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> String {
+    if study.analysis.is_static() && study.contacts.is_empty() {
+        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
+    } else if study.contacts.is_empty() {
+        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
+    } else {
+        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis, &study.contacts))
+    }
 }
 
 fn hash_stage<T: Serialize>(tag: &str, parent_hash: &str, payload: &T) -> String {
@@ -1603,12 +1731,14 @@ mod tests {
 
     fn sample_study() -> FeaStudy {
         FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "study-1".into(),
             name: "Axial Bar".into(),
             body: "Body1".into(),
             material: WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -1829,6 +1959,7 @@ mod tests {
     #[test]
     fn wire_job_roundtrips_json() {
         let job = WireJob {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
@@ -1890,6 +2021,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireError>(&err_json).unwrap(), err);
 
         let summary = WireResultSummary {
+            nonlinear: None,
             body_summaries: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
             job_id: "hash-1".into(),
@@ -2748,5 +2880,213 @@ mod tests {
         assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), study);
         let plain = serde_json::to_string(&sample_study()).unwrap();
         assert!(!plain.contains("analysis") && !plain.contains("conductivity") && !plain.contains("temperature"), "{plain}");
+    }
+}
+
+#[cfg(test)]
+mod nonlinear_tests {
+    use super::*;
+
+    fn study() -> FeaStudy {
+        FeaStudy {
+            contacts: Vec::new(),
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: "nl".into(),
+            name: "Clip".into(),
+            body: "Body1".into(),
+            material: WireMaterial {
+                hardening_modulus_pa: None,
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: Some(7850.0),
+                yield_pa: Some(250e6),
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
+            mesh: WireMeshSettings::default(),
+            constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F1".into()] }],
+            loads: vec![WireLoad::ForceOnFaces {
+                face_refs: Vec::new(),
+                name: "Push".into(),
+                face_names: vec!["F2".into()],
+                force_n: [0.0, 0.0, -50.0],
+            }],
+            limits: WireLimits::default(),
+            use_cad_material: false,
+            analysis: WireAnalysisType::Static,
+        }
+    }
+
+    fn two_bodies(mut s: FeaStudy) -> FeaStudy {
+        let body = |path: u64, label: &str| FeaStudyBody {
+            key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
+            label: label.into(),
+            use_cad_material: false,
+            material: None,
+            mesh: None,
+        };
+        s.bodies = vec![body(1, "Block"), body(2, "Block (Part:2)")];
+        s
+    }
+
+    fn contact() -> WireContact {
+        WireContact {
+            name: "Contact 1".into(),
+            main: vec![WireFaceRef { body: 0, face: "F1:+z".into() }],
+            secondary: vec![WireFaceRef { body: 1, face: "F1:-z".into() }],
+            friction: 0.0,
+            penalty_scale: None,
+        }
+    }
+
+    #[test]
+    fn nonlinear_analysis_defaults_and_roundtrips() {
+        let a: WireAnalysisType = serde_json::from_str(r#"{"kind":"nonlinear_static"}"#).unwrap();
+        assert_eq!(a, WireAnalysisType::nonlinear_default());
+        assert_eq!(
+            a,
+            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.25, max_increments: 40, line_search: false }
+        );
+        assert!(a.is_nonlinear() && a.uses_structural() && !a.uses_thermal() && !a.is_static() && !a.is_thermal());
+        assert_eq!((default_initial_increment(), default_max_increments()), (0.25, 40));
+        let custom = WireAnalysisType::NonlinearStatic { nonlinear_geometry: false, initial_increment: 0.1, max_increments: 80, line_search: true };
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(text.contains(r#""kind":"nonlinear_static""#) && text.contains(r#""line_search":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), custom);
+        for other in [WireAnalysisType::Static, WireAnalysisType::Thermal, WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None }] {
+            assert!(!other.is_nonlinear());
+        }
+    }
+
+    #[test]
+    fn contacts_and_hardening_stay_off_the_wire_when_unset_and_roundtrip_when_set() {
+        let plain = serde_json::to_string(&study()).unwrap();
+        assert!(!plain.contains("contacts") && !plain.contains("hardening"), "{plain}");
+        let c: WireContact = serde_json::from_str(r#"{"name":"C","main":[{"body":0,"face":"F1"}],"secondary":[{"body":1,"face":"F2"}]}"#).unwrap();
+        assert_eq!((c.friction, c.penalty_scale), (0.0, None));
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains(r#""friction":0.0"#) && !text.contains("penalty_scale"), "{text}");
+
+        let mut s = two_bodies(study());
+        s.analysis = WireAnalysisType::nonlinear_default();
+        s.material.hardening_modulus_pa = Some(2e9);
+        s.contacts = vec![WireContact { friction: 0.3, penalty_scale: Some(10.0), ..contact() }];
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""hardening_modulus_pa":2000000000.0"#) && text.contains(r#""penalty_scale":10.0"#), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), s);
+
+        // Jobs carry the contacts too, and drop the key when there are none.
+        let job = |contacts: Vec<WireContact>| WireJob {
+            contacts,
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            protocol_version: PROTOCOL_VERSION,
+            job_id: "j".into(),
+            study_id: "s".into(),
+            geometry: WireGeometry {
+                positions_m: Vec::new(),
+                tri_indices: Vec::new(),
+                tri_face: Vec::new(),
+                faces: Vec::new(),
+                cad_volume_m3: None,
+                weld_distance_m: 1e-9,
+            },
+            material: study().material,
+            mesh: WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: WireLimits::default(),
+            export_volume_vtu: false,
+            analysis: WireAnalysisType::nonlinear_default(),
+        };
+        assert!(!serde_json::to_string(&job(Vec::new())).unwrap().contains("contacts"));
+        let with = job(vec![contact()]);
+        let text = serde_json::to_string(&with).unwrap();
+        assert!(text.contains(r#""contacts":[{"name":"Contact 1""#), "{text}");
+        assert_eq!(serde_json::from_str::<WireJob>(&text).unwrap(), with);
+    }
+
+    #[test]
+    fn nonlinear_summary_roundtrips_and_omits_empty_contacts() {
+        let point = |lf: f64| WireIncrementPoint {
+            load_factor: lf,
+            max_displacement_m: lf * 1e-3,
+            max_von_mises_pa: lf * 3e8,
+            reaction_force_mag_n: lf * 50.0,
+            iterations: 3,
+        };
+        let mut nl = WireNonlinearSummary {
+            nonlinear_geometry: true,
+            converged_increments: 4,
+            total_iterations: 12,
+            cutbacks: 1,
+            final_load_factor: 1.0,
+            max_plastic_strain: 0.012,
+            history: vec![point(0.25), point(0.5), point(0.75), point(1.0)],
+            contacts: Vec::new(),
+        };
+        let text = serde_json::to_string(&nl).unwrap();
+        assert!(!text.contains("contacts"), "{text}");
+        assert_eq!(serde_json::from_str::<WireNonlinearSummary>(&text).unwrap(), nl);
+        nl.contacts = vec![WireContactSummary {
+            name: "Contact 1".into(),
+            closed_nodes: 40,
+            open_nodes: 8,
+            max_pressure_pa: 12e6,
+            normal_force_n: 49.5,
+            max_penetration_m: 2e-7,
+        }];
+        let text = serde_json::to_string(&nl).unwrap();
+        assert_eq!(serde_json::from_str::<WireNonlinearSummary>(&text).unwrap(), nl);
+        assert_eq!((FIELD_PLASTIC_STRAIN, FIELD_CONTACT_PRESSURE), ("plastic_strain", "contact_pressure"));
+    }
+
+    #[test]
+    fn nonlinear_settings_contacts_and_hardening_rekey_only_what_they_change() {
+        let fp = "p2:fp";
+        let base = study();
+        let keys = compute_staleness_keys("geo", &base, fp);
+        // Unchanged for studies without the Phase 4A settings.
+        let mesh = hash_stage("mesh", "geo", &base.mesh);
+        let stiffness = hash_stage("stiffness", &mesh, &(&base.material, &base.constraints));
+        let solve = hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &base.loads));
+        assert_eq!((keys.stiffness_hash.as_str(), keys.solve_hash.as_str()), (stiffness.as_str(), solve.as_str()));
+
+        // Nonlinear analysis and its settings: solve only.
+        let mut nl = base.clone();
+        nl.analysis = WireAnalysisType::nonlinear_default();
+        let k_nl = compute_staleness_keys("geo", &nl, fp);
+        assert_eq!((k_nl.mesh_hash.as_str(), k_nl.stiffness_hash.as_str()), (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str()));
+        assert_ne!(k_nl.solve_hash, keys.solve_hash);
+        let mut finer = nl.clone();
+        finer.analysis =
+            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.1, max_increments: 40, line_search: false };
+        assert_ne!(compute_staleness_keys("geo", &finer, fp).solve_hash, k_nl.solve_hash);
+
+        // Hardening: stiffness and solve, never the mesh.
+        let mut hard = nl.clone();
+        hard.material.hardening_modulus_pa = Some(1e9);
+        let k = compute_staleness_keys("geo", &hard, fp);
+        assert_eq!(k.mesh_hash, k_nl.mesh_hash);
+        assert_ne!(k.stiffness_hash, k_nl.stiffness_hash);
+        assert_ne!(k.solve_hash, k_nl.solve_hash);
+
+        // Contacts (and their friction): solve only, on the multi-body path too.
+        let mb = two_bodies(nl.clone());
+        let hashes = vec!["geo-a".to_owned(), "geo-b".to_owned()];
+        let mats = vec![mb.material.clone(), mb.material.clone()];
+        let k0 = compute_multibody_staleness_keys(&hashes, &mats, &mb, fp);
+        let mut touching = mb.clone();
+        touching.contacts = vec![contact()];
+        let k1 = compute_multibody_staleness_keys(&hashes, &mats, &touching, fp);
+        assert_eq!((k1.mesh_hash.as_str(), k1.stiffness_hash.as_str()), (k0.mesh_hash.as_str(), k0.stiffness_hash.as_str()));
+        assert_ne!(k1.solve_hash, k0.solve_hash);
+        touching.contacts[0].friction = 0.2;
+        assert_ne!(compute_multibody_staleness_keys(&hashes, &mats, &touching, fp).solve_hash, k1.solve_hash);
+        let single = compute_staleness_keys("geo", &touching, fp);
+        assert_ne!(single.solve_hash, compute_staleness_keys("geo", &mb, fp).solve_hash);
     }
 }

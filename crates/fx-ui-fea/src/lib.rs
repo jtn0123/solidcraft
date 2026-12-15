@@ -10,7 +10,10 @@
 //! multi-body studies bind bodies by stable occurrence-path keys, draw every body's glyphs and
 //! bonded ties, and suggest ties off the window thread (`FeaSuggestJob`). Steady thermal and
 //! thermal stress studies add temperature and heat-flux contours, thermal boundary conditions
-//! and loads with their own glyphs, and the heat balance.
+//! and loads with their own glyphs, and the heat balance. Nonlinear static studies (Phase 4A) add
+//! plasticity (a hardening modulus), unilateral contact pairs with their glyphs, plastic strain and
+//! contact pressure contours, and a load-history scrubber over the converged increments with an
+//! inline load–displacement curve.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -81,11 +84,14 @@ pub enum StudyKind {
     Thermal,
     /// Steady heat conduction, then the static stress of the thermal expansion it causes.
     ThermalStress,
+    /// Incremental nonlinear static: large deformation, plasticity and contact.
+    Nonlinear,
 }
 
 impl StudyKind {
     /// Every kind, in the selector's order.
-    pub const ALL: &'static [StudyKind] = &[StudyKind::Static, StudyKind::Modal, StudyKind::Buckling, StudyKind::Thermal, StudyKind::ThermalStress];
+    pub const ALL: &'static [StudyKind] =
+        &[StudyKind::Static, StudyKind::Modal, StudyKind::Buckling, StudyKind::Thermal, StudyKind::ThermalStress, StudyKind::Nonlinear];
 
     /// The kind of `analysis`.
     #[must_use]
@@ -96,6 +102,7 @@ impl StudyKind {
             WireAnalysisType::Buckle { .. } => StudyKind::Buckling,
             WireAnalysisType::Thermal => StudyKind::Thermal,
             WireAnalysisType::ThermalStress { .. } => StudyKind::ThermalStress,
+            WireAnalysisType::NonlinearStatic { .. } => StudyKind::Nonlinear,
         }
     }
 
@@ -108,6 +115,7 @@ impl StudyKind {
             StudyKind::Buckling => 2,
             StudyKind::Thermal => 3,
             StudyKind::ThermalStress => 4,
+            StudyKind::Nonlinear => 5,
         }
     }
 
@@ -126,6 +134,7 @@ impl StudyKind {
             StudyKind::Buckling => WireAnalysisType::Buckle { modes: default_buckle_modes(), shift: None },
             StudyKind::Thermal => WireAnalysisType::Thermal,
             StudyKind::ThermalStress => WireAnalysisType::ThermalStress { reference_temp_c: default_reference_temp_c() },
+            StudyKind::Nonlinear => WireAnalysisType::nonlinear_default(),
         }
     }
 
@@ -160,7 +169,7 @@ pub struct State {
     pub draft_study_name: String,
     pub draft_body: String,
     pub draft_material_idx: usize,
-    /// The new study's analysis kind (Static | Modal | Buckling | Thermal | Thermal Stress).
+    /// The new study's analysis kind (Static | Modal | Buckling | Thermal | Thermal Stress | Nonlinear).
     pub draft_kind: StudyKind,
     /// Kind chosen in the "Add support" builder (index into the panel's support kinds).
     pub draft_bc_kind: usize,
@@ -249,6 +258,10 @@ pub struct State {
     pub anim_speed_hz: f32,
     /// `egui` time of the last animated frame (`None` while not animating).
     anim_last_time: Option<f64>,
+    /// The converged load increment shown of a nonlinear result (`None`: the final one).
+    pub active_increment: Option<usize>,
+    /// Fraction of an increment step accumulated while the increment playback runs.
+    increment_clock: f32,
     /// The animation was reset: the next mode result shown takes its display defaults again.
     anim_was_reset: bool,
     job: Option<FeaSolveJob>,
@@ -256,6 +269,8 @@ pub struct State {
     converge_job: Option<FeaConvergeJob>,
     /// The confirmed-tie row under the pointer.
     pub hovered_tie_idx: Option<usize>,
+    /// The contact-pair row under the pointer.
+    pub hovered_contact_idx: Option<usize>,
     /// Candidate bonded ties from the last Suggest Ties run (never stored in the study until
     /// confirmed); cleared when the session, revision or selected study changes.
     pub tie_suggestions: Vec<WireTieSuggestion>,
@@ -276,6 +291,8 @@ const MAX_ANIM_STEP_S: f64 = 0.1;
 pub const PEAK_PHASE: f32 = 0.25;
 /// Phase a static or thermal stress result rests at: full load ([`load_ramp`] is 1).
 pub const STATIC_REST_PHASE: f32 = 0.5;
+/// Load increments a nonlinear result's playback steps through per animation cycle.
+pub const INCREMENT_STEPS_PER_CYCLE: f32 = 4.0;
 
 /// `sin(2π i / 64)` for `i` in `0..=64` (the last entry closes the cycle), for harmonic mode-shape
 /// animation without a transcendental call per frame.
@@ -445,10 +462,13 @@ impl Default for State {
             anim_speed_hz: DEFAULT_ANIM_SPEED_HZ,
             anim_last_time: None,
             anim_was_reset: false,
+            active_increment: None,
+            increment_clock: 0.0,
             job: None,
             check_job: None,
             converge_job: None,
             hovered_tie_idx: None,
+            hovered_contact_idx: None,
             tie_suggestions: Vec::new(),
             tie_suggestions_study: None,
             tie_suggest_error: None,
@@ -558,6 +578,69 @@ impl State {
         self.last_result.as_ref().is_some_and(|r| r.summary.buckling.is_some())
     }
 
+    /// The results on screen are a nonlinear static solve (one frame per converged increment).
+    #[must_use]
+    pub fn is_nonlinear_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_nonlinear_solve)
+    }
+
+    /// How many converged-increment frames a nonlinear result on screen carries (0 otherwise).
+    #[must_use]
+    pub fn increment_frame_count(&self) -> usize {
+        if !self.is_nonlinear_result() {
+            return 0;
+        }
+        self.mode_frame_count()
+    }
+
+    /// The increment frame shown of a nonlinear result: the chosen one (clamped), else the final
+    /// converged increment.
+    #[must_use]
+    pub fn active_increment_idx(&self) -> usize {
+        let last = self.increment_frame_count().saturating_sub(1);
+        self.active_increment.map_or(last, |i| i.min(last))
+    }
+
+    /// Show increment frame `idx` of the nonlinear result on screen (the final one stays the
+    /// default: picking it stores `None`). A plastic strain or contact pressure view that frame
+    /// lacks (the worker writes plastic strain on the final state only) keeps its chip but
+    /// draws no zero band: it shows the von Mises stress until the final frame is back.
+    pub fn set_active_increment(&mut self, idx: usize) {
+        let frames = self.increment_frame_count();
+        if frames == 0 {
+            return;
+        }
+        let last = frames - 1;
+        let idx = idx.min(last);
+        let next = if idx == last { None } else { Some(idx) };
+        if next == self.active_increment && self.cached_overlay.as_ref().is_some_and(|o| o.frame.idx == idx) {
+            return;
+        }
+        self.active_increment = next;
+        self.rebuild_overlay();
+    }
+
+    /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear quantity
+    /// the shown increment frame does not carry.
+    #[must_use]
+    pub fn drawn_quantity(&self) -> ResultQuantity {
+        if !self.quantity.is_nonlinear() {
+            return self.quantity;
+        }
+        let frame = self.active_frame();
+        let present =
+            self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).is_some_and(|sf| overlay::quantity_available(sf, frame, self.quantity));
+        if present { self.quantity } else { ResultQuantity::VonMisesAvgMpa }
+    }
+
+    /// The history point the shown increment frame of a nonlinear result stands for.
+    #[must_use]
+    pub fn active_history_index(&self) -> Option<usize> {
+        let res = self.last_result.as_ref()?;
+        let history = &res.summary.nonlinear.as_ref()?.history;
+        history_index_of_frame(res.surface_field.as_ref()?, history, self.active_increment_idx())
+    }
+
     /// How many mode-shape frames the results on screen carry (0 for a tension-only buckling solve).
     #[must_use]
     pub fn mode_frame_count(&self) -> usize {
@@ -567,6 +650,9 @@ impl State {
     /// The frame drawn: the active mode of a mode result (clamped to its frames), else frame 0.
     #[must_use]
     pub fn active_frame(&self) -> FrameSel {
+        if self.is_nonlinear_result() {
+            return FrameSel::increment(self.active_increment_idx());
+        }
         if !self.is_mode_result() {
             return FrameSel::STATIC;
         }
@@ -587,22 +673,37 @@ impl State {
         }
     }
 
-    /// The results on screen ramp their load when animated: a static or thermal stress solve.
+    /// The results on screen ramp their load when animated: a static or thermal stress solve (a
+    /// nonlinear solve steps through its real converged increments instead).
     #[must_use]
     pub fn is_load_ramp_result(&self) -> bool {
-        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result()
+        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result() && !self.is_nonlinear_result()
     }
 
-    /// The animation applies to the results on screen (mode shapes or a load ramp).
+    /// The animation applies to the results on screen (mode shapes, a load ramp, or a nonlinear
+    /// solve's increments).
     #[must_use]
     pub fn is_animatable_result(&self) -> bool {
-        (self.is_mode_result() && self.mode_frame_count() > 0) || self.is_load_ramp_result()
+        (self.is_mode_result() && self.mode_frame_count() > 0) || self.is_load_ramp_result() || self.increment_frame_count() > 1
+    }
+
+    /// The automatic deformation scale of the results on screen's current frame.
+    #[must_use]
+    pub fn auto_deform_scale_now(&self) -> f32 {
+        let Some(sf) = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()) else {
+            return 1.0;
+        };
+        if self.is_nonlinear_result() {
+            // One scale for every increment (the final, largest one), so the shape grows as it loads.
+            return overlay::auto_deform_scale_physical(sf, self.increment_frame_count().saturating_sub(1));
+        }
+        auto_deform_scale(sf)
     }
 
     /// The palette drawn for the current quantity.
     #[must_use]
     pub fn palette(&self) -> solidcraft_viewport::ScalarPalette {
-        self.palette_choice.resolve(self.quantity)
+        self.palette_choice.resolve(self.drawn_quantity())
     }
 
     /// The scale choices the panel holds.
@@ -671,6 +772,8 @@ impl State {
     fn reset_animation(&mut self) {
         self.anim_playing = false;
         self.active_mode_idx = 0;
+        self.active_increment = None;
+        self.increment_clock = 0.0;
         self.anim_phase = if self.is_mode_result() { 0.0 } else { STATIC_REST_PHASE };
         self.anim_last_time = None;
         self.anim_was_reset = true;
@@ -691,6 +794,27 @@ impl State {
             }
             return;
         };
+        let was_nonlinear = self.is_nonlinear_result();
+        if is_nonlinear_solve(completed) {
+            // A nonlinear result opens on its final converged increment, paused.
+            let quantity_gone = self.quantity.is_thermal()
+                || (self.quantity.is_nonlinear()
+                    && !overlay::quantity_available(sf, FrameSel::increment(sf.frames.len().saturating_sub(1)), self.quantity));
+            if fresh || !same_study || !was_nonlinear || self.anim_was_reset {
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.anim_phase = STATIC_REST_PHASE;
+                self.deform_scale = overlay::auto_deform_scale_physical(sf, sf.frames.len().saturating_sub(1));
+            }
+            if was_modal || quantity_gone || (!same_study && !was_nonlinear) {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            return;
+        }
         if is_mode_solve(completed) {
             if fresh || !same_study || !was_modal || kind_changed || self.anim_was_reset {
                 self.quantity = ResultQuantity::DisplacementMagMm;
@@ -714,7 +838,12 @@ impl State {
             }
         } else {
             let thermal_gone = self.quantity.is_thermal() && completed.summary.thermal.is_none();
-            if !same_study || was_modal || was_thermal_only {
+            let nonlinear_gone = self.quantity.is_nonlinear();
+            if nonlinear_gone {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            if !same_study || was_modal || was_thermal_only || was_nonlinear {
                 self.deform_scale = auto_deform_scale(sf);
                 if was_modal || was_thermal_only {
                     self.quantity = ResultQuantity::VonMisesAvgMpa;
@@ -862,7 +991,7 @@ impl State {
         let prev = self.cached_overlay.as_ref();
         let request = OverlayRequest {
             frame: self.active_frame(),
-            quantity: self.quantity,
+            quantity: self.drawn_quantity(),
             deform_scale: self.display_deform_scale(),
             yields: &self.body_yields,
         };
@@ -926,7 +1055,7 @@ impl State {
             session_uid: session.uid,
             doc_revision: session.doc_revision(),
             study_id,
-            hovered: Hovered { bc: self.hovered_bc_idx, load: self.hovered_load_idx, tie: self.hovered_tie_idx },
+            hovered: Hovered { bc: self.hovered_bc_idx, load: self.hovered_load_idx, tie: self.hovered_tie_idx, contact: self.hovered_contact_idx },
         };
         if self.glyph_key.as_ref() == Some(&key) {
             return;
@@ -1005,6 +1134,7 @@ pub fn set_open(st: &mut State, visible: Option<bool>) {
             st.hovered_bc_idx = None;
             st.hovered_load_idx = None;
             st.hovered_tie_idx = None;
+            st.hovered_contact_idx = None;
         }
         // Glyph visibility follows the panel.
         st.bump_revision();
@@ -1271,6 +1401,15 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::NonlinearStatic { .. } => {
+            if !has_structural_setup(study) {
+                return Err(format!("Nonlinear study `{}` needs at least one support and one load", study.name));
+            }
+            if !study.contacts.is_empty() && !study.is_multibody() {
+                return Err(format!("Nonlinear study `{}` has contact pairs but only one body", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
     if !has_structural_setup(study) {
@@ -1315,6 +1454,50 @@ fn is_mode_solve(completed: &CompletedSolve) -> bool {
     completed.summary.modal.is_some() || completed.summary.buckling.is_some()
 }
 
+/// Whether `completed` is a nonlinear static solve (its frames are converged load increments).
+fn is_nonlinear_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.nonlinear.is_some()
+}
+
+/// The load factor λ in a nonlinear increment frame's label (`λ = 0.25`).
+#[must_use]
+pub fn frame_load_factor(label: &str) -> Option<f64> {
+    let (_, value) = label.split_once('=')?;
+    value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// The history point (of `history`) that surface frame `frame` of a nonlinear result shows. The
+/// worker may thin the increment frames, so the frames are matched by the load factor in their
+/// labels: the last frame is the last point, frames and points of equal count pair one to one,
+/// else the nearest load factor (spread by position when a label carries none).
+#[must_use]
+pub fn history_index_of_frame(field: &fx_fea_types::WireSurfaceField, history: &[fx_fea_types::WireIncrementPoint], frame: usize) -> Option<usize> {
+    let frames = field.frames.len();
+    let last_point = history.len().checked_sub(1)?;
+    if frame >= frames {
+        return None;
+    }
+    if frame + 1 == frames {
+        return Some(last_point);
+    }
+    if frames == history.len() {
+        return Some(frame);
+    }
+    if let Some(lambda) = field.frame(frame).and_then(|f| frame_load_factor(&f.label)) {
+        let nearest = history
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.load_factor.is_finite())
+            .min_by(|(_, a), (_, b)| (a.load_factor - lambda).abs().total_cmp(&(b.load_factor - lambda).abs()))
+            .map(|(i, _)| i);
+        if nearest.is_some() {
+            return nearest;
+        }
+    }
+    let spread = frame.saturating_mul(last_point) / (frames - 1).max(1);
+    Some(spread.min(last_point))
+}
+
 /// Cancel an active background FEA solve (Escape key hook).
 pub fn cancel(st: &mut State) -> bool {
     st.cancel_job()
@@ -1341,7 +1524,9 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
 /// buckling result with at least one mode shape, or a deformed static or thermal stress result.
 #[must_use]
 pub fn animation_active(st: &State) -> bool {
-    let animatable = (st.is_mode_result() && st.mode_frame_count() > 0) || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9);
+    let animatable = (st.is_mode_result() && st.mode_frame_count() > 0)
+        || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9)
+        || st.increment_frame_count() > 1;
     st.anim_playing && st.show_overlay && st.is_overlay_valid() && animatable
 }
 
@@ -1356,9 +1541,31 @@ fn tick_animation(st: &mut State, ctx: &egui::Context) {
     let dt = st.anim_last_time.map_or(0.0, |t| if (now - t).is_finite() { (now - t).clamp(0.0, MAX_ANIM_STEP_S) } else { 0.0 });
     st.anim_last_time = Some(now);
     let speed = if st.anim_speed_hz.is_finite() { st.anim_speed_hz.clamp(0.0, MAX_ANIM_SPEED_HZ) } else { DEFAULT_ANIM_SPEED_HZ };
+    ctx.request_repaint();
+    if st.is_nonlinear_result() {
+        step_increments(st, dt as f32 * speed * INCREMENT_STEPS_PER_CYCLE);
+        return;
+    }
     st.anim_phase = (st.anim_phase + dt as f32 * speed).rem_euclid(1.0);
     st.rebuild_overlay();
-    ctx.request_repaint();
+}
+
+/// Advance a nonlinear result's increment playback by `steps` increments (fractions accumulate),
+/// wrapping from the final converged increment back to the first. Only whole steps redraw.
+fn step_increments(st: &mut State, steps: f32) {
+    let frames = st.increment_frame_count();
+    if frames < 2 || !steps.is_finite() || steps <= 0.0 {
+        return;
+    }
+    st.increment_clock += steps;
+    let whole = st.increment_clock.floor();
+    if whole < 1.0 {
+        return;
+    }
+    st.increment_clock -= whole;
+    let advance = (whole as usize) % frames;
+    let next = (st.active_increment_idx() + advance) % frames;
+    st.set_active_increment(next);
 }
 
 fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
@@ -1802,6 +2009,7 @@ pub(crate) mod tests_support {
             staleness: StalenessKeys::default(),
             inferred_face_warnings: Vec::new(),
             summary: WireResultSummary {
+                nonlinear: None,
                 body_summaries: Vec::new(),
                 protocol_version: fx_fea_types::PROTOCOL_VERSION,
                 job_id: "job-1".into(),
@@ -1999,6 +2207,81 @@ pub(crate) mod tests_support {
             last_result: Some(sample_completed_solve(study_id, body)),
             ..Default::default()
         };
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A nonlinear solve of the sample bar: four converged increments (λ 0.25 … 1), thinned to
+    /// three frames (`λ = 0.25`, `λ = 0.75`, the final `λ = 1.00`). Every frame has von Mises
+    /// and contact pressure; only the final one has plastic strain.
+    pub(crate) fn sample_nonlinear_field() -> WireSurfaceField {
+        let node = |name: &str, unit: &str, values: Vec<f32>| {
+            let min_val = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_val = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            NamedScalarField { name: name.into(), unit: unit.into(), location: FieldLocation::Node, min_val, max_val, values }
+        };
+        let mut sf = sample_surface_field();
+        let frame = |lf: f32, last: bool| {
+            let mut fields = vec![
+                node(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![80e6 * lf, 240e6 * lf, 90e6 * lf, 200e6 * lf]),
+                node(fx_fea_types::FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, 30e6 * lf, 20e6 * lf]),
+            ];
+            if last {
+                fields.push(node(fx_fea_types::FIELD_PLASTIC_STRAIN, "", vec![0.0, 0.012, 0.0, 0.004]));
+            }
+            SurfaceFrame {
+                label: format!("λ = {lf:.2}"),
+                displacements_m: vec![[0.0; 3], [lf * 1e-3, 0.0, 0.0], [0.0; 3], [lf * 8e-4, 0.0, 0.0]],
+                max_displacement_m: lf * 1e-3,
+                fields,
+            }
+        };
+        sf.frames = vec![frame(0.25, false), frame(0.75, false), frame(1.0, true)];
+        sf
+    }
+
+    pub(crate) fn sample_nonlinear_summary() -> fx_fea_types::WireNonlinearSummary {
+        let point = |lf: f64| fx_fea_types::WireIncrementPoint {
+            load_factor: lf,
+            max_displacement_m: lf * 1e-3,
+            max_von_mises_pa: lf * 240e6,
+            reaction_force_mag_n: lf * 1000.0,
+            iterations: 3,
+        };
+        fx_fea_types::WireNonlinearSummary {
+            nonlinear_geometry: true,
+            converged_increments: 4,
+            total_iterations: 13,
+            cutbacks: 1,
+            final_load_factor: 1.0,
+            max_plastic_strain: 0.012,
+            history: vec![point(0.25), point(0.5), point(0.75), point(1.0)],
+            contacts: vec![fx_fea_types::WireContactSummary {
+                name: "Contact 1".into(),
+                closed_nodes: 30,
+                open_nodes: 10,
+                max_pressure_pa: 30e6,
+                normal_force_n: 1000.0,
+                max_penetration_m: 1e-7,
+            }],
+        }
+    }
+
+    pub(crate) fn sample_completed_nonlinear(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.nonlinear = Some(sample_nonlinear_summary());
+        done.summary.max_displacement_m = 1e-3;
+        done.summary.max_von_mises_pa = 240e6;
+        done.surface_field = Some(sample_nonlinear_field());
+        done
+    }
+
+    pub(crate) fn armed_nonlinear_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_nonlinear(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
         st.rebuild_overlay();
         st
     }
@@ -2241,12 +2524,14 @@ mod tests {
     #[test]
     fn buckling_readiness_needs_supports_loads_and_density_only_for_body_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "b".into(),
             name: "Column".into(),
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2294,12 +2579,14 @@ mod tests {
     #[test]
     fn modal_readiness_needs_density_but_no_supports_or_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "m".into(),
             name: "Modal".into(),
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2518,12 +2805,14 @@ mod tests {
         let mut s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
         // Attach a minimal study into s1's metadata so doc_revision change starts a check job.
         let study = fx_fea_types::FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "study-1".into(),
             name: "Axial".into(),
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2717,8 +3006,10 @@ mod tests {
         assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
         assert!(st.deform_scale > 0.0);
         st.body_yields = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
-        assert_eq!(panel::offered_quantities(&st).len(), ResultQuantity::ALL.len());
-        for &q in ResultQuantity::ALL {
+        // Every quantity but the nonlinear ones (plastic strain, contact pressure: not in this result).
+        let linear: Vec<ResultQuantity> = ResultQuantity::ALL.iter().copied().filter(|q| !q.is_nonlinear()).collect();
+        assert_eq!(panel::offered_quantities(&st), linear);
+        for &q in &linear {
             st.quantity = q;
             st.rebuild_overlay();
             assert!(st.cached_overlay.as_ref().is_some_and(|o| o.field_available), "{q:?} is in a thermal stress result");
@@ -2741,12 +3032,14 @@ mod tests {
     #[test]
     fn thermal_studies_are_ready_with_a_heat_sink_and_thermal_stress_needs_a_support() {
         let mut study = FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "t".into(),
             name: "Heat".into(),
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2797,5 +3090,190 @@ mod tests {
         assert_eq!(StudyKind::of(&StudyKind::ThermalStress.default_analysis()), StudyKind::ThermalStress);
         assert_eq!(StudyKind::ThermalStress.default_analysis(), WireAnalysisType::ThermalStress { reference_temp_c: 20.0 });
         assert!(StudyKind::Thermal.uses_thermal() && StudyKind::ThermalStress.uses_thermal() && !StudyKind::Static.uses_thermal());
+    }
+
+    // ----- Phase 4A: nonlinear static results -----
+
+    #[test]
+    fn study_kinds_include_nonlinear_and_its_readiness_needs_supports_and_loads() {
+        assert_eq!(StudyKind::ALL.len(), 6);
+        for (i, &k) in StudyKind::ALL.iter().enumerate() {
+            assert_eq!((k.index(), StudyKind::from_index(i)), (i, k));
+            assert_eq!(StudyKind::of(&k.default_analysis()), k);
+        }
+        assert_eq!(StudyKind::Nonlinear.default_analysis(), WireAnalysisType::nonlinear_default());
+        assert!(!StudyKind::Nonlinear.uses_thermal());
+        let mut study = FeaStudy {
+            contacts: Vec::new(),
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: "nl".into(),
+            name: "Clip".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: Some(1e9),
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: Some(250e6),
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: WireAnalysisType::nonlinear_default(),
+        };
+        assert!(study_readiness(&study, None).is_err());
+        study.constraints = vec![fx_fea_types::WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F1".into()] }];
+        assert!(study_readiness(&study, None).is_err(), "a support alone is not enough");
+        study.loads = vec![fx_fea_types::WireLoad::ForceOnFaces {
+            face_refs: Vec::new(),
+            name: "Push".into(),
+            face_names: vec!["F2".into()],
+            force_n: [0.0, 0.0, -9.0],
+        }];
+        assert!(study_readiness(&study, None).is_ok(), "no density needed");
+        study.contacts = vec![fx_fea_types::WireContact {
+            name: "C".into(),
+            main: vec![fx_fea_types::WireFaceRef { body: 0, face: "F1".into() }],
+            secondary: vec![fx_fea_types::WireFaceRef { body: 1, face: "F2".into() }],
+            friction: 0.0,
+            penalty_scale: None,
+        }];
+        assert!(study_readiness(&study, None).is_err(), "contact pairs need two bodies");
+    }
+
+    #[test]
+    fn increment_frames_map_to_history_points_by_load_factor() {
+        use crate::tests_support::{sample_nonlinear_field, sample_nonlinear_summary};
+        let sf = sample_nonlinear_field();
+        let history = sample_nonlinear_summary().history;
+        // Thinned frames: λ 0.25, 0.75 and the final state.
+        assert_eq!((0..3).map(|k| history_index_of_frame(&sf, &history, k)).collect::<Vec<_>>(), [Some(0), Some(2), Some(3)]);
+        assert_eq!(history_index_of_frame(&sf, &history, 3), None);
+        assert_eq!(history_index_of_frame(&sf, &[], 0), None);
+        // Equal counts pair one to one; an unlabelled frame is placed by position.
+        assert_eq!(history_index_of_frame(&sf, &history[..3], 1), Some(1));
+        let mut bare = sf.clone();
+        bare.frames[1].label = "Increment".into();
+        assert_eq!(history_index_of_frame(&bare, &history, 1), Some(1));
+        assert_eq!(frame_load_factor("λ = 0.75"), Some(0.75));
+        assert_eq!(frame_load_factor(" λ=1"), Some(1.0));
+        for bad in ["Static", "λ = ", "λ = NaN", "λ = inf", ""] {
+            assert_eq!(frame_load_factor(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_nonlinear_result_opens_paused_on_its_final_increment_and_scrubs_through_the_rest() {
+        use crate::tests_support::{armed_nonlinear_state, sample_completed_nonlinear};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_nonlinear_state(&session, "nl", "Bar");
+        assert!(st.is_nonlinear_result() && !st.is_mode_result() && !st.is_load_ramp_result() && st.is_animatable_result());
+        assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
+        assert!(!st.anim_playing);
+        assert_eq!((st.active_increment, st.increment_frame_count(), st.active_increment_idx()), (None, 3, 2));
+        assert_eq!(st.active_frame(), FrameSel::increment(2));
+        assert_eq!(st.active_history_index(), Some(3));
+        let sf = sample_completed_nonlinear("nl", "Bar").surface_field.unwrap();
+        let auto = overlay::auto_deform_scale_physical(&sf, 2);
+        assert!(auto > 0.0 && (st.deform_scale - auto).abs() < 1e-6, "{} vs {auto}", st.deform_scale);
+        assert!((st.auto_deform_scale_now() - auto).abs() < 1e-6);
+        // No load ramp: the real increments are the history, so the phase never scales the shape.
+        st.set_anim_phase(0.0);
+        assert_eq!(st.display_deform_scale(), st.deform_scale);
+        assert_eq!(st.cached_overlay.as_ref().map(|o| o.frame), Some(FrameSel::increment(2)));
+
+        // Scrub to the first frame: its own displacement (a quarter of the final) and stress.
+        let tip_final = st.cached_overlay.as_ref().unwrap().positions_mm[1][0];
+        st.set_active_increment(0);
+        assert_eq!((st.active_increment, st.active_history_index()), (Some(0), Some(0)));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::increment(0));
+        let stretch = |x: f32| x - 100.0;
+        assert!((stretch(ov.positions_mm[1][0]) - stretch(tip_final) * 0.25).abs() < 1e-3, "{:?} vs {tip_final}", ov.positions_mm[1]);
+        assert!((ov.field_max - 60.0).abs() < 1e-3, "von Mises at λ = 0.25: {}", ov.field_max);
+        // Past the end clamps to (and stores) the final increment.
+        st.set_active_increment(99);
+        assert_eq!((st.active_increment, st.active_increment_idx()), (None, 2));
+
+        // Plastic strain and contact pressure are offered; a static result offers neither.
+        let offered = panel::offered_quantities(&st);
+        assert!(offered.contains(&ResultQuantity::PlasticStrain) && offered.contains(&ResultQuantity::ContactPressure));
+        st.quantity = ResultQuantity::PlasticStrain;
+        st.rebuild_overlay();
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(ov.field_available);
+        assert!((ov.field_max - 1.2).abs() < 1e-4, "PEEQ plots in % : {}", ov.field_max);
+        assert_eq!(ov.unit(), "%");
+        // An earlier frame lacks plastic strain: von Mises draws instead, and the choice is kept.
+        st.set_active_increment(1);
+        assert_eq!((st.quantity, st.drawn_quantity()), (ResultQuantity::PlasticStrain, ResultQuantity::VonMisesAvgMpa));
+        assert!(st.cached_overlay.as_ref().is_some_and(|o| o.quantity == ResultQuantity::VonMisesAvgMpa && o.field_available));
+        st.quantity = ResultQuantity::ContactPressure;
+        st.rebuild_overlay();
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!((ov.field_max - 22.5).abs() < 1e-3, "contact pressure in MPa at λ = 0.75: {}", ov.field_max);
+        assert!(armed_state(&session, "s", "Bar").last_result.is_some());
+        let plain = armed_state(&session, "s", "Bar");
+        assert!(panel::offered_quantities(&plain).iter().all(|q| !q.is_nonlinear()));
+
+        // A re-solve of the same study keeps the chosen increment; a fresh one opens on the final.
+        st.adopt_display_defaults(&sample_completed_nonlinear("nl", "Bar"), false);
+        assert_eq!(st.active_increment, Some(1));
+        st.adopt_display_defaults(&sample_completed_nonlinear("nl", "Bar"), true);
+        assert_eq!(st.active_increment, None);
+
+        // Moving on to a static result drops the nonlinear quantity and the increment.
+        st.quantity = ResultQuantity::PlasticStrain;
+        st.set_active_increment(0);
+        let done = crate::tests_support::sample_completed_solve("nl", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!((st.quantity, st.active_increment), (ResultQuantity::VonMisesAvgMpa, None));
+        assert_eq!(st.active_frame(), FrameSel::STATIC);
+    }
+
+    #[test]
+    fn the_increment_playback_steps_whole_increments_and_loops() {
+        use crate::tests_support::armed_nonlinear_state;
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_nonlinear_state(&session, "nl", "Bar");
+        assert!(!animation_active(&st));
+        st.anim_playing = true;
+        assert!(animation_active(&st));
+        // Half a step: nothing redraws; the second half wraps the final increment to the first.
+        step_increments(&mut st, 0.5);
+        assert_eq!(st.active_increment_idx(), 2);
+        step_increments(&mut st, 0.5);
+        assert_eq!(st.active_increment_idx(), 0);
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 1);
+        step_increments(&mut st, 4.0);
+        assert_eq!(st.active_increment_idx(), 2, "steps wrap modulo the frame count");
+        for hostile in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            step_increments(&mut st, hostile);
+            assert_eq!(st.active_increment_idx(), 2);
+        }
+        // Driven by the animation clock, it keeps moving while playing and visible.
+        let ctx = egui::Context::default();
+        let before = st.active_increment_idx();
+        let mut moved = false;
+        for i in 0..12 {
+            tick_at(&mut st, &session, &ctx, f64::from(i) * 0.25);
+            moved |= st.active_increment_idx() != before;
+        }
+        assert!(moved, "playback advances the increment");
+        // A single-frame nonlinear result has nothing to play.
+        if let Some(sf) = st.last_result.as_mut().and_then(|r| r.surface_field.as_mut()) {
+            sf.frames.drain(..2);
+        }
+        assert_eq!(st.increment_frame_count(), 1);
+        assert!(!animation_active(&st) && !st.is_animatable_result());
     }
 }

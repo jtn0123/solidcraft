@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
-    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireError, WireErrorCode, WireFaceRef, WireJob, WireLimits,
-    WireLoad, WireMaterial, WireMeshSettings, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef, WireJob,
+    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo,
+    compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -98,6 +99,18 @@ pub const CONVERGE_BUCKLE_REFUSAL: &str = "3-level stress convergence applies to
 /// Message a linear buckling solve returns when the study has no loads.
 pub const BUCKLE_NEEDS_LOADS: &str = "linear buckling needs at least one load: buckling load factors scale the applied (preload) loads";
 
+/// Message `sim.converge` returns for a nonlinear static study.
+pub const CONVERGE_NONLINEAR_REFUSAL: &str =
+    "3-level mesh convergence applies to linear static studies; check a nonlinear study's mesh with a linear Static study first";
+/// Smallest and largest friction coefficient a contact pair may name.
+const CONTACT_FRICTION_RANGE: (f64, f64) = (0.0, 2.0);
+/// Smallest and largest contact penalty scale.
+const CONTACT_PENALTY_SCALE_RANGE: (f64, f64) = (1e-4, 1e4);
+/// Most load increments a nonlinear static study may take.
+pub const MAX_NONLINEAR_INCREMENTS: u32 = 500;
+/// Message a contact pair on anything but a multi-body nonlinear static study returns.
+pub const CONTACTS_NEED_NONLINEAR: &str = "contact pairs need a multi-body Nonlinear Static study (`analysis.kind = nonlinear_static`)";
+
 /// Message `sim.converge` returns for a pure thermal study.
 pub const CONVERGE_THERMAL_REFUSAL: &str = "mesh convergence checks static stress; run a Static or Thermal Stress study instead";
 /// Lowest temperature a study may name (°C): absolute zero.
@@ -123,6 +136,7 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::Modal { .. } => Some(CONVERGE_MODAL_REFUSAL),
         WireAnalysisType::Buckle { .. } => Some(CONVERGE_BUCKLE_REFUSAL),
         WireAnalysisType::Thermal => Some(CONVERGE_THERMAL_REFUSAL),
+        WireAnalysisType::NonlinearStatic { .. } => Some(CONVERGE_NONLINEAR_REFUSAL),
     }
 }
 
@@ -165,13 +179,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?}), bodies?, ties?, contacts? -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -297,6 +311,14 @@ fn validate_material(cmd: &str, mat: &WireMaterial) -> Result<()> {
         && !valid_temperature_c(t)
     {
         return Err(bad(cmd, "`material.reference_temp_c` must be finite and in [-273.15, 10000] degC"));
+    }
+    if let Some(h) = mat.hardening_modulus_pa {
+        if !h.is_finite() || h < 0.0 || h >= mat.young_pa {
+            return Err(bad(cmd, "`material.hardening_modulus_pa` must be finite, >= 0 and below `material.young_pa`"));
+        }
+        if mat.yield_pa.is_none() {
+            return Err(bad(cmd, "`material.hardening_modulus_pa` needs `material.yield_pa` (plasticity starts at the yield strength)"));
+        }
     }
     Ok(())
 }
@@ -542,6 +564,9 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
             return Ok(());
         }
         WireAnalysisType::Buckle { modes, shift } => return validate_buckle(cmd, *modes, *shift),
+        WireAnalysisType::NonlinearStatic { initial_increment, max_increments, .. } => {
+            return validate_nonlinear(cmd, *initial_increment, *max_increments);
+        }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
     if !(1..=MAX_MODAL_MODES).contains(modes) {
@@ -579,6 +604,18 @@ fn validate_buckle(cmd: &str, modes: u32, shift: Option<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Nonlinear static settings: a first increment in `(0, 1]` and `1..=`[`MAX_NONLINEAR_INCREMENTS`]
+/// increments.
+fn validate_nonlinear(cmd: &str, initial_increment: f64, max_increments: u32) -> Result<()> {
+    if !initial_increment.is_finite() || initial_increment <= 0.0 || initial_increment > 1.0 {
+        return Err(bad(cmd, "`analysis.initial_increment` must be finite and in (0, 1]"));
+    }
+    if !(1..=MAX_NONLINEAR_INCREMENTS).contains(&max_increments) {
+        return Err(bad(cmd, format!("`analysis.max_increments` must be in 1..={MAX_NONLINEAR_INCREMENTS}")));
+    }
+    Ok(())
+}
+
 fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_non_empty_text(cmd, "id", &study.id)?;
     validate_non_empty_text(cmd, "name", &study.name)?;
@@ -592,6 +629,47 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_analysis(cmd, &study.analysis)?;
     validate_study_bodies(cmd, &study.bodies)?;
     validate_ties(cmd, &study.ties, study.bodies.len())?;
+    validate_contacts(cmd, &study.contacts, study.bodies.len(), &study.analysis)?;
+    Ok(())
+}
+
+/// Unilateral contact pairs: unique names, faces of two different bodies, a friction coefficient
+/// in `[0, 2]` and an optional penalty scale in `[1e-4, 1e4]`, on a multi-body nonlinear static
+/// study only.
+fn validate_contacts(cmd: &str, contacts: &[WireContact], n_bodies: usize, analysis: &WireAnalysisType) -> Result<()> {
+    if contacts.is_empty() {
+        return Ok(());
+    }
+    if n_bodies < 2 || !analysis.is_nonlinear() {
+        return Err(bad(cmd, CONTACTS_NEED_NONLINEAR));
+    }
+    if contacts.len() > MAX_BC_OR_LOADS {
+        return Err(bad(cmd, format!("at most {MAX_BC_OR_LOADS} contact pairs are allowed")));
+    }
+    for (i, contact) in contacts.iter().enumerate() {
+        validate_non_empty_text(cmd, "contacts.name", &contact.name)?;
+        if contacts.iter().take(i).any(|other| other.name.trim() == contact.name.trim()) {
+            return Err(bad(cmd, format!("contact pair `{}` is listed twice", contact.name.trim())));
+        }
+        if contact.main.is_empty() || contact.secondary.is_empty() {
+            return Err(bad(cmd, format!("contact pair `{}` needs at least one main and one secondary face", contact.name)));
+        }
+        validate_face_refs(cmd, "contacts.main", &contact.main, n_bodies)?;
+        validate_face_refs(cmd, "contacts.secondary", &contact.secondary, n_bodies)?;
+        if contact.main.iter().any(|m| contact.secondary.iter().any(|s| s.body == m.body)) {
+            return Err(bad(cmd, format!("contact pair `{}` must join faces of two different bodies", contact.name)));
+        }
+        let (lo, hi) = CONTACT_FRICTION_RANGE;
+        if !contact.friction.is_finite() || !(lo..=hi).contains(&contact.friction) {
+            return Err(bad(cmd, format!("`contacts.friction` must be finite and in [{lo}, {hi}]")));
+        }
+        if let Some(scale) = contact.penalty_scale {
+            let (lo, hi) = CONTACT_PENALTY_SCALE_RANGE;
+            if !scale.is_finite() || !(lo..=hi).contains(&scale) {
+                return Err(bad(cmd, format!("`contacts.penalty_scale` must be finite and in [{lo}, {hi}]")));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -759,6 +837,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         analysis: params.analysis.unwrap_or_default(),
         bodies,
         ties: params.ties.unwrap_or_default(),
+        contacts: params.contacts.unwrap_or_default(),
     };
     validate_study(CREATE_CMD, &study)?;
 
@@ -813,6 +892,9 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(ties) = params.ties {
         updated.ties = ties;
     }
+    if let Some(contacts) = params.contacts {
+        updated.contacts = contacts;
+    }
     validate_study(UPDATE_CMD, &updated)?;
 
     if let Some(slot) = data.studies.get_mut(idx) {
@@ -866,7 +948,7 @@ pub fn load_faces(load: &WireLoad) -> Option<(&str, &[String])> {
 /// A face a study item binds that the body no longer has: `(owner, body index, face name)`.
 type MissingFace = (String, usize, String);
 
-/// Every face binding of `study` (constraints, loads, local mesh sizes and ties), each with its
+/// Every face binding of `study` (constraints, loads, local mesh sizes, ties and contact pairs), each with its
 /// owner's name, as `(owner, face ref)`.
 fn study_face_bindings(study: &FeaStudy) -> Vec<(String, WireFaceRef)> {
     let mut out = Vec::new();
@@ -881,6 +963,9 @@ fn study_face_bindings(study: &FeaStudy) -> Vec<(String, WireFaceRef)> {
     }
     for tie in &study.ties {
         out.extend(tie.main.iter().chain(tie.secondary.iter()).map(|r| (tie.name.clone(), r.clone())));
+    }
+    for contact in &study.contacts {
+        out.extend(contact.main.iter().chain(contact.secondary.iter()).map(|r| (contact.name.clone(), r.clone())));
     }
     out
 }
@@ -1283,6 +1368,7 @@ pub(crate) fn solve_prepared(
 ) -> std::result::Result<CompletedSolve, SolveFailure> {
     let staleness = prepared.staleness(study);
     let job = WireJob {
+        contacts: study.contacts.clone(),
         protocol_version: PROTOCOL_VERSION,
         job_id: staleness.solve_hash.clone(),
         study_id: study.id.clone(),
@@ -2154,6 +2240,7 @@ mod tests {
         assert_eq!(rekey(&no_tie).mesh_hash, keys.mesh_hash, "ties do not re-mesh");
         let mut soft = study.clone();
         soft.bodies[0].material = Some(WireMaterial {
+            hardening_modulus_pa: None,
             name: "Soft".into(),
             young_pa: 1e9,
             poisson: 0.3,
@@ -2449,5 +2536,211 @@ mod tests {
         s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "PlainCard"})).unwrap();
         let plain = cad_material::cad_material_for_body(&s, "Bar").unwrap();
         assert_eq!((plain.conductivity_w_m_k, plain.thermal_expansion_1_k), (None, None));
+    }
+
+    // ----- Phase 4A: nonlinear static, contact and plasticity -----
+
+    #[test]
+    fn nonlinear_studies_store_defaults_and_refuse_hostile_settings() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        s.execute("sim.study.create", &json!({"id": "nl", "name": "NL", "body": "Bar", "analysis": {"kind": "nonlinear_static"}, "constraints": bc}))
+            .unwrap();
+        let before = studies(&s);
+        assert_eq!(before[0].analysis, WireAnalysisType::nonlinear_default());
+        assert!(before[0].contacts.is_empty());
+        let mat = |extra: Value| {
+            let mut m = json!({"name": "M", "young_pa": 200e9, "poisson": 0.3, "yield_pa": 250e6});
+            if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"material": m})
+        };
+        let one_body_contact = json!([{"name": "C", "main": [{"body": 0, "face": "F1:-x"}], "secondary": [{"body": 0, "face": "F1:+x"}]}]);
+        let hostile = [
+            json!({"analysis": {"kind": "nonlinear_static", "initial_increment": 0.0}}),
+            json!({"analysis": {"kind": "nonlinear_static", "initial_increment": -0.25}}),
+            json!({"analysis": {"kind": "nonlinear_static", "initial_increment": 1.5}}),
+            json!({"analysis": {"kind": "nonlinear_static", "initial_increment": "small"}}),
+            json!({"analysis": {"kind": "nonlinear_static", "max_increments": 0}}),
+            json!({"analysis": {"kind": "nonlinear_static", "max_increments": MAX_NONLINEAR_INCREMENTS + 1}}),
+            json!({"analysis": {"kind": "nonlinear_static", "max_increments": -3}}),
+            json!({"analysis": {"kind": "nonlinear_static", "line_search": "yes"}}),
+            mat(json!({"hardening_modulus_pa": -1.0})),
+            mat(json!({"hardening_modulus_pa": 200e9})),
+            mat(json!({"hardening_modulus_pa": 5e11})),
+            mat(json!({"hardening_modulus_pa": "stiff"})),
+            json!({"material": {"name": "M", "young_pa": 200e9, "poisson": 0.3, "hardening_modulus_pa": 1e9}}),
+            json!({"contacts": one_body_contact}),
+            json!({"contacts": "all"}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("nl");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        // NaN and infinities never parse as JSON numbers; check the validators directly.
+        for edit in [
+            |st: &mut FeaStudy| {
+                st.analysis = WireAnalysisType::NonlinearStatic {
+                    nonlinear_geometry: true,
+                    initial_increment: f64::NAN,
+                    max_increments: 10,
+                    line_search: false,
+                }
+            },
+            |st: &mut FeaStudy| st.material.hardening_modulus_pa = Some(f64::INFINITY),
+            |st: &mut FeaStudy| st.material.hardening_modulus_pa = Some(f64::NAN),
+        ] {
+            let mut st = before[0].clone();
+            st.material.yield_pa = Some(250e6);
+            edit(&mut st);
+            assert!(validate_study("t", &st).is_err());
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+
+        // The boundaries themselves are accepted: a perfectly plastic material, one full step.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "initial_increment": 1.0, "max_increments": MAX_NONLINEAR_INCREMENTS,
+                "nonlinear_geometry": false, "line_search": true}}),
+        )
+        .unwrap();
+        let mut params = mat(json!({"hardening_modulus_pa": 0.0}));
+        params["id"] = json!("nl");
+        s.execute("sim.study.update", &params).unwrap();
+        let st = &studies(&s)[0];
+        assert_eq!(st.material.hardening_modulus_pa, Some(0.0));
+        assert_eq!(
+            st.analysis,
+            WireAnalysisType::NonlinearStatic {
+                nonlinear_geometry: false,
+                initial_increment: 1.0,
+                max_increments: MAX_NONLINEAR_INCREMENTS,
+                line_search: true
+            }
+        );
+        // Hardening is ignored by linear studies but still validated; switching kinds keeps it.
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "static"}})).unwrap();
+        assert_eq!(studies(&s)[0].material.hardening_modulus_pa, Some(0.0));
+    }
+
+    #[test]
+    fn convergence_refuses_nonlinear_studies() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "nl", "name": "NL", "body": "Bar", "analysis": {"kind": "nonlinear_static"}})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "nl", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_NONLINEAR_REFUSAL), "{err}");
+        let err =
+            s.execute("sim.report.html", &json!({"study_id": "nl", "include_convergence": true, "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_NONLINEAR_REFUSAL), "{err}");
+        assert_eq!(converge_refusal(&WireAnalysisType::nonlinear_default()), Some(CONVERGE_NONLINEAR_REFUSAL));
+    }
+
+    #[test]
+    fn contact_pairs_validate_bind_rekey_and_need_a_multibody_nonlinear_study() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        let bodies = json!([{"key": k1, "label": "Block"}, {"key": k2, "label": "Block (Part:2)"}]);
+        let contact =
+            json!({"name": "Contact 1", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 1, "face": "F3:-y"}], "friction": 0.2});
+        let fixed = json!([{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F3:-y"}]}]);
+        let nonlinear = json!({"kind": "nonlinear_static"});
+
+        // Contacts need two bodies and a nonlinear analysis.
+        let err = s.execute("sim.study.create", &json!({"name": "Static", "bodies": bodies, "contacts": [contact.clone()]})).unwrap_err().to_string();
+        assert!(err.contains(CONTACTS_NEED_NONLINEAR), "{err}");
+        let err = s
+            .execute("sim.study.create", &json!({"name": "One", "body": "Block", "analysis": nonlinear, "contacts": [contact.clone()]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(CONTACTS_NEED_NONLINEAR), "{err}");
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "pair", "name": "Pair", "bodies": bodies, "analysis": nonlinear, "contacts": [contact.clone()], "constraints": fixed}),
+        )
+        .unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        assert_eq!(study.contacts.len(), 1);
+        assert_eq!((study.contacts[0].friction, study.contacts[0].penalty_scale), (0.2, None));
+
+        let pair = |name: &str, main: Value, secondary: Value, extra: Value| {
+            let mut c = json!({"name": name, "main": main, "secondary": secondary});
+            if let (Some(o), Some(e)) = (c.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            c
+        };
+        let (m, sec) = (json!([{"body": 0, "face": "F3:+y"}]), json!([{"body": 1, "face": "F3:-y"}]));
+        for bad_value in [
+            json!([pair("Self", m.clone(), json!([{"body": 0, "face": "F3:-y"}]), json!({}))]),
+            json!([pair("Far", m.clone(), json!([{"body": 7, "face": "F3:-y"}]), json!({}))]),
+            json!([pair("Empty", json!([]), sec.clone(), json!({}))]),
+            json!([pair("NoSecondary", m.clone(), json!([]), json!({}))]),
+            json!([pair(" ", m.clone(), sec.clone(), json!({}))]),
+            json!([pair("\u{7}", m.clone(), sec.clone(), json!({}))]),
+            json!([pair("Twice", m.clone(), sec.clone(), json!({})), pair("Twice", m.clone(), sec.clone(), json!({}))]),
+            json!([pair("Mu", m.clone(), sec.clone(), json!({"friction": -0.1}))]),
+            json!([pair("Mu", m.clone(), sec.clone(), json!({"friction": 2.5}))]),
+            json!([pair("Mu", m.clone(), sec.clone(), json!({"friction": "rough"}))]),
+            json!([pair("K", m.clone(), sec.clone(), json!({"penalty_scale": 0.0}))]),
+            json!([pair("K", m.clone(), sec.clone(), json!({"penalty_scale": -1.0}))]),
+            json!([pair("K", m.clone(), sec.clone(), json!({"penalty_scale": 1e5}))]),
+            json!([pair("Face", json!([{"body": 0, "face": ""}]), sec.clone(), json!({}))]),
+            json!([{"name": "Partial", "main": m.clone()}]),
+        ] {
+            assert!(s.execute("sim.study.update", &json!({"id": "pair", "contacts": bad_value})).is_err(), "contacts = {bad_value} must be refused");
+        }
+        // Leaving the nonlinear kind (or the second body) with contact pairs is refused.
+        let err = s.execute("sim.study.update", &json!({"id": "pair", "analysis": {"kind": "static"}})).unwrap_err().to_string();
+        assert!(err.contains(CONTACTS_NEED_NONLINEAR), "{err}");
+        assert!(s.execute("sim.study.update", &json!({"id": "pair", "bodies": [], "constraints": []})).is_err());
+        let mut nan = study.clone();
+        nan.contacts[0].friction = f64::NAN;
+        assert!(validate_study("t", &nan).is_err());
+        nan.contacts[0].friction = 0.0;
+        nan.contacts[0].penalty_scale = Some(f64::INFINITY);
+        assert!(validate_study("t", &nan).is_err());
+        assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+        // The range ends are accepted.
+        let edge = json!([
+            pair("Edge", m.clone(), sec.clone(), json!({"friction": 2.0, "penalty_scale": 1e-4})),
+            pair("Other", m, sec, json!({"penalty_scale": 1e4}))
+        ]);
+        s.execute("sim.study.update", &json!({"id": "pair", "contacts": edge})).unwrap();
+        s.execute("sim.study.update", &json!({"id": "pair", "contacts": [contact]})).unwrap();
+
+        // A contact face the body lacks is a broken binding, named with its body.
+        let doc_json = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        let keys = match check_study_status(&doc_json, &study, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("a valid contact study is stale (never solved): {}", check_label(&other)),
+        };
+        let mut broken = study.clone();
+        broken.contacts[0].secondary[0].face = "F3:nowhere".into();
+        match check_study_status(&doc_json, &broken, tol, Some(NO_WORKER), None) {
+            CheckOutcome::BrokenBc { missing_faces } => assert_eq!(missing_faces, ["Contact 1: Block (Part:2) :: F3:nowhere"]),
+            other => panic!("a contact bound to a missing face is a broken binding: {}", check_label(&other)),
+        }
+
+        // Contacts and their friction re-key the solve, never the mesh or stiffness.
+        let rekey = |st: &FeaStudy| match check_study_status(&doc_json, st, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            _ => panic!("stale expected"),
+        };
+        let mut slick = study.clone();
+        slick.contacts[0].friction = 0.0;
+        let k = rekey(&slick);
+        assert_ne!(k.solve_hash, keys.solve_hash, "friction re-solves");
+        assert_eq!((k.mesh_hash.as_str(), k.stiffness_hash.as_str()), (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str()));
+
+        // Prepare reads both bodies (the missing worker is the only failure left).
+        let err = s.execute("sim.solve", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("fea-worker"), "only the missing worker remains: {err}");
+
+        // Switching to a linear kind drops the contacts in the same update.
+        s.execute("sim.study.update", &json!({"id": "pair", "analysis": {"kind": "static"}, "contacts": []})).unwrap();
+        assert!(studies(&s)[0].contacts.is_empty());
     }
 }

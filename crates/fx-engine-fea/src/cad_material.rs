@@ -36,6 +36,7 @@ const BUILTIN_ELASTIC: &[(&str, f64, f64, Option<f64>, f64, f64)] = &[
 #[must_use]
 pub fn fallback_material() -> WireMaterial {
     WireMaterial {
+        hardening_modulus_pa: None,
         name: "Structural Steel".to_owned(),
         young_pa: 200e9,
         poisson: 0.30,
@@ -58,6 +59,7 @@ pub fn builtin_elastic_material(name: &str, density_kg_m3: Option<f64>) -> Optio
     let name = name.trim();
     let &(lib_name, young_pa, poisson, yield_pa, conductivity, expansion) = BUILTIN_ELASTIC.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
     Some(WireMaterial {
+        hardening_modulus_pa: None,
         name: lib_name.to_owned(),
         young_pa,
         poisson,
@@ -112,6 +114,7 @@ pub fn cad_material_info(doc: &Document, body: &str) -> CadMaterialInfo {
         }
         let (young_pa, poisson) = elastic?;
         Some(WireMaterial {
+            hardening_modulus_pa: None,
             name: name.clone(),
             young_pa,
             poisson,

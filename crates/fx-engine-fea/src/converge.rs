@@ -501,12 +501,14 @@ mod tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
             id: "s".into(),
             name: "S".into(),
             body: "Bar".into(),
             material: WireMaterial {
+                hardening_modulus_pa: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
