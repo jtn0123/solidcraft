@@ -36,6 +36,8 @@ ALLOWED_EXACT=(
   "crates/ui-egui/src/lib.rs"
   "crates/ui-egui/src/toolbar.rs"
   "crates/ui-egui/src/viewport.rs"
+  "crates/ui-egui/src/workspace.rs"
+  ".github/workflows/fx-fea.yml"
   "scripts/check-seam-ledger.sh"
   "scripts/run-fea-dev.sh"
 )

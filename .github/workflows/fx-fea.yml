@@ -1,0 +1,56 @@
+name: SolidCraft FEA Checks
+
+on:
+  push:
+    branches: [sim]
+  pull_request:
+    branches: [sim]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fea-checks:
+    name: Seam Ledger, Guardrails & FEA Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check thin-seam ledger
+        run: |
+          if git rev-parse --verify -q upstream/main >/dev/null 2>&1; then
+            ./scripts/check-seam-ledger.sh upstream/main
+          else
+            ./scripts/check-seam-ledger.sh origin/main
+          fi
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: SolidCraft architectural guardrails
+        run: |
+          cargo xtask layers
+          cargo xtask ui-containers
+          cargo xtask ui-modules
+          cargo xtask app-geometry
+          cargo xtask lists
+          cargo xtask i18n --check
+          cargo xtask shared
+          cargo xtask wasm
+
+      - name: Clippy on FEA crates
+        run: cargo clippy -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea --all-targets -- -D warnings
+
+      - name: Unit tests on FEA crates
+        run: |
+          cargo test -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea --lib
+          cargo test -p fx-ui-fea

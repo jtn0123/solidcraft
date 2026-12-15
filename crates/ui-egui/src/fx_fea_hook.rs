@@ -6,12 +6,16 @@ use solidcraft_viewport_gpu::view::GpuScene;
 
 use crate::SolveApp;
 
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    fx_ui_fea::is_open(&app.plugins.fea)
+}
+
 pub(crate) fn set_open(app: &mut SolveApp, visible: Option<bool>) {
     fx_ui_fea::set_open(&mut app.plugins.fea, visible);
 }
 
 pub(crate) fn load_command_result(app: &mut SolveApp, reply: &serde_json::Value) {
-    fx_ui_fea::load_command_result(&mut app.plugins.fea, reply);
+    fx_ui_fea::load_command_result(&mut app.plugins.fea, &app.session, reply);
 }
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {

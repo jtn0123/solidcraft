@@ -125,6 +125,11 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
             let _ = app.run("view.shots_strip", json!({"visible": false}));
         },
     },
+    OpenWindow {
+        commands: &["sim.panel"],
+        open: crate::fx_fea_hook::is_open,
+        close: |app| crate::fx_fea_hook::set_open(app, Some(false)),
+    },
 ];
 
 /// The window of [`OPEN_WINDOWS`] that command `id` opened and that is open now.

@@ -1,7 +1,9 @@
 //! Floating Simulation (FEA) workspace card rendered through `solidcraft_ui_kit::Container`.
 
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
-use fx_fea_types::{FeaStudy, WireConstraint, WireLoad, WireMaterial, WireMeshSettings};
+use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireErrorCode, WireLoad, WireMaterial, WireMeshSettings};
+#[cfg(not(target_arch = "wasm32"))]
+use fx_fea_types::WireStage;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
@@ -9,7 +11,7 @@ use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{ResultQuantity, auto_deform_scale};
-use crate::{PickedFace, State, picked_faces};
+use crate::{PickedFace, ResultStatus, State, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -114,9 +116,10 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                         ui.set_width(PANEL_WIDTH - 2.0 * t.space_8 - 2.0);
                         ui.set_max_height(bounds.height() - 2.0 * t.space_8);
 
-                        // Header bar
+                        // Header bar with live status badge
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Simulation (FEA)").strong().color(t.text));
+                            draw_status_badge(st, ui);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("×").backing_on_hover_text("Close Simulation panel").clicked() {
                                     close_clicked = true;
@@ -402,6 +405,58 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_label(stage: WireStage) -> &'static str {
+    match stage {
+        WireStage::Validating => "Validating",
+        WireStage::Meshing => "Meshing",
+        WireStage::Assembling => "Assembling",
+        WireStage::Solving => "Solving",
+        WireStage::RecoveringStress => "Recovering stress",
+        WireStage::WritingResults => "Writing results",
+    }
+}
+
+fn error_code_label(code: WireErrorCode) -> &'static str {
+    match code {
+        WireErrorCode::ProtocolMismatch => "Protocol mismatch",
+        WireErrorCode::UnknownFace => "Unknown face",
+        WireErrorCode::EmptyBoundaryFace => "Empty boundary face",
+        WireErrorCode::UnderConstrained => "Under-constrained",
+        WireErrorCode::SingularMatrix => "Singular matrix",
+        WireErrorCode::MeshQuality => "Mesh quality",
+        WireErrorCode::LimitExceeded => "Limit exceeded",
+        WireErrorCode::InvalidInput => "Invalid input",
+        WireErrorCode::Cancelled => "Cancelled",
+        WireErrorCode::Internal => "Internal error",
+    }
+}
+
+fn draw_status_badge(st: &State, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let badge = if st.is_running() {
+        Some(("Running", t.accent, t.accent_soft))
+    } else {
+        match &st.status {
+            ResultStatus::Empty => None,
+            ResultStatus::UpToDate => Some(("Up to date", t.form_success, t.form_success_fill)),
+            ResultStatus::Checking => Some(("Checking…", t.accent, t.accent_soft)),
+            ResultStatus::Stale { .. } => Some(("Stale", t.warning, t.warning.gamma_multiply(0.18))),
+            ResultStatus::BrokenBc { .. } => Some(("Broken BC", t.form_error, t.form_error_fill)),
+            ResultStatus::Failed { .. } => Some(("Failed", t.form_error, t.form_error_fill)),
+        }
+    };
+    if let Some((label, fg, bg)) = badge {
+        egui::Frame::new()
+            .fill(bg)
+            .corner_radius(t.radius_sm)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(label).size(t.font_badge).strong().color(fg));
+            });
+    }
+}
+
 fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_study: &mut Option<FeaStudy>, cancel_solve: &mut bool) {
     let t = Tokens::get();
     ui.separator();
@@ -413,15 +468,44 @@ fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_s
     #[cfg(not(target_arch = "wasm32"))]
     {
         if st.is_running() {
+            let headline = match &st.active_progress {
+                Some(p) => {
+                    let stage = stage_label(p.stage);
+                    match p.fraction {
+                        Some(f) if f.is_finite() => format!("{stage}… ({:.0}%)", (f.clamp(0.0, 1.0) * 100.0)),
+                        _ => format!("{stage}…"),
+                    }
+                }
+                None => "Starting fea-worker…".to_owned(),
+            };
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Solving in fea-worker…").color(t.text));
+                ui.label(RichText::new(headline).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Cancel").clicked() {
                         *cancel_solve = true;
                     }
                 });
             });
+            if let Some(p) = &st.active_progress {
+                if !p.message.trim().is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&p.message).size(t.font_small).color(t.text_dim)).wrap());
+                }
+                if let Some(f) = p.fraction
+                    && f.is_finite()
+                {
+                    let frac = f.clamp(0.0, 1.0);
+                    let bar_size = Vec2::new(ui.available_width().max(120.0), 6.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(bar_rect, 2.0, t.panel_header);
+                    if frac > 0.0 {
+                        let fill_rect = Rect::from_min_max(bar_rect.min, pos2(bar_rect.left() + bar_rect.width() * frac, bar_rect.bottom()));
+                        painter.rect_filled(fill_rect, 2.0, t.accent);
+                    }
+                    painter.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                }
+            }
         } else {
             let ready = !study.constraints.is_empty() && !study.loads.is_empty();
             ui.horizontal(|ui| {
@@ -440,44 +524,153 @@ fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_s
     }
 }
 
+fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&WireError>) {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    egui::Frame::new()
+        .fill(t.form_error_fill)
+        .stroke(Stroke::new(1.0, t.form_error))
+        .corner_radius(t.radius_sm)
+        .inner_margin(t.space_6)
+        .show(ui, |ui| {
+            if let Some(we) = wire_error {
+                let header = match &we.owner {
+                    Some(owner) if !owner.trim().is_empty() => format!("{} — {}", error_code_label(we.code), owner),
+                    _ => error_code_label(we.code).to_owned(),
+                };
+                ui.label(RichText::new(header).strong().size(t.font_small).color(t.form_error));
+                ui.add(egui::Label::new(RichText::new(&we.message).size(t.font_small).color(t.text)).wrap());
+                if !we.free_motions.is_empty() {
+                    ui.add_space(t.space_2);
+                    ui.label(RichText::new("Free rigid-body motions:").strong().size(t.font_small).color(t.form_error));
+                    for motion in &we.free_motions {
+                        ui.add(egui::Label::new(RichText::new(format!("• {motion}")).size(t.font_small).color(t.text)).wrap());
+                    }
+                }
+                if let Some(hint) = &we.hint
+                    && !hint.trim().is_empty()
+                {
+                    ui.add_space(t.space_2);
+                    ui.add(egui::Label::new(RichText::new(format!("Hint: {hint}")).size(t.font_small).color(t.text_dim)).wrap());
+                }
+            } else {
+                ui.add(egui::Label::new(RichText::new(message).size(t.font_small).color(t.form_error)).wrap());
+            }
+        });
+}
+
 fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_needed: &mut bool) {
     let t = Tokens::get();
 
-    if let Some(err) = &st.last_error {
-        ui.add_space(t.space_4);
-        ui.add(egui::Label::new(RichText::new(err).size(t.font_small).color(t.error)).wrap());
+    match &st.status {
+        ResultStatus::Checking if !st.is_running() => {
+            ui.add_space(t.space_4);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Checking model & cache…").size(t.font_small).color(t.text_dim));
+            });
+        }
+        ResultStatus::Stale { reason } => {
+            ui.add_space(t.space_4);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{reason}. Live CAD geometry is shown; solve again to update results."))
+                        .size(t.font_small)
+                        .color(t.warning),
+                )
+                .wrap(),
+            );
+        }
+        ResultStatus::BrokenBc { missing_faces } => {
+            ui.add_space(t.space_4);
+            egui::Frame::new()
+                .fill(t.form_error_fill)
+                .stroke(Stroke::new(1.0, t.form_error))
+                .corner_radius(t.radius_sm)
+                .inner_margin(t.space_6)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Broken boundary binding").strong().size(t.font_small).color(t.form_error));
+                    for item in missing_faces {
+                        ui.add(egui::Label::new(RichText::new(format!("• {item}")).size(t.font_small).color(t.text)).wrap());
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Missing faces are never auto-repaired by proximity. Re-bind to existing faces.")
+                                .size(t.font_small)
+                                .color(t.text_dim),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        ResultStatus::Failed { message, wire_error } => {
+            draw_structured_error(ui, message, wire_error.as_ref());
+        }
+        ResultStatus::Empty | ResultStatus::UpToDate | ResultStatus::Checking => {}
     }
 
     let Some(res) = st.last_result.clone() else {
         return;
     };
+    if st.selected_study_id.as_deref() != Some(res.study_id.as_str()) {
+        return;
+    }
+
+    let is_up_to_date = st.status == ResultStatus::UpToDate;
+    let value_color = if is_up_to_date { t.text } else { t.text_dim };
 
     ui.add_space(t.space_4);
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Results").strong().size(t.font_small).color(t.text_dim));
-        if res.cached {
+        if !is_up_to_date {
+            ui.label(RichText::new("(stale)").size(t.font_small).color(t.warning));
+        } else if res.cached {
             ui.label(RichText::new("(cached)").size(t.font_small).color(t.text_dim));
         }
     });
 
-    if !res.inferred_face_warnings.is_empty() {
-        for warn in &res.inferred_face_warnings {
-            ui.add(egui::Label::new(RichText::new(format!("Warning: {warn}")).size(t.font_small).color(t.warning)).wrap());
+    // Deduplicated warnings across inferred face bindings + solver summary warnings.
+    let mut all_warnings: Vec<String> = Vec::new();
+    for w in res.inferred_face_warnings.iter().chain(res.summary.warnings.iter()) {
+        if !all_warnings.iter().any(|existing| existing == w) {
+            all_warnings.push(w.clone());
         }
+    }
+    if !all_warnings.is_empty() {
+        let heading = format!("Warnings ({})", all_warnings.len());
+        egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.warning))
+            .id_salt("fx_fea_warnings_list")
+            .default_open(all_warnings.len() <= 3)
+            .show(ui, |ui| {
+                for warn in &all_warnings {
+                    ui.add(egui::Label::new(RichText::new(format!("• {warn}")).size(t.font_small).color(t.warning)).wrap());
+                }
+            });
     }
 
     let sum = &res.summary;
     ui.label(
         RichText::new(format!(
-            "Max von Mises: {:.3} MPa{}",
+            "Peak von Mises (nodal avg): {:.3} MPa{}",
             sum.max_von_mises_pa * 1e-6,
             sum.min_safety_factor.map(|sf| format!("  (SF {:.2})", sf)).unwrap_or_default()
         ))
         .size(t.font_small)
-        .color(t.text),
+        .color(value_color),
     );
-    ui.label(RichText::new(format!("Max Displacement: {:.6} mm", sum.max_displacement_m * 1e3)).size(t.font_small).color(t.text));
+    if sum.max_von_mises_pa > sum.surface_max_von_mises_pa * 1.05 && sum.surface_max_von_mises_pa > 0.0 {
+        ui.label(
+            RichText::new(format!(
+                "Surface max: {:.3} MPa  (interior peak: {:.3} MPa)",
+                sum.surface_max_von_mises_pa * 1e-6,
+                sum.max_von_mises_pa * 1e-6
+            ))
+            .size(t.font_small)
+            .color(t.text_dim),
+        );
+    }
+    ui.label(RichText::new(format!("Max Displacement: {:.6} mm", sum.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
     ui.label(
         RichText::new(format!(
             "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
@@ -488,7 +681,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     );
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
 
-    if res.surface_field.is_some() {
+    if is_up_to_date && res.surface_field.is_some() {
         ui.add_space(t.space_4);
         if ui.checkbox(&mut st.show_overlay, "Show 3D Contour Overlay").changed() {
             st.bump_revision();

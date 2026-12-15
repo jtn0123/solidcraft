@@ -1,15 +1,16 @@
 //! SolidCraft FEA Simulation UI crate (Layer 5).
 //!
 //! Holds the floating Simulation card, shared face-picking bridge, non-blocking off-thread
-//! `FeaSolveJob` polling, and 3D stress/displacement contour overlay builder.
+//! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, and 3D
+//! stress/displacement contour overlay builder.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 pub mod overlay;
 pub mod panel;
 
-use fx_engine_fea::worker::{CompletedSolve, FeaSolveJob};
-use fx_fea_types::FeaStudy;
+use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, FeaCheckJob, FeaSolveJob};
+use fx_fea_types::{FeaStudy, WireError, WireProgress};
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_exchange::Tolerance;
@@ -26,6 +27,25 @@ pub struct PickedFace {
     pub inferred: bool,
 }
 
+/// Truthful lifecycle state of the currently displayed FEA results.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ResultStatus {
+    #[default]
+    Empty,
+    UpToDate,
+    Checking,
+    Stale {
+        reason: String,
+    },
+    BrokenBc {
+        missing_faces: Vec<String>,
+    },
+    Failed {
+        message: String,
+        wire_error: Option<WireError>,
+    },
+}
+
 /// Persistent UI state kept between frames inside `SolveApp::plugins.fea`.
 pub struct State {
     pub open: bool,
@@ -38,12 +58,19 @@ pub struct State {
     pub show_overlay: bool,
     pub quantity: ResultQuantity,
     pub deform_scale: f32,
-    pub last_error: Option<String>,
     pub last_result: Option<CompletedSolve>,
     pub cached_overlay: Option<OverlayMesh>,
     pub revision: u64,
+    pub result_session_uid: Option<u64>,
+    pub result_doc_revision: Option<u64>,
+    pub result_study_id: Option<String>,
+    pub last_seen_session_uid: Option<u64>,
+    pub last_seen_doc_revision: Option<u64>,
+    pub last_seen_study_id: Option<String>,
+    pub status: ResultStatus,
+    pub active_progress: Option<WireProgress>,
     job: Option<FeaSolveJob>,
-    job_session_uid: Option<u64>,
+    check_job: Option<FeaCheckJob>,
 }
 
 impl Default for State {
@@ -59,12 +86,19 @@ impl Default for State {
             show_overlay: true,
             quantity: ResultQuantity::VonMisesMpa,
             deform_scale: 0.0,
-            last_error: None,
             last_result: None,
             cached_overlay: None,
             revision: 0,
+            result_session_uid: None,
+            result_doc_revision: None,
+            result_study_id: None,
+            last_seen_session_uid: None,
+            last_seen_doc_revision: None,
+            last_seen_study_id: None,
+            status: ResultStatus::Empty,
+            active_progress: None,
             job: None,
-            job_session_uid: None,
+            check_job: None,
         }
     }
 }
@@ -79,24 +113,82 @@ impl State {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
+    /// Strict result-identity invariant: the 3D contour overlay may only be drawn (and hide the
+    /// live CAD body) when results are `UpToDate` and belong to the active session, document
+    /// revision, and selected study.
+    #[must_use]
+    pub fn is_overlay_valid(&self) -> bool {
+        self.show_overlay
+            && self.status == ResultStatus::UpToDate
+            && self.cached_overlay.is_some()
+            && self.result_session_uid.is_some()
+            && self.result_session_uid == self.last_seen_session_uid
+            && self.result_doc_revision.is_some()
+            && self.result_doc_revision == self.last_seen_doc_revision
+            && self.result_study_id.is_some()
+            && self.result_study_id == self.selected_study_id
+    }
+
     /// Launch a non-blocking background solve on `study`.
     pub fn start_job(&mut self, session: &Session, study: FeaStudy) {
         self.cancel_job();
-        self.last_error = None;
+        self.check_job = None;
+        self.active_progress = None;
+        self.selected_study_id = Some(study.id.clone());
+        self.last_seen_session_uid = Some(session.uid);
+        self.last_seen_doc_revision = Some(session.doc_revision());
+        self.last_seen_study_id = self.selected_study_id.clone();
         let doc_json = session.doc.to_json();
-        self.job = Some(FeaSolveJob::start(doc_json, study, Tolerance::default(), None, None, false));
-        self.job_session_uid = Some(session.uid);
+        self.job = Some(FeaSolveJob::start_for_revision(
+            doc_json,
+            study,
+            session.doc_revision(),
+            session.uid,
+            Tolerance::default(),
+            None,
+            None,
+            false,
+        ));
     }
 
     /// Cancel an active solve job, returning `true` if one was running.
     pub fn cancel_job(&mut self) -> bool {
+        self.active_progress = None;
         if let Some(job) = self.job.take() {
             job.cancel();
-            self.job_session_uid = None;
             true
         } else {
             false
         }
+    }
+
+    /// Clear all cached results and identity stamps (used on session switch).
+    fn clear_results(&mut self) {
+        self.last_result = None;
+        self.cached_overlay = None;
+        self.result_session_uid = None;
+        self.result_doc_revision = None;
+        self.result_study_id = None;
+        self.status = ResultStatus::Empty;
+        self.bump_revision();
+    }
+
+    /// Spawn a background `FeaCheckJob` for `study` at `(session.uid, session.doc_revision())`.
+    fn start_check_job(&mut self, session: &Session, study: FeaStudy) {
+        let doc_json = session.doc.to_json();
+        self.check_job = Some(FeaCheckJob::start(
+            doc_json,
+            study,
+            session.doc_revision(),
+            session.uid,
+            Tolerance::default(),
+            None,
+            None,
+        ));
+        if !self.is_running() {
+            self.status = ResultStatus::Checking;
+        }
+        self.bump_revision();
     }
 
     /// Rebuild the GPU overlay mesh from `last_result` with the current quantity and deformation scale.
@@ -117,13 +209,19 @@ impl State {
     }
 }
 
+/// Whether the floating Simulation panel is currently open.
+#[must_use]
+pub fn is_open(st: &State) -> bool {
+    st.open
+}
+
 /// Toggle or set panel visibility (`sim.panel`).
 pub fn set_open(st: &mut State, visible: Option<bool>) {
     st.open = visible.unwrap_or(!st.open);
 }
 
 /// Adopt a `sim.solve` command reply into the live viewport overlay (for command palette / MCP / control channel).
-pub fn load_command_result(st: &mut State, reply: &Value) {
+pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     let Ok(summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get("summary").cloned().unwrap_or(Value::Null)) else {
         return;
     };
@@ -144,8 +242,17 @@ pub fn load_command_result(st: &mut State, reply: &Value) {
         .unwrap_or_default();
     let surface_field = fx_engine_fea::worker::load_cached_surface_field(&staleness.solve_hash, None);
     let auto_scale = surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
+
+    st.cancel_job();
+    st.check_job = None;
     st.selected_study_id = Some(study_id.clone());
-    st.last_error = None;
+    st.result_session_uid = Some(session.uid);
+    st.result_doc_revision = Some(session.doc_revision());
+    st.result_study_id = Some(study_id.clone());
+    st.last_seen_session_uid = Some(session.uid);
+    st.last_seen_doc_revision = Some(session.doc_revision());
+    st.last_seen_study_id = Some(study_id.clone());
+    st.status = ResultStatus::UpToDate;
     st.last_result = Some(CompletedSolve { study_id, body, cached, staleness, inferred_face_warnings, summary, surface_field });
     st.deform_scale = auto_scale;
     st.show_overlay = true;
@@ -158,38 +265,187 @@ pub fn cancel(st: &mut State) -> bool {
     st.cancel_job()
 }
 
-/// Poll any running background FEA solve without blocking the window thread.
+fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
+    let studies = fx_engine_fea::load_studies(&session.doc).studies;
+    if st.selected_study_id.as_ref().is_none_or(|id| !studies.iter().any(|s| s.id == *id)) {
+        st.selected_study_id = studies.first().map(|s| s.id.clone());
+    }
+    st.selected_study_id.as_deref().and_then(|id| studies.into_iter().find(|s| s.id == id))
+}
+
+/// Poll background FEA jobs and maintain strict result identity against `(session.uid, doc_revision, study_id)`
+/// without blocking the window thread.
 pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
-    if let Some(uid) = st.job_session_uid
-        && uid != session.uid
-    {
+    let cur_uid = session.uid;
+    let cur_rev = session.doc_revision();
+
+    // 1. Session / document tab switch: drop everything immediately.
+    if st.last_seen_session_uid != Some(cur_uid) {
         st.cancel_job();
+        st.check_job = None;
+        st.selected_study_id = None;
+        st.clear_results();
+        st.last_seen_session_uid = Some(cur_uid);
+        st.last_seen_doc_revision = Some(cur_rev);
+        let active_study = find_selected_study(st, session);
+        st.last_seen_study_id = st.selected_study_id.clone();
+        if st.open
+            && let Some(study) = active_study
+        {
+            st.start_check_job(session, study);
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         return;
     }
-    let finished = match st.job.as_mut() {
-        Some(job) => job.try_poll(),
-        None => return,
-    };
-    match finished {
-        None => {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+
+    // 2. Document revision change (CAD edit, undo/redo, or study edit):
+    //    Immediately invalidate UpToDate -> Checking so hides_body() returns false on this very frame.
+    if st.last_seen_doc_revision != Some(cur_rev) {
+        st.last_seen_doc_revision = Some(cur_rev);
+        if st.job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
+            st.cancel_job();
         }
-        Some(Ok(completed)) => {
-            st.job = None;
-            st.job_session_uid = None;
-            st.last_error = None;
-            st.last_result = Some(completed);
-            st.show_overlay = true;
-            st.rebuild_overlay();
-            ctx.request_repaint();
+        st.check_job = None;
+
+        let had_result = st.last_result.is_some() || st.cached_overlay.is_some() || st.status == ResultStatus::UpToDate;
+        let active_study = find_selected_study(st, session);
+        st.last_seen_study_id = st.selected_study_id.clone();
+
+        if let Some(study) = active_study {
+            if st.open || had_result {
+                st.start_check_job(session, study);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            } else if st.status == ResultStatus::UpToDate {
+                st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
+                st.bump_revision();
+            }
+        } else {
+            st.clear_results();
         }
-        Some(Err(err)) => {
-            st.job = None;
-            st.job_session_uid = None;
-            if err != "simulation cancelled" {
-                st.last_error = Some(err);
+    }
+
+    // 3. Study selection switch inside the same document: verify/restore cache for the newly selected study.
+    if st.last_seen_study_id != st.selected_study_id {
+        st.last_seen_study_id = st.selected_study_id.clone();
+        st.check_job = None;
+        let active_study = find_selected_study(st, session);
+        if st.result_study_id != st.selected_study_id {
+            st.bump_revision();
+            if let Some(study) = active_study {
+                if !st.is_running() {
+                    st.start_check_job(session, study);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            } else {
+                st.clear_results();
+            }
+        }
+    }
+
+    // 4. Poll background staleness / cache-hit / broken-BC check job.
+    let check_done = st.check_job.as_mut().and_then(FeaCheckJob::try_poll);
+    if st.check_job.is_some() && check_done.is_none() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    if let Some(outcome) = check_done
+        && let Some(done_check) = st.check_job.take()
+    {
+        let matches_current =
+            done_check.session_uid == cur_uid && done_check.doc_revision == cur_rev && st.selected_study_id.as_deref() == Some(done_check.study_id.as_str());
+        if matches_current && !st.is_running() {
+            match outcome {
+                CheckOutcome::CacheHit(completed) => {
+                    let completed = *completed;
+                    let same_study = st.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
+                    if !same_study {
+                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
+                    }
+                    st.result_session_uid = Some(cur_uid);
+                    st.result_doc_revision = Some(cur_rev);
+                    st.result_study_id = Some(completed.study_id.clone());
+                    st.last_result = Some(completed);
+                    st.status = ResultStatus::UpToDate;
+                    st.rebuild_overlay();
+                }
+                CheckOutcome::BrokenBc { missing_faces } => {
+                    st.cached_overlay = None;
+                    st.status = ResultStatus::BrokenBc { missing_faces };
+                    st.bump_revision();
+                }
+                CheckOutcome::BrokenBody => {
+                    let body_name = fx_engine_fea::load_studies(&session.doc)
+                        .studies
+                        .into_iter()
+                        .find(|s| s.id == done_check.study_id)
+                        .map_or_else(|| "<unknown>".to_owned(), |s| s.body);
+                    st.cached_overlay = None;
+                    st.status = ResultStatus::BrokenBc { missing_faces: vec![format!("Body '{body_name}' missing")] };
+                    st.bump_revision();
+                }
+                CheckOutcome::Stale { .. } => {
+                    st.cached_overlay = None;
+                    if st.last_result.as_ref().is_some_and(|r| r.study_id == done_check.study_id) {
+                        st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
+                    } else {
+                        st.last_result = None;
+                        st.result_session_uid = None;
+                        st.result_doc_revision = None;
+                        st.result_study_id = None;
+                        st.status = ResultStatus::Empty;
+                    }
+                    st.bump_revision();
+                }
+                CheckOutcome::Error(message) => {
+                    st.cached_overlay = None;
+                    st.status = ResultStatus::Failed { message, wire_error: None };
+                    st.bump_revision();
+                }
             }
             ctx.request_repaint();
+        }
+    }
+
+    // 5. Poll active background solve job and stream live stage progress.
+    if let Some(job) = st.job.as_mut() {
+        st.active_progress = job.progress();
+        match job.try_poll() {
+            None => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Some(Ok(completed)) => {
+                let done_job = st.job.take();
+                st.active_progress = None;
+                let still_current = done_job.is_some_and(|j| j.session_uid == cur_uid && j.doc_revision == cur_rev);
+                if still_current {
+                    let same_study = st.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
+                    if !same_study {
+                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
+                    }
+                    st.selected_study_id = Some(completed.study_id.clone());
+                    st.last_seen_study_id = Some(completed.study_id.clone());
+                    st.result_session_uid = Some(cur_uid);
+                    st.result_doc_revision = Some(cur_rev);
+                    st.result_study_id = Some(completed.study_id.clone());
+                    st.last_result = Some(completed);
+                    st.status = ResultStatus::UpToDate;
+                    st.show_overlay = true;
+                    st.rebuild_overlay();
+                } else {
+                    st.status = ResultStatus::Stale { reason: "Model changed during solve".into() };
+                    st.bump_revision();
+                }
+                ctx.request_repaint();
+            }
+            Some(Err(fail)) => {
+                st.job = None;
+                st.active_progress = None;
+                if !fail.is_cancelled() {
+                    st.cached_overlay = None;
+                    st.status = ResultStatus::Failed { message: fail.message, wire_error: fail.wire_error.map(|e| *e) };
+                    st.bump_revision();
+                }
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -223,39 +479,38 @@ pub fn show(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: egui::Re
 
 /// Draw the active 3D stress/displacement contour overlay into `GpuScene`.
 pub fn draw(st: &State, sc: &mut GpuScene) {
-    if st.show_overlay
+    if st.is_overlay_valid()
         && let Some(overlay) = &st.cached_overlay
     {
         draw_overlay(overlay, sc);
     }
 }
 
-/// Active shader `AnalysisMode` when the FEA contour overlay is visible.
+/// Active shader `AnalysisMode` when the FEA contour overlay is visible and valid.
 #[must_use]
 pub fn analysis_mode(st: &State) -> Option<AnalysisMode> {
-    if st.show_overlay { st.cached_overlay.as_ref().map(overlay_analysis_mode) } else { None }
+    if st.is_overlay_valid() { st.cached_overlay.as_ref().map(overlay_analysis_mode) } else { None }
 }
 
-/// Scene cache revision key when the FEA overlay is visible.
+/// Scene cache revision key when the FEA overlay is visible and valid.
 #[must_use]
 pub fn scene_key(st: &State) -> Option<u64> {
-    (st.show_overlay && st.cached_overlay.is_some()).then_some(st.revision)
+    st.is_overlay_valid().then_some(st.revision)
 }
 
 /// Whether the undeformed CAD body `name` should be hidden while its FEA contour overlay is drawn.
 #[must_use]
 pub fn hides_body(st: &State, name: &str) -> bool {
-    st.show_overlay && st.cached_overlay.as_ref().is_some_and(|o| o.body == name)
+    st.is_overlay_valid() && st.cached_overlay.as_ref().is_some_and(|o| o.body == name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fx_fea_types::WireSurfaceField;
+    use fx_fea_types::{StalenessKeys, WireResultSummary, WireSurfaceField};
 
-    #[test]
-    fn overlay_builds_and_sets_safe_thickness_bounds() {
-        let sf = WireSurfaceField {
+    fn sample_surface_field() -> WireSurfaceField {
+        WireSurfaceField {
             positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]],
             displacements_m: vec![[0.0, 0.0, 0.0], [5e-6, 0.0, 0.0], [0.0, 0.0, 0.0]],
             von_mises_pa: vec![10e6, 10e6, 10e6],
@@ -264,7 +519,71 @@ mod tests {
             min_von_mises_pa: 10e6,
             max_von_mises_pa: 10e6,
             max_displacement_m: 5e-6,
+        }
+    }
+
+    fn sample_completed_solve(study_id: &str, body: &str) -> CompletedSolve {
+        CompletedSolve {
+            study_id: study_id.to_owned(),
+            body: body.to_owned(),
+            cached: false,
+            staleness: StalenessKeys::default(),
+            inferred_face_warnings: Vec::new(),
+            summary: WireResultSummary {
+                protocol_version: fx_fea_types::PROTOCOL_VERSION,
+                job_id: "job-1".into(),
+                study_id: study_id.to_owned(),
+                node_count: 10,
+                element_count: 4,
+                dof_count: 30,
+                equation_count: 24,
+                factor_entries: 100,
+                mesh_volume_m3: 1e-5,
+                cad_volume_error_rel: Some(0.0),
+                min_scaled_jacobian: 0.8,
+                straightened_edges: 0,
+                unsnapped_vertices: 0,
+                max_displacement_m: 5e-6,
+                max_von_mises_pa: 10e6,
+                min_safety_factor: Some(25.0),
+                applied_force_n: [1000.0, 0.0, 0.0],
+                reaction_force_n: [-1000.0, 0.0, 0.0],
+                equilibrium_error_rel: 1e-12,
+                strain_energy_j: 0.0025,
+                mesh_elapsed_ms: 10,
+                solve_elapsed_ms: 5,
+                warnings: Vec::new(),
+                surface_field_file: Some("surface_field.bin".into()),
+                surface_max_von_mises_pa: 10e6,
+                stress_is_nodal_averaged: true,
+                worker_fingerprint: "p2:0.2.0:test:test".into(),
+            },
+            surface_field: Some(sample_surface_field()),
+        }
+    }
+
+    fn armed_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = State {
+            open: true,
+            show_overlay: true,
+            selected_study_id: Some(study_id.to_owned()),
+            result_session_uid: Some(session.uid),
+            result_doc_revision: Some(session.doc_revision()),
+            result_study_id: Some(study_id.to_owned()),
+            last_seen_session_uid: Some(session.uid),
+            last_seen_doc_revision: Some(session.doc_revision()),
+            last_seen_study_id: Some(study_id.to_owned()),
+            status: ResultStatus::UpToDate,
+            last_result: Some(sample_completed_solve(study_id, body)),
+            ..Default::default()
         };
+        st.rebuild_overlay();
+        st
+    }
+
+    #[test]
+    fn overlay_builds_and_sets_safe_thickness_bounds() {
+        let sf = sample_surface_field();
         let ov = build_overlay("Bar".into(), &sf, ResultQuantity::VonMisesMpa, 100.0, None);
         assert_eq!(ov.positions_mm.len(), 3);
         assert!((ov.positions_mm[1][0] - 100.5).abs() < 1e-4, "expected 100.5 mm deformed x, got {}", ov.positions_mm[1][0]);
@@ -276,5 +595,91 @@ mod tests {
             }
             other => panic!("expected Thickness mode, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hides_body_enforces_strict_result_identity() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert!(hides_body(&st, "Bar"));
+        assert!(!hides_body(&st, "OtherBody"));
+        assert!(scene_key(&st).is_some());
+        assert!(analysis_mode(&st).is_some());
+
+        // 1. Non-UpToDate status immediately reveals live CAD body.
+        st.status = ResultStatus::Checking;
+        assert!(!hides_body(&st, "Bar"));
+        assert!(scene_key(&st).is_none());
+        assert!(analysis_mode(&st).is_none());
+
+        st.status = ResultStatus::Stale { reason: "Edited".into() };
+        assert!(!hides_body(&st, "Bar"));
+
+        st.status = ResultStatus::BrokenBc { missing_faces: vec!["F1:-x".into()] };
+        assert!(!hides_body(&st, "Bar"));
+
+        st.status = ResultStatus::Failed { message: "boom".into(), wire_error: None };
+        assert!(!hides_body(&st, "Bar"));
+
+        // Restore UpToDate -> hidden again.
+        st.status = ResultStatus::UpToDate;
+        assert!(hides_body(&st, "Bar"));
+
+        // 2. Study selection mismatch immediately reveals live CAD body.
+        st.selected_study_id = Some("study-2".into());
+        assert!(!hides_body(&st, "Bar"));
+        st.selected_study_id = Some("study-1".into());
+        assert!(hides_body(&st, "Bar"));
+
+        // 3. Session UID mismatch immediately reveals live CAD body.
+        st.last_seen_session_uid = Some(session.uid.wrapping_add(1));
+        assert!(!hides_body(&st, "Bar"));
+        st.last_seen_session_uid = Some(session.uid);
+        assert!(hides_body(&st, "Bar"));
+
+        // 4. Document revision mismatch immediately reveals live CAD body.
+        st.last_seen_doc_revision = Some(session.doc_revision().wrapping_add(1));
+        assert!(!hides_body(&st, "Bar"));
+    }
+
+    #[test]
+    fn tick_immediately_flips_up_to_date_to_checking_on_doc_revision_change_and_clears_on_session_switch() {
+        let mut s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
+        // Attach a minimal study into s1's metadata so doc_revision change starts a check job.
+        let study = fx_fea_types::FeaStudy {
+            id: "study-1".into(),
+            name: "Axial".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+        };
+        let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![study] };
+        let val = serde_json::to_value(&payload).unwrap();
+        s1.doc_mut().metadata.set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, val).unwrap();
+
+        let mut st = armed_state(&s1, "study-1", "Bar");
+        let ctx = egui::Context::default();
+        assert!(hides_body(&st, "Bar"));
+
+        // Mutating the document bumps doc_revision().
+        let rev_before = s1.doc_revision();
+        s1.doc_mut().name = "Edited Part".into();
+        assert_ne!(s1.doc_revision(), rev_before);
+
+        tick(&mut st, &s1, &ctx);
+        assert_eq!(st.status, ResultStatus::Checking, "doc_revision change must flip UpToDate -> Checking immediately");
+        assert!(!hides_body(&st, "Bar"), "live CAD body must be revealed immediately on doc_revision change");
+
+        // Switching to a different session clears results and sets Empty.
+        let s2 = Session::new(solidcraft_engine::doc::Document::new("Part2"));
+        assert_ne!(s1.uid, s2.uid);
+        tick(&mut st, &s2, &ctx);
+        assert_eq!(st.status, ResultStatus::Empty);
+        assert!(st.last_result.is_none());
+        assert!(st.cached_overlay.is_none());
+        assert!(!hides_body(&st, "Bar"));
     }
 }

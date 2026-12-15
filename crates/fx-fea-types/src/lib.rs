@@ -14,7 +14,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Wire protocol version matching `fx-sim-wire` in `fea-worker`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Worker binary & solver identity returned by `fea-worker version --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireWorkerInfo {
+    pub protocol_version: u32,
+    pub worker_version: String,
+    pub worker_git_rev: String,
+    pub fieldcraft_rev: String,
+}
+
+impl WireWorkerInfo {
+    #[must_use]
+    pub fn cache_fingerprint(&self) -> String {
+        format!("p{}:{}:{}:{}", self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev)
+    }
+}
 
 /// Reverse-DNS key under `document.metadata` for persisted FEA study definitions.
 pub const FEA_METADATA_KEY: &str = "com.jtn0123.fea";
@@ -185,6 +201,59 @@ pub struct WireLimits {
     pub max_threads: Option<usize>,
     #[serde(default)]
     pub max_dofs: Option<usize>,
+    #[serde(default)]
+    pub max_factor_entries: Option<usize>,
+}
+
+/// Machine-readable failure classification returned by `fea-worker` in `results/error.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireErrorCode {
+    ProtocolMismatch,
+    UnknownFace,
+    EmptyBoundaryFace,
+    UnderConstrained,
+    SingularMatrix,
+    MeshQuality,
+    LimitExceeded,
+    InvalidInput,
+    Cancelled,
+    Internal,
+}
+
+/// Structured error payload written to `results/error.json` when `fea-worker` fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireError {
+    pub protocol_version: u32,
+    pub code: WireErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_motions: Vec<String>,
+}
+
+/// Coarse execution stage reported on stdout as NDJSON by `fea-worker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStage {
+    Validating,
+    Meshing,
+    Assembling,
+    Solving,
+    RecoveringStress,
+    WritingResults,
+}
+
+/// Live progress update emitted as one JSON line per event on `fea-worker` stdout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireProgress {
+    pub stage: WireStage,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f32>,
 }
 
 /// Compact summary written to `results/summary.json` by `fea-worker` and returned to CLI/MCP.
@@ -216,6 +285,12 @@ pub struct WireResultSummary {
     /// Optional relative filename of the exterior surface result field (`surface_field.bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_field_file: Option<String>,
+    #[serde(default)]
+    pub surface_max_von_mises_pa: f64,
+    #[serde(default)]
+    pub stress_is_nodal_averaged: bool,
+    #[serde(default)]
+    pub worker_fingerprint: String,
 }
 
 pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
@@ -365,7 +440,7 @@ impl WireSurfaceField {
 /// - `geometry_hash`: content hash of body triangulation + persistent face names + analytic surfaces only.
 /// - `mesh_hash`: `H(geometry_hash, mesh settings)`.
 /// - `stiffness_hash`: `H(mesh_hash, material, constraints)`.
-/// - `solve_hash`: `H(stiffness_hash, loads, protocol_version)`.
+/// - `solve_hash`: `H(stiffness_hash, protocol_version, solver_fingerprint, loads)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StalenessKeys {
     pub geometry_hash: String,
@@ -411,12 +486,12 @@ fn default_study_schema_version() -> u32 {
 }
 
 /// Compute the 4-stage staleness chain (`geometry -> mesh -> stiffness -> solve`) given a
-/// precomputed `geometry_hash` and the study definition.
+/// precomputed `geometry_hash`, the study definition, and the worker/solver cache fingerprint.
 #[must_use]
-pub fn compute_staleness_keys(geometry_hash: &str, study: &FeaStudy) -> StalenessKeys {
+pub fn compute_staleness_keys(geometry_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> StalenessKeys {
     let mesh_hash = hash_stage("mesh", geometry_hash, &study.mesh);
     let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(&study.material, &study.constraints));
-    let solve_hash = hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, &study.loads));
+    let solve_hash = hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads));
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
 }
 
@@ -471,12 +546,20 @@ mod tests {
     #[test]
     fn staleness_chain_invalidates_only_downstream_stages() {
         let base = sample_study();
-        let k0 = compute_staleness_keys("geo-aaa", &base);
+        let fp = "p2:0.2.0:abc123:def456";
+        let k0 = compute_staleness_keys("geo-aaa", &base, fp);
+
+        // Changing solver fingerprint keeps geometry, mesh, and stiffness hashes identical, changing only solve_hash.
+        let k_fp = compute_staleness_keys("geo-aaa", &base, "p2:0.2.1:xyz999:def456");
+        assert_eq!(k0.geometry_hash, k_fp.geometry_hash);
+        assert_eq!(k0.mesh_hash, k_fp.mesh_hash);
+        assert_eq!(k0.stiffness_hash, k_fp.stiffness_hash);
+        assert_ne!(k0.solve_hash, k_fp.solve_hash);
 
         // Changing a load keeps geometry, mesh, and stiffness hashes identical, changing only solve_hash.
         let mut load_changed = base.clone();
         load_changed.loads = vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F2".into()], force_n: [2000.0, 0.0, 0.0] }];
-        let k_load = compute_staleness_keys("geo-aaa", &load_changed);
+        let k_load = compute_staleness_keys("geo-aaa", &load_changed, fp);
         assert_eq!(k0.geometry_hash, k_load.geometry_hash);
         assert_eq!(k0.mesh_hash, k_load.mesh_hash);
         assert_eq!(k0.stiffness_hash, k_load.stiffness_hash);
@@ -485,7 +568,7 @@ mod tests {
         // Changing material keeps geometry and mesh hashes, changes stiffness and solve.
         let mut mat_changed = base.clone();
         mat_changed.material.young_pa = 70e9;
-        let k_mat = compute_staleness_keys("geo-aaa", &mat_changed);
+        let k_mat = compute_staleness_keys("geo-aaa", &mat_changed, fp);
         assert_eq!(k0.geometry_hash, k_mat.geometry_hash);
         assert_eq!(k0.mesh_hash, k_mat.mesh_hash);
         assert_ne!(k0.stiffness_hash, k_mat.stiffness_hash);
@@ -494,14 +577,14 @@ mod tests {
         // Changing mesh size keeps geometry hash, changes mesh, stiffness, solve.
         let mut mesh_changed = base.clone();
         mesh_changed.mesh.target_size_m = Some(0.002);
-        let k_mesh = compute_staleness_keys("geo-aaa", &mesh_changed);
+        let k_mesh = compute_staleness_keys("geo-aaa", &mesh_changed, fp);
         assert_eq!(k0.geometry_hash, k_mesh.geometry_hash);
         assert_ne!(k0.mesh_hash, k_mesh.mesh_hash);
         assert_ne!(k0.stiffness_hash, k_mesh.stiffness_hash);
         assert_ne!(k0.solve_hash, k_mesh.solve_hash);
 
         // Changing geometry changes all four.
-        let k_geo = compute_staleness_keys("geo-bbb", &base);
+        let k_geo = compute_staleness_keys("geo-bbb", &base, fp);
         assert_ne!(k0.geometry_hash, k_geo.geometry_hash);
         assert_ne!(k0.mesh_hash, k_geo.mesh_hash);
         assert_ne!(k0.stiffness_hash, k_geo.stiffness_hash);
@@ -531,10 +614,83 @@ mod tests {
             mesh: WireMeshSettings::default(),
             constraints: sample_study().constraints,
             loads: sample_study().loads,
-            limits: WireLimits { max_threads: Some(4), max_dofs: Some(500_000) },
+            limits: WireLimits { max_threads: Some(4), max_dofs: Some(500_000), max_factor_entries: Some(50_000_000) },
         };
         let encoded = serde_json::to_string(&job).unwrap();
         let decoded: WireJob = serde_json::from_str(&encoded).unwrap();
         assert_eq!(job, decoded);
+    }
+
+    #[test]
+    fn protocol_v2_golden_json_roundtrip() {
+        let info = WireWorkerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            worker_version: "0.2.0".into(),
+            worker_git_rev: "deadbeef".into(),
+            fieldcraft_rev: "cafebabe".into(),
+        };
+        assert_eq!(info.cache_fingerprint(), "p2:0.2.0:deadbeef:cafebabe");
+        let info_json = serde_json::to_string(&info).unwrap();
+        assert_eq!(serde_json::from_str::<WireWorkerInfo>(&info_json).unwrap(), info);
+
+        let progress = WireProgress { stage: WireStage::RecoveringStress, message: "Recovering nodal stresses".into(), fraction: Some(0.85) };
+        let prog_json = serde_json::to_string(&progress).unwrap();
+        assert!(prog_json.contains(r#""stage":"recovering_stress""#));
+        assert_eq!(serde_json::from_str::<WireProgress>(&prog_json).unwrap(), progress);
+
+        let err = WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code: WireErrorCode::UnderConstrained,
+            message: "Body is not fully constrained against rigid-body motion".into(),
+            owner: Some("Clamp".into()),
+            hint: Some("Add a Fixed support or orthogonal displacement constraints".into()),
+            free_motions: vec!["translation along Z".into(), "rotation about X".into()],
+        };
+        let err_json = serde_json::to_string(&err).unwrap();
+        assert!(err_json.contains(r#""code":"under_constrained""#));
+        assert_eq!(serde_json::from_str::<WireError>(&err_json).unwrap(), err);
+
+        let summary = WireResultSummary {
+            protocol_version: PROTOCOL_VERSION,
+            job_id: "hash-1".into(),
+            study_id: "study-1".into(),
+            node_count: 1200,
+            element_count: 600,
+            dof_count: 3600,
+            equation_count: 3500,
+            factor_entries: 90_000,
+            mesh_volume_m3: 1e-5,
+            cad_volume_error_rel: Some(1e-6),
+            min_scaled_jacobian: 0.72,
+            straightened_edges: 0,
+            unsnapped_vertices: 0,
+            max_displacement_m: 5e-6,
+            max_von_mises_pa: 12e6,
+            min_safety_factor: Some(20.8),
+            applied_force_n: [1000.0, 0.0, 0.0],
+            reaction_force_n: [-1000.0, 0.0, 0.0],
+            equilibrium_error_rel: 1e-12,
+            strain_energy_j: 0.0025,
+            mesh_elapsed_ms: 40,
+            solve_elapsed_ms: 15,
+            warnings: vec!["Thin wall detected".into()],
+            surface_field_file: Some("surface_field.bin".into()),
+            surface_max_von_mises_pa: 10e6,
+            stress_is_nodal_averaged: true,
+            worker_fingerprint: info.cache_fingerprint(),
+        };
+        let sum_json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
+
+        // Verify serde defaults allow older summary JSON without the 3 new trailing fields.
+        let mut val: serde_json::Value = serde_json::from_str(&sum_json).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("surface_max_von_mises_pa");
+        obj.remove("stress_is_nodal_averaged");
+        obj.remove("worker_fingerprint");
+        let legacy: WireResultSummary = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.surface_max_von_mises_pa, 0.0);
+        assert!(!legacy.stress_is_nodal_averaged);
+        assert!(legacy.worker_fingerprint.is_empty());
     }
 }

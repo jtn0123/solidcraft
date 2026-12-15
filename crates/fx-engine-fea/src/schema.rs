@@ -1,6 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
-use fx_fea_types::{FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary};
+use fx_fea_types::{
+    FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireWorkerInfo,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +41,8 @@ pub struct SimPingResult {
     pub worker_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_info: Option<WireWorkerInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

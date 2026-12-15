@@ -402,3 +402,186 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2a-gates");
+    let wb_str = worker_bin.to_string_lossy().into_owned();
+    let cd_str = cache_dir.to_string_lossy().into_owned();
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // 1. Version handshake via sim.ping.
+    let ping = run(&mut s, "sim.ping", json!({"worker_bin": wb_str}));
+    assert_eq!(ping["protocol_version"], fx_fea_types::PROTOCOL_VERSION);
+    assert_eq!(ping["worker_available"], true);
+    assert_eq!(ping["worker_info"]["protocol_version"], 2);
+    assert_eq!(ping["worker_info"]["fieldcraft_rev"], "cd61ee70");
+
+    // 2. Build a 100x20x10 mm bar and solve it.
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "p2a-bar",
+            "name": "Phase 2A Bar",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -500.0]}]
+        }),
+    );
+
+    let solved = run(&mut s, "sim.solve", json!({"study_id": "p2a-bar", "worker_bin": wb_str, "cache_dir": cd_str}));
+    assert_eq!(solved["summary"]["stress_is_nodal_averaged"], true);
+    assert!(solved["summary"]["surface_max_von_mises_pa"].as_f64().unwrap() > 0.0);
+    assert!(!solved["summary"]["worker_fingerprint"].as_str().unwrap().is_empty());
+
+    let study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "p2a-bar").unwrap();
+
+    // 3. Edit CAD geometry (cut a circular hole through the bar) -> must report Stale.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HoleSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 10], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut", "targets": ["Bar"]}));
+
+    let after_edit = fx_engine_fea::check_study_status(
+        &s.doc.to_json(),
+        &study,
+        solidcraft_exchange::Tolerance::default(),
+        Some(&wb_str),
+        Some(&cd_str),
+    );
+    assert!(
+        matches!(after_edit, fx_engine_fea::worker::CheckOutcome::Stale { .. }),
+        "expected Stale after cutting hole in Bar, got {after_edit:?}"
+    );
+
+    // 4. Undo the cut -> check_study_status must restore CacheHit instantly without re-solving.
+    run(&mut s, "edit.undo", json!({}));
+    let after_undo = fx_engine_fea::check_study_status(
+        &s.doc.to_json(),
+        &study,
+        solidcraft_exchange::Tolerance::default(),
+        Some(&wb_str),
+        Some(&cd_str),
+    );
+    match after_undo {
+        fx_engine_fea::worker::CheckOutcome::CacheHit(completed) => {
+            assert!(completed.cached);
+            assert_eq!(completed.study_id, "p2a-bar");
+            assert!(completed.surface_field.is_some());
+        }
+        other => panic!("expected CacheHit after Undo, got {other:?}"),
+    }
+
+    // 5. Under-constrained study (X only) -> structured WireError::UnderConstrained with free_motions.
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "under-constrained",
+            "name": "Under Constrained",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3},
+            "mesh": {"target_size_m": 0.008, "quadratic": true, "max_tets": 50000},
+            "constraints": [{"kind": "displacement", "name": "XOnly", "face_names": ["F1:-x"], "values_m": [0.0, null, null]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [100.0, 0.0, 0.0]}]
+        }),
+    );
+    let uc_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "under-constrained").unwrap();
+    let err = fx_engine_fea::run_study_pipeline(
+        &s.doc.to_json(),
+        &uc_study,
+        solidcraft_exchange::Tolerance::default(),
+        Some(&wb_str),
+        Some(&cd_str),
+        true,
+        None,
+        None,
+    )
+    .expect_err("under-constrained study must fail");
+    let wire_err = err.wire_error.expect("expected structured WireError from results/error.json");
+    eprintln!("Phase 2A UnderConstrained structured error: code={:?} free_motions={:?} hint={:?}", wire_err.code, wire_err.free_motions, wire_err.hint);
+    assert_eq!(wire_err.code, fx_fea_types::WireErrorCode::UnderConstrained);
+    assert!(!wire_err.free_motions.is_empty(), "expected named free rigid-body motions");
+    assert!(wire_err.hint.as_deref().is_some_and(|h| !h.is_empty()));
+
+    // 6. Live progress streaming via FeaSolveJob on a fresh solve.
+    let mut job = fx_engine_fea::worker::FeaSolveJob::start(
+        s.doc.to_json(),
+        study,
+        solidcraft_exchange::Tolerance::default(),
+        Some(wb_str),
+        Some(cd_str),
+        true,
+    );
+    let mut saw_progress = false;
+    let completed = loop {
+        if job.progress().is_some() {
+            saw_progress = true;
+        }
+        if let Some(res) = job.try_poll() {
+            break res.expect("fresh FeaSolveJob failed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(saw_progress || job.progress().is_some(), "expected at least one WireProgress stage event");
+    assert!(completed.summary.stress_is_nodal_averaged);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase2a_curved_face_force_matches_request_to_1e_6() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2a-curved-force");
+    let wb_str = worker_bin.to_string_lossy().into_owned();
+    let cd_str = cache_dir.to_string_lossy().into_owned();
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterProfile"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["edge_y0"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "edge_y0.end", "end": [0, 40], "id": "outer"}));
+    run(&mut s, "sketch.line", json!({"points": ["outer.end", [0, 20]], "ids": ["edge_x0"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "edge_y0.start", "end": "edge_x0.end", "id": "inner"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "QuarterCyl"}));
+
+    let requested = [600.0_f64, -400.0_f64, 200.0_f64];
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "curved-force",
+            "name": "Curved Face Force Accuracy",
+            "body": "QuarterCyl",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3},
+            "mesh": {"target_size_m": 0.008, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Base", "face_names": ["F2:start"]}],
+            "loads": [{"kind": "force_on_faces", "name": "CurvedLoad", "face_names": ["F2:side:outer"], "force_n": requested}]
+        }),
+    );
+
+    let res = run(&mut s, "sim.solve", json!({"study_id": "curved-force", "worker_bin": wb_str, "cache_dir": cd_str}));
+    let applied = [
+        res["summary"]["applied_force_n"][0].as_f64().unwrap(),
+        res["summary"]["applied_force_n"][1].as_f64().unwrap(),
+        res["summary"]["applied_force_n"][2].as_f64().unwrap(),
+    ];
+    let diff_sq = (applied[0] - requested[0]) * (applied[0] - requested[0])
+        + (applied[1] - requested[1]) * (applied[1] - requested[1])
+        + (applied[2] - requested[2]) * (applied[2] - requested[2]);
+    let req_sq = requested[0] * requested[0] + requested[1] * requested[1] + requested[2] * requested[2];
+    let rel_err = (diff_sq / req_sq).sqrt();
+    eprintln!("Phase 2A Curved-Face Force (SolidCraft -> fea-worker): requested={requested:?} applied={applied:?} rel_err={rel_err:.3e}");
+    assert!(rel_err < 1e-6, "curved-face applied force drifted from requested by {rel_err:.3e}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

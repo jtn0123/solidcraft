@@ -11,10 +11,10 @@ pub mod worker;
 
 use std::collections::BTreeMap;
 
-use fx_fea_exchange::adapt_snapshot_body;
+use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES, PROTOCOL_VERSION,
-    WireConstraint, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, compute_staleness_keys,
+    WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, compute_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -28,7 +28,7 @@ use crate::schema::{
     SimPanelParams, SimPanelResult, SimPingParams, SimPingResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult,
     SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
 };
-use crate::worker::{CancelHandle, CompletedSolve};
+use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
 const PANEL_CMD: &str = "sim.panel";
 const PING_CMD: &str = "sim.ping";
@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .contract(&PING_CONTRACT)
         .output(output_schema_for::<SimPingResult>)
-        .params("worker_bin? -> status, protocol_version, worker_available, worker_path?, cache_dir?"),
+        .params("worker_bin? -> status, protocol_version, worker_available, worker_path?, worker_info?, cache_dir?"),
     CommandSpec::new(LIST_CMD, "List Simulation Studies", solidcraft_engine::checked!("sim.study.list", run_study_list))
         .icon("settings")
         .read_only()
@@ -268,6 +268,11 @@ fn validate_limits(cmd: &str, limits: &WireLimits) -> Result<()> {
     {
         return Err(bad(cmd, "`limits.max_dofs` must be > 0"));
     }
+    if let Some(entries) = limits.max_factor_entries
+        && entries == 0
+    {
+        return Err(bad(cmd, "`limits.max_factor_entries` must be > 0"));
+    }
     Ok(())
 }
 
@@ -309,15 +314,16 @@ fn run_panel(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_ping(_s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimPingParams = parse_params(PING_CMD, p)?;
-    let (worker_available, worker_path, cache_dir) = worker::probe_runtime(params.worker_bin.as_deref());
+    let probe = worker::probe_runtime(params.worker_bin.as_deref());
     reply(
         PING_CMD,
         SimPingResult {
             status: "ok".to_owned(),
             protocol_version: PROTOCOL_VERSION,
-            worker_available,
-            worker_path,
-            cache_dir,
+            worker_available: probe.worker_available,
+            worker_path: probe.worker_path,
+            worker_info: probe.worker_info,
+            cache_dir: probe.cache_dir,
             param_warnings: Vec::new(),
         },
     )
@@ -427,17 +433,19 @@ fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
     reply(DELETE_CMD, SimStudyDeleteResult { deleted: params.id, remaining: data.studies.len(), param_warnings: Vec::new() })
 }
 
-fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> std::result::Result<Vec<String>, String> {
+fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> (Vec<(String, String)>, Vec<String>) {
+    let mut missing: Vec<(String, String)> = Vec::new();
     let mut inferred_warnings = Vec::new();
-    let mut check = |owner: &str, face_name: &str| -> std::result::Result<(), String> {
-        match face_inferred.get(face_name) {
-            Some(&is_inferred) => {
-                if is_inferred {
-                    inferred_warnings.push(format!("{owner}: bound to inferred face `{face_name}` (topology may shift after CAD edits)"));
-                }
-                Ok(())
+    let mut check = |owner: &str, face_name: &str| match face_inferred.get(face_name) {
+        Some(&is_inferred) => {
+            if is_inferred {
+                inferred_warnings.push(format!("{owner}: bound to inferred face `{face_name}` (topology may shift after CAD edits)"));
             }
-            None => Err(format!("{owner}: referenced face `{face_name}` does not exist on body `{}` (never auto-repaired by proximity)", study.body)),
+        }
+        None => {
+            if !missing.iter().any(|(_, f)| f == face_name) {
+                missing.push((owner.to_owned(), face_name.to_owned()));
+            }
         }
     };
 
@@ -445,7 +453,7 @@ fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -
         match c {
             WireConstraint::Fixed { name, face_names } | WireConstraint::Displacement { name, face_names, .. } => {
                 for f in face_names {
-                    check(name, f)?;
+                    check(name, f);
                 }
             }
         }
@@ -454,11 +462,27 @@ fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -
         match load {
             WireLoad::ForceOnFaces { name, face_names, .. } | WireLoad::Pressure { name, face_names, .. } => {
                 for f in face_names {
-                    check(name, f)?;
+                    check(name, f);
                 }
             }
             WireLoad::Gravity { .. } => {}
         }
+    }
+    (missing, inferred_warnings)
+}
+
+fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> std::result::Result<Vec<String>, SolveFailure> {
+    let (missing, inferred_warnings) = inspect_face_bindings(study, face_inferred);
+    if let Some((owner, face_name)) = missing.first() {
+        let message = format!("{owner}: referenced face `{face_name}` does not exist on body `{}` (never auto-repaired by proximity)", study.body);
+        return Err(SolveFailure::from_wire(WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code: WireErrorCode::UnknownFace,
+            message,
+            owner: Some(owner.clone()),
+            hint: Some("Re-bind this support or load to an existing face on the updated body".into()),
+            free_motions: Vec::new(),
+        }));
     }
     Ok(inferred_warnings)
 }
@@ -469,7 +493,51 @@ pub fn load_studies(doc: &solidcraft_doc::Document) -> FeaDocumentData {
     doc.metadata.get(FEA_METADATA_KEY).and_then(|raw| serde_json::from_value(raw.clone()).ok()).unwrap_or_default()
 }
 
+/// Lightweight off-thread check verifying body existence, persistent face bindings, and sidecar cache hits.
+#[must_use]
+pub fn check_study_status(
+    doc_json: &str,
+    study: &FeaStudy,
+    tolerance: Tolerance,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+) -> CheckOutcome {
+    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
+    let snapshot = match solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts) {
+        Ok(s) => s,
+        Err(e) => return CheckOutcome::Error(format!("exchange snapshot failed: {e}")),
+    };
+    let adapted = match adapt_snapshot_body(&snapshot, Some(&study.body)) {
+        Ok(a) => a,
+        Err(ExchangeAdaptError::BodyNotFound(_)) => return CheckOutcome::BrokenBody,
+        Err(e) => return CheckOutcome::Error(format!("exchange adaptation failed: {e}")),
+    };
+
+    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
+    let (missing, inferred_face_warnings) = inspect_face_bindings(study, &face_inferred);
+    if !missing.is_empty() {
+        let missing_faces = missing.into_iter().map(|(owner, face)| format!("{owner}: {face}")).collect();
+        return CheckOutcome::BrokenBc { missing_faces };
+    }
+
+    let fingerprint = worker::probe_worker_fingerprint(worker_bin).unwrap_or_default();
+    let staleness = compute_staleness_keys(&adapted.geometry_hash, study, &fingerprint);
+    if let Some((summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
+        return CheckOutcome::CacheHit(Box::new(CompletedSolve {
+            study_id: study.id.clone(),
+            body: adapted.body_name,
+            cached: true,
+            staleness,
+            inferred_face_warnings,
+            summary,
+            surface_field,
+        }));
+    }
+    CheckOutcome::Stale { keys: staleness }
+}
+
 /// Core study pipeline (safe to call off the window thread via [`worker::FeaSolveJob`]).
+#[allow(clippy::too_many_arguments)]
 pub fn run_study_pipeline(
     doc_json: &str,
     study: &FeaStudy,
@@ -478,18 +546,29 @@ pub fn run_study_pipeline(
     cache_dir: Option<&str>,
     bypass_cache: bool,
     cancel: Option<&CancelHandle>,
-) -> std::result::Result<CompletedSolve, String> {
+    progress: Option<&ProgressSlot>,
+) -> std::result::Result<CompletedSolve, SolveFailure> {
     if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Err("simulation cancelled".into());
+        return Err(SolveFailure::cancelled());
     }
     let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
-    let snapshot = solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| format!("exchange snapshot failed: {e}"))?;
-    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| format!("exchange adaptation failed: {e}"))?;
+    let snapshot =
+        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| SolveFailure::plain(format!("exchange snapshot failed: {e}")))?;
+    let adapted =
+        adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
 
     let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
     let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
 
-    let staleness = compute_staleness_keys(&adapted.geometry_hash, study);
+    #[cfg(not(target_arch = "wasm32"))]
+    let solver_fingerprint = {
+        let (_bin, info) = worker::require_worker_info(worker_bin)?;
+        info.cache_fingerprint()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let solver_fingerprint = String::new();
+
+    let staleness = compute_staleness_keys(&adapted.geometry_hash, study, &solver_fingerprint);
     let job = WireJob {
         protocol_version: PROTOCOL_VERSION,
         job_id: staleness.solve_hash.clone(),
@@ -502,7 +581,8 @@ pub fn run_study_pipeline(
         limits: study.limits.clone(),
     };
 
-    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel)?;
+    let (summary, surface_field, cached) =
+        worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
 
     Ok(CompletedSolve { study_id: study.id.clone(), body: adapted.body_name, cached, staleness, inferred_face_warnings, summary, surface_field })
 }
@@ -537,9 +617,23 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let doc_json = s.doc.to_json();
-    let completed =
-        run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None)
-            .map_err(|msg| if msg.contains("never auto-repaired") { bad(SOLVE_CMD, msg) } else { EngineError::Other(msg) })?;
+    let completed = run_study_pipeline(
+        &doc_json,
+        &study,
+        tolerance,
+        params.worker_bin.as_deref(),
+        params.cache_dir.as_deref(),
+        params.bypass_cache,
+        None,
+        None,
+    )
+    .map_err(|fail| {
+        if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
+            bad(SOLVE_CMD, fail.to_string())
+        } else {
+            EngineError::Other(fail.to_string())
+        }
+    })?;
 
     reply(
         SOLVE_CMD,
