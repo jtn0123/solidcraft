@@ -152,12 +152,27 @@ pub struct WireMeshSettings {
     pub quadratic: bool,
     #[serde(default = "default_max_tets")]
     pub max_tets: usize,
+    /// Minimum element layers through thin walls (`None` = mesher default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers_through_thickness: Option<f64>,
+    /// Local element-size refinements bound to persistent face names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_sizes: Vec<WireLocalMeshSize>,
 }
 
 impl Default for WireMeshSettings {
     fn default() -> Self {
-        Self { target_size_m: None, quadratic: true, max_tets: default_max_tets() }
+        Self { target_size_m: None, quadratic: true, max_tets: default_max_tets(), layers_through_thickness: None, local_sizes: Vec::new() }
     }
+}
+
+/// A local target element size (metres) on the faces it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WireLocalMeshSize {
+    pub name: String,
+    pub face_names: Vec<String>,
+    pub target_size_m: f64,
 }
 
 fn default_true() -> bool {
@@ -181,6 +196,33 @@ pub enum WireConstraint {
         /// Prescribed displacement in metres (`None` = free).
         values_m: [Option<f64>; 3],
     },
+    /// Zero normal displacement; the faces slide freely in their own plane.
+    Frictionless {
+        name: String,
+        face_names: Vec<String>,
+    },
+    /// Mirror symmetry: zero displacement along the face normal (`normal` = inferred when `None`).
+    Symmetry {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f64; 3]>,
+    },
+    /// Cylindrical support in local radial / axial / tangential directions (metres; `None` = free).
+    Cylindrical {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_m: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radial_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axial_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tangential_m: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -192,6 +234,29 @@ pub enum WireLoad {
     Pressure { name: String, face_names: Vec<String>, pressure_pa: f64 },
     /// Body gravity acceleration in m/s².
     Gravity { name: String, acceleration_m_s2: [f64; 3] },
+    /// Force and moment acting at a remote point (`None` = the faces' centroid), carried by the faces.
+    RemoteLoad {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point_m: Option<[f64; 3]>,
+        #[serde(default)]
+        force_n: [f64; 3],
+        #[serde(default)]
+        moment_n_m: [f64; 3],
+    },
+    /// Bearing (pin) load spread over the loaded half of a cylindrical bore.
+    BearingLoad {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_m: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<[f64; 3]>,
+        force_n: [f64; 3],
+    },
+    /// Body spin about an axis through `point_m`, in rad/s.
+    Centrifugal { name: String, angular_velocity_rad_s: f64, point_m: [f64; 3], axis: [f64; 3] },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -366,11 +431,9 @@ impl NamedScalarField {
     #[must_use]
     pub fn corner_values(&self, tri: usize, corners: [u32; 3]) -> Option<[f32; 3]> {
         match self.location {
-            FieldLocation::Node => Some([
-                *self.values.get(corners[0] as usize)?,
-                *self.values.get(corners[1] as usize)?,
-                *self.values.get(corners[2] as usize)?,
-            ]),
+            FieldLocation::Node => {
+                Some([*self.values.get(corners[0] as usize)?, *self.values.get(corners[1] as usize)?, *self.values.get(corners[2] as usize)?])
+            }
             FieldLocation::TriangleCorner => {
                 let base = tri.checked_mul(3)?;
                 Some([*self.values.get(base)?, *self.values.get(base + 1)?, *self.values.get(base + 2)?])
@@ -741,6 +804,10 @@ pub struct FeaStudy {
     pub loads: Vec<WireLoad>,
     #[serde(default)]
     pub limits: WireLimits,
+    /// Solve with the material assigned to the CAD body (falling back to `material` when the
+    /// body has none with elastic data).
+    #[serde(default)]
+    pub use_cad_material: bool,
 }
 
 /// Top-level payload stored under `document.metadata["com.jtn0123.fea"]`.
@@ -766,8 +833,21 @@ fn default_study_schema_version() -> u32 {
 /// precomputed `geometry_hash`, the study definition, and the worker/solver cache fingerprint.
 #[must_use]
 pub fn compute_staleness_keys(geometry_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> StalenessKeys {
+    compute_staleness_keys_with_material(geometry_hash, study, &study.material, solver_fingerprint)
+}
+
+/// [`compute_staleness_keys`] with the material actually solved with (`effective_material`):
+/// the CAD body's assigned material when [`FeaStudy::use_cad_material`] is set, so reassigning it
+/// re-solves. With `effective_material == &study.material` the keys equal [`compute_staleness_keys`].
+#[must_use]
+pub fn compute_staleness_keys_with_material(
+    geometry_hash: &str,
+    study: &FeaStudy,
+    effective_material: &WireMaterial,
+    solver_fingerprint: &str,
+) -> StalenessKeys {
     let mesh_hash = hash_stage("mesh", geometry_hash, &study.mesh);
-    let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(&study.material, &study.constraints));
+    let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(effective_material, &study.constraints));
     let solve_hash = hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads));
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
 }
@@ -806,10 +886,11 @@ mod tests {
             name: "Axial Bar".into(),
             body: "Body1".into(),
             material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
-            mesh: WireMeshSettings { target_size_m: Some(0.005), quadratic: true, max_tets: 100_000 },
+            mesh: WireMeshSettings { target_size_m: Some(0.005), quadratic: true, max_tets: 100_000, ..WireMeshSettings::default() },
             constraints: vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["F1".into()] }],
             loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F2".into()], force_n: [1000.0, 0.0, 0.0] }],
             limits: WireLimits::default(),
+            use_cad_material: false,
         }
     }
 
@@ -1107,5 +1188,103 @@ mod tests {
         assert_eq!(legacy.surface_max_von_mises_pa, 0.0);
         assert!(!legacy.stress_is_nodal_averaged);
         assert!(legacy.worker_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn phase_2c_constraints_and_loads_roundtrip_with_snake_case_tags() {
+        let constraints = vec![
+            WireConstraint::Frictionless { name: "Slide".into(), face_names: vec!["F3".into()] },
+            WireConstraint::Symmetry { name: "Mirror".into(), face_names: vec!["F4".into()], normal: None },
+            WireConstraint::Symmetry { name: "MirrorN".into(), face_names: vec!["F4".into()], normal: Some([0.0, 1.0, 0.0]) },
+            WireConstraint::Cylindrical {
+                name: "Pin".into(),
+                face_names: vec!["F5".into()],
+                origin_m: Some([0.0, 0.0, 0.0]),
+                axis: Some([0.0, 0.0, 1.0]),
+                radial_m: Some(0.0),
+                axial_m: None,
+                tangential_m: Some(0.0),
+            },
+        ];
+        let loads = vec![
+            WireLoad::RemoteLoad {
+                name: "Lever".into(),
+                face_names: vec!["F6".into()],
+                point_m: Some([0.1, 0.0, 0.0]),
+                force_n: [0.0, -100.0, 0.0],
+                moment_n_m: [0.0, 0.0, 5.0],
+            },
+            WireLoad::BearingLoad { name: "Bore".into(), face_names: vec!["F5".into()], origin_m: None, axis: None, force_n: [0.0, -500.0, 0.0] },
+            WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 314.0, point_m: [0.0; 3], axis: [0.0, 0.0, 1.0] },
+        ];
+        let json = serde_json::to_value((&constraints, &loads)).unwrap();
+        let text = json.to_string();
+        for tag in ["frictionless", "symmetry", "cylindrical", "remote_load", "bearing_load", "centrifugal"] {
+            assert!(text.contains(&format!(r#""kind":"{tag}""#)), "missing tag {tag}: {text}");
+        }
+        // Unset optional fields are skipped, not written as null.
+        assert!(json[0][1].get("normal").is_none());
+        assert!(json[0][3].get("axial_m").is_none());
+        assert!(json[1][1].get("origin_m").is_none() && json[1][1].get("axis").is_none());
+        let back: (Vec<WireConstraint>, Vec<WireLoad>) = serde_json::from_value(json).unwrap();
+        assert_eq!(back, (constraints, loads));
+
+        // A remote load may omit force or moment (both default to zero).
+        let only_moment: WireLoad =
+            serde_json::from_str(r#"{"kind":"remote_load","name":"M","face_names":["F1"],"moment_n_m":[0.0,0.0,2.0]}"#).unwrap();
+        assert_eq!(
+            only_moment,
+            WireLoad::RemoteLoad { name: "M".into(), face_names: vec!["F1".into()], point_m: None, force_n: [0.0; 3], moment_n_m: [0.0, 0.0, 2.0] }
+        );
+    }
+
+    #[test]
+    fn mesh_settings_local_sizes_and_layers_roundtrip_and_stay_absent_by_default() {
+        // Defaults serialize exactly as Phase 2B did, so existing mesh hashes and goldens hold.
+        let plain = serde_json::to_string(&WireMeshSettings::default()).unwrap();
+        assert_eq!(plain, r#"{"target_size_m":null,"quadratic":true,"max_tets":500000}"#);
+        let legacy: WireMeshSettings = serde_json::from_str(r#"{"target_size_m":0.002,"quadratic":false,"max_tets":10}"#).unwrap();
+        assert_eq!(legacy.layers_through_thickness, None);
+        assert!(legacy.local_sizes.is_empty());
+
+        let mesh = WireMeshSettings {
+            layers_through_thickness: Some(3.0),
+            local_sizes: vec![WireLocalMeshSize { name: "Fillet".into(), face_names: vec!["F7".into(), "F8".into()], target_size_m: 0.0005 }],
+            ..WireMeshSettings::default()
+        };
+        let json = serde_json::to_string(&mesh).unwrap();
+        assert!(json.contains(r#""layers_through_thickness":3.0"#) && json.contains(r#""local_sizes":[{"name":"Fillet""#));
+        assert_eq!(serde_json::from_str::<WireMeshSettings>(&json).unwrap(), mesh);
+    }
+
+    #[test]
+    fn use_cad_material_defaults_off_and_material_changes_rehash_stiffness_and_solve() {
+        let legacy_json = serde_json::to_value(sample_study()).unwrap();
+        let mut obj = legacy_json.as_object().unwrap().clone();
+        obj.remove("use_cad_material");
+        let legacy: FeaStudy = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+        assert!(!legacy.use_cad_material);
+
+        let fp = "p2:0.2.0:abc:def";
+        let mut study = sample_study();
+        let base = compute_staleness_keys("geo", &study, fp);
+        // Same material through the explicit form: identical keys (caches survive).
+        assert_eq!(compute_staleness_keys_with_material("geo", &study, &study.material, fp), base);
+
+        study.use_cad_material = true;
+        let cad_steel = study.material.clone();
+        let mut cad_alu = study.material.clone();
+        cad_alu.name = "Aluminum".into();
+        cad_alu.young_pa = 69e9;
+        let k_steel = compute_staleness_keys_with_material("geo", &study, &cad_steel, fp);
+        let k_alu = compute_staleness_keys_with_material("geo", &study, &cad_alu, fp);
+        assert_eq!(k_steel.mesh_hash, k_alu.mesh_hash, "a material change keeps the mesh");
+        assert_ne!(k_steel.stiffness_hash, k_alu.stiffness_hash);
+        assert_ne!(k_steel.solve_hash, k_alu.solve_hash);
+
+        // Local mesh refinement re-meshes.
+        let mut refined = sample_study();
+        refined.mesh.local_sizes.push(WireLocalMeshSize { name: "R".into(), face_names: vec!["F1".into()], target_size_m: 0.001 });
+        assert_ne!(compute_staleness_keys("geo", &refined, fp).mesh_hash, base.mesh_hash);
     }
 }

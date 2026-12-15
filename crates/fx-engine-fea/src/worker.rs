@@ -352,8 +352,8 @@ mod native {
             ));
         }
 
-        let info: WireWorkerInfo = serde_json::from_slice(&output.stdout)
-            .map_err(|e| format!("failed to parse `fea-worker version --json` output: {e}"))?;
+        let info: WireWorkerInfo =
+            serde_json::from_slice(&output.stdout).map_err(|e| format!("failed to parse `fea-worker version --json` output: {e}"))?;
         if info.protocol_version != PROTOCOL_VERSION {
             return Err(format!(
                 "fea-worker protocol mismatch: worker reports protocol_version {}, expected {PROTOCOL_VERSION} (rebuild fea-worker)",
@@ -437,13 +437,7 @@ mod native {
         (total, newest)
     }
 
-    pub(super) fn evict_cache_with_limits(
-        cache_root: &Path,
-        keep_hash: &str,
-        max_entries: usize,
-        max_bytes: u64,
-        orphan_job_age: Duration,
-    ) {
+    pub(super) fn evict_cache_with_limits(cache_root: &Path, keep_hash: &str, max_entries: usize, max_bytes: u64, orphan_job_age: Duration) {
         let results_dir = cache_root.join("results");
         if let Ok(rd) = std::fs::read_dir(&results_dir) {
             let mut entries: Vec<(PathBuf, String, SystemTime, u64)> = Vec::new();
@@ -664,8 +658,9 @@ pub fn probe_worker_fingerprint(explicit_worker: Option<&str>) -> Option<String>
 /// structured [`SolveFailure`] (with [`WireErrorCode::ProtocolMismatch`] when versions disagree).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn require_worker_info(explicit_worker: Option<&str>) -> Result<(std::path::PathBuf, WireWorkerInfo), SolveFailure> {
-    let worker_bin = native::find_worker_binary(explicit_worker)
-        .ok_or_else(|| SolveFailure::plain(format!("fea-worker binary not found (pass `worker_bin`, set `{WORKER_BIN_ENV}`, or put `fea-worker` on PATH)")))?;
+    let worker_bin = native::find_worker_binary(explicit_worker).ok_or_else(|| {
+        SolveFailure::plain(format!("fea-worker binary not found (pass `worker_bin`, set `{WORKER_BIN_ENV}`, or put `fea-worker` on PATH)"))
+    })?;
     match native::probe_worker_info(&worker_bin) {
         Ok(info) => Ok((worker_bin, info)),
         Err(msg) => {
@@ -933,11 +928,8 @@ mod tests {
 
         // Keep max 2 entries, protecting hash-0 even though it is the oldest.
         native::evict_cache_with_limits(&root, "hash-0", 2, u64::MAX, Duration::from_secs(3600));
-        let mut remaining: Vec<String> = std::fs::read_dir(&results)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut remaining: Vec<String> =
+            std::fs::read_dir(&results).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         remaining.sort();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.contains(&"hash-0".to_owned()), "kept hash must never be deleted: {remaining:?}");

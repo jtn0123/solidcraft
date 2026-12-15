@@ -1,9 +1,9 @@
 //! Floating Simulation (FEA) workspace card rendered through `solidcraft_ui_kit::Container`.
 
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
-use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireErrorCode, WireLoad, WireMaterial, WireMeshSettings};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
+use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireErrorCode, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshSettings};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
@@ -12,7 +12,7 @@ use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{BAND_COUNT, ContourStyle, OverlayMesh, ResultQuantity, auto_deform_scale, band_colors, colormap_rgb, quantity_available};
 use crate::pins::{ProbeHit, fmt_value, probe_vertex};
-use crate::{PickedFace, ResultStatus, State, picked_faces};
+use crate::{PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -94,7 +94,11 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     // Hover is re-detected every frame; a change re-keys the setup glyphs on the next tick.
     st.hovered_bc_idx = None;
     st.hovered_load_idx = None;
-    let active_yield = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| s.material.yield_pa);
+    // The probe's safety factor uses the material the study solves with (the CAD one when followed).
+    let active_yield = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| {
+        let cad = s.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &s.body)).flatten();
+        fx_engine_fea::cad_material::effective_material(s, cad.as_ref()).yield_pa
+    });
     if st.yield_pa != active_yield {
         st.yield_pa = active_yield;
         let prev = st.probe.take();
@@ -144,7 +148,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 show_solve_bar(st, active, ui, &mut start_solve_study, &mut cancel_solve);
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
                                 ui.add_space(t.space_4);
-                                show_study_editor(st, active, &picked, ui, &mut actions);
+                                show_study_editor(st, session, active, &picked, ui, &mut actions);
                             } else {
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
                             }
@@ -200,25 +204,32 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
 
     ui.add_space(t.space_4);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut st.draft_study_name).desired_width(120.0).hint_text("Study name"));
+        let name = ui.add(egui::TextEdit::singleline(&mut st.draft_study_name).desired_width(120.0).hint_text("Study name"));
+        if std::mem::take(&mut st.focus_new_study) {
+            name.request_focus();
+            name.scroll_to_me(Some(egui::Align::TOP));
+        }
         let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
-        if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text("Create a static FEA study on the active body").clicked() {
-            let body = st.draft_body.clone();
-            let mat = preset_material(st.draft_material_idx);
-            let name = st.draft_study_name.trim().to_owned();
+        if ui
+            .add_enabled(can_create, egui::Button::new("+ New"))
+            .backing_on_hover_text("Create a static FEA study on the body, using its CAD material")
+            .clicked()
+        {
+            let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
             actions.push((
                 "sim.study.create".to_owned(),
                 json!({
-                    "name": name,
-                    "body": body,
-                    "material": mat,
-                    "mesh": WireMeshSettings::default()
+                    "name": st.draft_study_name.trim(),
+                    "body": st.draft_body,
+                    "material": preset_material(st.draft_material_idx),
+                    "use_cad_material": true,
+                    "mesh": mesh
                 }),
             ));
         }
     });
     if bodies.len() > 1 {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Body:").size(t.font_small).color(t.text_dim));
             for b in bodies {
                 if ui.selectable_label(st.draft_body == *b, b).clicked() {
@@ -229,200 +240,668 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     }
 }
 
-fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
-    let t = Tokens::get();
-    ui.separator();
+/// Through-thickness element layers a new study asks for.
+const DEFAULT_LAYERS: f64 = 2.0;
+const LAYER_CHOICES: [&str; 4] = ["1", "2", "3", "4"];
 
-    // Material preset selector
-    ui.label(RichText::new("Material").strong().size(t.font_small).color(t.text_dim));
-    ui.label(
-        RichText::new(format!(
-            "{}  (E={:.1} GPa, ν={:.2}{})",
-            study.material.name,
-            study.material.young_pa * 1e-9,
-            study.material.poisson,
-            study.material.yield_pa.map(|y| format!(", σy={:.0} MPa", y * 1e-6)).unwrap_or_default()
-        ))
-        .size(t.font_small)
-        .color(t.text),
-    );
-    ui.horizontal_wrapped(|ui| {
-        for (idx, preset) in MATERIAL_PRESETS.iter().enumerate() {
-            if ui.selectable_label(study.material.name == preset.label, preset.short).clicked() {
-                st.draft_material_idx = idx;
-                actions.push((
-                    "sim.study.update".to_owned(),
-                    json!({
-                        "id": study.id,
-                        "material": preset_material(idx)
-                    }),
-                ));
+/// Support kinds the builder offers, in its dropdown's order.
+pub const BC_KINDS: [&str; 5] = ["Fixed", "Frictionless", "Symmetry", "Pin (Cyl)", "Displacement"];
+/// Load kinds the builder offers, in its dropdown's order.
+pub const LOAD_KINDS: [&str; 6] = ["Force", "Pressure", "Torque / Remote", "Bearing", "Gravity", "Centrifugal"];
+
+/// A new support of kind `kind` ([`BC_KINDS`]) with typical parameters and no faces yet.
+#[must_use]
+pub fn bc_template(kind: usize) -> WireConstraint {
+    let (name, face_names) = (String::new(), Vec::new());
+    match kind {
+        1 => WireConstraint::Frictionless { name, face_names },
+        2 => WireConstraint::Symmetry { name, face_names, normal: None },
+        3 => {
+            WireConstraint::Cylindrical { name, face_names, origin_m: None, axis: None, radial_m: Some(0.0), axial_m: Some(0.0), tangential_m: None }
+        }
+        4 => WireConstraint::Displacement { name, face_names, values_m: [Some(0.0), None, None] },
+        _ => WireConstraint::Fixed { name, face_names },
+    }
+}
+
+/// A new load of kind `kind` ([`LOAD_KINDS`]) with typical parameters and no faces yet.
+#[must_use]
+pub fn load_template(kind: usize) -> WireLoad {
+    let (name, face_names) = (String::new(), Vec::new());
+    match kind {
+        1 => WireLoad::Pressure { name, face_names, pressure_pa: 1e6 },
+        2 => WireLoad::RemoteLoad { name, face_names, point_m: None, force_n: [0.0; 3], moment_n_m: [0.0, 0.0, 10.0] },
+        3 => WireLoad::BearingLoad { name, face_names, origin_m: None, axis: None, force_n: [0.0, -1000.0, 0.0] },
+        4 => WireLoad::Gravity { name, acceleration_m_s2: [0.0, 0.0, -9.80665] },
+        5 => WireLoad::Centrifugal { name, angular_velocity_rad_s: rpm_to_rad_s(1000.0), point_m: [0.0; 3], axis: [0.0, 0.0, 1.0] },
+        _ => WireLoad::ForceOnFaces { name, face_names, force_n: [1000.0, 0.0, 0.0] },
+    }
+}
+
+fn bc_kind_index(c: &WireConstraint) -> usize {
+    match c {
+        WireConstraint::Fixed { .. } => 0,
+        WireConstraint::Frictionless { .. } => 1,
+        WireConstraint::Symmetry { .. } => 2,
+        WireConstraint::Cylindrical { .. } => 3,
+        WireConstraint::Displacement { .. } => 4,
+    }
+}
+
+fn load_kind_index(l: &WireLoad) -> usize {
+    match l {
+        WireLoad::ForceOnFaces { .. } => 0,
+        WireLoad::Pressure { .. } => 1,
+        WireLoad::RemoteLoad { .. } => 2,
+        WireLoad::BearingLoad { .. } => 3,
+        WireLoad::Gravity { .. } => 4,
+        WireLoad::Centrifugal { .. } => 5,
+    }
+}
+
+fn constraint_parts_mut(c: &mut WireConstraint) -> (&mut String, &mut Vec<String>) {
+    match c {
+        WireConstraint::Fixed { name, face_names }
+        | WireConstraint::Displacement { name, face_names, .. }
+        | WireConstraint::Frictionless { name, face_names }
+        | WireConstraint::Symmetry { name, face_names, .. }
+        | WireConstraint::Cylindrical { name, face_names, .. } => (name, face_names),
+    }
+}
+
+fn load_parts_mut(l: &mut WireLoad) -> (&mut String, Option<&mut Vec<String>>) {
+    match l {
+        WireLoad::ForceOnFaces { name, face_names, .. }
+        | WireLoad::Pressure { name, face_names, .. }
+        | WireLoad::RemoteLoad { name, face_names, .. }
+        | WireLoad::BearingLoad { name, face_names, .. } => (name, Some(face_names)),
+        WireLoad::Gravity { name, .. } | WireLoad::Centrifugal { name, .. } => (name, None),
+    }
+}
+
+fn rpm_to_rad_s(rpm: f64) -> f64 {
+    rpm * std::f64::consts::TAU / 60.0
+}
+
+fn rad_s_to_rpm(w: f64) -> f64 {
+    w * 60.0 / std::f64::consts::TAU
+}
+
+fn fmt_vec(v: [f64; 3], factor: f64) -> String {
+    format!("[{}, {}, {}]", fmt_num(v[0] * factor), fmt_num(v[1] * factor), fmt_num(v[2] * factor))
+}
+
+fn fmt_num(v: f64) -> String {
+    if v == 0.0 || (v.abs() >= 0.01 && v.abs() < 1e5) { format!("{}", (v * 100.0).round() / 100.0) } else { format!("{v:.2e}") }
+}
+
+/// A one-line summary of a support for its row.
+#[must_use]
+pub fn describe_constraint(c: &WireConstraint) -> String {
+    let (name, faces) = fx_engine_fea::constraint_faces(c);
+    let detail = match c {
+        WireConstraint::Fixed { .. } => "Fixed".to_owned(),
+        WireConstraint::Frictionless { .. } => "Frictionless".to_owned(),
+        WireConstraint::Symmetry { .. } => "Symmetry".to_owned(),
+        WireConstraint::Cylindrical { radial_m, axial_m, tangential_m, .. } => {
+            let held: Vec<&str> =
+                [(radial_m, "R"), (axial_m, "A"), (tangential_m, "T")].iter().filter(|(v, _)| v.is_some()).map(|(_, l)| *l).collect();
+            format!("Pin {}", held.join(""))
+        }
+        WireConstraint::Displacement { values_m, .. } => {
+            let axis = |v: Option<f64>| v.map_or_else(|| "free".to_owned(), |m| fmt_num(m * 1e3));
+            format!("Disp [{}, {}, {}] mm", axis(values_m[0]), axis(values_m[1]), axis(values_m[2]))
+        }
+    };
+    format!("{detail} `{name}`: {}", faces.join(", "))
+}
+
+/// A one-line summary of a load for its row.
+#[must_use]
+pub fn describe_load(l: &WireLoad) -> String {
+    let faces = fx_engine_fea::load_faces(l).map(|(_, f)| format!(": {}", f.join(", "))).unwrap_or_default();
+    match l {
+        WireLoad::ForceOnFaces { name, force_n, .. } => format!("Force `{name}` {} N{faces}", fmt_vec(*force_n, 1.0)),
+        WireLoad::Pressure { name, pressure_pa, .. } => format!("Pressure `{name}` {} MPa{faces}", fmt_num(pressure_pa * 1e-6)),
+        WireLoad::RemoteLoad { name, force_n, moment_n_m, .. } => {
+            format!("Remote `{name}` F {} N, M {} N·m{faces}", fmt_vec(*force_n, 1.0), fmt_vec(*moment_n_m, 1.0))
+        }
+        WireLoad::BearingLoad { name, force_n, .. } => format!("Bearing `{name}` {} N{faces}", fmt_vec(*force_n, 1.0)),
+        WireLoad::Gravity { name, acceleration_m_s2 } => format!("Gravity `{name}` {} m/s²", fmt_vec(*acceleration_m_s2, 1.0)),
+        WireLoad::Centrifugal { name, angular_velocity_rad_s, .. } => {
+            format!("Centrifugal `{name}` {} rpm", fmt_num(rad_s_to_rpm(*angular_velocity_rad_s)))
+        }
+    }
+}
+
+/// Three drag values for a vector shown in display units (`factor` display units per SI unit).
+fn vec3_editor(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut [f64; 3], factor: f64, speed: f64) -> bool {
+    let t = Tokens::get();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{label} ({unit}):")).size(t.font_small).color(t.text_dim));
+        for (k, axis) in ["X:", "Y:", "Z:"].iter().enumerate() {
+            let mut shown = v[k] * factor;
+            if ui.add(egui::DragValue::new(&mut shown).speed(speed).prefix(*axis)).changed() && shown.is_finite() {
+                v[k] = shown / factor;
+                changed = true;
             }
         }
     });
+    changed
+}
 
-    // Mesh size control
-    ui.add_space(t.space_4);
+/// One drag value shown in display units.
+fn scalar_editor(ui: &mut egui::Ui, label: &str, v: &mut f64, factor: f64, speed: f64) -> bool {
+    let t = Tokens::get();
+    let mut shown = *v * factor;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
+        if ui.add(egui::DragValue::new(&mut shown).speed(speed)).changed() && shown.is_finite() {
+            *v = shown / factor;
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// An optional held value (`Some(0)` = held at zero) as a checkbox.
+fn hold_toggle(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>) {
+    let mut held = v.is_some();
+    if ui.checkbox(&mut held, label).changed() {
+        *v = held.then_some(v.unwrap_or(0.0));
+    }
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    let t = Tokens::get();
+    ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap());
+}
+
+/// The parameter fields of a support (not its name or faces).
+fn constraint_params(ui: &mut egui::Ui, c: &mut WireConstraint) {
+    match c {
+        WireConstraint::Fixed { .. } => hint(ui, "Holds every translation of the faces."),
+        WireConstraint::Frictionless { .. } => hint(ui, "Holds the faces' normal motion; they slide freely in their plane."),
+        WireConstraint::Symmetry { normal, .. } => {
+            hint(ui, "Mirror plane: no motion across the faces.");
+            if let Some(n) = normal {
+                vec3_editor(ui, "Normal", "-", n, 1.0, 0.01);
+            }
+        }
+        WireConstraint::Cylindrical { radial_m, axial_m, tangential_m, .. } => {
+            ui.horizontal(|ui| {
+                hold_toggle(ui, "Radial", radial_m);
+                hold_toggle(ui, "Axial", axial_m);
+                hold_toggle(ui, "Tangential", tangential_m);
+            });
+        }
+        WireConstraint::Displacement { values_m, .. } => {
+            let t = Tokens::get();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Disp (mm):").size(t.font_small).color(t.text_dim));
+                for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    let slot = &mut values_m[k];
+                    let mut held = slot.is_some();
+                    if ui.checkbox(&mut held, *axis).changed() {
+                        *slot = held.then_some(slot.unwrap_or(0.0));
+                    }
+                    if let Some(m) = slot {
+                        let mut mm = *m * 1e3;
+                        if ui.add(egui::DragValue::new(&mut mm).speed(0.01)).changed() && mm.is_finite() {
+                            *m = mm * 1e-3;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// The parameter fields of a load (not its name or faces).
+fn load_params(ui: &mut egui::Ui, l: &mut WireLoad) {
+    match l {
+        WireLoad::ForceOnFaces { force_n, .. } => {
+            vec3_editor(ui, "F", "N", force_n, 1.0, 10.0);
+        }
+        WireLoad::Pressure { pressure_pa, .. } => {
+            scalar_editor(ui, "P (MPa):", pressure_pa, 1e-6, 0.1);
+        }
+        WireLoad::RemoteLoad { point_m, force_n, moment_n_m, .. } => {
+            let mut at_faces = point_m.is_none();
+            if ui.checkbox(&mut at_faces, "At the faces' centre").changed() {
+                *point_m = if at_faces { None } else { Some([0.0; 3]) };
+            }
+            if let Some(p) = point_m {
+                vec3_editor(ui, "Point", "mm", p, 1e3, 1.0);
+            }
+            vec3_editor(ui, "F", "N", force_n, 1.0, 10.0);
+            vec3_editor(ui, "M", "N·m", moment_n_m, 1.0, 1.0);
+        }
+        WireLoad::BearingLoad { force_n, .. } => {
+            vec3_editor(ui, "F", "N", force_n, 1.0, 10.0);
+            hint(ui, "Spread over the loaded half of the bore.");
+        }
+        WireLoad::Gravity { acceleration_m_s2, .. } => {
+            vec3_editor(ui, "g", "m/s²", acceleration_m_s2, 1.0, 0.1);
+        }
+        WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
+            scalar_editor(ui, "Speed (rpm):", angular_velocity_rad_s, 60.0 / std::f64::consts::TAU, 10.0);
+            vec3_editor(ui, "Axis", "-", axis, 1.0, 0.01);
+            vec3_editor(ui, "Through", "mm", point_m, 1e3, 1.0);
+        }
+    }
+}
+
+/// Picked face names on `body`, and a short summary of them.
+fn picked_on(picked: &[PickedFace], body: &str) -> Vec<String> {
+    picked.iter().filter(|f| f.body == body).map(|f| f.face_name.clone()).collect()
+}
+
+/// A row with a description, an edit button and a remove button; reports what was clicked.
+fn item_row(ui: &mut egui::Ui, desc: String, editing: bool) -> (bool, bool, bool) {
+    let t = Tokens::get();
+    let (mut edit, mut remove) = (false, false);
+    let row = ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("×").backing_on_hover_text("Remove").clicked() {
+                remove = true;
+            }
+            if ui.add(egui::Button::selectable(editing, "Edit").small()).backing_on_hover_text("Edit in place").clicked() {
+                edit = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).truncate());
+            });
+        });
+    });
+    (edit, remove, row.response.contains_pointer())
+}
+
+/// The inline editor's frame: the item's name, its fields, its faces with "Use picked faces",
+/// then Save and Cancel. Returns `Some(true)` on Save, `Some(false)` on Cancel.
+fn edit_frame(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    faces: Option<&mut Vec<String>>,
+    picks: &[String],
+    fields: impl FnOnce(&mut egui::Ui),
+) -> Option<bool> {
+    let t = Tokens::get();
+    let mut outcome = None;
+    egui::Frame::new().fill(t.panel_header).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Name:").size(t.font_small).color(t.text_dim));
+            ui.add(egui::TextEdit::singleline(name).desired_width(140.0));
+        });
+        fields(ui);
+        if let Some(faces) = faces {
+            ui.add(egui::Label::new(RichText::new(format!("Faces: {}", faces.join(", "))).size(t.font_small).color(t.text_dim)).wrap());
+            let label = format!("Use picked faces ({})", picks.len());
+            if ui
+                .add_enabled(!picks.is_empty(), egui::Button::new(label).small())
+                .backing_on_hover_text("Rebind to the faces picked in the 3D view")
+                .clicked()
+            {
+                *faces = picks.to_vec();
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                outcome = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                outcome = Some(false);
+            }
+        });
+    });
+    outcome
+}
+
+/// A unique "Kind N" name not yet used in `taken`.
+fn next_name(kind: &str, taken: &[&str]) -> String {
+    let base = kind.split(['/', '(']).next().unwrap_or(kind).trim();
+    (1..).map(|n| format!("{base} {n}")).find(|cand| !taken.contains(&cand.as_str())).unwrap_or_else(|| base.to_owned())
+}
+
+/// The material section: follow the CAD body's material, or pick an override preset.
+fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    ui.label(RichText::new("Material").strong().size(t.font_small).color(t.text_dim));
+    let mut use_cad = study.use_cad_material;
+    if ui.checkbox(&mut use_cad, "Use CAD material").backing_on_hover_text("Solve with the material assigned to the body in the design").changed() {
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "use_cad_material": use_cad})));
+    }
+    let describe = |m: &WireMaterial| {
+        format!(
+            "{}  (E={:.1} GPa, ν={:.2}{})",
+            m.name,
+            m.young_pa * 1e-9,
+            m.poisson,
+            m.yield_pa.map(|y| format!(", σy={:.0} MPa", y * 1e-6)).unwrap_or_default()
+        )
+    };
+    if use_cad {
+        let info = fx_engine_fea::cad_material::cad_material_info(&session.doc, &study.body);
+        let text = match (&info.assigned, &info.material) {
+            (_, Some(m)) => format!("CAD: {}", describe(m)),
+            (Some(name), None) => format!("CAD: {name} has no elastic data (using {})", study.material.name),
+            (None, None) => format!("CAD: none assigned (using {})", study.material.name),
+        };
+        let colour = if info.material.is_some() { t.text } else { t.warning };
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(colour)).wrap());
+    } else {
+        ui.label(RichText::new(describe(&study.material)).size(t.font_small).color(t.text));
+        ui.horizontal_wrapped(|ui| {
+            for (idx, preset) in MATERIAL_PRESETS.iter().enumerate() {
+                if ui.selectable_label(study.material.name == preset.label, preset.short).clicked() {
+                    st.draft_material_idx = idx;
+                    actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "material": preset_material(idx)})));
+                }
+            }
+        });
+    }
+}
+
+/// The mesh section: global size, through-thickness layers and local face refinements.
+fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
     ui.label(RichText::new("Mesh (Tet10)").strong().size(t.font_small).color(t.text_dim));
     let mut mesh_mm = study.mesh.target_size_m.map_or(0.0, |m| m * 1000.0);
     let slider_opts = Slider { format: format_mm, ..Default::default() };
     let mesh_resp = solidcraft_ui_kit::slider(ui, &mut mesh_mm, 0.0..=25.0, slider_opts);
     if mesh_resp.drag_stopped() || (mesh_resp.changed() && !mesh_resp.dragged()) {
-        let target_size_m = (mesh_mm > 0.05).then_some(mesh_mm * 1e-3);
         let mut next_mesh = study.mesh.clone();
-        next_mesh.target_size_m = target_size_m;
+        next_mesh.target_size_m = (mesh_mm > 0.05).then_some(mesh_mm * 1e-3);
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
     }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Through-thickness layers:").size(t.font_small).color(t.text_dim));
+        let current = study.mesh.layers_through_thickness.unwrap_or(DEFAULT_LAYERS);
+        let mut idx = (current.round().clamp(1.0, 4.0) as usize).saturating_sub(1);
+        let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
+        if solidcraft_ui_kit::segmented(ui, &mut idx, &LAYER_CHOICES, segments) {
+            let mut next_mesh = study.mesh.clone();
+            next_mesh.layers_through_thickness = Some((idx + 1) as f64);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
+        }
+    });
+
+    // Local refinements: listed with in-place edit and remove, then the "+ Refine Face" row.
+    let mut remove: Option<usize> = None;
+    for (i, local) in study.mesh.local_sizes.iter().enumerate() {
+        let editing_this =
+            st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::LocalSize(_)));
+        let desc = format!("Refine `{}` {} mm: {}", local.name, fmt_num(local.target_size_m * 1e3), local.face_names.join(", "));
+        let (edit, rm, _) = item_row(ui, desc, editing_this);
+        if rm {
+            remove = Some(i);
+        }
+        if edit {
+            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::LocalSize(local.clone()) });
+        }
+        if editing_this && let Some(SetupEdit { item: SetupEditItem::LocalSize(work), .. }) = st.editing.as_mut() {
+            let mut size = work.target_size_m;
+            let outcome = edit_frame(ui, &mut work.name, Some(&mut work.face_names), picks, |ui| {
+                scalar_editor(ui, "Size (mm):", &mut size, 1e3, 0.05);
+            });
+            work.target_size_m = size;
+            match outcome {
+                Some(true) => {
+                    let mut next_mesh = study.mesh.clone();
+                    if let Some(slot) = next_mesh.local_sizes.get_mut(i) {
+                        *slot = work.clone();
+                        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
+                    }
+                    st.editing = None;
+                }
+                Some(false) => st.editing = None,
+                None => {}
+            }
+        }
+    }
+    if let Some(idx) = remove {
+        let mut next_mesh = study.mesh.clone();
+        if idx < next_mesh.local_sizes.len() {
+            next_mesh.local_sizes.remove(idx);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
+            st.editing = None;
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Local size (mm):").size(t.font_small).color(t.text_dim));
+        ui.add(egui::DragValue::new(&mut st.draft_local_size_mm).speed(0.05).range(0.01..=1000.0));
+        if ui
+            .add_enabled(!picks.is_empty(), egui::Button::new("+ Refine Face"))
+            .backing_on_hover_text("Mesh the picked faces at this element size")
+            .clicked()
+        {
+            let taken: Vec<&str> = study.mesh.local_sizes.iter().map(|l| l.name.as_str()).collect();
+            let mut next_mesh = study.mesh.clone();
+            next_mesh.local_sizes.push(WireLocalMeshSize {
+                name: next_name("Refine", &taken),
+                face_names: picks.to_vec(),
+                target_size_m: st.draft_local_size_mm * 1e-3,
+            });
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
+        }
+    });
+}
+
+fn show_study_editor(
+    st: &mut State,
+    session: &Session,
+    study: &FeaStudy,
+    picked: &[PickedFace],
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
+    let t = Tokens::get();
+    // An edit of another study, or of an item that is gone, is dropped.
+    if st.editing.as_ref().is_some_and(|e| {
+        e.study_id != study.id
+            || match e.item {
+                SetupEditItem::Constraint(_) => e.index >= study.constraints.len(),
+                SetupEditItem::Load(_) => e.index >= study.loads.len(),
+                SetupEditItem::LocalSize(_) => e.index >= study.mesh.local_sizes.len(),
+            }
+    }) {
+        st.editing = None;
+    }
+    let picks = picked_on(picked, &study.body);
+    ui.separator();
+    show_material_section(st, session, study, ui, actions);
+    ui.add_space(t.space_4);
+    show_mesh_section(st, study, &picks, ui, actions);
 
     // Shared face picker status
     ui.add_space(t.space_4);
     ui.separator();
-    let matching_faces: Vec<&PickedFace> = picked.iter().filter(|f| f.body == study.body).collect();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Boundary Conditions & Loads").strong().size(t.font_small).color(t.text_dim));
+        ui.label(RichText::new("Supports & Loads").strong().size(t.font_small).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.checkbox(&mut st.show_glyphs, "Show").backing_on_hover_text("Show supports and loads in the 3D view").changed() {
                 st.bump_revision();
             }
         });
     });
-    if matching_faces.is_empty() {
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("Pick face(s) on `{}` in the 3D viewport to bind supports or loads.", study.body))
-                    .size(t.font_small)
-                    .color(t.text_dim),
-            )
-            .wrap(),
-        );
+    if picks.is_empty() {
+        hint(ui, &format!("Pick face(s) on `{}` in the 3D view to bind supports or loads.", study.body));
     } else {
-        let summary: Vec<String> =
-            matching_faces.iter().map(|f| if f.inferred { format!("{} (inferred)", f.face_name) } else { f.face_name.clone() }).collect();
-        ui.add(egui::Label::new(RichText::new(format!("Selected: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
+        let summary: Vec<String> = picked
+            .iter()
+            .filter(|f| f.body == study.body)
+            .map(|f| if f.inferred { format!("{} (inferred)", f.face_name) } else { f.face_name.clone() })
+            .collect();
+        ui.add(egui::Label::new(RichText::new(format!("Picked: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
     }
 
-    let face_names: Vec<String> = matching_faces.iter().map(|f| f.face_name.clone()).collect();
-    let has_picks = !face_names.is_empty();
+    show_constraints(st, study, &picks, ui, actions);
+    ui.add_space(t.space_4);
+    show_loads(st, study, &picks, ui, actions);
+}
 
-    // Quick binding actions
+fn show_constraints(st: &mut State, study: &FeaStudy, picks: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let mut remove: Option<usize> = None;
+    for (i, c) in study.constraints.iter().enumerate() {
+        let editing_this =
+            st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Constraint(_)));
+        let (edit, rm, hovered) = item_row(ui, describe_constraint(c), editing_this);
+        if hovered {
+            st.hovered_bc_idx = Some(i);
+        }
+        if rm {
+            remove = Some(i);
+        }
+        if edit {
+            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Constraint(c.clone()) });
+        }
+        if editing_this && let Some(SetupEdit { item: SetupEditItem::Constraint(work), .. }) = st.editing.as_mut() {
+            let mut params = work.clone();
+            let (name, faces) = constraint_parts_mut(work);
+            let outcome = edit_frame(ui, name, Some(faces), picks, |ui| constraint_params(ui, &mut params));
+            // Copy the edited parameters back, keeping the frame's name and faces.
+            let (name, faces) = (name.clone(), faces.clone());
+            *work = params;
+            let (n, f) = constraint_parts_mut(work);
+            (*n, *f) = (name, faces);
+            match outcome {
+                Some(true) => {
+                    let mut next = study.constraints.clone();
+                    if let Some(slot) = next.get_mut(i) {
+                        *slot = work.clone();
+                        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+                    }
+                    st.editing = None;
+                }
+                Some(false) => st.editing = None,
+                None => {}
+            }
+        }
+    }
+    if let Some(idx) = remove {
+        let mut next = study.constraints.clone();
+        if idx < next.len() {
+            next.remove(idx);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+            st.editing = None;
+        }
+    }
+
+    // Builder: kind dropdown, its fields, then Add on the picked faces.
     ui.horizontal(|ui| {
-        if ui.add_enabled(has_picks, egui::Button::new("+ Fixed Support")).backing_on_hover_text("Fix XYZ displacement on selected faces").clicked() {
+        ui.label(RichText::new("Add support:").size(t.font_small).color(t.text_dim));
+        if solidcraft_ui_kit::dropdown(ui, "fx_fea_add_support", &mut st.draft_bc_kind, &BC_KINDS).changed() {
+            st.draft_bc = bc_template(st.draft_bc_kind);
+        }
+        if ui.add_enabled(!picks.is_empty(), egui::Button::new("+ Add")).backing_on_hover_text("Add this support on the picked faces").clicked() {
+            let taken: Vec<&str> = study.constraints.iter().map(|c| fx_engine_fea::constraint_faces(c).0).collect();
+            let mut item = st.draft_bc.clone();
+            let (name, faces) = constraint_parts_mut(&mut item);
+            *name = next_name(BC_KINDS.get(st.draft_bc_kind).copied().unwrap_or("Support"), &taken);
+            *faces = picks.to_vec();
             let mut next = study.constraints.clone();
-            next.push(WireConstraint::Fixed { name: format!("Fixed {}", next.len() + 1), face_names: face_names.clone() });
+            next.push(item);
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
         }
-        let has_gravity = study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. }));
-        let grav_label = if has_gravity { "- Gravity" } else { "+ Gravity" };
-        if ui.button(grav_label).backing_on_hover_text("Toggle -9.80665 m/s² Z gravity load").clicked() {
-            let mut next = study.loads.clone();
-            if has_gravity {
-                next.retain(|l| !matches!(l, WireLoad::Gravity { .. }));
-            } else {
-                next.push(WireLoad::Gravity { name: "Gravity".to_owned(), acceleration_m_s2: [0.0, 0.0, -9.80665] });
-            }
-            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
-        }
     });
+    if bc_kind_index(&st.draft_bc) != st.draft_bc_kind {
+        st.draft_bc = bc_template(st.draft_bc_kind);
+    }
+    constraint_params(ui, &mut st.draft_bc);
+}
 
-    // Force input row
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("F (N):").size(t.font_small).color(t.text_dim));
-        ui.add(egui::DragValue::new(&mut st.draft_force_n[0]).speed(10.0).prefix("X:"));
-        ui.add(egui::DragValue::new(&mut st.draft_force_n[1]).speed(10.0).prefix("Y:"));
-        ui.add(egui::DragValue::new(&mut st.draft_force_n[2]).speed(10.0).prefix("Z:"));
-        if ui
-            .add_enabled(has_picks, egui::Button::new("+ Force"))
-            .backing_on_hover_text("Apply total force vector distributed across selected faces")
-            .clicked()
-        {
-            let mut next = study.loads.clone();
-            next.push(WireLoad::ForceOnFaces {
-                name: format!("Force {}", next.len() + 1),
-                face_names: face_names.clone(),
-                force_n: st.draft_force_n,
-            });
-            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+fn show_loads(st: &mut State, study: &FeaStudy, picks: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let mut remove: Option<usize> = None;
+    for (i, load) in study.loads.iter().enumerate() {
+        let editing_this = st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Load(_)));
+        let (edit, rm, hovered) = item_row(ui, describe_load(load), editing_this);
+        if hovered {
+            st.hovered_load_idx = Some(i);
         }
-    });
-
-    // Pressure input row
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("P (MPa):").size(t.font_small).color(t.text_dim));
-        ui.add(egui::DragValue::new(&mut st.draft_pressure_mpa).speed(0.5));
-        if ui
-            .add_enabled(has_picks, egui::Button::new("+ Pressure"))
-            .backing_on_hover_text("Apply uniform normal pressure on selected faces")
-            .clicked()
-        {
-            let mut next = study.loads.clone();
-            next.push(WireLoad::Pressure { name: format!("Pressure {}", next.len() + 1), face_names, pressure_pa: st.draft_pressure_mpa * 1e6 });
-            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+        if rm {
+            remove = Some(i);
         }
-    });
-
-    // Existing constraints list
-    if !study.constraints.is_empty() {
-        ui.add_space(t.space_4);
-        let mut remove_idx: Option<usize> = None;
-        for (i, c) in study.constraints.iter().enumerate() {
-            let desc = match c {
-                WireConstraint::Fixed { name, face_names } => format!("Fixed `{name}`: {}", face_names.join(", ")),
-                WireConstraint::Displacement { name, face_names, .. } => format!("Disp `{name}`: {}", face_names.join(", ")),
+        if edit {
+            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Load(load.clone()) });
+        }
+        if editing_this && let Some(SetupEdit { item: SetupEditItem::Load(work), .. }) = st.editing.as_mut() {
+            let mut params = work.clone();
+            let (name, faces) = load_parts_mut(work);
+            let outcome = edit_frame(ui, name, faces, picks, |ui| load_params(ui, &mut params));
+            let (name, faces) = {
+                let (n, f) = load_parts_mut(work);
+                (n.clone(), f.map(|f| f.clone()))
             };
-            let row = ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").clicked() {
-                        remove_idx = Some(i);
-                    }
-                });
-            });
-            if row.response.contains_pointer() {
-                st.hovered_bc_idx = Some(i);
+            *work = params;
+            let (n, f) = load_parts_mut(work);
+            *n = name;
+            if let (Some(slot), Some(faces)) = (f, faces) {
+                *slot = faces;
             }
-        }
-        if let Some(idx) = remove_idx {
-            let mut next = study.constraints.clone();
-            if idx < next.len() {
-                next.remove(idx);
-                actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+            match outcome {
+                Some(true) => {
+                    let mut next = study.loads.clone();
+                    if let Some(slot) = next.get_mut(i) {
+                        *slot = work.clone();
+                        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+                    }
+                    st.editing = None;
+                }
+                Some(false) => st.editing = None,
+                None => {}
             }
         }
     }
-
-    // Existing loads list
-    if !study.loads.is_empty() {
-        let mut remove_idx: Option<usize> = None;
-        for (i, load) in study.loads.iter().enumerate() {
-            let desc = match load {
-                WireLoad::ForceOnFaces { name, face_names, force_n } => {
-                    format!("Force `{name}` [{:.0},{:.0},{:.0}] N: {}", force_n[0], force_n[1], force_n[2], face_names.join(", "))
-                }
-                WireLoad::Pressure { name, face_names, pressure_pa } => {
-                    format!("Pressure `{name}` {:.2} MPa: {}", pressure_pa * 1e-6, face_names.join(", "))
-                }
-                WireLoad::Gravity { name, .. } => format!("Gravity `{name}`"),
-            };
-            let row = ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").clicked() {
-                        remove_idx = Some(i);
-                    }
-                });
-            });
-            if row.response.contains_pointer() {
-                st.hovered_load_idx = Some(i);
-            }
-        }
-        if let Some(idx) = remove_idx {
-            let mut next = study.loads.clone();
-            if idx < next.len() {
-                next.remove(idx);
-                actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
-            }
+    if let Some(idx) = remove {
+        let mut next = study.loads.clone();
+        if idx < next.len() {
+            next.remove(idx);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+            st.editing = None;
         }
     }
+
+    if load_kind_index(&st.draft_load) != st.draft_load_kind {
+        st.draft_load = load_template(st.draft_load_kind);
+    }
+    let needs_faces = fx_engine_fea::load_faces(&st.draft_load).is_some();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Add load:").size(t.font_small).color(t.text_dim));
+        if solidcraft_ui_kit::dropdown(ui, "fx_fea_add_load", &mut st.draft_load_kind, &LOAD_KINDS).changed() {
+            st.draft_load = load_template(st.draft_load_kind);
+        }
+        let can_add = !needs_faces || !picks.is_empty();
+        let tip = if needs_faces { "Add this load on the picked faces" } else { "Add this load to the whole body" };
+        if ui.add_enabled(can_add, egui::Button::new("+ Add")).backing_on_hover_text(tip).clicked() {
+            let taken: Vec<&str> = study
+                .loads
+                .iter()
+                .map(|l| match l {
+                    WireLoad::ForceOnFaces { name, .. }
+                    | WireLoad::Pressure { name, .. }
+                    | WireLoad::RemoteLoad { name, .. }
+                    | WireLoad::BearingLoad { name, .. }
+                    | WireLoad::Gravity { name, .. }
+                    | WireLoad::Centrifugal { name, .. } => name.as_str(),
+                })
+                .collect();
+            let mut item = st.draft_load.clone();
+            let (name, faces) = load_parts_mut(&mut item);
+            *name = next_name(LOAD_KINDS.get(st.draft_load_kind).copied().unwrap_or("Load"), &taken);
+            if let Some(faces) = faces {
+                *faces = picks.to_vec();
+            }
+            let mut next = study.loads.clone();
+            next.push(item);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+        }
+    });
+    load_params(ui, &mut st.draft_load);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -467,13 +946,9 @@ fn draw_status_badge(st: &State, ui: &mut egui::Ui) {
         }
     };
     if let Some((label, fg, bg)) = badge {
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(t.radius_sm)
-            .inner_margin(egui::Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.label(RichText::new(label).size(t.font_badge).strong().color(fg));
-            });
+        egui::Frame::new().fill(bg).corner_radius(t.radius_sm).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+            ui.label(RichText::new(label).size(t.font_badge).strong().color(fg));
+        });
     }
 }
 
@@ -547,12 +1022,9 @@ fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_s
 fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&WireError>) {
     let t = Tokens::get();
     ui.add_space(t.space_4);
-    egui::Frame::new()
-        .fill(t.form_error_fill)
-        .stroke(Stroke::new(1.0, t.form_error))
-        .corner_radius(t.radius_sm)
-        .inner_margin(t.space_6)
-        .show(ui, |ui| {
+    egui::Frame::new().fill(t.form_error_fill).stroke(Stroke::new(1.0, t.form_error)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(
+        ui,
+        |ui| {
             if let Some(we) = wire_error {
                 let header = match &we.owner {
                     Some(owner) if !owner.trim().is_empty() => format!("{} — {}", error_code_label(we.code), owner),
@@ -576,7 +1048,8 @@ fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&W
             } else {
                 ui.add(egui::Label::new(RichText::new(message).size(t.font_small).color(t.form_error)).wrap());
             }
-        });
+        },
+    );
 }
 
 fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_needed: &mut bool) {
@@ -853,42 +1326,179 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
     let r = &hit.readout;
     let mut clear = false;
     ui.add_space(t.space_4);
-    egui::Frame::new()
-        .fill(t.panel_header)
-        .stroke(Stroke::new(1.0, t.accent))
-        .corner_radius(t.radius_sm)
-        .inner_margin(t.space_6)
-        .show(ui, |ui| {
+    egui::Frame::new().fill(t.panel_header).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Probe · node {}", hit.vertex)).strong().size(t.font_small).color(t.accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    clear = true;
+                }
+            });
+        });
+        let line = |ui: &mut egui::Ui, label: &str, value: String| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Probe · node {}", hit.vertex)).strong().size(t.font_small).color(t.accent));
+                ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear").clicked() {
-                        clear = true;
-                    }
+                    ui.label(RichText::new(value).size(t.font_small).color(t.text));
                 });
             });
-            let line = |ui: &mut egui::Ui, label: &str, value: String| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(value).size(t.font_small).color(t.text));
-                    });
-                });
-            };
-            let opt = |v: Option<f32>, unit: &str| v.map_or_else(|| "—".to_owned(), |v| format!("{} {unit}", fmt_value(v)));
-            line(ui, hit.quantity.label(), format!("{} {}", fmt_value(hit.value), hit.quantity.unit()));
-            line(ui, "von Mises (avg)", opt(r.von_mises_avg_mpa, "MPa"));
-            line(ui, "von Mises (unavg)", opt(r.von_mises_unavg_mpa, "MPa"));
-            if let Some(d) = r.disp_mm {
-                line(ui, "ux / uy / uz", format!("{} / {} / {} mm", fmt_value(d[0]), fmt_value(d[1]), fmt_value(d[2])));
-            }
-            line(ui, "|u|", opt(r.disp_mag_mm, "mm"));
-            line(ui, "σ1", opt(r.principal_max_mpa, "MPa"));
-            line(ui, "σ3", opt(r.principal_min_mpa, "MPa"));
-            line(ui, "Safety factor", r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value));
-        });
+        };
+        let opt = |v: Option<f32>, unit: &str| v.map_or_else(|| "—".to_owned(), |v| format!("{} {unit}", fmt_value(v)));
+        line(ui, hit.quantity.label(), format!("{} {}", fmt_value(hit.value), hit.quantity.unit()));
+        line(ui, "von Mises (avg)", opt(r.von_mises_avg_mpa, "MPa"));
+        line(ui, "von Mises (unavg)", opt(r.von_mises_unavg_mpa, "MPa"));
+        if let Some(d) = r.disp_mm {
+            line(ui, "ux / uy / uz", format!("{} / {} / {} mm", fmt_value(d[0]), fmt_value(d[1]), fmt_value(d[2])));
+        }
+        line(ui, "|u|", opt(r.disp_mag_mm, "mm"));
+        line(ui, "σ1", opt(r.principal_max_mpa, "MPa"));
+        line(ui, "σ3", opt(r.principal_min_mpa, "MPa"));
+        line(ui, "Safety factor", r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value));
+    });
     if clear {
         st.probe = None;
         st.bump_revision();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_engine::schema::ParamCheck;
+
+    fn bar_session() -> Session {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s
+    }
+
+    fn named_bc(kind: usize, face: &str) -> WireConstraint {
+        let mut c = bc_template(kind);
+        let (name, faces) = constraint_parts_mut(&mut c);
+        *name = format!("bc{kind}");
+        *faces = vec![face.to_owned()];
+        c
+    }
+
+    fn named_load(kind: usize, face: &str) -> WireLoad {
+        let mut l = load_template(kind);
+        let (name, faces) = load_parts_mut(&mut l);
+        *name = format!("load{kind}");
+        if let Some(faces) = faces {
+            *faces = vec![face.to_owned()];
+        }
+        l
+    }
+
+    #[test]
+    fn builder_templates_cover_every_kind_and_pass_engine_validation() {
+        for k in 0..BC_KINDS.len() {
+            assert_eq!(bc_kind_index(&bc_template(k)), k);
+        }
+        for k in 0..LOAD_KINDS.len() {
+            assert_eq!(load_kind_index(&load_template(k)), k);
+        }
+        // Out-of-range kinds fall back to the first one rather than panicking.
+        assert_eq!(bc_kind_index(&bc_template(99)), 0);
+        assert_eq!(load_kind_index(&load_template(99)), 0);
+
+        // Every template, once named and bound, is a study the engine accepts.
+        let mut s = bar_session();
+        let constraints: Vec<_> = (0..BC_KINDS.len()).map(|k| named_bc(k, "F1:-x")).collect();
+        let loads: Vec<_> = (0..LOAD_KINDS.len()).map(|k| named_load(k, "F1:+x")).collect();
+        let mesh = WireMeshSettings {
+            layers_through_thickness: Some(DEFAULT_LAYERS),
+            local_sizes: vec![WireLocalMeshSize { name: "Refine 1".into(), face_names: vec!["F1:+x".into()], target_size_m: 1e-3 }],
+            ..WireMeshSettings::default()
+        };
+        let created = s
+            .execute(
+                "sim.study.create",
+                &json!({"name": "All kinds", "body": "Bar", "use_cad_material": true, "mesh": mesh, "constraints": constraints, "loads": loads}),
+            )
+            .unwrap();
+        assert_eq!(created["study"]["constraints"].as_array().map(Vec::len), Some(BC_KINDS.len()));
+        assert_eq!(created["study"]["loads"].as_array().map(Vec::len), Some(LOAD_KINDS.len()));
+    }
+
+    #[test]
+    fn rows_describe_values_in_display_units_and_names_stay_unique() {
+        assert_eq!(describe_constraint(&named_bc(0, "F1:-x")), "Fixed `bc0`: F1:-x");
+        assert_eq!(describe_constraint(&named_bc(3, "F1:-x")), "Pin RA `bc3`: F1:-x");
+        assert_eq!(describe_constraint(&named_bc(4, "F1:-x")), "Disp [0, free, free] mm `bc4`: F1:-x");
+        assert_eq!(describe_load(&named_load(1, "F1:+x")), "Pressure `load1` 1 MPa: F1:+x");
+        assert_eq!(describe_load(&named_load(5, "F1:+x")), "Centrifugal `load5` 1000 rpm");
+        assert!(describe_load(&named_load(2, "F1:+x")).starts_with("Remote `load2` F [0, 0, 0] N, M [0, 0, 10] N·m"));
+        assert!((rad_s_to_rpm(rpm_to_rad_s(1234.5)) - 1234.5).abs() < 1e-9);
+        assert_eq!(fmt_num(2.5e9), "2.50e9");
+        assert_eq!(fmt_num(f64::NAN), "NaN");
+
+        assert_eq!(next_name("Torque / Remote", &[]), "Torque 1");
+        assert_eq!(next_name("Pin (Cyl)", &["Pin 1", "Pin 2"]), "Pin 3");
+        assert_eq!(next_name("Fixed", &["Fixed 2"]), "Fixed 1");
+    }
+
+    /// Runs one headless frame of the card and returns its actions.
+    fn frame(st: &mut State, session: &Session) -> Vec<(String, Value)> {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            actions = show_card(st, session, ui, screen);
+        });
+        output.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn card_renders_every_kind_and_every_inline_editor_without_actions() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let constraints: Vec<_> = (0..BC_KINDS.len()).map(|k| named_bc(k, "F1:-x")).collect();
+        let loads: Vec<_> = (0..LOAD_KINDS.len()).map(|k| named_load(k, "F1:+x")).collect();
+        let mesh = WireMeshSettings {
+            local_sizes: vec![WireLocalMeshSize { name: "Refine 1".into(), face_names: vec!["F1:+x".into()], target_size_m: 1e-3 }],
+            ..WireMeshSettings::default()
+        };
+        s.execute("sim.study.create", &json!({"id": "all", "name": "All", "body": "Bar", "mesh": mesh, "constraints": constraints, "loads": loads}))
+            .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert!(study.use_cad_material);
+
+        let mut st = State { open: true, ..Default::default() };
+        // Plain frame, then every builder kind, then every inline editor: drawing alone sends nothing.
+        assert!(frame(&mut st, &s).is_empty());
+        // The probe's safety factor follows the CAD material (Aluminum), not the stored fallback.
+        assert_eq!(st.yield_pa, Some(276e6));
+        for k in 0..BC_KINDS.len().max(LOAD_KINDS.len()) {
+            st.draft_bc_kind = k.min(BC_KINDS.len() - 1);
+            st.draft_load_kind = k.min(LOAD_KINDS.len() - 1);
+            assert!(frame(&mut st, &s).is_empty());
+            assert_eq!(bc_kind_index(&st.draft_bc), st.draft_bc_kind);
+            assert_eq!(load_kind_index(&st.draft_load), st.draft_load_kind);
+        }
+        let edits = study
+            .constraints
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, SetupEditItem::Constraint(c.clone())))
+            .chain(study.loads.iter().enumerate().map(|(i, l)| (i, SetupEditItem::Load(l.clone()))))
+            .chain(study.mesh.local_sizes.iter().enumerate().map(|(i, l)| (i, SetupEditItem::LocalSize(l.clone()))));
+        for (index, item) in edits {
+            st.editing = Some(SetupEdit { study_id: "all".into(), index, item });
+            assert!(frame(&mut st, &s).is_empty());
+            assert!(st.editing.is_some(), "an open editor stays open until Save or Cancel");
+        }
+
+        // An edit pointing past the list (the item was removed elsewhere) is dropped, not shown.
+        st.editing = Some(SetupEdit { study_id: "all".into(), index: 99, item: SetupEditItem::Load(load_template(0)) });
+        assert!(frame(&mut st, &s).is_empty());
+        assert!(st.editing.is_none());
+
+        // The override path renders the presets instead of the CAD line.
+        s.execute("sim.study.update", &json!({"id": "all", "use_cad_material": false})).unwrap();
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.yield_pa, Some(250e6));
     }
 }

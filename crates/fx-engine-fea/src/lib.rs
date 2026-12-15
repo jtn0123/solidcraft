@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod cad_material;
 pub mod schema;
 pub mod worker;
 
@@ -14,7 +15,7 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES, PROTOCOL_VERSION,
-    WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, compute_staleness_keys,
+    WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, compute_staleness_keys_with_material,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -49,6 +50,13 @@ const SOLVE_CONTRACT: TypedContract<SimSolveParams> = TypedContract::new();
 const MAX_NAME_LEN: usize = 128;
 const MAX_TETS_LIMIT: usize = 5_000_000;
 const MAX_THREADS_LIMIT: usize = 256;
+const MAX_THICKNESS_LAYERS: f64 = 32.0;
+/// Largest coordinate (m) a remote point, bearing origin or spin centre may name.
+const MAX_COORD_M: f64 = 1e6;
+/// Largest force (N) or moment (N·m) component.
+const MAX_FORCE: f64 = 1e12;
+/// Largest spin rate (rad/s).
+const MAX_ANGULAR_VELOCITY: f64 = 1e6;
 
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
 pub static COMMANDS: &[CommandSpec] = &[
@@ -84,13 +92,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material, mesh?, constraints?, loads?, limits? -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits? -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, mesh?, constraints?, loads?, limits? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -186,6 +194,22 @@ fn validate_mesh(cmd: &str, mesh: &WireMeshSettings) -> Result<()> {
     if mesh.max_tets == 0 || mesh.max_tets > MAX_TETS_LIMIT {
         return Err(bad(cmd, format!("`mesh.max_tets` must be in 1..={MAX_TETS_LIMIT}")));
     }
+    if let Some(layers) = mesh.layers_through_thickness
+        && (!layers.is_finite() || !(0.0..=MAX_THICKNESS_LAYERS).contains(&layers))
+    {
+        return Err(bad(cmd, format!("`mesh.layers_through_thickness` must be finite and in 0..={MAX_THICKNESS_LAYERS}")));
+    }
+    if mesh.local_sizes.len() > MAX_BC_OR_LOADS {
+        return Err(bad(cmd, format!("at most {MAX_BC_OR_LOADS} local mesh sizes are allowed")));
+    }
+    for local in &mesh.local_sizes {
+        validate_non_empty_text(cmd, "mesh.local_sizes.name", &local.name)?;
+        validate_face_list(cmd, "mesh.local_sizes.face_names", &local.face_names)?;
+        let h = local.target_size_m;
+        if !h.is_finite() || h <= 0.0 || h > 1e3 {
+            return Err(bad(cmd, "`mesh.local_sizes.target_size_m` must be finite and in (0, 1000] m"));
+        }
+    }
     Ok(())
 }
 
@@ -195,6 +219,29 @@ fn validate_face_list(cmd: &str, field: &str, faces: &[String]) -> Result<()> {
     }
     for f in faces {
         validate_non_empty_text(cmd, field, f)?;
+    }
+    Ok(())
+}
+
+fn finite_within(v: &[f64; 3], limit: f64) -> bool {
+    v.iter().all(|c| c.is_finite() && c.abs() <= limit)
+}
+
+fn non_zero(v: &[f64; 3]) -> bool {
+    v.iter().any(|c| *c != 0.0)
+}
+
+/// A direction: finite, bounded and not zero.
+fn validate_direction(cmd: &str, field: &str, v: &[f64; 3]) -> Result<()> {
+    if !finite_within(v, 1e12) || !non_zero(v) {
+        return Err(bad(cmd, format!("`{field}` must be a finite, non-zero vector")));
+    }
+    Ok(())
+}
+
+fn validate_point(cmd: &str, field: &str, v: &[f64; 3]) -> Result<()> {
+    if !finite_within(v, MAX_COORD_M) {
+        return Err(bad(cmd, format!("`{field}` must be finite and within +/-{MAX_COORD_M} m")));
     }
     Ok(())
 }
@@ -219,6 +266,34 @@ fn validate_constraints(cmd: &str, constraints: &[WireConstraint]) -> Result<()>
                     if !val.is_finite() || val.abs() > 1e3 {
                         return Err(bad(cmd, "displacement constraint values must be finite and within +/-1000 m"));
                     }
+                }
+            }
+            WireConstraint::Frictionless { name, face_names } => {
+                validate_non_empty_text(cmd, "constraint.name", name)?;
+                validate_face_list(cmd, "constraint.face_names", face_names)?;
+            }
+            WireConstraint::Symmetry { name, face_names, normal } => {
+                validate_non_empty_text(cmd, "constraint.name", name)?;
+                validate_face_list(cmd, "constraint.face_names", face_names)?;
+                if let Some(n) = normal {
+                    validate_direction(cmd, "symmetry.normal", n)?;
+                }
+            }
+            WireConstraint::Cylindrical { name, face_names, origin_m, axis, radial_m, axial_m, tangential_m } => {
+                validate_non_empty_text(cmd, "constraint.name", name)?;
+                validate_face_list(cmd, "constraint.face_names", face_names)?;
+                if let Some(o) = origin_m {
+                    validate_point(cmd, "cylindrical.origin_m", o)?;
+                }
+                if let Some(a) = axis {
+                    validate_direction(cmd, "cylindrical.axis", a)?;
+                }
+                let dofs = [radial_m, axial_m, tangential_m];
+                if dofs.iter().all(|d| d.is_none()) {
+                    return Err(bad(cmd, "cylindrical support must hold at least one of radial, axial or tangential"));
+                }
+                if dofs.iter().filter_map(|d| **d).any(|v| !v.is_finite() || v.abs() > 1e3) {
+                    return Err(bad(cmd, "cylindrical support values must be finite and within +/-1000 m"));
                 }
             }
         }
@@ -251,6 +326,41 @@ fn validate_loads(cmd: &str, loads: &[WireLoad]) -> Result<()> {
                 if !acceleration_m_s2.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
                     return Err(bad(cmd, "gravity acceleration must be finite and within +/-1e6 m/s^2"));
                 }
+            }
+            WireLoad::RemoteLoad { name, face_names, point_m, force_n, moment_n_m } => {
+                validate_non_empty_text(cmd, "load.name", name)?;
+                validate_face_list(cmd, "load.face_names", face_names)?;
+                if let Some(p) = point_m {
+                    validate_point(cmd, "remote_load.point_m", p)?;
+                }
+                if !finite_within(force_n, MAX_FORCE) || !finite_within(moment_n_m, MAX_FORCE) {
+                    return Err(bad(cmd, "remote load force and moment components must be finite and within +/-1e12"));
+                }
+                if !non_zero(force_n) && !non_zero(moment_n_m) {
+                    return Err(bad(cmd, "remote load needs a non-zero force or moment"));
+                }
+            }
+            WireLoad::BearingLoad { name, face_names, origin_m, axis, force_n } => {
+                validate_non_empty_text(cmd, "load.name", name)?;
+                validate_face_list(cmd, "load.face_names", face_names)?;
+                if let Some(o) = origin_m {
+                    validate_point(cmd, "bearing_load.origin_m", o)?;
+                }
+                if let Some(a) = axis {
+                    validate_direction(cmd, "bearing_load.axis", a)?;
+                }
+                if !finite_within(force_n, MAX_FORCE) || !non_zero(force_n) {
+                    return Err(bad(cmd, "bearing load force must be finite, non-zero and within +/-1e12 N"));
+                }
+            }
+            WireLoad::Centrifugal { name, angular_velocity_rad_s, point_m, axis } => {
+                validate_non_empty_text(cmd, "load.name", name)?;
+                let w = *angular_velocity_rad_s;
+                if !w.is_finite() || w == 0.0 || w.abs() > MAX_ANGULAR_VELOCITY {
+                    return Err(bad(cmd, "centrifugal angular velocity must be finite, non-zero and within +/-1e6 rad/s"));
+                }
+                validate_point(cmd, "centrifugal.point_m", point_m)?;
+                validate_direction(cmd, "centrifugal.axis", axis)?;
             }
         }
     }
@@ -365,15 +475,21 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CREATE_CMD, format!("study `{id}` already exists")));
     }
 
+    // No material given: follow the body's CAD material, with structural steel as the fallback.
+    let (material, use_cad_material) = match params.material {
+        Some(m) => (m, params.use_cad_material.unwrap_or(false)),
+        None => (cad_material::fallback_material(), params.use_cad_material.unwrap_or(true)),
+    };
     let study = FeaStudy {
         id,
         name: params.name.trim().to_owned(),
         body: params.body.trim().to_owned(),
-        material: params.material,
+        material,
         mesh: params.mesh.unwrap_or_default(),
         constraints: params.constraints,
         loads: params.loads,
         limits: params.limits.unwrap_or_default(),
+        use_cad_material,
     };
     validate_study(CREATE_CMD, &study)?;
 
@@ -398,6 +514,9 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(material) = params.material {
         updated.material = material;
+    }
+    if let Some(use_cad) = params.use_cad_material {
+        updated.use_cad_material = use_cad;
     }
     if let Some(mesh) = params.mesh {
         updated.mesh = mesh;
@@ -433,6 +552,37 @@ fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
     reply(DELETE_CMD, SimStudyDeleteResult { deleted: params.id, remaining: data.studies.len(), param_warnings: Vec::new() })
 }
 
+/// A constraint's name and the faces it binds.
+#[must_use]
+pub fn constraint_faces(c: &WireConstraint) -> (&str, &[String]) {
+    match c {
+        WireConstraint::Fixed { name, face_names }
+        | WireConstraint::Displacement { name, face_names, .. }
+        | WireConstraint::Frictionless { name, face_names }
+        | WireConstraint::Symmetry { name, face_names, .. }
+        | WireConstraint::Cylindrical { name, face_names, .. } => (name, face_names),
+    }
+}
+
+/// A load's name and the faces it binds (`None` for body loads: gravity, centrifugal).
+#[must_use]
+pub fn load_faces(load: &WireLoad) -> Option<(&str, &[String])> {
+    match load {
+        WireLoad::ForceOnFaces { name, face_names, .. }
+        | WireLoad::Pressure { name, face_names, .. }
+        | WireLoad::RemoteLoad { name, face_names, .. }
+        | WireLoad::BearingLoad { name, face_names, .. } => Some((name, face_names)),
+        WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => None,
+    }
+}
+
+/// The material `study` solves with, given the CAD body's (`cad`): a CAD material that would not
+/// validate falls back to the study's own.
+fn resolve_material(study: &FeaStudy, cad: Option<WireMaterial>) -> WireMaterial {
+    let cad = cad.filter(|m| validate_material("", m).is_ok());
+    cad_material::effective_material(study, cad.as_ref())
+}
+
 fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> (Vec<(String, String)>, Vec<String>) {
     let mut missing: Vec<(String, String)> = Vec::new();
     let mut inferred_warnings = Vec::new();
@@ -450,22 +600,21 @@ fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>)
     };
 
     for c in &study.constraints {
-        match c {
-            WireConstraint::Fixed { name, face_names } | WireConstraint::Displacement { name, face_names, .. } => {
-                for f in face_names {
-                    check(name, f);
-                }
-            }
+        let (name, face_names) = constraint_faces(c);
+        for f in face_names {
+            check(name, f);
         }
     }
     for load in &study.loads {
-        match load {
-            WireLoad::ForceOnFaces { name, face_names, .. } | WireLoad::Pressure { name, face_names, .. } => {
-                for f in face_names {
-                    check(name, f);
-                }
+        if let Some((name, face_names)) = load_faces(load) {
+            for f in face_names {
+                check(name, f);
             }
-            WireLoad::Gravity { .. } => {}
+        }
+    }
+    for local in &study.mesh.local_sizes {
+        for f in &local.face_names {
+            check(&local.name, f);
         }
     }
     (missing, inferred_warnings)
@@ -493,15 +642,20 @@ pub fn load_studies(doc: &solidcraft_doc::Document) -> FeaDocumentData {
     doc.metadata.get(FEA_METADATA_KEY).and_then(|raw| serde_json::from_value(raw.clone()).ok()).unwrap_or_default()
 }
 
+/// Default `solidcraft-exchange` chord tolerance for FEA boundary inputs.
+///
+/// Stock exchange defaults to `Relative(2e-4)` (3MF display quality), which emits 16k+ tiny rim
+/// facets on simple cylinders and forces unnecessary over-refinement in tetrahedral CDT. Because
+/// `fea-worker` projects curved Tet10 nodes directly onto exact analytic surfaces, `Relative(2e-3)`
+/// yields clean curved facets with <0.1% geometric/Lamé error and ~10x fewer DOFs.
+#[must_use]
+pub fn default_exchange_tolerance() -> Tolerance {
+    Tolerance::Relative(2e-3)
+}
+
 /// Lightweight off-thread check verifying body existence, persistent face bindings, and sidecar cache hits.
 #[must_use]
-pub fn check_study_status(
-    doc_json: &str,
-    study: &FeaStudy,
-    tolerance: Tolerance,
-    worker_bin: Option<&str>,
-    cache_dir: Option<&str>,
-) -> CheckOutcome {
+pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance, worker_bin: Option<&str>, cache_dir: Option<&str>) -> CheckOutcome {
     let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
     let snapshot = match solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts) {
         Ok(s) => s,
@@ -521,7 +675,8 @@ pub fn check_study_status(
     }
 
     let fingerprint = worker::probe_worker_fingerprint(worker_bin).unwrap_or_default();
-    let staleness = compute_staleness_keys(&adapted.geometry_hash, study, &fingerprint);
+    let material = resolve_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
+    let staleness = compute_staleness_keys_with_material(&adapted.geometry_hash, study, &material, &fingerprint);
     if let Some((summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
             study_id: study.id.clone(),
@@ -554,8 +709,7 @@ pub fn run_study_pipeline(
     let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
     let snapshot =
         solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| SolveFailure::plain(format!("exchange snapshot failed: {e}")))?;
-    let adapted =
-        adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
+    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
 
     let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
     let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
@@ -568,21 +722,21 @@ pub fn run_study_pipeline(
     #[cfg(target_arch = "wasm32")]
     let solver_fingerprint = String::new();
 
-    let staleness = compute_staleness_keys(&adapted.geometry_hash, study, &solver_fingerprint);
+    let material = resolve_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
+    let staleness = compute_staleness_keys_with_material(&adapted.geometry_hash, study, &material, &solver_fingerprint);
     let job = WireJob {
         protocol_version: PROTOCOL_VERSION,
         job_id: staleness.solve_hash.clone(),
         study_id: study.id.clone(),
         geometry: adapted.geometry,
-        material: study.material.clone(),
+        material,
         mesh: study.mesh.clone(),
         constraints: study.constraints.clone(),
         loads: study.loads.clone(),
         limits: study.limits.clone(),
     };
 
-    let (summary, surface_field, cached) =
-        worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
+    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
 
     Ok(CompletedSolve { study_id: study.id.clone(), body: adapted.body_name, cached, staleness, inferred_face_warnings, summary, surface_field })
 }
@@ -613,27 +767,19 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     } else if let Some(abs_mm) = params.tolerance_absolute_mm {
         Tolerance::Absolute(abs_mm)
     } else {
-        Tolerance::default()
+        default_exchange_tolerance()
     };
 
     let doc_json = s.doc.to_json();
-    let completed = run_study_pipeline(
-        &doc_json,
-        &study,
-        tolerance,
-        params.worker_bin.as_deref(),
-        params.cache_dir.as_deref(),
-        params.bypass_cache,
-        None,
-        None,
-    )
-    .map_err(|fail| {
-        if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
-            bad(SOLVE_CMD, fail.to_string())
-        } else {
-            EngineError::Other(fail.to_string())
-        }
-    })?;
+    let completed =
+        run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
+            .map_err(|fail| {
+                if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
+                    bad(SOLVE_CMD, fail.to_string())
+                } else {
+                    EngineError::Other(fail.to_string())
+                }
+            })?;
 
     reply(
         SOLVE_CMD,
@@ -647,4 +793,189 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use solidcraft_engine::schema::ParamCheck;
+
+    fn bar_session() -> Session {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s
+    }
+
+    fn studies(s: &Session) -> Vec<FeaStudy> {
+        load_studies(&s.doc).studies
+    }
+
+    fn temp_cache(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("fx-engine-fea-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    const BASE_BC: &str = r#"[{"kind":"fixed","name":"Clamp","face_names":["F1:-x"]}]"#;
+
+    #[test]
+    fn create_without_material_follows_cad_and_explicit_material_keeps_override() {
+        let mut s = bar_session();
+        let created = s.execute("sim.study.create", &json!({"name": "Follow CAD", "body": "Bar"})).unwrap();
+        assert_eq!(created["study"]["use_cad_material"], true);
+        assert_eq!(created["study"]["material"]["young_pa"], 200e9);
+
+        s.execute("sim.study.create", &json!({"name": "Override", "body": "Bar", "material": {"name": "Soft", "young_pa": 1e9, "poisson": 0.3}}))
+            .unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"name": "Both", "body": "Bar", "use_cad_material": true, "material": {"name": "Soft", "young_pa": 1e9, "poisson": 0.3}}),
+        )
+        .unwrap();
+        let all = studies(&s);
+        assert_eq!(all.iter().map(|st| st.use_cad_material).collect::<Vec<_>>(), [true, false, true]);
+
+        // Update toggles the flag only.
+        s.execute("sim.study.update", &json!({"id": "override", "use_cad_material": true})).unwrap();
+        let st = studies(&s).into_iter().find(|st| st.id == "override").unwrap();
+        assert!(st.use_cad_material);
+        assert_eq!(st.material.young_pa, 1e9);
+    }
+
+    #[test]
+    fn cad_material_for_body_reads_builtin_and_card_materials() {
+        let mut s = bar_session();
+        assert_eq!(cad_material::cad_material_info(&s.doc, "Bar"), cad_material::CadMaterialInfo::default());
+        assert!(cad_material::cad_material_for_body(&s, "Bar").is_none());
+
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let alu = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert_eq!(alu.name, "Aluminum");
+        assert_eq!(alu.young_pa, 68.9e9);
+        assert!((alu.density_kg_m3.unwrap() - 2700.0).abs() < 1e-6);
+
+        let card = json!({"schema_version":1,"designation":"Synthetic","family":"other",
+            "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+            "properties":[{"source_id":"test","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}}]});
+        s.execute("material.create", &json!({"name": "Fixture", "density_g_cm3": 1.5, "physical_card": card})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Fixture"})).unwrap();
+        let fixture = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert_eq!((fixture.name.as_str(), fixture.young_pa, fixture.poisson), ("Fixture", 12e9, 0.25));
+        assert!((fixture.density_kg_m3.unwrap() - 1500.0).abs() < 1e-6);
+
+        // A design material with no elastic data is named but has nothing to solve with.
+        s.execute("material.create", &json!({"name": "Mystery", "density_g_cm3": 2.0})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Mystery"})).unwrap();
+        let info = cad_material::cad_material_info(&s.doc, "Bar");
+        assert_eq!(info.assigned.as_deref(), Some("Mystery"));
+        assert!(info.material.is_none());
+        assert!(cad_material::cad_material_info(&s.doc, "NoSuchBody").assigned.is_none());
+    }
+
+    #[test]
+    fn effective_material_follows_cad_only_when_asked_and_rehashes_on_reassignment() {
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "cad", "name": "Cad", "body": "Bar", "constraints": serde_json::from_str::<Value>(BASE_BC).unwrap()}),
+        )
+        .unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "own", "name": "Own", "body": "Bar", "material": cad_material::fallback_material(),
+                    "constraints": serde_json::from_str::<Value>(BASE_BC).unwrap()}),
+        )
+        .unwrap();
+        let cad_study = studies(&s).into_iter().find(|st| st.id == "cad").unwrap();
+        let own_study = studies(&s).into_iter().find(|st| st.id == "own").unwrap();
+        let alu = cad_material::builtin_elastic_material("aluminum", Some(2700.0)).unwrap();
+        assert_eq!(cad_material::effective_material(&cad_study, Some(&alu)), alu);
+        assert_eq!(cad_material::effective_material(&own_study, Some(&alu)), own_study.material);
+        assert_eq!(cad_material::effective_material(&cad_study, None), cad_study.material);
+
+        let cache = temp_cache("cad-material");
+        let keys = |s: &Session, st: &FeaStudy| match check_study_status(&s.doc.to_json(), st, Tolerance::default(), None, Some(&cache)) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("expected a stale check, got {other:?}"),
+        };
+        let cad_before = keys(&s, &cad_study);
+        let own_before = keys(&s, &own_study);
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let cad_after = keys(&s, &cad_study);
+        let own_after = keys(&s, &own_study);
+        assert_eq!(cad_before.mesh_hash, cad_after.mesh_hash);
+        assert_ne!(cad_before.stiffness_hash, cad_after.stiffness_hash, "reassigning the CAD material re-solves a study that follows it");
+        assert_ne!(cad_before.solve_hash, cad_after.solve_hash);
+        assert_eq!(own_before, own_after, "an override study ignores the CAD material");
+        // Unassigned, the CAD study solves with its fallback: same keys as the override study.
+        assert_eq!(cad_before.stiffness_hash, own_before.stiffness_hash);
+    }
+
+    #[test]
+    fn phase_2c_setup_validates_and_refuses_hostile_input() {
+        let mut s = bar_session();
+        let good = json!({
+            "id": "full", "name": "Full", "body": "Bar",
+            "mesh": {"max_tets": 1000, "layers_through_thickness": 2.0,
+                     "local_sizes": [{"name": "Fine", "face_names": ["F1:+x"], "target_size_m": 0.001}]},
+            "constraints": [
+                {"kind": "frictionless", "name": "Slide", "face_names": ["F1:-y"]},
+                {"kind": "symmetry", "name": "Sym", "face_names": ["F1:-z"]},
+                {"kind": "symmetry", "name": "SymN", "face_names": ["F1:-z"], "normal": [0, 0, 1]},
+                {"kind": "cylindrical", "name": "Pin", "face_names": ["F1:-x"], "radial_m": 0.0, "tangential_m": 0.0}
+            ],
+            "loads": [
+                {"kind": "remote_load", "name": "Lever", "face_names": ["F1:+x"], "point_m": [0.2, 0, 0], "moment_n_m": [0, 0, 5]},
+                {"kind": "bearing_load", "name": "Bore", "face_names": ["F1:+y"], "force_n": [0, -100, 0]},
+                {"kind": "centrifugal", "name": "Spin", "angular_velocity_rad_s": 100.0, "point_m": [0, 0, 0], "axis": [0, 0, 1]}
+            ]
+        });
+        s.execute("sim.study.create", &good).unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(st.constraints.len(), 4);
+        assert_eq!(st.loads.len(), 3);
+        assert_eq!(st.mesh.local_sizes.len(), 1);
+
+        // Every bound face is checked (local sizes included); missing ones are reported by owner.
+        let face_inferred: BTreeMap<&str, bool> = [("F1:-y", false), ("F1:-z", false), ("F1:-x", true), ("F1:+x", false)].into_iter().collect();
+        let (missing, inferred) = inspect_face_bindings(&st, &face_inferred);
+        assert_eq!(missing, vec![("Bore".to_owned(), "F1:+y".to_owned())]);
+        assert_eq!(inferred.len(), 1, "{inferred:?}");
+
+        let hostile_updates = [
+            json!({"constraints": [{"kind": "frictionless", "name": "X", "face_names": []}]}),
+            json!({"constraints": [{"kind": "frictionless", "name": " ", "face_names": ["F1:-y"]}]}),
+            json!({"constraints": [{"kind": "symmetry", "name": "S", "face_names": ["F1:-z"], "normal": [0, 0, 0]}]}),
+            json!({"constraints": [{"kind": "symmetry", "name": "S", "face_names": ["F1:-z"], "normal": [1e300, 1e300, 0]}]}),
+            json!({"constraints": [{"kind": "cylindrical", "name": "C", "face_names": ["F1:-x"]}]}),
+            json!({"constraints": [{"kind": "cylindrical", "name": "C", "face_names": ["F1:-x"], "radial_m": 1e9}]}),
+            json!({"constraints": [{"kind": "cylindrical", "name": "C", "face_names": ["F1:-x"], "radial_m": 0.0, "axis": [0, 0, 0]}]}),
+            json!({"constraints": [{"kind": "cylindrical", "name": "C", "face_names": ["F1:-x"], "radial_m": 0.0, "origin_m": [1e9, 0, 0]}]}),
+            json!({"loads": [{"kind": "remote_load", "name": "R", "face_names": ["F1:+x"]}]}),
+            json!({"loads": [{"kind": "remote_load", "name": "R", "face_names": ["F1:+x"], "force_n": [1e13, 0, 0]}]}),
+            json!({"loads": [{"kind": "remote_load", "name": "R", "face_names": ["F1:+x"], "force_n": [1, 0, 0], "point_m": [0, 1e7, 0]}]}),
+            json!({"loads": [{"kind": "remote_load", "name": "R", "face_names": [], "force_n": [1, 0, 0]}]}),
+            json!({"loads": [{"kind": "bearing_load", "name": "B", "face_names": ["F1:+y"], "force_n": [0, 0, 0]}]}),
+            json!({"loads": [{"kind": "bearing_load", "name": "B", "face_names": ["F1:+y"], "force_n": [0, 1, 0], "axis": [0, 0, 0]}]}),
+            json!({"loads": [{"kind": "centrifugal", "name": "W", "angular_velocity_rad_s": 0.0, "point_m": [0, 0, 0], "axis": [0, 0, 1]}]}),
+            json!({"loads": [{"kind": "centrifugal", "name": "W", "angular_velocity_rad_s": 1e7, "point_m": [0, 0, 0], "axis": [0, 0, 1]}]}),
+            json!({"loads": [{"kind": "centrifugal", "name": "W", "angular_velocity_rad_s": 10.0, "point_m": [0, 0, 0], "axis": [0, 0, 0]}]}),
+            json!({"loads": [{"kind": "centrifugal", "name": "W", "angular_velocity_rad_s": 10.0, "axis": [0, 0, 1]}]}),
+            json!({"mesh": {"layers_through_thickness": -1.0}}),
+            json!({"mesh": {"layers_through_thickness": 1e9}}),
+            json!({"mesh": {"local_sizes": [{"name": "L", "face_names": ["F1:+x"], "target_size_m": 0.0}]}}),
+            json!({"mesh": {"local_sizes": [{"name": "L", "face_names": ["F1:+x"], "target_size_m": -0.001}]}}),
+            json!({"mesh": {"local_sizes": [{"name": "L", "face_names": [], "target_size_m": 0.001}]}}),
+            json!({"use_cad_material": "yes"}),
+        ];
+        for patch in hostile_updates {
+            let mut params = patch.clone();
+            params["id"] = json!("full");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        assert_eq!(studies(&s).into_iter().next().unwrap(), st, "refused updates leave the study unchanged");
+    }
 }

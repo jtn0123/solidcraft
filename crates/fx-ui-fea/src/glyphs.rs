@@ -1,8 +1,9 @@
 //! 3D support & load glyphs and bound-face highlights for the active FEA study.
 //!
 //! Built once per `(session, doc_revision, study, hovered item)` from the live body's display
-//! mesh (display only: nothing here decides anything about the model) and drawn as on-top lines
-//! plus translucent glass triangles, before and after solving.
+//! mesh (display only: nothing here decides anything about the model; axes and radii estimated
+//! here only place a picture) and drawn as on-top lines plus translucent glass triangles, before
+//! and after solving.
 
 use fx_fea_types::{FeaStudy, WireConstraint, WireLoad};
 use solidcraft_engine::doc::ModelState;
@@ -11,14 +12,43 @@ use solidcraft_viewport_gpu::view::GpuScene;
 
 /// Representative glyph anchors per bound face.
 const SAMPLES_PER_FACE: usize = 4;
+/// Arrows in a bearing load's fan, per bound face.
+const BEARING_ARROWS: usize = 7;
+/// Segments of a full glyph circle.
+const RING_SEGMENTS: usize = 24;
+const FRAC_1_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// Most triangles sampled when estimating a cylindrical face's axis and radius.
+const AXIS_SAMPLES: usize = 64;
 
 /// What a glyph stands for (sets its theme colour).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphKind {
     Support,
+    Frictionless,
+    Symmetry,
+    Cylindrical,
     Force,
     Pressure,
     Gravity,
+    Remote,
+    Bearing,
+    Centrifugal,
+}
+
+impl GlyphKind {
+    /// Every kind, in palette order.
+    pub const ALL: [GlyphKind; 10] = [
+        GlyphKind::Support,
+        GlyphKind::Frictionless,
+        GlyphKind::Symmetry,
+        GlyphKind::Cylindrical,
+        GlyphKind::Force,
+        GlyphKind::Pressure,
+        GlyphKind::Gravity,
+        GlyphKind::Remote,
+        GlyphKind::Bearing,
+        GlyphKind::Centrifugal,
+    ];
 }
 
 /// One glyph line segment (display millimetres).
@@ -127,10 +157,16 @@ struct Anchor {
 /// Up to [`SAMPLES_PER_FACE`] well-spread anchors over the triangles `tris` of one face: the
 /// triangle nearest the face's area centroid first, then farthest-point picks.
 fn face_anchors(mesh: &BodyMesh<'_>, tris: &[usize]) -> Vec<Anchor> {
+    spread_anchors(mesh, tris, SAMPLES_PER_FACE)
+}
+
+/// Up to `samples` well-spread anchors over the triangles `tris` (see [`face_anchors`]).
+fn spread_anchors(mesh: &BodyMesh<'_>, tris: &[usize], samples: usize) -> Vec<Anchor> {
     let mut cands: Vec<(Anchor, f32)> = Vec::with_capacity(tris.len());
     for &ti in tris {
         let Some(t) = mesh.tris.get(ti) else { continue };
-        let (Some(&a), Some(&b), Some(&c)) = (mesh.positions.get(t[0] as usize), mesh.positions.get(t[1] as usize), mesh.positions.get(t[2] as usize))
+        let (Some(&a), Some(&b), Some(&c)) =
+            (mesh.positions.get(t[0] as usize), mesh.positions.get(t[1] as usize), mesh.positions.get(t[2] as usize))
         else {
             continue;
         };
@@ -159,14 +195,10 @@ fn face_anchors(mesh: &BodyMesh<'_>, tris: &[usize]) -> Vec<Anchor> {
         let d = sub(p, q);
         dot3(d, d)
     };
-    let mut chosen: Vec<usize> = Vec::with_capacity(SAMPLES_PER_FACE);
-    let first = cands
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| dist2(a.0.p, center).total_cmp(&dist2(b.0.p, center)))
-        .map_or(0, |(i, _)| i);
+    let mut chosen: Vec<usize> = Vec::with_capacity(samples);
+    let first = cands.iter().enumerate().min_by(|(_, a), (_, b)| dist2(a.0.p, center).total_cmp(&dist2(b.0.p, center))).map_or(0, |(i, _)| i);
     chosen.push(first);
-    while chosen.len() < SAMPLES_PER_FACE.min(cands.len()) {
+    while chosen.len() < samples.min(cands.len()) {
         let next = cands
             .iter()
             .enumerate()
@@ -210,6 +242,269 @@ fn clamp_pyramid(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
     }
 }
 
+/// The unit circle in [`RING_SEGMENTS`] steps of 15° (a quarter turn per row), as exact constants: glyph arcs need no
+/// platform trigonometry, so they draw the same on every machine.
+const UNIT_CIRCLE: &[[f32; 2]] = &[
+    [1.0, 0.0],
+    [0.965_925_8, 0.258_819_04],
+    [0.866_025_4, 0.5],
+    [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+    [0.5, 0.866_025_4],
+    [0.258_819_04, 0.965_925_8],
+    [0.0, 1.0],
+    [-0.258_819_04, 0.965_925_8],
+    [-0.5, 0.866_025_4],
+    [-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+    [-0.866_025_4, 0.5],
+    [-0.965_925_8, 0.258_819_04],
+    [-1.0, 0.0],
+    [-0.965_925_8, -0.258_819_04],
+    [-0.866_025_4, -0.5],
+    [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
+    [-0.5, -0.866_025_4],
+    [-0.258_819_04, -0.965_925_8],
+    [0.0, -1.0],
+    [0.258_819_04, -0.965_925_8],
+    [0.5, -0.866_025_4],
+    [FRAC_1_SQRT_2, -FRAC_1_SQRT_2],
+    [0.866_025_4, -0.5],
+    [0.965_925_8, -0.258_819_04],
+];
+
+/// `[cos, sin]` of `step` 15° steps.
+fn unit_circle(step: i32) -> [f32; 2] {
+    UNIT_CIRCLE.get(step.rem_euclid(RING_SEGMENTS as i32) as usize).copied().unwrap_or([1.0, 0.0])
+}
+
+/// The point `step` 15° steps round the circle of `radius` about `center` spanned by unit `u`, `v`.
+fn circle_point(center: [f32; 3], u: [f32; 3], v: [f32; 3], radius: f32, step: i32) -> [f32; 3] {
+    let [c, s] = unit_circle(step);
+    add(center, add(scale(u, radius * c), scale(v, radius * s)))
+}
+
+/// An arc of `steps` 15° steps (negative turns the other way) about unit `axis` through
+/// `center`, starting along `u`; with `head`, an arrowhead at its end shows the turning sense
+/// (right-handed about `axis` for positive steps).
+#[allow(clippy::too_many_arguments)]
+fn arc(center: [f32; 3], axis: [f32; 3], radius: f32, steps: i32, head: bool, kind: GlyphKind, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let turns = steps.clamp(-(RING_SEGMENTS as i32), RING_SEGMENTS as i32);
+    if !(radius.is_finite() && radius > 0.0) || turns == 0 {
+        return;
+    }
+    let (u, v) = basis(axis);
+    let sign = turns.signum();
+    let mut prev = circle_point(center, u, v, radius, 0);
+    for k in 1..=turns.abs() {
+        let next = circle_point(center, u, v, radius, sign * k);
+        out.push(GlyphLine { a: prev, b: next, kind, hovered });
+        prev = next;
+    }
+    if head {
+        // Tangent at the end: d/dθ of the circle, signed by the turning sense.
+        let [c, s] = unit_circle(turns);
+        let Some(t) = unit3(scale(add(scale(u, -s), scale(v, c)), sign as f32)) else { return };
+        let back = sub(prev, scale(t, 0.35 * radius));
+        let Some(radial) = unit3(sub(prev, center)) else { return };
+        for fin in [radial, scale(radial, -1.0)] {
+            out.push(GlyphLine { a: prev, b: add(back, scale(fin, 0.18 * radius)), kind, hovered });
+        }
+    }
+}
+
+/// A closed circle (see [`arc`]).
+fn ring(center: [f32; 3], axis: [f32; 3], radius: f32, kind: GlyphKind, hovered: bool, out: &mut Vec<GlyphLine>) {
+    arc(center, axis, radius, RING_SEGMENTS as i32, false, kind, hovered, out);
+}
+
+/// A roller support at `a`: a small roller wheel resting on the face and two short bars above it,
+/// across the face: the face may slide in its own plane but not leave it.
+fn roller(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Frictionless;
+    let (u, v) = basis(a.n);
+    let r = 0.2 * h;
+    // The wheel stands on the face, its axle along `v`.
+    ring(add(a.p, scale(a.n, r)), v, r, kind, hovered, out);
+    for lift in [2.0 * r + 0.08 * h, 2.0 * r + 0.24 * h] {
+        let mid = add(a.p, scale(a.n, lift));
+        out.push(GlyphLine { a: sub(mid, scale(u, 0.45 * h)), b: add(mid, scale(u, 0.45 * h)), kind, hovered });
+    }
+}
+
+/// A mirror-plane mark at `a`: a dashed square in the face plane, crossed corner to corner.
+fn mirror_mark(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Symmetry;
+    let (u, v) = basis(a.n);
+    let c = add(a.p, scale(a.n, 0.03 * h));
+    let half = 0.55 * h;
+    let corner = |su: f32, sv: f32| add(c, add(scale(u, su * half), scale(v, sv * half)));
+    let corners = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+    for (i, &p) in corners.iter().enumerate() {
+        let q = corners[(i + 1) % corners.len()];
+        // Two dashes per side, leaving gaps at the corners and the middle.
+        let at = |t: f32| add(p, scale(sub(q, p), t));
+        out.push(GlyphLine { a: at(0.08), b: at(0.42), kind, hovered });
+        out.push(GlyphLine { a: at(0.58), b: at(0.92), kind, hovered });
+    }
+    out.push(GlyphLine { a: corners[0], b: corners[2], kind, hovered });
+    out.push(GlyphLine { a: corners[1], b: corners[3], kind, hovered });
+}
+
+/// Triangles of the faces `names`, with the names the body lacks.
+fn face_tris<'n>(names: &'n [String], mesh: &BodyMesh<'_>, by_face: &[Vec<usize>]) -> (Vec<usize>, Vec<&'n String>) {
+    let mut tris = Vec::new();
+    let mut missing = Vec::new();
+    for name in names {
+        match mesh.face_names.iter().position(|n| n == name).and_then(|f| by_face.get(f)) {
+            Some(list) => tris.extend_from_slice(list),
+            None => missing.push(name),
+        }
+    }
+    (tris, missing)
+}
+
+/// A patch of bound triangles, reduced for placing a glyph: area centroid, sampled triangle
+/// centroids with their unit normals, and the patch's vertex positions.
+struct Patch {
+    centroid: [f32; 3],
+    samples: Vec<([f32; 3], [f32; 3])>,
+    points: Vec<[f32; 3]>,
+}
+
+fn patch(mesh: &BodyMesh<'_>, tris: &[usize]) -> Option<Patch> {
+    let mut sum = [0.0f32; 3];
+    let mut weight = 0.0f32;
+    let mut samples = Vec::new();
+    let mut points = Vec::new();
+    let stride = (tris.len() / AXIS_SAMPLES).max(1);
+    for (k, &ti) in tris.iter().enumerate() {
+        let Some(t) = mesh.tris.get(ti) else { continue };
+        let (Some(&a), Some(&b), Some(&c)) =
+            (mesh.positions.get(t[0] as usize), mesh.positions.get(t[1] as usize), mesh.positions.get(t[2] as usize))
+        else {
+            continue;
+        };
+        let geo = cross3(sub(b, a), sub(c, a));
+        let area = 0.5 * length3(geo);
+        let centroid = scale(add(add(a, b), c), 1.0 / 3.0);
+        if area.is_finite() {
+            sum = add(sum, scale(centroid, area));
+            weight += area;
+        }
+        points.extend([a, b, c]);
+        if k % stride == 0 {
+            let mut nsum = [0.0f32; 3];
+            for &i in t {
+                if let Some(&n) = mesh.normals.get(i as usize) {
+                    nsum = add(nsum, n);
+                }
+            }
+            if let Some(n) = unit3(nsum).or_else(|| unit3(geo)) {
+                samples.push((centroid, n));
+            }
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let centroid = if weight > 0.0 && weight.is_finite() {
+        scale(sum, 1.0 / weight)
+    } else {
+        scale(points.iter().fold([0.0f32; 3], |acc, p| add(acc, *p)), 1.0 / points.len() as f32)
+    };
+    Some(Patch { centroid, samples, points })
+}
+
+impl Patch {
+    /// The patch's mean unit normal.
+    fn mean_normal(&self) -> Option<[f32; 3]> {
+        unit3(self.samples.iter().fold([0.0f32; 3], |acc, (_, n)| add(acc, *n)))
+    }
+
+    /// The axis of a cylinder-like patch: across its two most different normals (`given` wins);
+    /// a flat patch falls back to its normal.
+    fn axis(&self, given: Option<[f64; 3]>) -> Option<[f32; 3]> {
+        if let Some(a) = given.map(to_f32).and_then(unit3) {
+            return Some(a);
+        }
+        let mut best = ([0.0f32; 3], 0.0f32);
+        for (i, (_, ni)) in self.samples.iter().enumerate() {
+            for (_, nj) in self.samples.iter().skip(i + 1) {
+                let c = cross3(*ni, *nj);
+                let len = length3(c);
+                if len > best.1 {
+                    best = (c, len);
+                }
+            }
+        }
+        if best.1 > 0.05 { unit3(best.0) } else { self.mean_normal() }
+    }
+
+    /// Mean distance of the patch's points from the line through `center` along unit `axis`, and
+    /// the half-length of the patch along it.
+    fn radius_and_half_length(&self, center: [f32; 3], axis: [f32; 3]) -> (f32, f32) {
+        let mut r_sum = 0.0f32;
+        let mut half = 0.0f32;
+        for p in &self.points {
+            let d = sub(*p, center);
+            let along = dot3(d, axis);
+            r_sum += length3(sub(d, scale(axis, along)));
+            half = half.max(along.abs());
+        }
+        (r_sum / self.points.len().max(1) as f32, half)
+    }
+}
+
+fn to_f32(v: [f64; 3]) -> [f32; 3] {
+    [v[0] as f32, v[1] as f32, v[2] as f32]
+}
+
+/// Metres on the wire to display millimetres.
+fn m_to_mm(v: [f64; 3]) -> [f32; 3] {
+    to_f32([v[0] * 1000.0, v[1] * 1000.0, v[2] * 1000.0])
+}
+
+/// A cylindrical support: the axis line through the bound faces, a ring at each end and radial
+/// ticks around the middle.
+fn cylinder_marks(p: &Patch, origin: Option<[f32; 3]>, axis: [f32; 3], h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Cylindrical;
+    let center = origin.unwrap_or(p.centroid);
+    let (r, half) = p.radius_and_half_length(center, axis);
+    let r = if r > 1e-6 { r } else { 0.6 * h };
+    let reach = half + 0.6 * h;
+    out.push(GlyphLine { a: sub(center, scale(axis, reach)), b: add(center, scale(axis, reach)), kind, hovered });
+    for end in [-half, half] {
+        ring(add(center, scale(axis, end)), axis, 1.08 * r, kind, hovered, out);
+    }
+    let (u, v) = basis(axis);
+    for dir in [u, v, scale(u, -1.0), scale(v, -1.0)] {
+        out.push(GlyphLine { a: add(center, scale(dir, 1.08 * r)), b: add(center, scale(dir, 1.08 * r + 0.5 * h)), kind, hovered });
+    }
+}
+
+/// A remote load: a marker at the remote point, leader lines to the loaded faces, the force arrow
+/// and a curved moment arrow about the moment vector.
+#[allow(clippy::too_many_arguments)]
+fn remote_marks(point: [f32; 3], leaders: &[[f32; 3]], force: [f32; 3], moment: [f32; 3], h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Remote;
+    let m = 0.25 * h;
+    for axis in [[m, 0.0, 0.0], [0.0, m, 0.0], [0.0, 0.0, m]] {
+        out.push(GlyphLine { a: sub(point, axis), b: add(point, axis), kind, hovered });
+    }
+    for &target in leaders {
+        if length3(sub(target, point)) > 1e-6 {
+            out.push(GlyphLine { a: point, b: target, kind, hovered });
+        }
+    }
+    if let Some(d) = unit3(force) {
+        arrow(point, add(point, scale(d, 1.8 * h)), 0.35 * h, 0.15 * h, kind, hovered, out);
+    }
+    if let Some(axis) = unit3(moment) {
+        // The moment vector as a short double-headed stem, and a 270° arc turning about it.
+        arrow(point, add(point, scale(axis, 1.2 * h)), 0.25 * h, 0.1 * h, kind, hovered, out);
+        arc(add(point, scale(axis, 0.6 * h)), axis, 0.7 * h, 18, true, kind, hovered, out);
+    }
+}
+
 /// Build glyphs and highlights for `study` over a body's display mesh.
 #[must_use]
 pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
@@ -228,6 +523,7 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
     }
     let h = 0.04 * diag;
     let lift = 0.002 * diag;
+    let mid = scale(add(lo, hi), 0.5);
 
     // Triangles of each face, by face index.
     let mut by_face: Vec<Vec<usize>> = vec![Vec::new(); mesh.face_names.len()];
@@ -236,40 +532,68 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
             list.push(ti);
         }
     }
-    let face_index = |name: &str| mesh.face_names.iter().position(|n| n == name);
 
+    // Highlights the faces `names` and returns their triangles (missing names are noted).
+    let highlight = |names: &[String], kind: GlyphKind, hovered: bool, out: &mut SetupGlyphs| -> Vec<usize> {
+        let (tris, missing) = face_tris(names, mesh, &by_face);
+        for name in missing {
+            if !out.missing_faces.contains(name) {
+                out.missing_faces.push(name.clone());
+            }
+        }
+        for &ti in &tris {
+            let Some(t) = mesh.tris.get(ti) else { continue };
+            let corner = |i: u32| -> Option<([f32; 3], [f32; 3])> {
+                let p = *mesh.positions.get(i as usize)?;
+                let n = mesh.normals.get(i as usize).copied().and_then(unit3).unwrap_or([0.0, 0.0, 1.0]);
+                Some((add(p, scale(n, lift)), n))
+            };
+            if let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) {
+                out.highlights.push(GlyphTri { p: [a.0, b.0, c.0], n: [a.1, b.1, c.1], kind, hovered });
+            }
+        }
+        tris
+    };
+    // Highlights the faces and returns well-spread anchors on each.
     let faces_for = |names: &[String], kind: GlyphKind, hovered: bool, out: &mut SetupGlyphs| -> Vec<Anchor> {
         let mut anchors = Vec::new();
         for name in names {
-            let Some(tris) = face_index(name).and_then(|f| by_face.get(f)) else {
-                if !out.missing_faces.contains(name) {
-                    out.missing_faces.push(name.clone());
-                }
-                continue;
-            };
-            for &ti in tris {
-                let Some(t) = mesh.tris.get(ti) else { continue };
-                let corner = |i: u32| -> Option<([f32; 3], [f32; 3])> {
-                    let p = *mesh.positions.get(i as usize)?;
-                    let n = mesh.normals.get(i as usize).copied().and_then(unit3).unwrap_or([0.0, 0.0, 1.0]);
-                    Some((add(p, scale(n, lift)), n))
-                };
-                if let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) {
-                    out.highlights.push(GlyphTri { p: [a.0, b.0, c.0], n: [a.1, b.1, c.1], kind, hovered });
-                }
-            }
-            anchors.extend(face_anchors(mesh, tris));
+            let tris = highlight(std::slice::from_ref(name), kind, hovered, out);
+            anchors.extend(face_anchors(mesh, &tris));
         }
         anchors
     };
 
     for (i, c) in study.constraints.iter().enumerate() {
         let hov = hovered.bc == Some(i);
-        let names = match c {
-            WireConstraint::Fixed { face_names, .. } | WireConstraint::Displacement { face_names, .. } => face_names,
-        };
-        for a in faces_for(names, GlyphKind::Support, hov, &mut out) {
-            clamp_pyramid(a, h, hov, &mut out.lines);
+        match c {
+            WireConstraint::Fixed { face_names, .. } | WireConstraint::Displacement { face_names, .. } => {
+                for a in faces_for(face_names, GlyphKind::Support, hov, &mut out) {
+                    clamp_pyramid(a, h, hov, &mut out.lines);
+                }
+            }
+            WireConstraint::Frictionless { face_names, .. } => {
+                for a in faces_for(face_names, GlyphKind::Frictionless, hov, &mut out) {
+                    roller(a, h, hov, &mut out.lines);
+                }
+            }
+            WireConstraint::Symmetry { face_names, normal, .. } => {
+                let given = normal.map(to_f32).and_then(unit3);
+                for mut a in faces_for(face_names, GlyphKind::Symmetry, hov, &mut out) {
+                    if let Some(n) = given {
+                        a.n = if dot3(n, a.n) < 0.0 { scale(n, -1.0) } else { n };
+                    }
+                    mirror_mark(a, h, hov, &mut out.lines);
+                }
+            }
+            WireConstraint::Cylindrical { face_names, origin_m, axis, .. } => {
+                let tris = highlight(face_names, GlyphKind::Cylindrical, hov, &mut out);
+                if let Some(p) = patch(mesh, &tris)
+                    && let Some(ax) = p.axis(*axis)
+                {
+                    cylinder_marks(&p, origin_m.map(m_to_mm).filter(|o| finite3(*o)), ax, h, hov, &mut out.lines);
+                }
+            }
         }
     }
 
@@ -277,9 +601,8 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
         let hov = hovered.load == Some(i);
         match load {
             WireLoad::ForceOnFaces { face_names, force_n, .. } => {
-                let f = [force_n[0] as f32, force_n[1] as f32, force_n[2] as f32];
                 let anchors = faces_for(face_names, GlyphKind::Force, hov, &mut out);
-                let Some(d) = unit3(f) else { continue };
+                let Some(d) = unit3(to_f32(*force_n)) else { continue };
                 let len = 1.6 * h;
                 for a in anchors {
                     // Pulling: start on the face; pushing: end on the face. The shaft stays outside.
@@ -301,8 +624,7 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
                 }
             }
             WireLoad::Gravity { acceleration_m_s2, .. } => {
-                let g = [acceleration_m_s2[0] as f32, acceleration_m_s2[1] as f32, acceleration_m_s2[2] as f32];
-                let Some(d) = unit3(g) else { continue };
+                let Some(d) = unit3(to_f32(*acceleration_m_s2)) else { continue };
                 let tail = [hi[0] + 0.08 * diag, 0.5 * (lo[1] + hi[1]), hi[2]];
                 let tip = add(tail, scale(d, 0.25 * diag));
                 arrow(tail, tip, 0.06 * diag, 0.025 * diag, GlyphKind::Gravity, hov, &mut out.lines);
@@ -314,9 +636,88 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
                     out.lines.push(GlyphLine { a: p, b: ring[(k + 1) % ring.len()], kind: GlyphKind::Gravity, hovered: hov });
                 }
             }
+            WireLoad::RemoteLoad { face_names, point_m, force_n, moment_n_m, .. } => {
+                let mut leaders = Vec::new();
+                let mut all_tris = Vec::new();
+                for name in face_names {
+                    let tris = highlight(std::slice::from_ref(name), GlyphKind::Remote, hov, &mut out);
+                    if let Some(p) = patch(mesh, &tris) {
+                        leaders.push(p.centroid);
+                    }
+                    all_tris.extend(tris);
+                }
+                let point = match point_m {
+                    Some(p) => Some(m_to_mm(*p)),
+                    None => patch(mesh, &all_tris).map(|p| p.centroid),
+                };
+                if let Some(point) = point.filter(|p| finite3(*p)) {
+                    remote_marks(point, &leaders, to_f32(*force_n), to_f32(*moment_n_m), h, hov, &mut out.lines);
+                }
+            }
+            WireLoad::BearingLoad { face_names, origin_m, axis, force_n, .. } => {
+                let tris = highlight(face_names, GlyphKind::Bearing, hov, &mut out);
+                let Some(d) = unit3(to_f32(*force_n)) else { continue };
+                let Some(p) = patch(mesh, &tris) else { continue };
+                let Some(ax) = p.axis(*axis) else { continue };
+                let center = origin_m.map(m_to_mm).filter(|o| finite3(*o)).unwrap_or(p.centroid);
+                // The loaded half: triangles whose radial direction faces along the load.
+                let loaded: Vec<usize> = tris
+                    .iter()
+                    .copied()
+                    .filter(|&ti| {
+                        let Some(t) = mesh.tris.get(ti) else { return false };
+                        let pts: Vec<[f32; 3]> = t.iter().filter_map(|&i| mesh.positions.get(i as usize).copied()).collect();
+                        if pts.len() != 3 {
+                            return false;
+                        }
+                        let c = scale(add(add(pts[0], pts[1]), pts[2]), 1.0 / 3.0);
+                        let rel = sub(c, center);
+                        dot3(sub(rel, scale(ax, dot3(rel, ax))), d) > 0.0
+                    })
+                    .collect();
+                // A flat or odd face has no loaded half: spread the arrows over all of it.
+                let loaded = if loaded.is_empty() { tris } else { loaded };
+                let len = 1.3 * h;
+                for a in spread_anchors(mesh, &loaded, BEARING_ARROWS) {
+                    // Longest where the load bears straight on the wall, as a cosine fan.
+                    let rel = sub(a.p, center);
+                    let radial = unit3(sub(rel, scale(ax, dot3(rel, ax)))).unwrap_or(d);
+                    let w = dot3(radial, d).clamp(0.0, 1.0);
+                    let l = len * (0.35 + 0.65 * w);
+                    arrow(sub(a.p, scale(d, l)), a.p, 0.3 * h, 0.12 * h, GlyphKind::Bearing, hov, &mut out.lines);
+                }
+            }
+            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
+                let Some(ax) = unit3(to_f32(*axis)) else { continue };
+                if !(angular_velocity_rad_s.is_finite() && *angular_velocity_rad_s != 0.0) {
+                    continue;
+                }
+                let pivot = m_to_mm(*point_m);
+                if !finite3(pivot) {
+                    continue;
+                }
+                // The axis through the pivot, past the body's box on both sides.
+                let rel = sub(mid, pivot);
+                let along = dot3(rel, ax);
+                let reach = 0.5 * diag + 0.15 * diag;
+                let foot = add(pivot, scale(ax, along));
+                let tail = sub(foot, scale(ax, reach));
+                let tip = add(foot, scale(ax, reach));
+                arrow(tail, tip, 0.05 * diag, 0.02 * diag, GlyphKind::Centrifugal, hov, &mut out.lines);
+                // The spin arc beside the box, turning the way the body spins.
+                let steps = if *angular_velocity_rad_s > 0.0 { 19 } else { -19 };
+                arc(sub(tip, scale(ax, 0.1 * diag)), ax, 0.1 * diag, steps, true, GlyphKind::Centrifugal, hov, &mut out.lines);
+            }
         }
     }
+    // Hostile parameters must never reach the GPU as NaN or infinite vertices.
+    out.lines.retain(|l| finite3(l.a) && finite3(l.b));
+    out.highlights.retain(|t| t.p.iter().all(|p| finite3(*p)));
     out
+}
+
+fn finite3(p: [f32; 3]) -> bool {
+    p.iter().all(|c| c.is_finite())
 }
 
 /// Build glyphs for `study` from the live world state, when its body exists.
@@ -334,9 +735,15 @@ pub fn build_from_world(world: &ModelState, study: &FeaStudy, hovered: Hovered) 
 fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
     match kind {
         GlyphKind::Support => tk.form_success,
+        GlyphKind::Frictionless => tk.sheet_ink,
+        GlyphKind::Symmetry => tk.surface_accent,
+        GlyphKind::Cylindrical => tk.mesh_accent,
         GlyphKind::Force => tk.warning,
         GlyphKind::Pressure => tk.error,
         GlyphKind::Gravity => tk.accent,
+        GlyphKind::Remote => tk.form_accent,
+        GlyphKind::Bearing => tk.render_accent,
+        GlyphKind::Centrifugal => tk.sketch_accent,
     }
 }
 
@@ -350,7 +757,7 @@ fn with_alpha(c: egui::Color32, alpha: f32) -> [u8; 4] {
 /// row is hovered), so they never veil the result bands.
 pub fn draw_setup_glyphs(g: &SetupGlyphs, sc: &mut GpuScene, highlights: bool) {
     let tk = Tokens::get();
-    let kinds = [GlyphKind::Support, GlyphKind::Force, GlyphKind::Pressure, GlyphKind::Gravity];
+    let kinds = GlyphKind::ALL;
     let line_cols = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 1.0)));
     let glass_cols = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 0.28)));
     let glass_hot = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 0.6)));
@@ -415,6 +822,7 @@ mod tests {
             constraints,
             loads,
             limits: WireLimits::default(),
+            use_cad_material: false,
         }
     }
 
@@ -497,5 +905,100 @@ mod tests {
         assert_eq!(g.count(GlyphKind::Support).1, 1);
         assert_eq!(g.count(GlyphKind::Force).0, 0);
         assert_eq!(g.count(GlyphKind::Gravity).0, 0);
+    }
+
+    /// Every Phase 2C support and load kind, bound to box faces.
+    fn phase_2c_study(hostile: bool) -> FeaStudy {
+        let bad = if hostile { f64::NAN } else { 1.0 };
+        let faces = |f: &str| vec![f.to_owned()];
+        study(
+            vec![
+                WireConstraint::Frictionless { name: "Slide".into(), face_names: faces("F4") },
+                WireConstraint::Symmetry { name: "Mirror".into(), face_names: faces("F2"), normal: hostile.then_some([0.0; 3]) },
+                WireConstraint::Cylindrical {
+                    name: "Pin".into(),
+                    face_names: faces("F0"),
+                    origin_m: hostile.then_some([f64::INFINITY; 3]),
+                    axis: Some([bad, 0.0, 0.0]),
+                    radial_m: Some(0.0),
+                    axial_m: None,
+                    tangential_m: Some(0.0),
+                },
+            ],
+            vec![
+                WireLoad::RemoteLoad {
+                    name: "Torque".into(),
+                    face_names: faces("F1"),
+                    point_m: Some([0.15, 0.005, 0.005 * bad]),
+                    force_n: [0.0, -100.0 * bad, 0.0],
+                    moment_n_m: [10.0 * bad, 0.0, 0.0],
+                },
+                WireLoad::BearingLoad { name: "Bore".into(), face_names: faces("F3"), origin_m: None, axis: None, force_n: [0.0, 500.0 * bad, 0.0] },
+                WireLoad::Centrifugal {
+                    name: "Spin".into(),
+                    angular_velocity_rad_s: 100.0 * bad,
+                    point_m: [0.0; 3],
+                    axis: if hostile { [0.0; 3] } else { [1.0, 0.0, 0.0] },
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn phase_2c_glyphs_draw_every_new_kind_in_its_own_colour() {
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let g = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered::default());
+        for kind in [GlyphKind::Frictionless, GlyphKind::Symmetry, GlyphKind::Cylindrical, GlyphKind::Remote, GlyphKind::Bearing] {
+            let (lines, highlights) = g.count(kind);
+            assert!(lines > 0, "{kind:?} drew no lines");
+            assert_eq!(highlights, 2, "{kind:?} should highlight its 2-triangle face");
+        }
+        // Centrifugal acts on the whole body: an axis and a spin arc, no face highlight.
+        let (lines, highlights) = g.count(GlyphKind::Centrifugal);
+        assert!(lines > 2 && highlights == 0);
+        assert!(g.missing_faces.is_empty());
+        // Every line is finite.
+        assert!(g.lines.iter().all(|l| l.a.iter().chain(l.b.iter()).all(|v| v.is_finite())));
+        // Every kind has its own colour.
+        let tk = Tokens::get();
+        let colours: Vec<_> = GlyphKind::ALL.iter().map(|k| kind_color(&tk, *k)).collect();
+        for (i, c) in colours.iter().enumerate() {
+            assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", GlyphKind::ALL[i]);
+        }
+        // Hovering the bearing row marks only its glyphs hot.
+        let hot = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered { bc: None, load: Some(1) });
+        assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Bearing).all(|l| l.hovered));
+        assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Remote).all(|l| !l.hovered));
+    }
+
+    #[test]
+    fn phase_2c_glyphs_survive_hostile_input() {
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let g = build_setup_glyphs(&mesh, &phase_2c_study(true), Hovered::default());
+        // NaN or zero vectors are skipped rather than drawn; whatever is drawn is finite.
+        assert!(g.lines.iter().all(|l| l.a.iter().chain(l.b.iter()).all(|v| v.is_finite())));
+        assert_eq!(g.count(GlyphKind::Centrifugal).0, 0);
+        // Empty mesh: nothing, no panic.
+        let empty = BodyMesh { positions: &[], normals: &[], tris: &[], tri_face: &[], face_names: &[] };
+        let g = build_setup_glyphs(&empty, &phase_2c_study(false), Hovered::default());
+        assert!(g.highlights.is_empty());
+        assert!(g.lines.iter().all(|l| l.a.iter().chain(l.b.iter()).all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn unit_circle_table_is_round_and_evenly_stepped() {
+        for (k, [c, s]) in UNIT_CIRCLE.iter().enumerate() {
+            assert!((c * c + s * s - 1.0).abs() < 1e-6, "step {k} is off the unit circle");
+            let [nc, ns] = UNIT_CIRCLE[(k + 1) % RING_SEGMENTS];
+            // Neighbours are 15° apart and turn counter-clockwise.
+            assert!((c * nc + s * ns - UNIT_CIRCLE[1][0]).abs() < 1e-6, "step {k}");
+            assert!(c * ns - s * nc > 0.0, "step {k}");
+        }
+        assert_eq!(UNIT_CIRCLE.len(), RING_SEGMENTS);
+        assert_eq!(unit_circle(-18), [0.0, 1.0]);
+        assert_eq!(UNIT_CIRCLE[6], [0.0, 1.0]);
+        assert_eq!(UNIT_CIRCLE[12], [-1.0, 0.0]);
     }
 }

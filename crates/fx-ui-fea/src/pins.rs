@@ -106,11 +106,7 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
         Some(v) => v,
         None => {
             let corners = incident_corners(&overlay.tri_indices, vertex);
-            corners
-                .iter()
-                .filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied())
-                .reduce(f32::max)
-                .unwrap_or(0.0)
+            corners.iter().filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied()).reduce(f32::max).unwrap_or(0.0)
         }
     };
     Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout: readout_at(sf, vertex, corner, st.yield_pa) })
@@ -254,8 +250,8 @@ pub fn paint_probe(painter: &Painter, overlay: &OverlayMesh, hit: &ProbeHit, pro
 mod tests {
     use super::*;
     use crate::overlay::build_overlay;
-    use egui::pos2;
     use crate::tests_support::{armed_state, sample_completed_solve};
+    use egui::pos2;
 
     fn ortho(p: [f32; 3]) -> Option<Pos2> {
         Some(pos2(p[0] * 2.0 + 50.0, 400.0 - p[1] * 2.0))

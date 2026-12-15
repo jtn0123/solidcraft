@@ -2717,6 +2717,7 @@ dependencies = [
  "fx-fea-types",
  "serde_json",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-exchange",
  "solidcraft-theme",
  "solidcraft-ui-kit",

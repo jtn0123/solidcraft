@@ -255,7 +255,7 @@ fn cad_to_worker_axial_bar_exact_gate() {
     let mut job = fx_engine_fea::worker::FeaSolveJob::start(
         s.doc.to_json(),
         study,
-        solidcraft_exchange::Tolerance::default(),
+        fx_engine_fea::default_exchange_tolerance(),
         Some(worker_bin.to_string_lossy().into_owned()),
         Some(cache_dir.to_string_lossy().into_owned()),
         true,
@@ -457,27 +457,14 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut", "targets": ["Bar"]}));
 
-    let after_edit = fx_engine_fea::check_study_status(
-        &s.doc.to_json(),
-        &study,
-        solidcraft_exchange::Tolerance::default(),
-        Some(&wb_str),
-        Some(&cd_str),
-    );
-    assert!(
-        matches!(after_edit, fx_engine_fea::worker::CheckOutcome::Stale { .. }),
-        "expected Stale after cutting hole in Bar, got {after_edit:?}"
-    );
+    let after_edit =
+        fx_engine_fea::check_study_status(&s.doc.to_json(), &study, fx_engine_fea::default_exchange_tolerance(), Some(&wb_str), Some(&cd_str));
+    assert!(matches!(after_edit, fx_engine_fea::worker::CheckOutcome::Stale { .. }), "expected Stale after cutting hole in Bar, got {after_edit:?}");
 
     // 4. Undo the cut -> check_study_status must restore CacheHit instantly without re-solving.
     run(&mut s, "edit.undo", json!({}));
-    let after_undo = fx_engine_fea::check_study_status(
-        &s.doc.to_json(),
-        &study,
-        solidcraft_exchange::Tolerance::default(),
-        Some(&wb_str),
-        Some(&cd_str),
-    );
+    let after_undo =
+        fx_engine_fea::check_study_status(&s.doc.to_json(), &study, fx_engine_fea::default_exchange_tolerance(), Some(&wb_str), Some(&cd_str));
     match after_undo {
         fx_engine_fea::worker::CheckOutcome::CacheHit(completed) => {
             assert!(completed.cached);
@@ -505,7 +492,7 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
     let err = fx_engine_fea::run_study_pipeline(
         &s.doc.to_json(),
         &uc_study,
-        solidcraft_exchange::Tolerance::default(),
+        fx_engine_fea::default_exchange_tolerance(),
         Some(&wb_str),
         Some(&cd_str),
         true,
@@ -514,7 +501,10 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
     )
     .expect_err("under-constrained study must fail");
     let wire_err = err.wire_error.expect("expected structured WireError from results/error.json");
-    eprintln!("Phase 2A UnderConstrained structured error: code={:?} free_motions={:?} hint={:?}", wire_err.code, wire_err.free_motions, wire_err.hint);
+    eprintln!(
+        "Phase 2A UnderConstrained structured error: code={:?} free_motions={:?} hint={:?}",
+        wire_err.code, wire_err.free_motions, wire_err.hint
+    );
     assert_eq!(wire_err.code, fx_fea_types::WireErrorCode::UnderConstrained);
     assert!(!wire_err.free_motions.is_empty(), "expected named free rigid-body motions");
     assert!(wire_err.hint.as_deref().is_some_and(|h| !h.is_empty()));
@@ -523,7 +513,7 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
     let mut job = fx_engine_fea::worker::FeaSolveJob::start(
         s.doc.to_json(),
         study,
-        solidcraft_exchange::Tolerance::default(),
+        fx_engine_fea::default_exchange_tolerance(),
         Some(wb_str),
         Some(cd_str),
         true,
@@ -590,6 +580,181 @@ fn phase2a_curved_face_force_matches_request_to_1e_6() {
     let rel_err = (diff_sq / req_sq).sqrt();
     eprintln!("Phase 2A Curved-Face Force (SolidCraft -> fea-worker): requested={requested:?} applied={applied:?} rel_err={rel_err:.3e}");
     assert!(rel_err < 1e-6, "curved-face applied force drifted from requested by {rel_err:.3e}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2c-oracles");
+    let wb_str = worker_bin.to_string_lossy().into_owned();
+    let cd_str = cache_dir.to_string_lossy().into_owned();
+
+    // --- Oracle 1: Native SolidCraft circular shaft under RemoteLoad pure torque (Tr/J & TL/GJ) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 100, "body_name": "Shaft"}));
+        let doc_json = s.doc.to_json();
+        let snap = solidcraft_exchange::snapshot(
+            doc_json.as_bytes(),
+            &Options::default()
+                .with_mass(true)
+                .with_tolerance(fx_engine_fea::default_exchange_tolerance())
+                .with_bodies(vec![BodyName("Shaft".into())]),
+        )
+        .expect("snapshot Shaft");
+        let adapted = adapt_snapshot_body(&snap, Some("Shaft")).expect("adapt Shaft");
+        eprintln!("Shaft exchange tris={} faces={}", adapted.geometry.tri_indices.len(), adapted.geometry.faces.len());
+        let find_plane = |nz: f64| -> String {
+            adapted
+                .geometry
+                .faces
+                .iter()
+                .find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Plane { normal, .. }) if (normal[2] - nz).abs() < 1e-4))
+                .expect("expected end cap plane")
+                .persistent_name
+                .clone()
+        };
+        let z0_face = find_plane(-1.0);
+        let z1_face = find_plane(1.0);
+
+        let torque_nm = 10.0_f64;
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "shaft-torsion",
+                "name": "Shaft Torsion",
+                "body": "Shaft",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.008, "quadratic": true, "max_tets": 120000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": [z0_face]}],
+                "loads": [{"kind": "remote_load", "name": "Torque", "face_names": [z1_face], "force_n": [0.0, 0.0, 0.0], "moment_n_m": [0.0, 0.0, torque_nm]}]
+            }),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": "shaft-torsion", "worker_bin": wb_str, "cache_dir": cd_str}));
+        let r = 0.01_f64;
+        let l = 0.10_f64;
+        let g = 200e9 / (2.0 * (1.0 + 0.3));
+        let j = 0.5 * std::f64::consts::PI * r * r * r * r;
+        let expected_u_tip = r * (torque_nm * l / (g * j));
+        let expected_vm = 3.0_f64.sqrt() * (torque_nm * r / j);
+
+        let u_max = res["summary"]["max_displacement_m"].as_f64().unwrap();
+        let vm_max = res["summary"]["max_von_mises_pa"].as_f64().unwrap();
+        let u_err = ((u_max - expected_u_tip) / expected_u_tip).abs();
+        let vm_err = ((vm_max - expected_vm) / expected_vm).abs();
+        eprintln!(
+            "Phase 2C Shaft Torsion (SolidCraft -> fea-worker): u_tip={:.6} mm (want {:.6}, err={:.2}%), vm={:.3} MPa (want {:.3}, err={:.2}%)",
+            u_max * 1e3,
+            expected_u_tip * 1e3,
+            u_err * 100.0,
+            vm_max * 1e-6,
+            expected_vm * 1e-6,
+            vm_err * 100.0
+        );
+        assert!(u_err < 0.02, "shaft torsion tip displacement error > 2%: {:.2}%", u_err * 100.0);
+        assert!(vm_err < 0.03, "shaft torsion von Mises error > 3%: {:.2}%", vm_err * 100.0);
+    }
+
+    // --- Oracle 2: Quarter-symmetric plate with central circular hole + LocalSize refinement ---
+    // Full plate: W = 40 mm, L = 120 mm, t = 6 mm, hole diameter d = 12 mm (d/W = 0.30).
+    // Quarter plate in first octant: x in [0, 60], y in [0, 20], z in [0, 6], quarter-hole r = 6 mm at (0,0).
+    // Under remote tension sigma_0 = 10 MPa on x=60, finite-width Peterson/Howland Kt_net = 2.36 -> Kt_gross = 2.36 / (1 - 0.30) = 3.37 -> peak sigma_xx ~ 33.7 MPa.
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterPlate"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, 0], [60, 0]], "ids": ["bot"]}));
+        run(&mut s, "sketch.line", json!({"points": ["bot.end", [60, 20]], "ids": ["right"]}));
+        run(&mut s, "sketch.line", json!({"points": ["right.end", [0, 20]], "ids": ["top"]}));
+        run(&mut s, "sketch.line", json!({"points": ["top.end", [0, 6]], "ids": ["left"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "bot.start", "end": "left.end", "id": "hole"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 6, "body_name": "Plate"}));
+
+        let doc_json = s.doc.to_json();
+        let snap = solidcraft_exchange::snapshot(
+            doc_json.as_bytes(),
+            &Options::default().with_mass(true).with_bodies(vec![BodyName("Plate".into())]),
+        )
+        .expect("snapshot Plate");
+        let adapted = adapt_snapshot_body(&snap, Some("Plate")).expect("adapt Plate");
+        let hole_face = adapted
+            .geometry
+            .faces
+            .iter()
+            .find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Cylinder { radius_m, .. }) if (radius_m - 0.006).abs() < 1e-5))
+            .expect("expected r=6 mm hole cylinder face")
+            .persistent_name
+            .clone();
+        let find_plane = |n: [f64; 3]| -> String {
+            adapted
+                .geometry
+                .faces
+                .iter()
+                .find(|f| {
+                    matches!(f.analytic, Some(WireAnalyticSurface::Plane { normal, .. })
+                        if (normal[0] - n[0]).abs() < 1e-4 && (normal[1] - n[1]).abs() < 1e-4 && (normal[2] - n[2]).abs() < 1e-4)
+                })
+                .expect("expected plane face")
+                .persistent_name
+                .clone()
+        };
+        let sym_x = find_plane([-1.0, 0.0, 0.0]);
+        let sym_y = find_plane([0.0, -1.0, 0.0]);
+        let z_bot = find_plane([0.0, 0.0, -1.0]);
+        let load_x = find_plane([1.0, 0.0, 0.0]);
+
+        // Negative pressure = outward tension (+10 MPa).
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "plate-hole-kt",
+                "name": "Plate with Hole Kt",
+                "body": "Plate",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {
+                    "target_size_m": 0.005,
+                    "quadratic": true,
+                    "max_tets": 150000,
+                    "layers_through_thickness": 2.0,
+                    "local_sizes": [{"name": "HoleRefine", "face_names": [hole_face], "target_size_m": 0.0012}]
+                },
+                "constraints": [
+                    {"kind": "symmetry", "name": "SymX", "face_names": [sym_x]},
+                    {"kind": "symmetry", "name": "SymY", "face_names": [sym_y]},
+                    {"kind": "frictionless", "name": "ZSlide", "face_names": [z_bot]}
+                ],
+                "loads": [
+                    {"kind": "pressure", "name": "Tension10MPa", "face_names": [load_x], "pressure_pa": -10e6}
+                ]
+            }),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": "plate-hole-kt", "worker_bin": wb_str, "cache_dir": cd_str}));
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd_str)).expect("FXSF v2 surface field");
+        let p1_max_mpa = f64::from(sf.field(0, "principal_max").expect("principal_max").max_val) * 1e-6;
+        let eq_err = res["summary"]["equilibrium_error_rel"].as_f64().unwrap();
+        // Finite-width Howland/Peterson for d/W = 0.30: Kt_net ~ 2.36 -> Kt_gross = 2.36 / 0.70 = 3.37 -> sigma_max ~ 33.7 MPa.
+        // 3D finite-thickness (t/d = 0.5) raises mid-plane peak slightly (~34-36 MPa).
+        eprintln!(
+            "Phase 2C Plate-with-Hole Symmetry + LocalSize (SolidCraft -> fea-worker): elems={} p1_max={:.2} MPa (Peterson 2D ~33.7 MPa) eq_err={:.2e}",
+            res["summary"]["element_count"],
+            p1_max_mpa,
+            eq_err
+        );
+        assert!(
+            (31.5..=37.5).contains(&p1_max_mpa),
+            "plate-with-hole peak principal stress out of expected finite-width band (31.5..37.5 MPa): {p1_max_mpa:.2} MPa"
+        );
+        assert!(eq_err < 1e-6, "plate-with-hole equilibrium error too high: {eq_err:e}");
+    }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

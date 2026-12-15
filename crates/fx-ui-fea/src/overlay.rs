@@ -213,11 +213,9 @@ fn source_for(field: &WireSurfaceField, quantity: ResultQuantity) -> Option<Sour
 fn source_corner_values(src: &Source<'_>, tri: usize, corners: [u32; 3]) -> Option<[f32; 3]> {
     match src {
         Source::Field(f) => f.corner_values(tri, corners),
-        Source::DispMag(d) => Some([
-            magnitude3(*d.get(corners[0] as usize)?),
-            magnitude3(*d.get(corners[1] as usize)?),
-            magnitude3(*d.get(corners[2] as usize)?),
-        ]),
+        Source::DispMag(d) => {
+            Some([magnitude3(*d.get(corners[0] as usize)?), magnitude3(*d.get(corners[1] as usize)?), magnitude3(*d.get(corners[2] as usize)?)])
+        }
         Source::DispComponent(d, k) => {
             let k = *k;
             Some([*d.get(corners[0] as usize)?.get(k)?, *d.get(corners[1] as usize)?.get(k)?, *d.get(corners[2] as usize)?.get(k)?])
@@ -548,9 +546,7 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
 }
 
 fn tri_corners(overlay: &OverlayMesh, tri: [u32; 3]) -> Option<[([f32; 3], [f32; 3]); 3]> {
-    let get = |i: u32| -> Option<([f32; 3], [f32; 3])> {
-        Some((*overlay.positions_mm.get(i as usize)?, *overlay.normals.get(i as usize)?))
-    };
+    let get = |i: u32| -> Option<([f32; 3], [f32; 3])> { Some((*overlay.positions_mm.get(i as usize)?, *overlay.normals.get(i as usize)?)) };
     Some([get(tri[0])?, get(tri[1])?, get(tri[2])?])
 }
 

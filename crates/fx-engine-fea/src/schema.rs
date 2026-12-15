@@ -75,8 +75,14 @@ pub struct SimStudyCreateParams {
     pub name: String,
     /// Persistent name of the SolidCraft body to analyse.
     pub body: String,
-    /// Isotropic material properties in SI units.
-    pub material: WireMaterial,
+    /// Isotropic material properties in SI units. Omitted: a structural steel fallback, and the
+    /// study follows the body's assigned CAD material (`use_cad_material` defaults to `true`).
+    #[serde(default)]
+    pub material: Option<WireMaterial>,
+    /// Solve with the body's assigned CAD material when it has elastic data (`material` is the
+    /// fallback). Defaults to `true` when `material` is omitted, else `false`.
+    #[serde(default)]
+    pub use_cad_material: Option<bool>,
     /// Volume meshing settings.
     #[serde(default)]
     pub mesh: Option<WireMeshSettings>,
@@ -113,6 +119,9 @@ pub struct SimStudyUpdateParams {
     pub body: Option<String>,
     #[serde(default)]
     pub material: Option<WireMaterial>,
+    /// Follow the body's assigned CAD material (`material` stays the fallback).
+    #[serde(default)]
+    pub use_cad_material: Option<bool>,
     #[serde(default)]
     pub mesh: Option<WireMeshSettings>,
     #[serde(default)]

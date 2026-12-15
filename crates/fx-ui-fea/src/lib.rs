@@ -12,10 +12,9 @@ pub mod panel;
 pub mod pins;
 
 use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, FeaCheckJob, FeaSolveJob};
-use fx_fea_types::{FeaStudy, WireError, WireProgress};
+use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress};
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
-use solidcraft_exchange::Tolerance;
 use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
 
@@ -50,6 +49,23 @@ pub enum ResultStatus {
     },
 }
 
+/// A copy of one setup item being edited in place in the panel; Save sends it back with
+/// `sim.study.update`, Cancel drops it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetupEditItem {
+    Constraint(WireConstraint),
+    Load(WireLoad),
+    LocalSize(WireLocalMeshSize),
+}
+
+/// The item being edited: its study, its index in that study's list, and the working copy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupEdit {
+    pub study_id: String,
+    pub index: usize,
+    pub item: SetupEditItem,
+}
+
 /// Persistent UI state kept between frames inside `SolveApp::plugins.fea`.
 pub struct State {
     pub open: bool,
@@ -57,8 +73,20 @@ pub struct State {
     pub draft_study_name: String,
     pub draft_body: String,
     pub draft_material_idx: usize,
-    pub draft_force_n: [f64; 3],
-    pub draft_pressure_mpa: f64,
+    /// Kind chosen in the "Add support" builder (index into the panel's support kinds).
+    pub draft_bc_kind: usize,
+    /// Parameters of the support the builder adds next (names and faces are set on Add).
+    pub draft_bc: WireConstraint,
+    /// Kind chosen in the "Add load" builder (index into the panel's load kinds).
+    pub draft_load_kind: usize,
+    /// Parameters of the load the builder adds next.
+    pub draft_load: WireLoad,
+    /// Target size (mm) of the next local mesh refinement.
+    pub draft_local_size_mm: f64,
+    /// The setup item being edited in place, if any.
+    pub editing: Option<SetupEdit>,
+    /// Focus the new-study name field on the next frame (the ribbon's New Study).
+    pub focus_new_study: bool,
     pub show_overlay: bool,
     pub quantity: ResultQuantity,
     pub deform_scale: f32,
@@ -107,8 +135,13 @@ impl Default for State {
             draft_study_name: "Static Study".to_owned(),
             draft_body: String::new(),
             draft_material_idx: 0,
-            draft_force_n: [1000.0, 0.0, 0.0],
-            draft_pressure_mpa: 10.0,
+            draft_bc_kind: 0,
+            draft_bc: panel::bc_template(0),
+            draft_load_kind: 0,
+            draft_load: panel::load_template(0),
+            draft_local_size_mm: 1.0,
+            editing: None,
+            focus_new_study: false,
             show_overlay: true,
             quantity: ResultQuantity::VonMisesAvgMpa,
             deform_scale: 0.0,
@@ -178,16 +211,17 @@ impl State {
         self.last_seen_doc_revision = Some(session.doc_revision());
         self.last_seen_study_id = self.selected_study_id.clone();
         let doc_json = session.doc.to_json();
-        self.job = Some(FeaSolveJob::start_for_revision(
-            doc_json,
-            study,
-            session.doc_revision(),
-            session.uid,
-            Tolerance::default(),
-            None,
-            None,
-            false,
-        ));
+        self.job =
+            Some(FeaSolveJob::start_for_revision(
+                doc_json,
+                study,
+                session.doc_revision(),
+                session.uid,
+                fx_engine_fea::default_exchange_tolerance(),
+                None,
+                None,
+                false,
+            ));
     }
 
     /// Cancel an active solve job, returning `true` if one was running.
@@ -216,15 +250,8 @@ impl State {
     /// Spawn a background `FeaCheckJob` for `study` at `(session.uid, session.doc_revision())`.
     fn start_check_job(&mut self, session: &Session, study: FeaStudy) {
         let doc_json = session.doc.to_json();
-        self.check_job = Some(FeaCheckJob::start(
-            doc_json,
-            study,
-            session.doc_revision(),
-            session.uid,
-            Tolerance::default(),
-            None,
-            None,
-        ));
+        self.check_job =
+            Some(FeaCheckJob::start(doc_json, study, session.doc_revision(), session.uid, fx_engine_fea::default_exchange_tolerance(), None, None));
         if !self.is_running() {
             self.status = ResultStatus::Checking;
         }
@@ -354,6 +381,29 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     st.rebuild_overlay();
 }
 
+/// The ribbon's New Study: open the panel with its study name field focused.
+pub fn request_new_study(st: &mut State) {
+    set_open(st, Some(true));
+    st.focus_new_study = true;
+}
+
+/// The ribbon's Run Study: open the panel and solve its selected study in the background.
+///
+/// # Errors
+/// Why nothing started: no study yet, or the study lacks a support or a load.
+pub fn solve_selected(st: &mut State, session: &Session) -> Result<(), String> {
+    set_open(st, Some(true));
+    if st.is_running() {
+        return Ok(());
+    }
+    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    if study.constraints.is_empty() || study.loads.is_empty() {
+        return Err(format!("Study `{}` needs at least one support and one load", study.name));
+    }
+    st.start_job(session, study);
+    Ok(())
+}
+
 /// Cancel an active background FEA solve (Escape key hook).
 pub fn cancel(st: &mut State) -> bool {
     st.cancel_job()
@@ -449,8 +499,9 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     if let Some(outcome) = check_done
         && let Some(done_check) = st.check_job.take()
     {
-        let matches_current =
-            done_check.session_uid == cur_uid && done_check.doc_revision == cur_rev && st.selected_study_id.as_deref() == Some(done_check.study_id.as_str());
+        let matches_current = done_check.session_uid == cur_uid
+            && done_check.doc_revision == cur_rev
+            && st.selected_study_id.as_deref() == Some(done_check.study_id.as_str());
         if matches_current && !st.is_running() {
             match outcome {
                 CheckOutcome::CacheHit(completed) => {
@@ -851,6 +902,7 @@ mod tests {
             constraints: Vec::new(),
             loads: Vec::new(),
             limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
         };
         let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![study] };
         let val = serde_json::to_value(&payload).unwrap();

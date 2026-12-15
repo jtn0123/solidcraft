@@ -26,8 +26,5 @@ fn mirrored_fxsf_v2_golden_round_trips_byte_for_byte() {
     let mut v1 = bytes.clone();
     v1[4..8].copy_from_slice(&1u32.to_le_bytes());
     let err = WireSurfaceField::from_bytes(&v1).expect_err("v1 FXSF must be rejected");
-    assert!(
-        err.contains(&format!("expected {SURFACE_FIELD_VERSION}")),
-        "unexpected v1 rejection message: {err}"
-    );
+    assert!(err.contains(&format!("expected {SURFACE_FIELD_VERSION}")), "unexpected v1 rejection message: {err}");
 }

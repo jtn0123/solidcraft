@@ -14,6 +14,30 @@ pub(crate) fn set_open(app: &mut SolveApp, visible: Option<bool>) {
     fx_ui_fea::set_open(&mut app.plugins.fea, visible);
 }
 
+/// The Simulate tab's buttons for commands that take parameters: each acts through the panel
+/// instead of running with none. Returns whether `id` was one of them (`sim.panel` runs as usual).
+pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
+    match id {
+        "sim.study.create" => fx_ui_fea::request_new_study(&mut app.plugins.fea),
+        "sim.study.list" => fx_ui_fea::set_open(&mut app.plugins.fea, Some(true)),
+        // A background solve of the panel's study: the window thread never waits on the worker.
+        "sim.solve" => {
+            if let Err(why) = fx_ui_fea::solve_selected(&mut app.plugins.fea, &app.session) {
+                app.set_status(why, true);
+            }
+        }
+        "sim.ping" => match app.run(id, serde_json::json!({})) {
+            Ok(reply) if reply.get("worker_available").and_then(serde_json::Value::as_bool) == Some(true) => {
+                app.set_status("Simulation worker is ready", false);
+            }
+            Ok(_) => app.set_status("Simulation worker not found", true),
+            Err(why) => app.set_status(why, true),
+        },
+        _ => return false,
+    }
+    true
+}
+
 pub(crate) fn load_command_result(app: &mut SolveApp, reply: &serde_json::Value) {
     fx_ui_fea::load_command_result(&mut app.plugins.fea, &app.session, reply);
 }
@@ -30,11 +54,12 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     // Pins and the probe project through the viewport's one camera; built only when needed.
     let proj = app.plugins.fea.wants_projection().then(|| crate::viewport::projection(app, rect));
     let project = |p: [f32; 3]| proj.as_ref().and_then(|pr| pr.on_screen_at([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]));
-    let pointer_covered =
-        app.plugins.fea.probe_mode && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| crate::shell::covered(app, p));
+    let pointer_covered = app.plugins.fea.probe_mode && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| crate::shell::covered(app, p));
     let actions = fx_ui_fea::show(&mut app.plugins.fea, &app.session, ui, rect, &project, pointer_covered);
     for (cmd_id, params) in actions {
-        let _ = app.run(&cmd_id, params);
+        if let Err(why) = app.run(&cmd_id, params) {
+            app.set_status(why, true);
+        }
     }
 }
 

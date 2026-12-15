@@ -390,6 +390,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("FORM", AccentRamp::Form, Some("form")),
     tab_style("SHEET METAL", AccentRamp::Sheet, None),
     tab_style("WELDMENTS", AccentRamp::Main, None),
+    tab_style("SIMULATE", AccentRamp::Main, None),
     tab_style("ASSEMBLE", AccentRamp::Main, None),
     tab_style(ASSEMBLE_MODE_TAB, AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
@@ -1120,6 +1121,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
+    // Finite-element studies: set one up in the Simulation panel, then solve it.
+    Section { tab: "SIMULATE", panel: "STUDY", promoted: 3, ids: &["sim.panel", "sim.study.create", "sim.study.list"] },
+    Section { tab: "SIMULATE", panel: "SOLVE", promoted: 2, ids: &["sim.solve", "sim.ping"] },
 ];
 
 const LEGACY_SURFACE_CREATE: Section =
@@ -1286,6 +1290,11 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sheet.manage_rules", "Sheet Rules"),
     ("sheet.path_flange", "Path"),
     ("frame.plate", "Plate"),
+    ("sim.panel", "Simulation"),
+    ("sim.ping", "Check Worker"),
+    ("sim.solve", "Solve"),
+    ("sim.study.create", "New Study"),
+    ("sim.study.list", "Studies"),
     ("sketch.cancel", "Cancel"),
     ("sketch.circle.center", "Circle"),
     ("sketch.constraint.coincident", "Coincident"),
@@ -1515,8 +1524,11 @@ pub struct SpecialtyTab {
     pub icon: &'static str,
 }
 
-pub const SPECIALTY_TABS: &[SpecialtyTab] =
-    &[SpecialtyTab { tab: "SHEET METAL", icon: "sheet" }, SpecialtyTab { tab: "WELDMENTS", icon: "frame_member" }];
+pub const SPECIALTY_TABS: &[SpecialtyTab] = &[
+    SpecialtyTab { tab: "SHEET METAL", icon: "sheet" },
+    SpecialtyTab { tab: "WELDMENTS", icon: "frame_member" },
+    SpecialtyTab { tab: "SIMULATE", icon: "settings" },
+];
 
 /// A tab's row in the toolbar menu: the icon of the command that leads the tab (Model › Create ›
 /// Extrude, Inspect › Measure, View › Views and so on).
@@ -2324,7 +2336,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 18] = [
+        let tabs: [(&str, Slots, Option<&str>); 19] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -2332,6 +2344,7 @@ mod tests {
             ("FORM", |t| [t.form_fill, t.form_tab_ink, t.form_soft], Some("form")),
             ("SHEET METAL", |t| [t.sheet_fill, t.sheet_ink, t.sheet_soft], None),
             ("WELDMENTS", main, None),
+            ("SIMULATE", main, None),
             ("ASSEMBLE", main, None),
             (ASSEMBLE_MODE_TAB, main, None),
             ("INSERT", main, None),
@@ -2765,8 +2778,8 @@ mod tests {
     fn contextual_tabs_follow_the_active_body_and_allow_other_tabs() {
         let mut h = crate::scenario::Harness::new();
         let mut fresh = TABS.to_vec();
-        fresh.extend(["SHEET METAL", "WELDMENTS"]);
-        assert_eq!(visible_tabs(&h.app), fresh, "SHEET METAL and WELDMENTS are reachable before any sheet body or member exists");
+        fresh.extend(["SHEET METAL", "WELDMENTS", "SIMULATE"]);
+        assert_eq!(visible_tabs(&h.app), fresh, "SHEET METAL, WELDMENTS and SIMULATE are reachable before any sheet body or member exists");
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         assert_eq!(h.app.ui.tab, "SKETCH");
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
@@ -2801,6 +2814,49 @@ mod tests {
         assert_eq!(modify.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.rotate_member"]);
         let at = |p: &str| panels("WELDMENTS").iter().position(|q| *q == p);
         assert_eq!(at("MODIFY"), at("CREATE").map(|i| i + 1));
+    }
+
+    /// SIMULATE follows WELDMENTS: Study opens the Simulation panel, and its buttons for commands
+    /// that take parameters act through the panel instead of running with none.
+    #[test]
+    fn simulate_tab_holds_the_study_commands_and_its_buttons_act_through_the_panel() {
+        let specs = solidcraft_engine_app::command_specs();
+        let ids = |panel| {
+            let (commands, count) = layout("SIMULATE", panel, &specs).unwrap();
+            (commands.iter().map(|c| c.id).collect::<Vec<_>>(), count)
+        };
+        assert_eq!(ids("STUDY"), (vec!["sim.panel", "sim.study.create", "sim.study.list"], 3));
+        assert_eq!(ids("SOLVE"), (vec!["sim.solve", "sim.ping"], 2));
+        assert_eq!(SPECIALTY_TABS.last().map(|t| t.tab), Some("SIMULATE"));
+        assert_eq!(tab_icon("SIMULATE"), "settings");
+        let label = |id| ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+        assert_eq!(
+            ["sim.panel", "sim.study.create", "sim.study.list", "sim.solve", "sim.ping"].map(label),
+            ["Simulation", "New Study", "Studies", "Solve", "Check Worker"]
+        );
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 100, "width": 10, "height": 10, "body_name": "Bar"})).unwrap();
+        h.app.ui.tab = "SIMULATE".into();
+        h.frames(2);
+        assert!(crate::scenario::handle_at("toolbar:sim.study.create").is_some(), "New Study is on the ribbon");
+
+        // New Study opens the panel with its name field focused; nothing is created yet.
+        h.app.start("sim.study.create");
+        assert!(crate::fx_fea_hook::is_open(&h.app) && h.app.plugins.fea.focus_new_study);
+        assert_eq!(h.app.run("sim.study.list", json!({})).unwrap()["studies"], json!([]));
+        h.frames(2);
+        assert!(!h.app.plugins.fea.focus_new_study, "the panel takes the focus request");
+
+        // Solve with no study explains itself instead of running with no parameters.
+        h.app.start("sim.solve");
+        let status = h.app.status.clone().unwrap();
+        assert!(status.2 && status.0.contains("study"), "{status:?}");
+
+        // Studies keeps the panel open.
+        crate::fx_fea_hook::set_open(&mut h.app, Some(false));
+        h.app.start("sim.study.list");
+        assert!(crate::fx_fea_hook::is_open(&h.app));
     }
 
     /// Weldments is there in a fresh document (a frame starts from a sketch of its lines), holds
@@ -2942,7 +2998,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments", "Simulate"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();

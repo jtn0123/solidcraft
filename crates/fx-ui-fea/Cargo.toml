@@ -31,3 +31,6 @@ solidcraft-ui-kit = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
+
+[dev-dependencies]
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
