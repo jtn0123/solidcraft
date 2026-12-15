@@ -1,8 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, WireAnalysisType, WireConstraint, WireContact, WireLimits, WireLoad, WireMaterial,
-    WireMeshSettings, WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireLimits, WireLoad,
+    WireMaterial, WireMeshSettings, WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -356,6 +356,44 @@ pub struct SimTiesSuggestParams {
 pub struct SimTiesSuggestResult {
     pub study_id: String,
     pub suggestions: Vec<WireTieSuggestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.sweep`: solve a study at several values of one user parameter, each in a
+/// copy of the design (the open design, its parameters and its undo history are never changed).
+/// Give either `values`, or `min`, `max` and `steps`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimSweepParams {
+    /// Identifier of the study to solve at each value.
+    pub study_id: String,
+    /// Name of an existing user parameter (`parameters.list`).
+    pub parameter: String,
+    /// The values to sweep, in the parameter's own unit (2 to 25 finite numbers).
+    #[serde(default)]
+    pub values: Option<Vec<f64>>,
+    /// First value of an evenly spaced range (with `max` and `steps`).
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Last value of an evenly spaced range (greater than `min`).
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// How many evenly spaced values from `min` to `max`, both included (2 to 25).
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.sweep`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimSweepResult {
+    pub report: SweepReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

@@ -25,6 +25,7 @@
     "cmd.sim.study.delete": "Delete Simulation Study",
     "cmd.sim.study.list": "List Simulation Studies",
     "cmd.sim.study.update": "Update Simulation Study",
+    "cmd.sim.sweep": "Parametric Design Sweep",
     "cmd.sim.ties.suggest": "Suggest Bonded Ties"
   },
   "ar": {
@@ -53,6 +54,7 @@
     "cmd.sim.study.delete": "حذف دراسة محاكاة",
     "cmd.sim.study.list": "قائمة دراسات المحاكاة",
     "cmd.sim.study.update": "تحديث دراسة محاكاة",
+    "cmd.sim.sweep": "مسح التصميم البارامتري",
     "cmd.sim.ties.suggest": "اقتراح روابط ملتصقة"
   },
   "he": {
@@ -81,6 +83,7 @@
     "cmd.sim.study.delete": "מחיקת מחקר סימולציה",
     "cmd.sim.study.list": "רשימת מחקרי סימולציה",
     "cmd.sim.study.update": "עדכון מחקר סימולציה",
+    "cmd.sim.sweep": "סריקת תכן פרמטרית",
     "cmd.sim.ties.suggest": "הצעת קשרים מודבקים"
   },
   "ja": {
@@ -109,6 +112,7 @@
     "cmd.sim.study.delete": "シミュレーションスタディを削除",
     "cmd.sim.study.list": "シミュレーションスタディ一覧",
     "cmd.sim.study.update": "シミュレーションスタディを更新",
+    "cmd.sim.sweep": "パラメトリック設計スイープ",
     "cmd.sim.ties.suggest": "結合タイを提案"
   },
   "vi": {
@@ -137,6 +141,7 @@
     "cmd.sim.study.delete": "Xóa nghiên cứu mô phỏng",
     "cmd.sim.study.list": "Danh sách nghiên cứu mô phỏng",
     "cmd.sim.study.update": "Cập nhật nghiên cứu mô phỏng",
+    "cmd.sim.sweep": "Quét thiết kế tham số",
     "cmd.sim.ties.suggest": "Đề xuất liên kết dính"
   },
   "zh": {
@@ -165,6 +170,7 @@
     "cmd.sim.study.delete": "删除仿真算例",
     "cmd.sim.study.list": "列出仿真算例",
     "cmd.sim.study.update": "更新仿真算例",
+    "cmd.sim.sweep": "参数化设计扫描",
     "cmd.sim.ties.suggest": "建议绑定连接"
   }
 }

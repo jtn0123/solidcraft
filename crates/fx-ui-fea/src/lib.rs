@@ -13,7 +13,8 @@
 //! and loads with their own glyphs, and the heat balance. Nonlinear static studies (Phase 4A) add
 //! plasticity (a hardening modulus), unilateral contact pairs with their glyphs, plastic strain and
 //! contact pressure contours, and a load-history scrubber over the converged increments with an
-//! inline load–displacement curve.
+//! inline load–displacement curve. A parametric design sweep (`FeaSweepJob`) solves the selected
+//! study at several values of one user parameter off the window thread.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -24,11 +25,12 @@ pub mod pins;
 
 use std::path::PathBuf;
 
-use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
+use fx_engine_fea::sweep::SweepRequest;
+use fx_engine_fea::worker::{CancelHandle, CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
 use fx_fea_types::{
-    ConvergenceReport, FeaBodyKey, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress,
-    WireTieSuggestion, default_buckle_modes, default_damping_ratio, default_harmonic_points, default_modal_modes, default_reference_temp_c,
-    default_theta,
+    ConvergenceReport, FeaBodyKey, FeaStudy, SweepReport, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial,
+    WireProgress, WireTieSuggestion, default_buckle_modes, default_damping_ratio, default_harmonic_points, default_modal_modes,
+    default_reference_temp_c, default_theta,
 };
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
@@ -38,9 +40,13 @@ use solidcraft_viewport_gpu::view::GpuScene;
 use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_result_vectors, draw_setup_glyphs};
 use crate::overlay::{
     BodyYields, ContourStyle, DrawOptions, FrameSel, OverlayMesh, OverlayRequest, PaletteChoice, ResolvedScale, ResultQuantity, ScaleMode,
-    ScaleSettings, auto_deform_scale, auto_deform_scale_for_frame, build_overlay_with, draw_overlay, resolve_scale, scalar_field_mode,
+    ScaleSettings, SectionCut, auto_deform_scale, auto_deform_scale_for_frame, build_overlay_with, draw_overlay, resolve_scale, scalar_field_mode,
+    section_plane,
 };
-use crate::pins::{ProbeHit, ProjectFn, draw_viewport_legend, paint_extreme_pins, paint_probe, probe_at_screen_pos, probe_vertex};
+use crate::pins::{
+    PathSample, ProbeHit, ProjectFn, draw_viewport_legend, paint_extreme_pins, paint_path, paint_probe, probe_at_screen_pos, probe_vertex,
+    sample_path,
+};
 
 /// A SolidCraft face picked via the shared selection model, resolved to its persistent `FaceName`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,6 +264,16 @@ pub struct State {
     /// A primary click in the viewport probes the nearest result node.
     pub probe_mode: bool,
     pub probe: Option<ProbeHit>,
+    /// The section plane cutting the results open (set with [`State::set_section`]).
+    pub section: SectionCut,
+    /// A primary click in the viewport picks the path plot's point A, then B (never with `probe_mode`).
+    pub path_mode: bool,
+    /// The path's point A (a surface node).
+    pub path_start: Option<u32>,
+    /// The path's point B (a surface node).
+    pub path_end: Option<u32>,
+    /// The plotted field sampled along A → B ([`pins::sample_path`]), re-read with each overlay.
+    pub path_samples: Vec<PathSample>,
     /// Yield strength of the active study's material (for the probe's local safety factor).
     pub yield_pa: Option<f64>,
     /// Panel rows under the pointer: their faces are highlighted brightly in 3D.
@@ -321,7 +337,111 @@ pub struct State {
     /// Why the last Suggest Ties run failed.
     pub tie_suggest_error: Option<String>,
     suggest_job: Option<FeaSuggestJob>,
+    /// The user parameter the design sweep drives.
+    pub sweep_param: String,
+    /// The sweep's first value, in the parameter's unit.
+    pub sweep_min: f64,
+    /// The sweep's last value, in the parameter's unit.
+    pub sweep_max: f64,
+    /// How many evenly spaced values the sweep solves.
+    pub sweep_steps: u32,
+    sweep_job: Option<FeaSweepJob>,
+    /// The last finished sweep (kept across parameter edits, so another point can be applied).
+    pub sweep_report: Option<SweepReport>,
+    /// Why the last sweep could not start or stopped.
+    pub sweep_error: Option<String>,
+    /// Points finished and points in all of the running sweep.
+    pub sweep_progress: Option<(usize, usize)>,
 }
+
+/// A parametric design sweep's outcome: its report, or why it stopped.
+type SweepOutcome = Result<SweepReport, String>;
+
+/// Non-blocking background parametric design sweep (the panel's form of `sim.sweep`): every
+/// point is rebuilt and solved from a snapshot of the design, so the open design is never touched.
+pub struct FeaSweepJob {
+    pub study_id: String,
+    pub parameter: String,
+    pub session_uid: u64,
+    pub doc_revision: u64,
+    total: usize,
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancel: CancelHandle,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<SweepOutcome>,
+    #[cfg(target_arch = "wasm32")]
+    immediate: Option<SweepOutcome>,
+}
+
+/// Why the browser build cannot sweep.
+pub const SWEEP_BROWSER_REFUSAL: &str = "Parametric design sweeps need the native FEA worker and are not available in the browser yet";
+
+impl FeaSweepJob {
+    /// Spawn a background sweep of `request` over the design `doc_json`, tagged with
+    /// `(session_uid, doc_revision)`.
+    #[must_use]
+    pub fn start(doc_json: String, request: SweepRequest, doc_revision: u64, session_uid: u64) -> Self {
+        let study_id = request.study_id.clone();
+        let parameter = request.parameter.clone();
+        let total = request.values.len();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel = CancelHandle::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel_bg = cancel.clone();
+            let done_bg = std::sync::Arc::clone(&done);
+            // A failed spawn drops `tx`, which the poll reports as a stopped sweep.
+            let _ = std::thread::Builder::new().name("fx-fea-sweep".into()).spawn(move || {
+                let mut on_point = |index: usize, _: &fx_fea_types::SweepPoint| {
+                    done_bg.store(index.saturating_add(1), std::sync::atomic::Ordering::SeqCst);
+                };
+                let outcome = fx_engine_fea::sweep::sweep_from_json(&doc_json, &request, Some(&cancel_bg), Some(&mut on_point));
+                let _ = tx.send(outcome);
+            });
+            Self { study_id, parameter, session_uid, doc_revision, total, done, cancel, rx }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (doc_json, request);
+            Self { study_id, parameter, session_uid, doc_revision, total, done, cancel, immediate: Some(Err(SWEEP_BROWSER_REFUSAL.to_owned())) }
+        }
+    }
+
+    /// Points finished and points in all.
+    #[must_use]
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done.load(std::sync::atomic::Ordering::SeqCst).min(self.total), self.total)
+    }
+
+    /// Cancel the running sweep (closing the current worker's stdin).
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Non-blocking poll for completion.
+    pub fn try_poll(&mut self) -> Option<SweepOutcome> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The design sweep stopped unexpectedly".to_owned())),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.immediate.take()
+        }
+    }
+}
+
+/// Default first value of a design sweep.
+pub const DEFAULT_SWEEP_MIN: f64 = 5.0;
+/// Default last value of a design sweep.
+pub const DEFAULT_SWEEP_MAX: f64 = 20.0;
+/// Default number of values a design sweep solves.
+pub const DEFAULT_SWEEP_STEPS: u32 = 5;
 
 /// Default mode-shape animation speed (cycles per second).
 pub const DEFAULT_ANIM_SPEED_HZ: f32 = 0.75;
@@ -477,6 +597,11 @@ impl Default for State {
             show_glyphs: true,
             probe_mode: false,
             probe: None,
+            section: SectionCut::default(),
+            path_mode: false,
+            path_start: None,
+            path_end: None,
+            path_samples: Vec::new(),
             yield_pa: None,
             hovered_bc_idx: None,
             hovered_load_idx: None,
@@ -516,6 +641,14 @@ impl Default for State {
             tie_suggestions_study: None,
             tie_suggest_error: None,
             suggest_job: None,
+            sweep_param: String::new(),
+            sweep_min: DEFAULT_SWEEP_MIN,
+            sweep_max: DEFAULT_SWEEP_MAX,
+            sweep_steps: DEFAULT_SWEEP_STEPS,
+            sweep_job: None,
+            sweep_report: None,
+            sweep_error: None,
+            sweep_progress: None,
         }
     }
 }
@@ -530,6 +663,43 @@ impl State {
     #[must_use]
     pub fn is_converging(&self) -> bool {
         self.converge_job.is_some()
+    }
+
+    /// A parametric design sweep is running.
+    #[must_use]
+    pub fn is_sweeping(&self) -> bool {
+        self.sweep_job.is_some()
+    }
+
+    /// Cancel a running design sweep, returning `true` if one was running. The last finished
+    /// report stays.
+    pub fn cancel_sweep(&mut self) -> bool {
+        self.sweep_progress = None;
+        match self.sweep_job.take() {
+            Some(job) => {
+                job.cancel();
+                self.bump_revision();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancel any running sweep and forget its report and error (the design changed tab).
+    fn clear_sweep(&mut self) {
+        self.cancel_sweep();
+        self.sweep_report = None;
+        self.sweep_error = None;
+    }
+
+    /// Launch the non-blocking design sweep of `study_id` over `values` of `parameter`.
+    pub fn start_sweep(&mut self, session: &Session, study_id: &str, parameter: &str, values: Vec<f64>) {
+        self.cancel_sweep();
+        self.sweep_error = None;
+        self.sweep_progress = Some((0, values.len()));
+        let request = SweepRequest { study_id: study_id.to_owned(), parameter: parameter.to_owned(), values, ..SweepRequest::default() };
+        self.sweep_job = Some(FeaSweepJob::start(session.doc.to_json(), request, session.doc_revision(), session.uid));
+        self.bump_revision();
     }
 
     /// The mesh study of the results on screen, if one was run.
@@ -1070,6 +1240,7 @@ impl State {
         self.last_result = None;
         self.cached_overlay = None;
         self.probe = None;
+        self.clear_path();
         self.result_session_uid = None;
         self.result_doc_revision = None;
         self.result_study_id = None;
@@ -1132,12 +1303,14 @@ impl State {
         let Some(res) = &self.last_result else {
             self.cached_overlay = None;
             self.probe = None;
+            self.clear_path();
             self.bump_revision();
             return;
         };
         let Some(sf) = &res.surface_field else {
             self.cached_overlay = None;
             self.probe = None;
+            self.clear_path();
             self.bump_revision();
             return;
         };
@@ -1152,7 +1325,79 @@ impl State {
         self.cached_overlay = Some(overlay);
         let prev = self.probe.take();
         self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
+        self.resample_path();
         self.bump_revision();
+    }
+
+    /// Cut the results open with `cut` (a changed plane redraws the scene).
+    pub fn set_section(&mut self, cut: SectionCut) {
+        if self.section != cut {
+            self.section = cut;
+            self.bump_revision();
+        }
+    }
+
+    /// Turn the path picker on or off (it turns the probe off: one click does one thing).
+    pub fn set_path_mode(&mut self, on: bool) {
+        self.path_mode = on;
+        if on {
+            self.probe_mode = false;
+        }
+        self.bump_revision();
+    }
+
+    /// Turn the probe on or off (it turns the path picker off).
+    pub fn set_probe_mode(&mut self, on: bool) {
+        self.probe_mode = on;
+        if on {
+            self.path_mode = false;
+        }
+        self.bump_revision();
+    }
+
+    /// Pick surface node `vertex` for the path: point A first, then point B (which samples the
+    /// path); a third pick starts a new path at A.
+    pub fn pick_path_point(&mut self, vertex: u32) {
+        match (self.path_start, self.path_end) {
+            (Some(_), None) => self.path_end = Some(vertex),
+            _ => {
+                self.path_start = Some(vertex);
+                self.path_end = None;
+            }
+        }
+        self.resample_path();
+        self.bump_revision();
+    }
+
+    /// Forget the path and its samples.
+    pub fn clear_path(&mut self) {
+        let had = self.path_start.is_some() || self.path_end.is_some() || !self.path_samples.is_empty();
+        self.path_start = None;
+        self.path_end = None;
+        self.path_samples.clear();
+        if had {
+            self.bump_revision();
+        }
+    }
+
+    /// Re-read the path's samples from the overlay on screen (another field, frame or scale);
+    /// a path whose nodes the overlay does not have is dropped.
+    pub fn resample_path(&mut self) {
+        let Some(overlay) = self.cached_overlay.as_ref() else {
+            self.path_samples.clear();
+            return;
+        };
+        let in_range = |v: Option<u32>| v.is_none_or(|v| (v as usize) < overlay.positions_mm.len());
+        if !in_range(self.path_start) || !in_range(self.path_end) {
+            self.path_start = None;
+            self.path_end = None;
+            self.path_samples.clear();
+            return;
+        }
+        self.path_samples = match (self.path_start, self.path_end) {
+            (Some(a), Some(b)) => sample_path(overlay, a, b),
+            _ => Vec::new(),
+        };
     }
 
     /// Whether glyphs are wanted now: the panel is open, or results are on screen.
@@ -1163,7 +1408,7 @@ impl State {
     /// Whether the host must supply a viewport projection to [`show`] this frame.
     #[must_use]
     pub fn wants_projection(&self) -> bool {
-        self.is_overlay_valid() && (self.show_pins || self.probe_mode || self.probe.is_some())
+        self.is_overlay_valid() && (self.show_pins || self.probe_mode || self.probe.is_some() || self.path_mode || self.path_start.is_some())
     }
 
     /// Re-read the result bodies' yield strengths when the session, revision or study changed;
@@ -1402,6 +1647,32 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
     }
     let request = ConvergeRequest { probe_point_m: st.probe_point_m(), ..ConvergeRequest::default() };
     st.start_converge(session, study, request);
+    Ok(())
+}
+
+/// Start a design sweep of the selected study over `sweep_steps` evenly spaced values of
+/// `sweep_param` from `sweep_min` to `sweep_max` (the panel's Run Sweep). Does nothing while a
+/// sweep runs.
+///
+/// # Errors
+/// Why nothing started: no study, an unready study, no such user parameter, or a bad range.
+pub fn sweep_selected(st: &mut State, session: &Session) -> Result<(), String> {
+    if st.is_sweeping() {
+        return Ok(());
+    }
+    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    study_readiness(&study, solve_density(session, &study))?;
+    let params = fx_engine_fea::sweep::list_user_parameters(&session.doc);
+    if params.is_empty() {
+        return Err("Add a user parameter (Parameters) to sweep design dimensions".to_owned());
+    }
+    let parameter = params
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .find(|name| *name == st.sweep_param)
+        .ok_or_else(|| format!("Pick a user parameter to sweep (no `{}`)", st.sweep_param))?;
+    let values = fx_engine_fea::sweep::sweep_values(None, Some(st.sweep_min), Some(st.sweep_max), Some(st.sweep_steps))?;
+    st.start_sweep(session, &study.id, &parameter, values);
     Ok(())
 }
 
@@ -1691,9 +1962,10 @@ pub fn history_index_of_frame(field: &fx_fea_types::WireSurfaceField, history: &
     Some(spread.min(last_point))
 }
 
-/// Cancel an active background FEA solve (Escape key hook).
+/// Cancel an active background FEA solve or design sweep (Escape key hook).
 pub fn cancel(st: &mut State) -> bool {
-    st.cancel_job()
+    let solving = st.cancel_job();
+    st.cancel_sweep() || solving
 }
 
 fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
@@ -1771,6 +2043,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.cancel_job();
         st.check_job = None;
         st.clear_tie_suggestions();
+        st.clear_sweep();
         st.selected_study_id = None;
         st.clear_results();
         st.last_seen_session_uid = Some(cur_uid);
@@ -2022,6 +2295,38 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             }
         }
     }
+
+    // 7. Poll the design sweep. It solves a snapshot, so a later edit (such as applying one of
+    //    its points) keeps its report; only a tab switch (step 1) drops it.
+    tick_sweep(st, cur_uid, ctx);
+}
+
+/// Poll the running design sweep: its progress while it runs, then its report or failure.
+fn tick_sweep(st: &mut State, cur_uid: u64, ctx: &egui::Context) {
+    let Some(progress) = st.sweep_job.as_ref().map(FeaSweepJob::progress) else {
+        return;
+    };
+    if st.sweep_progress != Some(progress) {
+        st.sweep_progress = Some(progress);
+        st.bump_revision();
+    }
+    let Some(outcome) = st.sweep_job.as_mut().and_then(FeaSweepJob::try_poll) else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    };
+    let done_job = st.sweep_job.take();
+    st.sweep_progress = None;
+    if done_job.is_some_and(|j| j.session_uid == cur_uid) {
+        match outcome {
+            Ok(report) => {
+                st.sweep_report = Some(report);
+                st.sweep_error = None;
+            }
+            Err(why) => st.sweep_error = Some(why),
+        }
+    }
+    st.bump_revision();
+    ctx.request_repaint();
 }
 
 /// Resolve all currently selected faces in SolidCraft's shared selection model to persistent names
@@ -2081,11 +2386,26 @@ pub fn show(
                     ui.ctx().request_repaint();
                 }
             }
+        } else if st.path_mode {
+            let click = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+            if let Some(at) = click
+                && rect.contains(at)
+                && !pointer_covered
+                && !st.panel_rect.is_some_and(|r| r.contains(at))
+                && !st.legend_rect.is_some_and(|r| r.contains(at))
+                && let Some(hit) = probe_at_screen_pos(st, at, project)
+            {
+                st.pick_path_point(hit.vertex);
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(overlay) = &st.cached_overlay {
             let painter = ui.painter_at(rect);
             if st.show_pins && overlay.field_available {
                 paint_extreme_pins(&painter, overlay, st.palette(), project);
+            }
+            if st.path_start.is_some() {
+                paint_path(&painter, overlay, st.path_start, st.path_end, project);
             }
             if let Some(hit) = &st.probe {
                 paint_probe(&painter, overlay, hit, project);
@@ -2117,7 +2437,8 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
     if valid && let Some(overlay) = &st.cached_overlay {
         // The nominal scale decides, so the ghost does not blink as a load ramp passes zero.
         let ghost = st.show_ghost && st.deform_scale.abs() > 1e-6 && !st.is_thermal_only_result();
-        draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_mesh_edges, show_ghost: ghost });
+        let section = section_plane(overlay, st.section);
+        draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_mesh_edges, show_ghost: ghost, section });
         if st.show_vectors
             && let Some(field) = st.last_result.as_ref().and_then(|r| r.surface_field.as_ref())
         {
@@ -2147,7 +2468,19 @@ pub fn analysis_mode(st: &State) -> Option<AnalysisMode> {
 /// Scene cache revision key while the FEA overlay or setup glyphs are drawn.
 #[must_use]
 pub fn scene_key(st: &State) -> Option<u64> {
-    (st.is_overlay_valid() || (st.glyphs_wanted() && st.glyphs.is_some())).then_some(st.revision)
+    (st.is_overlay_valid() || (st.glyphs_wanted() && st.glyphs.is_some())).then(|| section_key(st.revision, st.section))
+}
+
+/// The scene key of `revision` with section `cut`: the revision itself without a cut, else
+/// mixed with the plane, so moving the plane redraws even when nothing bumped the revision.
+fn section_key(revision: u64, cut: SectionCut) -> u64 {
+    if !cut.is_active() {
+        return revision;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (revision, cut.axis, cut.fraction.to_bits(), cut.flip).hash(&mut h);
+    h.finish()
 }
 
 /// Whether the undeformed CAD body `name` should be hidden while its FEA contour overlay is drawn.
@@ -3032,6 +3365,99 @@ mod tests {
         st.scale_mode = ScaleMode::Custom { low: 2.0, high: 4.0 };
         st.set_quantity(ResultQuantity::VonMisesAvgMpa);
         assert_eq!(st.scale_mode, ScaleMode::Auto);
+    }
+
+    #[test]
+    fn the_section_plane_changes_the_scene_key_and_redraws_cut() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        let off = scene_key(&st);
+        assert_eq!(off, Some(st.revision), "without a cut the key is the revision");
+        let mut keys = vec![off];
+        let x = SectionCut { axis: SectionAxis::X, ..SectionCut::default() };
+        for cut in [x, SectionCut { fraction: 0.3, ..x }, SectionCut { flip: true, fraction: 0.3, ..x }, SectionCut { axis: SectionAxis::Z, ..x }] {
+            st.set_section(cut);
+            let key = scene_key(&st);
+            assert!(!keys.contains(&key), "{cut:?} changes the scene key");
+            keys.push(key);
+        }
+        // Setting the same plane again changes nothing.
+        let rev = st.revision;
+        st.set_section(st.section);
+        assert_eq!((st.revision, scene_key(&st)), (rev, keys.last().copied().flatten()));
+        // Even a plane written straight into the state changes the key.
+        let before = scene_key(&st);
+        st.section.fraction = 0.9;
+        assert_ne!(scene_key(&st), before);
+
+        // The drawn contour stops at the plane: x <= 50 mm of the 100 mm bar.
+        st.set_section(SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false });
+        let mut sc = GpuScene::default();
+        draw(&st, &mut sc);
+        let tri = solidcraft_viewport_gpu::view::TRI_SIZE;
+        let xs: Vec<f32> = sc.tris.chunks_exact(tri).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
+        assert!(!xs.is_empty() && xs.iter().all(|x| *x <= 50.0 + 1e-3));
+        let mut whole = GpuScene::default();
+        st.set_section(SectionCut::default());
+        draw(&st, &mut whole);
+        assert_eq!(whole.tris.len() / tri, 6);
+    }
+
+    #[test]
+    fn the_path_samples_32_points_between_two_nodes_and_follows_the_field() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        // Path and probe take turns.
+        st.set_probe_mode(true);
+        st.set_path_mode(true);
+        assert!(st.path_mode && !st.probe_mode);
+        st.set_probe_mode(true);
+        assert!(st.probe_mode && !st.path_mode);
+        st.set_path_mode(true);
+        assert!(st.wants_projection());
+
+        // Point A alone samples nothing; B samples the line.
+        st.pick_path_point(0);
+        assert_eq!((st.path_start, st.path_end), (Some(0), None));
+        assert!(st.path_samples.is_empty());
+        st.pick_path_point(1);
+        assert_eq!((st.path_start, st.path_end), (Some(0), Some(1)));
+        let samples = st.path_samples.clone();
+        assert_eq!(samples.len(), pins::PATH_SAMPLE_COUNT);
+        assert_eq!(samples.len(), 32);
+        assert!(samples.windows(2).all(|w| w[1].dist_mm > w[0].dist_mm), "distances rise monotonically");
+        let ov = st.cached_overlay.clone().unwrap();
+        let len = crate::overlay::magnitude3([ov.positions_mm[1][0] - ov.positions_mm[0][0], ov.positions_mm[1][1] - ov.positions_mm[0][1], 0.0]);
+        assert_eq!(samples[0].dist_mm, 0.0);
+        assert!((samples[31].dist_mm - len).abs() < 1e-4);
+        assert_eq!((samples[0].vertex, samples[31].vertex), (0, 1));
+        assert_eq!(samples[0].value, probe_vertex(&st, 0, None).unwrap().value, "A reads exactly what the probe reads");
+        assert_eq!(samples[31].value, probe_vertex(&st, 1, None).unwrap().value, "B reads exactly what the probe reads");
+        assert_eq!((samples[0].value, samples[31].value), (8.0, 12.0));
+
+        // Another field re-samples the same line.
+        st.set_quantity(ResultQuantity::PrincipalMinMpa);
+        assert_eq!(st.path_samples.len(), 32);
+        assert_eq!(st.path_samples[0].value, probe_vertex(&st, 0, None).unwrap().value);
+        assert_eq!(st.path_samples[31].value, probe_vertex(&st, 1, None).unwrap().value);
+        assert_ne!(st.path_samples[0].value, samples[0].value);
+
+        // A third pick starts a new path at A; Clear forgets it.
+        st.pick_path_point(3);
+        assert_eq!((st.path_start, st.path_end), (Some(3), None));
+        assert!(st.path_samples.is_empty());
+        st.pick_path_point(3);
+        assert_eq!(st.path_samples.len(), 32, "A = B samples one node");
+        assert!(st.path_samples.iter().all(|s| s.dist_mm == 0.0 && s.vertex == 3));
+        st.clear_path();
+        assert!(st.path_start.is_none() && st.path_end.is_none() && st.path_samples.is_empty());
+
+        // A node the overlay does not have drops the path instead of panicking.
+        st.path_start = Some(0);
+        st.path_end = Some(999);
+        st.rebuild_overlay();
+        assert!(st.path_start.is_none() && st.path_samples.is_empty());
     }
 
     #[test]

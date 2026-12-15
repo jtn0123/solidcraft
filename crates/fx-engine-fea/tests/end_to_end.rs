@@ -1663,3 +1663,321 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase4a-nonlinear");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // --- Gate 1: Elastoplastic Bilinear Uniaxial Bar (E=200 GPa, nu=0, sy=200 MPa, H=20 GPa, F=25 kN) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+
+        let plastic_steel = json!({
+            "name": "BilinearSteel",
+            "young_pa": 200e9,
+            "poisson": 0.0,
+            "density_kg_m3": 7850.0,
+            "yield_pa": 200e6,
+            "hardening_modulus_pa": 20e9
+        });
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "ep-bar",
+                "name": "Elastoplastic Bar",
+                "body": "Bar",
+                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 30},
+                "material": plastic_steel,
+                "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 80000},
+                "constraints": [
+                    {"kind": "frictionless", "name": "HoldX", "face_names": ["F1:-x"]},
+                    {"kind": "frictionless", "name": "HoldY", "face_names": ["F1:-y"]},
+                    {"kind": "frictionless", "name": "HoldZ", "face_names": ["F1:-z"]}
+                ],
+                "loads": [
+                    {"kind": "force_on_faces", "name": "YieldPull", "face_names": ["F1:+x"], "force_n": [25000.0, 0.0, 0.0]}
+                ]
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "ep-bar", "worker_bin": wb, "cache_dir": cd}));
+        let nl = &res["summary"]["nonlinear"];
+        let peeq = nl["max_plastic_strain"].as_f64().unwrap();
+        let disp = res["summary"]["max_displacement_m"].as_f64().unwrap();
+        let exact_peeq = 50e6 / 20e9; // 0.0025
+        let exact_disp = (250e6 / 200e9 + exact_peeq) * 0.1; // 3.75e-4 m
+        eprintln!(
+            "Phase 4A Elastoplastic Bar (SolidCraft -> fea-worker): peeq={peeq:.6} (exact {exact_peeq:.6}), disp={disp:.6e} m (exact {exact_disp:.6e} m), incs={}",
+            nl["converged_increments"]
+        );
+        assert!(((peeq - exact_peeq) / exact_peeq).abs() < 0.01, "PEEQ err > 1%: {peeq}");
+        assert!(((disp - exact_disp) / exact_disp).abs() < 0.01, "disp err > 1%: {disp}");
+        assert!((nl["final_load_factor"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!(nl["history"].as_array().unwrap().len() >= 2);
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("nonlinear FXSF v2");
+        assert!(sf.frames.len() >= 2);
+        let last = sf.frames.len() - 1;
+        assert!(sf.field(last, fx_fea_types::FIELD_PLASTIC_STRAIN).is_some(), "final frame missing plastic_strain");
+
+        // HTML report and VTU export for nonlinear plasticity.
+        let html_path = cache_dir.join("ep_bar.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "ep-bar", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Nonlinear") && html.contains("<svg"), "nonlinear HTML missing section/SVG chart");
+
+        let vtu_path = cache_dir.join("ep_bar.vtu");
+        run(&mut s, "sim.export.vtu", json!({"study_id": "ep-bar", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let vtu = std::fs::read_to_string(&vtu_path).unwrap();
+        assert!(vtu.contains("PlasticStrain_PEEQ"), "nonlinear surface VTU missing PlasticStrain_PEEQ");
+    }
+
+    // --- Gate 2: Unilateral Contact — Compression closes (~1000 N), Tension separates (0 N) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "BaseBlock"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "TopBlock"}));
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let bodies = json!([
+            {"key": {"definition": "BaseBlock", "occurrence_path": []}, "label": "BaseBlock", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.008, "quadratic": true}},
+            {"key": {"definition": "TopBlock", "occurrence_path": []}, "label": "TopBlock", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.008, "quadratic": true}}
+        ]);
+
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "contact-press",
+                "name": "Unilateral Contact Press",
+                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.5, "max_increments": 30},
+                "bodies": bodies,
+                "constraints": [
+                    {"kind": "fixed", "name": "FixBase", "face_refs": [{"body": 0, "face": "F1:-x"}]},
+                    {"kind": "frictionless", "name": "GuideY", "face_refs": [{"body": 1, "face": "F2:-y"}]},
+                    {"kind": "frictionless", "name": "GuideZ", "face_refs": [{"body": 1, "face": "F2:-z"}]}
+                ],
+                "loads": [
+                    {"kind": "force_on_faces", "name": "Push", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [-1000.0, 0.0, 0.0]}
+                ]
+            }),
+        );
+        let sug = run(&mut s, "sim.ties.suggest", json!({"study_id": "contact-press", "tolerance_mm": 0.1, "worker_bin": wb}));
+        let s0 = &sug["suggestions"].as_array().expect("contact suggestions")[0];
+        let contact = json!({"name": "BlockContact", "main": [s0["main"]], "secondary": [s0["secondary"]], "friction": 0.0});
+        run(&mut s, "sim.study.update", json!({"id": "contact-press", "contacts": [contact.clone()]}));
+
+        let pres = run(&mut s, "sim.solve", json!({"study_id": "contact-press", "worker_bin": wb, "cache_dir": cd}));
+        let c0 = &pres["summary"]["nonlinear"]["contacts"][0];
+        let fn_n = c0["normal_force_n"].as_f64().unwrap();
+        let closed = c0["closed_nodes"].as_u64().unwrap();
+        let pen = c0["max_penetration_m"].as_f64().unwrap();
+        eprintln!("Phase 4A Contact Compression (SolidCraft -> fea-worker): normal_force={fn_n:.2} N, closed={closed}, pen={pen:.2e} m");
+        assert!(closed > 0, "compressed contact must close");
+        assert!(((fn_n - 1000.0) / 1000.0).abs() < 0.03, "expected ~1000 N contact force, got {fn_n}");
+        assert!(pen < 1e-5, "excessive penetration: {pen}");
+
+        // Separation: pull TopBlock +1 mm away in +X -> 0 closed nodes, 0 normal force!
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "contact-sep",
+                "name": "Unilateral Contact Separation",
+                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.5, "max_increments": 20},
+                "bodies": bodies,
+                "contacts": [contact],
+                "constraints": [
+                    {"kind": "fixed", "name": "FixBase", "face_refs": [{"body": 0, "face": "F1:-x"}]},
+                    {"kind": "displacement", "name": "PullAway", "face_refs": [{"body": 1, "face": "F2:+x"}], "values_m": [0.001, 0.0, 0.0]}
+                ],
+                "loads": []
+            }),
+        );
+        let sres = run(&mut s, "sim.solve", json!({"study_id": "contact-sep", "worker_bin": wb, "cache_dir": cd}));
+        let sc0 = &sres["summary"]["nonlinear"]["contacts"][0];
+        eprintln!("Phase 4A Contact Separation (SolidCraft -> fea-worker): normal_force={:.3e} N, closed={}", sc0["normal_force_n"].as_f64().unwrap(), sc0["closed_nodes"]);
+        assert_eq!(sc0["closed_nodes"].as_u64().unwrap(), 0);
+        assert!(sc0["normal_force_n"].as_f64().unwrap().abs() < 1e-3);
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase4b_solidcraft_parametric_design_sweep_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase4b-sweep");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // Parametric cantilever: 100 mm long x beam_h mm tall x 10 mm thick.
+    run(&mut s, "parameters.add", json!({"name": "beam_h", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BeamProfile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 100}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "beam_h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Beam"}));
+
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "cantilever-sweep",
+            "name": "Cantilever Height Sweep",
+            "body": "Beam",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F2:side:l4"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F2:side:l2"], "force_n": [0.0, -100.0, 0.0]}]
+        }),
+    );
+
+    let before_json = s.doc.to_json();
+    let res = run(
+        &mut s,
+        "sim.sweep",
+        json!({"study_id": "cantilever-sweep", "parameter": "beam_h", "values": [8.0, 10.0, 12.0], "worker_bin": wb, "cache_dir": cd}),
+    );
+    // Live session document must be 100% untouched!
+    assert_eq!(s.doc.to_json(), before_json, "sim.sweep must never mutate the live document");
+
+    let pts = res["report"]["points"].as_array().expect("sweep points");
+    assert_eq!(pts.len(), 3);
+    for pt in pts {
+        assert!(pt["error"].is_null(), "sweep point failed: {pt}");
+    }
+    let m: Vec<f64> = pts.iter().map(|p| p["mass_kg"].as_f64().unwrap()).collect();
+    let u: Vec<f64> = pts.iter().map(|p| p["max_displacement_m"].as_f64().unwrap()).collect();
+    let sf: Vec<f64> = pts.iter().map(|p| p["min_safety_factor"].as_f64().unwrap()).collect();
+    let ratio = u[2] / u[0];
+    let exact_ratio = (8.0_f64 * 8.0 * 8.0) / (12.0 * 12.0 * 12.0); // 0.2963 (Euler-Bernoulli u ~ 1/h^3)
+    eprintln!("Phase 4B Parametric Sweep beam_h=[8,10,12] mm: mass={m:?} kg, disp={u:?} m (u12/u8={ratio:.4} vs 1/h^3={exact_ratio:.4}), SF={sf:?}");
+    assert!(m[0] < m[1] && m[1] < m[2], "mass must increase linearly with beam_h");
+    assert!(u[0] > u[1] && u[1] > u[2], "deflection must decrease sharply with beam_h");
+    assert!(sf[0] < sf[1] && sf[1] < sf[2], "safety factor must increase with beam_h");
+    assert!((ratio - exact_ratio).abs() < 0.05, "u(12)/u(8)={ratio:.4} too far from (8/12)^3={exact_ratio:.4}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase4c-trans-harm");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // --- Gate 1: Transient Thermal Lumped-Capacitance Cooling (Copper 10x10x10 mm cube) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+
+        let copper = json!({
+            "name": "Copper",
+            "young_pa": 117e9,
+            "poisson": 0.34,
+            "density_kg_m3": 8960.0,
+            "conductivity_w_m_k": 385.0,
+            "specific_heat_j_kg_k": 385.0
+        });
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "cube-cool",
+                "name": "Copper Cube Transient Cooling",
+                "body": "Cube",
+                "analysis": {"kind": "transient_thermal", "end_time_s": 120.0, "dt_s": 2.0, "initial_temp_c": 100.0, "theta": 0.5},
+                "material": copper,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 40000},
+                "constraints": [],
+                "loads": [{
+                    "kind": "convection",
+                    "name": "AllFacesCool",
+                    "face_names": ["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", "F1:+z"],
+                    "film_w_m2_k": 50.0,
+                    "ambient_temp_c": 20.0
+                }]
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cube-cool", "worker_bin": wb, "cache_dir": cd}));
+        let tt = &res["summary"]["transient_thermal"];
+        let t_end = tt["max_temperature_c"].as_f64().unwrap();
+        // tau = rho * c_p * V / (h * A) = 114.986667 s -> T(120) = 20 + 80 * exp(-120 / tau) = 48.17478 C.
+        let exact_t = 48.17478_f64;
+        let err = ((t_end - exact_t) / exact_t).abs();
+        eprintln!("Phase 4C Transient Cooling (SolidCraft -> fea-worker): T(120s)={t_end:.4} C (exact {exact_t:.4} C, err={:.3}%), steps={}", err * 100.0, tt["step_count"]);
+        assert!(err < 0.005, "transient cooling error > 0.5%: {:.3}%", err * 100.0);
+        assert!(tt["history"].as_array().unwrap().len() >= 60);
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("transient FXSF v2");
+        assert!(sf.frames.len() >= 10);
+        assert!(sf.field(0, fx_fea_types::FIELD_TEMPERATURE).is_some());
+
+        let html_path = cache_dir.join("cube_cool.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cube-cool", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Transient Thermal") && html.contains("<svg"), "transient thermal HTML missing chart");
+    }
+
+    // --- Gate 2: Harmonic Frequency Response (Cantilever Resonance Peak & Amplification) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "cant-frf",
+                "name": "Cantilever Harmonic FRF",
+                "body": "Beam",
+                "analysis": {"kind": "harmonic", "start_hz": 170.0, "stop_hz": 250.0, "points": 41, "damping_ratio": 0.05},
+                "material": steel,
+                "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 80000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Shake", "face_names": ["F1:+x"], "force_n": [0.0, -1.0, 0.0]}]
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cant-frf", "worker_bin": wb, "cache_dir": cd}));
+        let h = &res["summary"]["harmonic"];
+        let peak_hz = h["peak_frequency_hz"].as_f64().unwrap();
+        let peak_amp = h["peak_amplitude_m"].as_f64().unwrap();
+        // Euler-Bernoulli 1st cantilever bending mode ~ 204-211 Hz.
+        let eb_f1 = (1.87510407_f64 * 1.87510407 / (2.0 * std::f64::consts::PI * 0.04)) * 0.01 * (200e9_f64 / (12.0 * 7850.0)).sqrt();
+        let f_err = ((peak_hz - eb_f1) / eb_f1).abs();
+        eprintln!(
+            "Phase 4C Harmonic FRF (SolidCraft -> fea-worker): peak={peak_hz:.2} Hz (EB {eb_f1:.2} Hz, err={:.2}%), amp={peak_amp:.4e} m",
+            f_err * 100.0
+        );
+        assert!(f_err < 0.03, "harmonic resonance peak off by {:.2}%", f_err * 100.0);
+        assert_eq!(h["sweep"].as_array().unwrap().len(), 41);
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("harmonic FXSF v2");
+        assert!(sf.frames.len() >= 10);
+
+        let html_path = cache_dir.join("cant_frf.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cant-frf", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Harmonic") && html.contains("<svg"), "harmonic HTML missing FRF SVG chart");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

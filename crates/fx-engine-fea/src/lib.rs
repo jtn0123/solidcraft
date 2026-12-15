@@ -12,6 +12,7 @@ pub mod converge;
 pub mod export_vtu;
 pub mod report_html;
 pub mod schema;
+pub mod sweep;
 pub mod worker;
 
 /// The specific heat bounds the engine accepts, for the panel's editor.
@@ -37,8 +38,8 @@ use solidcraft_exchange::{BodyName, Options, Tolerance};
 use crate::schema::{
     SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult,
     SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams,
-    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult, SimTiesSuggestParams,
-    SimTiesSuggestResult,
+    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult, SimSweepParams, SimSweepResult,
+    SimTiesSuggestParams, SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -68,6 +69,7 @@ const CONVERGE_CONTRACT: TypedContract<SimConvergeParams> = TypedContract::new()
 const EXPORT_VTU_CONTRACT: TypedContract<SimExportVtuParams> = TypedContract::new();
 const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::new();
 const SUGGEST_TIES_CONTRACT: TypedContract<SimTiesSuggestParams> = TypedContract::new();
+const SWEEP_CONTRACT: TypedContract<SimSweepParams> = TypedContract::new();
 /// Longest file path a command accepts.
 const MAX_PATH_LEN: usize = 4096;
 
@@ -252,6 +254,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SUGGEST_TIES_CONTRACT)
         .output(output_schema_for::<SimTiesSuggestResult>)
         .params("study_id, tolerance_mm? (default 0.1), worker_bin? -> study_id, suggestions (never changes the study)"),
+    CommandSpec::new(sweep::SWEEP_CMD, "Parametric Design Sweep", solidcraft_engine::checked!("sim.sweep", sweep::run_sweep))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&SWEEP_CONTRACT)
+        .output(output_schema_for::<SimSweepResult>)
+        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir? -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
 ];
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {

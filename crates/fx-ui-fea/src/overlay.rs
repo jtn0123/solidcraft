@@ -1056,6 +1056,261 @@ pub fn scalar_field_mode(scale: &ResolvedScale, style: ContourStyle, palette: Sc
 }
 
 // ---------------------------------------------------------------------------------------------
+// Section cut
+// ---------------------------------------------------------------------------------------------
+
+/// The axis a section plane is normal to (`Off`: no cut).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SectionAxis {
+    #[default]
+    Off,
+    X,
+    Y,
+    Z,
+}
+
+impl SectionAxis {
+    /// Every choice, in panel order.
+    pub const ALL: &'static [SectionAxis] = &[SectionAxis::Off, SectionAxis::X, SectionAxis::Y, SectionAxis::Z];
+
+    /// The coordinate index the plane is normal to (`None` while off).
+    #[must_use]
+    pub const fn index(self) -> Option<usize> {
+        match self {
+            SectionAxis::Off => None,
+            SectionAxis::X => Some(0),
+            SectionAxis::Y => Some(1),
+            SectionAxis::Z => Some(2),
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            SectionAxis::Off => "Off",
+            SectionAxis::X => "X",
+            SectionAxis::Y => "Y",
+            SectionAxis::Z => "Z",
+        }
+    }
+}
+
+/// Smallest and largest cut position, as a share of the model's size along the axis, so the
+/// plane never sits exactly on the outermost skin.
+pub const SECTION_FRACTION_RANGE: (f32, f32) = (0.01, 0.99);
+
+/// A section plane through the results: everything past it along `axis` is cut away (`flip`
+/// keeps the other side), so the contour inside thick parts, holes and bonded interfaces shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionCut {
+    pub axis: SectionAxis,
+    /// Where the plane sits, as a share of the deformed model's size along `axis` (`0..1`).
+    pub fraction: f32,
+    /// Keep the side past the plane instead of the side before it.
+    pub flip: bool,
+}
+
+impl Default for SectionCut {
+    fn default() -> Self {
+        Self { axis: SectionAxis::Off, fraction: 0.5, flip: false }
+    }
+}
+
+impl SectionCut {
+    /// Whether a plane cuts the results.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.axis, SectionAxis::Off)
+    }
+
+    /// The fraction actually used: clamped to [`SECTION_FRACTION_RANGE`] (a non-finite one is the middle).
+    #[must_use]
+    pub fn clamped_fraction(&self) -> f32 {
+        if self.fraction.is_finite() { self.fraction.clamp(SECTION_FRACTION_RANGE.0, SECTION_FRACTION_RANGE.1) } else { 0.5 }
+    }
+
+    /// The plane through `bounds` (`[min, max]`, display mm), or `None` while off or when the
+    /// bounds are not finite.
+    #[must_use]
+    pub fn plane(&self, bounds: [[f32; 3]; 2]) -> Option<SectionPlane> {
+        let axis = self.axis.index()?;
+        let (lo, hi) = (*bounds[0].get(axis)?, *bounds[1].get(axis)?);
+        let cut = lo + self.clamped_fraction() * (hi - lo);
+        cut.is_finite().then_some(SectionPlane { axis, cut, flip: self.flip })
+    }
+}
+
+/// An exact axis-aligned cutting plane: a point `p` is kept when `p[axis] <= cut` (`>=` when flipped).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionPlane {
+    pub axis: usize,
+    /// The plane's coordinate along `axis` (display mm).
+    pub cut: f32,
+    pub flip: bool,
+}
+
+impl SectionPlane {
+    /// How far past the plane `p` is: kept when `<= 0`.
+    #[must_use]
+    pub fn past(&self, p: [f32; 3]) -> f32 {
+        let c = p.get(self.axis).copied().unwrap_or(self.cut);
+        if self.flip { self.cut - c } else { c - self.cut }
+    }
+
+    /// Whether `p` stays (on the plane counts as kept).
+    #[must_use]
+    pub fn keeps(&self, p: [f32; 3]) -> bool {
+        self.past(p) <= 0.0
+    }
+
+    /// The part of segment `a → b` on the kept side, with the share along it of each end
+    /// (`None`: all of it is cut away).
+    #[must_use]
+    pub fn clip_segment(&self, a: [f32; 3], b: [f32; 3]) -> Option<(f32, f32)> {
+        let (da, db) = (self.past(a), self.past(b));
+        match (da <= 0.0, db <= 0.0) {
+            (true, true) => Some((0.0, 1.0)),
+            (false, false) => None,
+            (true, false) => Some((0.0, crossing(da, db))),
+            (false, true) => Some((crossing(da, db), 1.0)),
+        }
+    }
+}
+
+/// The share along an edge from a point `da` past the plane to one `db` past it where it
+/// crosses the plane (the two lie on opposite sides).
+fn crossing(da: f32, db: f32) -> f32 {
+    let den = da - db;
+    if den != 0.0 && den.is_finite() { (da / den).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// `a + s (b - a)` component-wise.
+#[must_use]
+pub fn lerp3(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])]
+}
+
+/// The axis-aligned bounds `[min, max]` of the finite `points` (display mm).
+#[must_use]
+pub fn bounds_mm(points: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+    let mut out: Option<[[f32; 3]; 2]> = None;
+    for p in points.iter().filter(|p| p.iter().all(|c| c.is_finite())) {
+        let b = out.get_or_insert([*p, *p]);
+        for k in 0..3 {
+            b[0][k] = b[0][k].min(p[k]);
+            b[1][k] = b[1][k].max(p[k]);
+        }
+    }
+    out
+}
+
+/// The section plane through `overlay`'s deformed bounds (`None` while the cut is off).
+#[must_use]
+pub fn section_plane(overlay: &OverlayMesh, cut: SectionCut) -> Option<SectionPlane> {
+    if !cut.is_active() {
+        return None;
+    }
+    cut.plane(bounds_mm(&overlay.positions_mm)?)
+}
+
+/// One triangle corner carried through a cut: position, normal and value, each interpolated
+/// linearly along the edge it was cut from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipVertex {
+    pub p: [f32; 3],
+    pub n: [f32; 3],
+    pub v: f32,
+}
+
+impl ClipVertex {
+    fn lerp(self, other: ClipVertex, s: f32) -> ClipVertex {
+        ClipVertex { p: lerp3(self.p, other.p, s), n: lerp3(self.n, other.n, s), v: self.v + s * (other.v - self.v) }
+    }
+}
+
+/// What is left of one triangle after a cut: up to two triangles on the kept side (same
+/// winding) and, for a triangle the plane passes through, the cut edge across it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClippedTriangle {
+    tris: [[ClipVertex; 3]; 2],
+    count: usize,
+    /// The two points where the plane crosses the triangle (with their normals), when it does.
+    pub edge: Option<[ClipVertex; 2]>,
+}
+
+impl ClippedTriangle {
+    /// The whole triangle, uncut.
+    #[must_use]
+    pub fn whole(corners: [ClipVertex; 3]) -> Self {
+        let mut out = Self::default();
+        out.tris[0] = corners;
+        out.count = 1;
+        out
+    }
+
+    /// The kept triangles (none, one or two).
+    #[must_use]
+    pub fn tris(&self) -> &[[ClipVertex; 3]] {
+        self.tris.get(..self.count).unwrap_or(&[])
+    }
+}
+
+/// Cut triangle `corners` by `plane` exactly: a triangle wholly on the kept side comes back
+/// unchanged, one wholly past it comes back empty, and one the plane passes through comes back
+/// as the one or two triangles of its kept part plus the cut edge, every new corner's position,
+/// normal and value interpolated linearly along the edge it lies on.
+#[must_use]
+pub fn clip_triangle(plane: &SectionPlane, corners: [ClipVertex; 3]) -> ClippedTriangle {
+    let d = corners.map(|c| plane.past(c.p));
+    let mut out = ClippedTriangle::default();
+    if d.iter().all(|v| *v <= 0.0) {
+        return ClippedTriangle::whole(corners);
+    }
+    if !d.iter().any(|v| *v < 0.0) {
+        // Nothing strictly inside: at most an edge lies on the plane, which the kept neighbour draws.
+        return out;
+    }
+    // Sutherland–Hodgman against one plane: the kept polygon has three or four corners.
+    let mut poly = [ClipVertex::default(); 4];
+    let mut len = 0usize;
+    let mut on_plane = [ClipVertex::default(); 2];
+    let mut on_len = 0usize;
+    fn push(buf: &mut [ClipVertex], len: &mut usize, v: ClipVertex) {
+        if let Some(slot) = buf.get_mut(*len) {
+            *slot = v;
+            *len += 1;
+        }
+    }
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (a, b, da, db) = (corners[i], corners[j], d[i], d[j]);
+        if da <= 0.0 {
+            push(&mut poly, &mut len, a);
+            if da == 0.0 {
+                push(&mut on_plane, &mut on_len, a);
+            }
+        }
+        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+            let x = a.lerp(b, crossing(da, db));
+            push(&mut poly, &mut len, x);
+            push(&mut on_plane, &mut on_len, x);
+        }
+    }
+    if len >= 3 {
+        out.tris[0] = [poly[0], poly[1], poly[2]];
+        out.count = 1;
+        if len == 4 {
+            out.tris[1] = [poly[0], poly[2], poly[3]];
+            out.count = 2;
+        }
+    }
+    if on_len == 2 {
+        out.edge = Some(on_plane);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------------------------
 
@@ -1066,28 +1321,59 @@ pub struct DrawOptions {
     pub show_edges: bool,
     /// The undeformed shape as translucent glass with its face boundaries.
     pub show_ghost: bool,
+    /// The section plane cutting the contour, the ghost and the edges ([`section_plane`]).
+    pub section: Option<SectionPlane>,
 }
+
+/// Width (pixels) of the cut boundary drawn where the section plane meets the surface.
+pub const SECTION_EDGE_WIDTH: f32 = 2.0;
 
 fn tri_corners(points: &[[f32; 3]], normals: &[[f32; 3]], tri: [u32; 3]) -> Option<[([f32; 3], [f32; 3]); 3]> {
     let get = |i: u32| -> Option<([f32; 3], [f32; 3])> { Some((*points.get(i as usize)?, *normals.get(i as usize)?)) };
     Some([get(tri[0])?, get(tri[1])?, get(tri[2])?])
 }
 
+/// Every kept part of the triangle with `corners` and corner `values`: the whole triangle without
+/// a section, else what [`clip_triangle`] leaves (with the cut edge).
+fn section_parts(section: Option<&SectionPlane>, corners: [([f32; 3], [f32; 3]); 3], values: [f32; 3]) -> ClippedTriangle {
+    let verts = [0, 1, 2].map(|c| ClipVertex { p: corners[c].0, n: corners[c].1, v: values[c] });
+    match section {
+        Some(plane) => clip_triangle(plane, verts),
+        None => ClippedTriangle::whole(verts),
+    }
+}
+
+/// The kept part of segment `a → b` (with normals `na`, `nb`), or `None` when cut away.
+fn section_segment(section: Option<&SectionPlane>, a: [f32; 3], b: [f32; 3], na: [f32; 3], nb: [f32; 3]) -> Option<([f32; 3], [f32; 3], [[f32; 3]; 2])> {
+    let Some(plane) = section else { return Some((a, b, [na, nb])) };
+    let (s0, s1) = plane.clip_segment(a, b)?;
+    (s1 > s0).then(|| (lerp3(a, b, s0), lerp3(a, b, s1), [lerp3(na, nb, s0), lerp3(na, nb, s1)]))
+}
+
 /// Push the contour overlay mesh (valued triangles for `AnalysisMode::ScalarField`), the optional
-/// undeformed ghost and the optional element wireframe into the live `GpuScene`.
+/// undeformed ghost and the optional element wireframe into the live `GpuScene`. With a section
+/// plane, every triangle and edge is cut exactly at the plane and the cut boundary is drawn in
+/// the accent colour.
 pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions) {
     let tk = Tokens::get();
     let base = sc.color(NEUTRAL_RGBA);
+    let section = opts.section.as_ref();
+    let cut_col = section.map(|_| sc.color(tk.accent.to_srgba_unmultiplied()));
     for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
         let Some(corners) = tri_corners(&overlay.positions_mm, &overlay.normals, *tri) else { continue };
-        for c in 0..3 {
-            let (p, n) = corners[c];
-            if overlay.field_available {
-                // Raw values: the shader needs those past the scale for its highlight and clip.
-                sc.tri_value(p, n, base, vals[c]);
-            } else {
-                sc.tri(p, n, base);
+        let parts = section_parts(section, corners, *vals);
+        for part in parts.tris() {
+            for c in part {
+                if overlay.field_available {
+                    // Raw values: the shader needs those past the scale for its highlight and clip.
+                    sc.tri_value(c.p, c.n, base, c.v);
+                } else {
+                    sc.tri(c.p, c.n, base);
+                }
             }
+        }
+        if let (Some(col), Some([a, b])) = (cut_col, parts.edge) {
+            sc.lifted_line(a.p, b.p, col, SECTION_EDGE_WIDTH, [a.n, b.n]);
         }
     }
 
@@ -1096,14 +1382,18 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
         let ghost = sc.color(GHOST_RGBA);
         for tri in &overlay.tri_indices {
             let Some(corners) = tri_corners(&overlay.undeformed_mm, &overlay.undeformed_normals, *tri) else { continue };
-            for (p, n) in corners {
-                sc.glass_tri(p, n, ghost);
+            for part in section_parts(section, corners, [0.0; 3]).tris() {
+                for c in part {
+                    sc.glass_tri(c.p, c.n, ghost);
+                }
             }
         }
         if !opts.show_edges {
             let edge = sc.color(GHOST_EDGE_RGBA);
             for e in &overlay.feature_edges {
-                if let (Some(&a), Some(&b)) = (overlay.undeformed_mm.get(e[0] as usize), overlay.undeformed_mm.get(e[1] as usize)) {
+                if let (Some(&a), Some(&b)) = (overlay.undeformed_mm.get(e[0] as usize), overlay.undeformed_mm.get(e[1] as usize))
+                    && let Some((a, b, _)) = section_segment(section, a, b, [0.0; 3], [0.0; 3])
+                {
                     sc.line(a, b, edge, 1.0, false);
                 }
             }
@@ -1116,8 +1406,9 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
             let (a, b) = (e[0] as usize, e[1] as usize);
             if let (Some(&p0), Some(&p1), Some(&n0), Some(&n1)) =
                 (overlay.positions_mm.get(a), overlay.positions_mm.get(b), overlay.normals.get(a), overlay.normals.get(b))
+                && let Some((p0, p1, normals)) = section_segment(section, p0, p1, n0, n1)
             {
-                sc.lifted_line(p0, p1, edge_col, 1.0, [n0, n1]);
+                sc.lifted_line(p0, p1, edge_col, 1.0, normals);
             }
         }
     }
@@ -1440,7 +1731,7 @@ mod tests {
         let line_size = solidcraft_viewport_gpu::view::LINE_SIZE;
         let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 1000.0, None);
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: None });
         // One valued vertex per corner: no CPU band splitting.
         assert_eq!(sc.tris.len() / tri_size, 6);
         assert!(sc.glass.is_empty());
@@ -1448,13 +1739,138 @@ mod tests {
 
         // The ghost: the undeformed triangles as glass, outlined by its face boundaries.
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: None });
         assert_eq!(sc.tris.len() / tri_size, 6);
         assert_eq!(sc.glass.len() / tri_size, 6, "every undeformed triangle as glass");
         assert_eq!(sc.lines.len() / line_size, ov.feature_edges.len());
 
         // A missing field draws the bare shape without values.
         let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions::default());
+        assert_eq!(sc.tris.len() / tri_size, 6);
+    }
+
+    fn cv(p: [f32; 3], v: f32) -> ClipVertex {
+        ClipVertex { p, n: [0.0, 0.0, 1.0], v }
+    }
+
+    /// Twice the signed area of a triangle in the XY plane (positive: counter-clockwise).
+    fn area2(t: &[ClipVertex; 3]) -> f32 {
+        (t[1].p[0] - t[0].p[0]) * (t[2].p[1] - t[0].p[1]) - (t[2].p[0] - t[0].p[0]) * (t[1].p[1] - t[0].p[1])
+    }
+
+    #[test]
+    fn section_cut_clips_triangles_exactly() {
+        let tri = [cv([0.0, 0.0, 0.0], 0.0), cv([10.0, 0.0, 0.0], 10.0), cv([10.0, 10.0, 0.0], 20.0)];
+        let keep_below = |cut: f32| SectionPlane { axis: 0, cut, flip: false };
+
+        // Wholly on the kept side: unchanged, no cut edge.
+        let r = clip_triangle(&keep_below(20.0), tri);
+        assert_eq!(r.tris(), &[tri]);
+        assert!(r.edge.is_none());
+        // Wholly past the plane: nothing.
+        let r = clip_triangle(&keep_below(-1.0), tri);
+        assert!(r.tris().is_empty() && r.edge.is_none());
+
+        // One corner kept, two cut away: one triangle and the cut edge, values exact.
+        let r = clip_triangle(&keep_below(2.5), tri);
+        assert_eq!(r.tris().len(), 1);
+        let kept = r.tris()[0];
+        assert_eq!(kept[0], tri[0]);
+        assert_eq!((kept[1].p, kept[1].v), ([2.5, 0.0, 0.0], 2.5));
+        assert_eq!((kept[2].p, kept[2].v), ([2.5, 2.5, 0.0], 5.0));
+        assert_eq!(kept[1].n, [0.0, 0.0, 1.0], "normals interpolate along the edge");
+        let [e0, e1] = r.edge.unwrap();
+        assert_eq!((e0.p, e0.v, e1.p, e1.v), ([2.5, 0.0, 0.0], 2.5, [2.5, 2.5, 0.0], 5.0), "the cut edge carries the exact values");
+        assert!(area2(&kept) > 0.0, "the winding is kept");
+        assert_eq!(area2(&kept), 2.0 * 3.125);
+
+        // Flipped: the other two corners kept, as two triangles, with the same cut edge.
+        let flipped = SectionPlane { flip: true, ..keep_below(2.5) };
+        let r = clip_triangle(&flipped, tri);
+        assert_eq!(r.tris().len(), 2);
+        assert!(r.tris().iter().all(|t| area2(t) > 0.0));
+        let area: f32 = r.tris().iter().map(area2).sum();
+        assert_eq!(area, 2.0 * (50.0 - 3.125), "kept and cut-away parts make the whole triangle");
+        assert!(r.tris().iter().flatten().all(|c| c.p[0] >= 2.5), "flip keeps x >= cut");
+        let [e0, e1] = r.edge.unwrap();
+        assert_eq!((e0.v.min(e1.v), e0.v.max(e1.v)), (2.5, 5.0));
+
+        // A corner on the plane: one triangle and an edge from that corner; an edge lying on
+        // the plane of a triangle past it draws nothing (its kept neighbour draws the edge).
+        let through = [cv([5.0, 0.0, 0.0], 1.0), cv([0.0, 5.0, 0.0], 2.0), cv([10.0, 5.0, 0.0], 4.0)];
+        let r = clip_triangle(&keep_below(5.0), through);
+        assert_eq!(r.tris().len(), 1);
+        let [e0, e1] = r.edge.unwrap();
+        assert_eq!((e0.p, e1.p, e1.v), ([5.0, 0.0, 0.0], [5.0, 5.0, 0.0], 3.0));
+        let on_plane = [cv([0.0, 0.0, 0.0], 0.0), cv([5.0, 0.0, 0.0], 0.0), cv([0.0, 5.0, 0.0], 0.0)];
+        let r = clip_triangle(&keep_below(0.0), on_plane);
+        assert!(r.tris().is_empty() && r.edge.is_none());
+
+        // Hostile corners never panic.
+        let bad = [cv([f32::NAN, 0.0, 0.0], 0.0), cv([f32::INFINITY, 0.0, 0.0], 0.0), cv([-1.0, 0.0, 0.0], 0.0)];
+        let _ = clip_triangle(&keep_below(0.0), bad);
+    }
+
+    #[test]
+    fn section_cut_planes_follow_the_bounds_axis_fraction_and_flip() {
+        let bounds = [[0.0, -10.0, 5.0], [120.0, 10.0, 5.0]];
+        assert!(SectionCut::default().plane(bounds).is_none(), "off by default");
+        assert_eq!((SectionCut::default().fraction, SectionCut::default().flip), (0.5, false));
+        let x = SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false }.plane(bounds).unwrap();
+        assert_eq!((x.axis, x.cut), (0, 60.0));
+        assert!(x.keeps([60.0, 0.0, 0.0]) && x.keeps([10.0, 0.0, 0.0]) && !x.keeps([61.0, 0.0, 0.0]));
+        let y = SectionCut { axis: SectionAxis::Y, fraction: 0.25, flip: true }.plane(bounds).unwrap();
+        assert_eq!((y.axis, y.cut), (1, -5.0));
+        assert!(y.keeps([0.0, 0.0, 0.0]) && !y.keeps([0.0, -6.0, 0.0]), "flip keeps the far side");
+        // The fraction is clamped off the outer skin; a hostile one sits in the middle.
+        let z = SectionCut { axis: SectionAxis::Z, fraction: 7.0, flip: false };
+        assert_eq!(z.clamped_fraction(), 0.99);
+        assert_eq!(SectionCut { fraction: f32::NAN, ..z }.clamped_fraction(), 0.5);
+        let x0 = SectionCut { axis: SectionAxis::X, fraction: -1.0, flip: false }.plane(bounds).unwrap();
+        assert!((x0.cut - 1.2).abs() < 1e-5);
+        assert_eq!(bounds_mm(&[[1.0, 2.0, 3.0], [f32::NAN, 0.0, 0.0], [-1.0, 5.0, 0.0]]), Some([[-1.0, 2.0, 0.0], [1.0, 5.0, 3.0]]));
+        assert!(bounds_mm(&[]).is_none());
+        // Segments keep the part on the kept side.
+        assert_eq!(x.clip_segment([0.0; 3], [120.0, 0.0, 0.0]), Some((0.0, 0.5)));
+        assert_eq!(x.clip_segment([120.0, 0.0, 0.0], [0.0; 3]), Some((0.5, 1.0)));
+        assert_eq!(x.clip_segment([70.0, 0.0, 0.0], [80.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn draw_overlay_cuts_the_contour_ghost_and_edges_at_the_section() {
+        let sf = corner_field();
+        let (tri_size, line_size) = (solidcraft_viewport_gpu::view::TRI_SIZE, solidcraft_viewport_gpu::view::LINE_SIZE);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
+        let cut = SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false };
+        let plane = section_plane(&ov, cut).unwrap();
+        assert_eq!(plane.cut, 5.0);
+        let xs = |bytes: &[u8]| -> Vec<f32> {
+            bytes.chunks_exact(tri_size).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect()
+        };
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: Some(plane) });
+        // Square [0,10]² as two triangles: x <= 5 keeps one triangle of each, both cut.
+        assert_eq!(sc.tris.len() / tri_size, 3 * 3, "[0,1,2] keeps a quad (two triangles), [1,3,2] one triangle");
+        assert!(xs(&sc.tris).iter().all(|x| *x <= 5.0 + 1e-6), "nothing past the plane");
+        assert!(xs(&sc.glass).iter().all(|x| *x <= 5.0 + 1e-6), "the ghost is cut too");
+        assert_eq!(sc.glass.len(), sc.tris.len());
+        // Two cut edges (one per triangle) plus the ghost's outline kept below the plane.
+        let cut_edges = 2;
+        let ghost_lines = ov
+            .feature_edges
+            .iter()
+            .filter(|e| plane.clip_segment(ov.undeformed_mm[e[0] as usize], ov.undeformed_mm[e[1] as usize]).is_some_and(|(a, b)| b > a))
+            .count();
+        assert_eq!(sc.lines.len() / line_size, cut_edges + ghost_lines);
+        // Flipped, the other half shows.
+        let mut sc = GpuScene::default();
+        let flipped = SectionPlane { flip: true, ..plane };
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: Some(flipped) });
+        assert!(xs(&sc.tris).iter().all(|x| *x >= 5.0 - 1e-6));
+        assert_eq!(sc.tris.len() / tri_size, 3 * 3);
+        // Without a section everything draws, as before.
         let mut sc = GpuScene::default();
         draw_overlay(&ov, &mut sc, DrawOptions::default());
         assert_eq!(sc.tris.len() / tri_size, 6);

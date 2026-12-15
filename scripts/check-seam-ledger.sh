@@ -23,6 +23,7 @@ CHANGED="$(
 )"
 
 ALLOWED_EXACT=(
+  "AGENTS.md"
   "Cargo.toml"
   "Cargo.lock"
   "THIRD-PARTY-LICENSES.txt"
@@ -45,12 +46,14 @@ ALLOWED_EXACT=(
   "scripts/check-seam-ledger.sh"
   "scripts/run-fea-dev.sh"
   "scripts/bundle-fea-macos.sh"
+  "skills/README.md"
 )
 
 ALLOWED_PREFIXES=(
   "crates/fx-"
   "assets/locales/pending/fx-"
   "docs/fx-"
+  "skills/solidcraft-fea/"
 )
 
 is_allowed() {

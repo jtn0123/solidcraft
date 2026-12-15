@@ -12,7 +12,7 @@ use solidcraft_viewport::ScalarPalette;
 
 use crate::overlay::{
     FieldSample, FrameSel, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb, corner_value,
-    frame_displacements, palette_rgb,
+    frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
 };
 
 /// Pick radius of the probe, in screen points.
@@ -143,15 +143,21 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
 pub fn probe_at_screen_pos(st: &State, screen_pos: Pos2, project: &ProjectFn<'_>) -> Option<ProbeHit> {
     let overlay = st.cached_overlay.as_ref()?;
     let r2 = PROBE_RADIUS_PX * PROBE_RADIUS_PX;
+    // Nodes the section plane cuts away are hidden, so they cannot be picked.
+    let plane = section_plane(overlay, st.section);
+    let shown = |p: [f32; 3]| plane.is_none_or(|pl| pl.keeps(p));
     let mut best: Option<(u32, f32)> = None;
     for (i, p) in overlay.positions_mm.iter().enumerate() {
+        if !shown(*p) {
+            continue;
+        }
         let Some(q) = project(*p) else { continue };
         let d2 = (q - screen_pos).length_sq();
         if d2 <= r2 && best.is_none_or(|(_, b)| d2 < b) {
             best = Some((i as u32, d2));
         }
     }
-    let pin_d2 = |s: &FieldSample| project(s.pos_mm).map(|q| (q - screen_pos).length_sq()).filter(|d2| *d2 <= r2);
+    let pin_d2 = |s: &FieldSample| shown(s.pos_mm).then(|| project(s.pos_mm)).flatten().map(|q| (q - screen_pos).length_sq()).filter(|d2| *d2 <= r2);
     let mut snap: Option<(FieldSample, f32)> = None;
     for s in [overlay.max_sample, overlay.min_sample].into_iter().flatten() {
         if let Some(d2) = pin_d2(&s)
@@ -407,6 +413,97 @@ pub fn paint_probe(painter: &Painter, overlay: &OverlayMesh, hit: &ProbeHit, pro
     paint_callout(painter, pos, offset, rect, galley, accent);
 }
 
+/// Samples a path plot takes along the line from point A to point B (both ends included).
+pub const PATH_SAMPLE_COUNT: usize = 32;
+
+/// One sample of the path plot: how far along A → B it is, the plotted value there (display
+/// units) and the surface node it was read at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathSample {
+    /// Distance from A along the straight line A → B (display mm).
+    pub dist_mm: f32,
+    pub value: f32,
+    /// Deformed position of the node read (display mm).
+    pub pos_mm: [f32; 3],
+    /// The surface node read.
+    pub vertex: u32,
+}
+
+/// The plotted value at every overlay node: the largest of the triangle corners that meet there
+/// (what the probe reads at a node); NaN at a node no triangle uses.
+#[must_use]
+pub fn vertex_values(overlay: &OverlayMesh) -> Vec<f32> {
+    let mut out = vec![f32::NAN; overlay.positions_mm.len()];
+    for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
+        for (i, v) in tri.iter().zip(vals) {
+            if let Some(slot) = out.get_mut(*i as usize) {
+                *slot = slot.max(*v);
+            }
+        }
+    }
+    out
+}
+
+/// The overlay node nearest `q` (squared distance; the lowest index wins a tie).
+fn nearest_node(points: &[[f32; 3]], q: [f32; 3]) -> Option<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    for (i, p) in points.iter().enumerate() {
+        let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if d2.is_finite() && best.is_none_or(|(_, b)| d2 < b) {
+            best = Some((u32::try_from(i).ok()?, d2));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// [`PATH_SAMPLE_COUNT`] evenly spaced samples of the plotted field along the straight line from
+/// node `a` to node `b` of `overlay`: each reads the node nearest its point on the line (the ends
+/// read `a` and `b` themselves), at distance `s · |B − A|`. Empty when the field is not in the
+/// results or a node is out of range; samples at a node without a value are left out.
+#[must_use]
+pub fn sample_path(overlay: &OverlayMesh, a: u32, b: u32) -> Vec<PathSample> {
+    let (Some(&pa), Some(&pb)) = (overlay.positions_mm.get(a as usize), overlay.positions_mm.get(b as usize)) else { return Vec::new() };
+    if !overlay.field_available {
+        return Vec::new();
+    }
+    let values = vertex_values(overlay);
+    let len_mm = magnitude3([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]);
+    let last = PATH_SAMPLE_COUNT - 1;
+    (0..PATH_SAMPLE_COUNT)
+        .filter_map(|i| {
+            let s = i as f32 / last as f32;
+            let vertex = match i {
+                0 => a,
+                _ if i == last => b,
+                _ => nearest_node(&overlay.positions_mm, lerp3(pa, pb, s))?,
+            };
+            let value = values.get(vertex as usize).copied().filter(|v| v.is_finite())?;
+            let pos_mm = *overlay.positions_mm.get(vertex as usize)?;
+            Some(PathSample { dist_mm: s * len_mm, value, pos_mm, vertex })
+        })
+        .collect()
+}
+
+/// Paint the path line from A to B with its end dots and `A` / `B` tags (on top of the model,
+/// so it always reads); only A while B is still to be picked.
+pub fn paint_path(painter: &Painter, overlay: &OverlayMesh, a: Option<u32>, b: Option<u32>, project: &ProjectFn<'_>) {
+    let t = Tokens::get();
+    let at = |v: Option<u32>| v.and_then(|v| overlay.positions_mm.get(v as usize).copied()).and_then(project);
+    let (pa, pb) = (at(a), at(b));
+    let accent = t.accent;
+    if let (Some(pa), Some(pb)) = (pa, pb) {
+        painter.line_segment([pa, pb], Stroke::new(4.0, t.overlay));
+        painter.line_segment([pa, pb], Stroke::new(2.0, accent));
+    }
+    let clip = painter.clip_rect();
+    for (pos, text, offset) in [(pa, "A", vec2(-16.0, -20.0)), (pb, "B", vec2(16.0, -20.0))] {
+        let Some(pos) = pos.filter(|p| clip.contains(*p)) else { continue };
+        let (rect, galley) = callout_rect(painter, pos, offset, text);
+        paint_callout(painter, pos, offset, rect, galley, accent);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +584,39 @@ mod tests {
         assert!(probe_at_screen_pos(&st, pos2(-500.0, -500.0), &ortho).is_none());
         // Nothing projects: no hit, no panic.
         assert!(probe_at_screen_pos(&st, pos2(50.0, 400.0), &|_| None).is_none());
+    }
+
+    #[test]
+    fn path_sampling_handles_missing_fields_bad_nodes_and_hidden_nodes() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(sample_path(&ov, 0, 99).is_empty(), "a node out of range samples nothing");
+        let s = sample_path(&ov, 2, 3);
+        assert_eq!(s.len(), PATH_SAMPLE_COUNT);
+        assert_eq!((s[0].pos_mm, s[31].pos_mm), (ov.positions_mm[2], ov.positions_mm[3]));
+        let mut missing = ov.clone();
+        missing.field_available = false;
+        assert!(sample_path(&missing, 0, 1).is_empty(), "no field, no plot");
+        let v = vertex_values(&ov);
+        assert_eq!(v.len(), ov.positions_mm.len());
+        assert!(v.iter().all(|x| x.is_finite()));
+
+        // A node the section plane cuts away cannot be probed or picked.
+        let far = ov.positions_mm[1];
+        assert_eq!(probe_at_screen_pos(&st, ortho(far).unwrap(), &ortho).map(|h| h.vertex), Some(1));
+        st.section = crate::overlay::SectionCut { axis: crate::overlay::SectionAxis::X, fraction: 0.5, flip: false };
+        assert_ne!(probe_at_screen_pos(&st, ortho(far).unwrap(), &ortho).map(|h| h.vertex), Some(1));
+
+        // The path paints without panicking, with only A, both ends, or ends that do not project.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_path(ui.painter(), &ov, Some(0), None, &ortho);
+            paint_path(ui.painter(), &ov, Some(0), Some(1), &ortho);
+            paint_path(ui.painter(), &ov, Some(0), Some(1), &|_| None);
+            paint_path(ui.painter(), &ov, Some(77), Some(78), &ortho);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

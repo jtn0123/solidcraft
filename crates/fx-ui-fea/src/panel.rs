@@ -9,6 +9,7 @@ use fx_fea_types::{
     WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary,
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
+use fx_fea_types::{SweepPoint, SweepReport};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -17,10 +18,10 @@ use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{
-    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, auto_deform_scale_for_frame, banded_rgb, quantity_available,
-    quantity_available_with,
+    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, SectionAxis, SectionCut, auto_deform_scale_for_frame, banded_rgb,
+    quantity_available, quantity_available_with, section_plane,
 };
-use crate::pins::{ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
+use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
 use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
@@ -178,6 +179,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let mut cancel_solve = false;
     let mut rebuild_overlay_needed = false;
     let mut trust = TrustActions::default();
+    let mut sweep = SweepActions::default();
 
     let shown = container
         .area(Id::unique("fx_fea_simulation_panel"))
@@ -216,6 +218,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 show_solve_bar(st, active, &readiness, ui, &mut start_solve_study, &mut cancel_solve);
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
                                 show_trust_section(st, active, ui, &mut trust);
+                                show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
                                 ui.add_space(t.space_4);
                                 show_study_editor(st, session, active, &picked, ui, &mut actions);
                             } else {
@@ -248,6 +251,16 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     if trust.converge {
         if let Err(why) = crate::converge_selected(st, session) {
             st.last_converge_error = Some(why);
+        }
+        ctx.request_repaint();
+    }
+    if sweep.cancel {
+        st.cancel_sweep();
+        ctx.request_repaint();
+    }
+    if sweep.run {
+        if let Err(why) = crate::sweep_selected(st, session) {
+            st.sweep_error = Some(why);
         }
         ctx.request_repaint();
     }
@@ -2740,11 +2753,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
                     show_legend(st, ui, &overlay);
                 }
             }
-            if let Some(hit) = st.probe.clone() {
-                show_probe_readout(st, ui, &hit);
-            } else if st.probe_mode {
-                ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
-            }
+            show_inspect_tools(st, ui, true);
         }
         return;
     }
@@ -2819,11 +2828,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
                 show_legend(st, ui, &overlay);
             }
         }
-        if let Some(hit) = st.probe.clone() {
-            show_probe_readout(st, ui, &hit);
-        } else if st.probe_mode {
-            ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
-        }
+        show_inspect_tools(st, ui, true);
     }
 }
 
@@ -2904,11 +2909,7 @@ fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurf
             show_legend(st, ui, &overlay);
         }
     }
-    if let Some(hit) = st.probe.clone() {
-        show_probe_readout(st, ui, &hit);
-    } else if st.probe_mode && !sf.frames.is_empty() {
-        ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
-    }
+    show_inspect_tools(st, ui, !sf.frames.is_empty());
 }
 
 /// The 3D view controls of a harmonic result: view toggles, the displacement chips, the
@@ -2942,11 +2943,7 @@ fn show_harmonic_view(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, 
             show_legend(st, ui, &overlay);
         }
     }
-    if let Some(hit) = st.probe.clone() {
-        show_probe_readout(st, ui, &hit);
-    } else if st.probe_mode && !sf.frames.is_empty() {
-        ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
-    }
+    show_inspect_tools(st, ui, !sf.frames.is_empty());
 }
 
 /// The automatic mode-shape amplitude, as a percentage of the model's size.
@@ -3840,6 +3837,268 @@ fn show_convergence(ui: &mut egui::Ui, report: &ConvergenceReport) {
     ui.add(egui::Label::new(RichText::new(&report.explanation).size(t.font_small).color(fg)).wrap());
 }
 
+/// What the Parametric Design Sweep section asked for this frame.
+#[derive(Debug, Default)]
+struct SweepActions {
+    run: bool,
+    cancel: bool,
+}
+
+/// Shown when the design has no user parameter to sweep.
+pub const SWEEP_NO_PARAMS_HINT: &str = "Add a user parameter (Parameters) to sweep design dimensions.";
+/// Size of the inline sweep chart (points).
+pub const SWEEP_CHART_SIZE: Vec2 = Vec2::new(240.0, 105.0);
+/// Inner margin of the sweep chart's plot area (points).
+const SWEEP_CHART_PAD: f32 = 14.0;
+
+/// The headline result a sweep's table and chart show: the first one its points carry, in the
+/// order stress, first frequency, temperature, buckling load factor, displacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepMetric {
+    Stress,
+    Frequency,
+    Temperature,
+    LoadFactor,
+    Displacement,
+}
+
+impl SweepMetric {
+    const ORDER: [Self; 5] = [Self::Stress, Self::Frequency, Self::Temperature, Self::LoadFactor, Self::Displacement];
+
+    /// The metric `report`'s points carry, if any point carries one.
+    #[must_use]
+    pub fn for_report(report: &SweepReport) -> Option<Self> {
+        Self::ORDER.into_iter().find(|m| report.points.iter().any(|p| m.value(p).is_some()))
+    }
+
+    /// The column heading, with its display unit.
+    #[must_use]
+    pub fn header(self) -> &'static str {
+        match self {
+            Self::Stress => "Stress (MPa)",
+            Self::Frequency => "Freq (Hz)",
+            Self::Temperature => "Temp (°C)",
+            Self::LoadFactor => "Load factor",
+            Self::Displacement => "Disp (mm)",
+        }
+    }
+
+    /// `point`'s value in the display unit, when finite.
+    #[must_use]
+    pub fn value(self, point: &SweepPoint) -> Option<f64> {
+        let v = match self {
+            Self::Stress => point.max_von_mises_pa.map(|v| v / 1e6),
+            Self::Frequency => point.first_freq_hz,
+            Self::Temperature => point.max_temperature_c,
+            Self::LoadFactor => point.critical_blf,
+            Self::Displacement => point.max_displacement_m.map(|v| v * 1e3),
+        }?;
+        v.is_finite().then_some(v)
+    }
+}
+
+/// The sweep chart's points inside `rect`, one per point with a finite value and `metric`
+/// (X = swept value, Y = metric, rising upwards), in rising swept value.
+#[must_use]
+pub fn sweep_chart_points(report: &SweepReport, metric: SweepMetric, rect: Rect) -> Vec<egui::Pos2> {
+    let mut pairs: Vec<(f64, f64)> =
+        report.points.iter().filter(|p| p.value.is_finite()).filter_map(|p| metric.value(p).map(|m| (p.value, m))).collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((first, last)) = pairs.first().zip(pairs.last()) else {
+        return Vec::new();
+    };
+    let (x_lo, x_hi) = (first.0, last.0);
+    let y_lo = pairs.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let y_hi = pairs.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let span = |lo: f64, hi: f64| if hi - lo > 0.0 && (hi - lo).is_finite() { hi - lo } else { 1.0 };
+    let (x_span, y_span) = (span(x_lo, x_hi), span(y_lo, y_hi));
+    let plot = rect.shrink(SWEEP_CHART_PAD);
+    // A single point, or a flat metric, sits in the middle.
+    let frac = |v: f64, lo: f64, s: f64, flat: bool| if flat { 0.5 } else { ((v - lo) / s).clamp(0.0, 1.0) as f32 };
+    let x_flat = x_hi <= x_lo;
+    let y_flat = y_hi <= y_lo;
+    pairs
+        .iter()
+        .map(|(x, y)| {
+            pos2(plot.left() + frac(*x, x_lo, x_span, x_flat) * plot.width(), plot.bottom() - frac(*y, y_lo, y_span, y_flat) * plot.height())
+        })
+        .collect()
+}
+
+/// The inline sweep chart (theme colours only): axes, the metric against the swept value with a
+/// dot per point, and the value range on the axes.
+fn draw_sweep_chart(ui: &mut egui::Ui, report: &SweepReport, metric: SweepMetric) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(SWEEP_CHART_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(SWEEP_CHART_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    let points = sweep_chart_points(report, metric, rect);
+    if points.len() > 1 {
+        painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, t.accent)));
+    }
+    for p in &points {
+        painter.circle_filled(*p, 2.2, t.accent);
+    }
+    let small = egui::FontId::proportional(t.font_small);
+    let finite: Vec<f64> = report.points.iter().filter_map(|p| metric.value(p)).collect();
+    let y_hi = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let y_lo = finite.iter().copied().fold(f64::INFINITY, f64::min);
+    let xs: Vec<f64> = report.points.iter().map(|p| p.value).filter(|v| v.is_finite()).collect();
+    let x_lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let x_hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, metric.header(), small.clone(), t.text_dim);
+    if y_hi.is_finite() && y_lo.is_finite() {
+        painter.text(plot.right_top(), egui::Align2::RIGHT_BOTTOM, format!("{} – {}", fmt_num(y_lo), fmt_num(y_hi)), small.clone(), t.text_dim);
+    }
+    if x_hi.is_finite() && x_lo.is_finite() {
+        let unit = report.unit.trim();
+        painter.text(plot.left_bottom(), egui::Align2::LEFT_TOP, format!("{} {unit}", fmt_num(x_lo)), small.clone(), t.text_dim);
+        painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("{} {unit}", fmt_num(x_hi)), small, t.text_dim);
+    }
+    resp.backing_on_hover_text(format!("{} against `{}`, one dot per solved design point", metric.header(), report.parameter));
+}
+
+/// The `parameters.change` command that applies `point`'s value to the swept parameter.
+#[must_use]
+pub fn sweep_apply_action(report: &SweepReport, point: &SweepPoint) -> (String, Value) {
+    ("parameters.change".to_owned(), json!({"name": report.parameter, "expression": point.expression}))
+}
+
+/// The sweep's results: one row per point (value, mass, headline metric, safety factor and an
+/// Apply button), then the chart.
+fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let metric = SweepMetric::for_report(report);
+    let dash = || RichText::new("—").size(t.font_small).color(t.text_dim);
+    let cell = |text: String| RichText::new(text).size(t.font_small);
+    egui::Grid::new("fx_fea_sweep_table").num_columns(5).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+        let head = |text: &str| RichText::new(text).size(t.font_small).strong().color(t.text_dim);
+        ui.label(head("Value"));
+        ui.label(head("Mass (g)"));
+        ui.label(head(metric.map_or("Result", SweepMetric::header)));
+        ui.label(head("SF"));
+        ui.label("");
+        ui.end_row();
+        for point in &report.points {
+            ui.label(cell(point.expression.clone()));
+            if let Some(why) = point.error.as_deref() {
+                ui.label(dash());
+                ui.label(RichText::new("failed").size(t.font_small).color(t.form_error)).backing_on_hover_text(why);
+                ui.label(dash());
+                ui.label("");
+                ui.end_row();
+                continue;
+            }
+            match point.mass_kg.filter(|m| m.is_finite()) {
+                Some(kg) => ui.label(cell(fmt_num(kg * 1e3))),
+                None => ui.label(dash()),
+            };
+            match metric.and_then(|m| m.value(point)) {
+                Some(v) => ui.label(cell(fmt_num(v))),
+                None => ui.label(dash()),
+            };
+            match point.min_safety_factor.filter(|v| v.is_finite()) {
+                Some(sf) => ui.label(cell(format!("{sf:.2}"))),
+                None => ui.label(dash()),
+            };
+            let tip = format!("Set `{}` to {}", report.parameter, point.expression);
+            if ui.small_button("Apply").backing_on_hover_text(tip).clicked() {
+                actions.push(sweep_apply_action(report, point));
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(metric) = metric {
+        ui.add_space(t.space_2);
+        draw_sweep_chart(ui, report, metric);
+    }
+}
+
+/// The Parametric Design Sweep card: a collapsed section under Trust & Diagnostics.
+fn show_sweep_section(
+    st: &mut State,
+    session: &Session,
+    study: &FeaStudy,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+    out: &mut SweepActions,
+) {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    egui::CollapsingHeader::new(RichText::new("Parametric Design Sweep").strong().size(t.font_small).color(t.text_dim))
+        .id_salt("fx_fea_sweep_section")
+        .default_open(false)
+        .show(ui, |ui| sweep_body(st, session, study, ui, actions, out));
+}
+
+/// Inclusive range of a sweep's step count.
+const SWEEP_STEPS_RANGE: std::ops::RangeInclusive<u32> = 2..=25;
+const _: () = assert!(*SWEEP_STEPS_RANGE.start() as usize == fx_fea_types::MIN_SWEEP_POINTS);
+const _: () = assert!(*SWEEP_STEPS_RANGE.end() as usize == fx_fea_types::MAX_SWEEP_POINTS);
+
+/// The sweep card's body: the parameter and range, Run Sweep (or Cancel with progress while it
+/// runs), why the last sweep failed, and the selected study's last report.
+fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>, out: &mut SweepActions) {
+    let t = Tokens::get();
+    let params = fx_engine_fea::sweep::list_user_parameters(&session.doc);
+    if params.is_empty() {
+        ui.add(egui::Label::new(RichText::new(SWEEP_NO_PARAMS_HINT).size(t.font_small).color(t.text_dim)).wrap());
+    } else {
+        let mut idx = params.iter().position(|(name, _, _)| *name == st.sweep_param).unwrap_or(0);
+        let options: Vec<String> = params.iter().map(|(name, expr, _)| format!("{name} = {expr}")).collect();
+        let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Parameter").size(t.font_small));
+            solidcraft_ui_kit::dropdown(ui, "fx_fea_sweep_param", &mut idx, &option_refs);
+        });
+        let unit = params.get(idx).map(|(_, _, unit)| unit.trim().to_owned()).unwrap_or_default();
+        if let Some((name, _, _)) = params.get(idx) {
+            st.sweep_param.clone_from(name);
+        }
+        let suffix = if unit.is_empty() || unit.eq_ignore_ascii_case("none") { String::new() } else { format!(" {unit}") };
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [("Min", &mut st.sweep_min), ("Max", &mut st.sweep_max)] {
+                ui.label(RichText::new(label).size(t.font_small));
+                let mut shown = *value;
+                if ui.add(egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str())).changed() && shown.is_finite() {
+                    *value = shown;
+                }
+            }
+            ui.label(RichText::new("Steps (2–25)").size(t.font_small));
+            ui.add(egui::DragValue::new(&mut st.sweep_steps).range(SWEEP_STEPS_RANGE));
+        });
+        st.sweep_steps = st.sweep_steps.clamp(*SWEEP_STEPS_RANGE.start(), *SWEEP_STEPS_RANGE.end());
+
+        ui.add_space(t.space_2);
+        if st.is_sweeping() {
+            let (done, total) = st.sweep_progress.unwrap_or((0, st.sweep_steps as usize));
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").backing_on_hover_text("Stop the design sweep").clicked() {
+                    out.cancel = true;
+                }
+                ui.label(RichText::new(format!("{done} / {total}")).size(t.font_small).color(t.text_dim));
+            });
+        } else {
+            let ready = crate::study_readiness(study, crate::solve_density(session, study)).is_ok() && st.sweep_min < st.sweep_max;
+            let tip = "Rebuild and solve the study at each value; the design keeps its own value";
+            if ui.add_enabled(ready, egui::Button::new("Run Sweep")).backing_on_hover_text(tip).clicked() {
+                out.run = true;
+            }
+        }
+    }
+    if let Some(why) = st.sweep_error.as_ref() {
+        ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
+    }
+    if let Some(report) = st.sweep_report.as_ref().filter(|r| r.study_id == study.id) {
+        ui.add_space(t.space_2);
+        show_sweep_report(ui, report, actions);
+    }
+}
+
 /// Trust & Diagnostics: the stress-jump indicator, mesh quality, the 3-level mesh study, and the
 /// `.vtu` / HTML report exports.
 fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut TrustActions) {
@@ -3906,7 +4165,7 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
 }
 
 /// One row of view toggles: overlay, undeformed ghost, isolines, bands, mesh edges, vectors,
-/// pins, BC glyphs, probe.
+/// pins, BC glyphs, probe, path.
 fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
     let mut changed = false;
     let thermal_only = st.is_thermal_only_result();
@@ -3929,7 +4188,18 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
         }
         changed |= ui.toggle_value(&mut st.show_pins, "Pins").backing_on_hover_text("Label the maximum and minimum").changed();
         changed |= ui.toggle_value(&mut st.show_glyphs, "BCs").backing_on_hover_text("Show supports and loads").changed();
-        changed |= ui.toggle_value(&mut st.probe_mode, "Probe").backing_on_hover_text("Click the model to read values at a node").changed();
+        let mut probe = st.probe_mode;
+        if ui.toggle_value(&mut probe, "Probe").backing_on_hover_text("Click the model to read values at a node").changed() {
+            st.set_probe_mode(probe);
+        }
+        let mut path = st.path_mode;
+        if ui
+            .toggle_value(&mut path, "Path")
+            .backing_on_hover_text("Click two points on the model to plot the field along the line between them")
+            .changed()
+        {
+            st.set_path_mode(path);
+        }
     });
     if changed {
         st.bump_revision();
@@ -4030,6 +4300,190 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     }
     if changed {
         st.bump_revision();
+    }
+}
+
+/// Under every results view's legend: the section plane row, the probe readout and the path plot.
+fn show_inspect_tools(st: &mut State, ui: &mut egui::Ui, has_frames: bool) {
+    let t = Tokens::get();
+    if st.show_overlay && has_frames && st.cached_overlay.is_some() {
+        show_section_controls(st, ui);
+    }
+    if let Some(hit) = st.probe.clone() {
+        show_probe_readout(st, ui, &hit);
+    } else if st.probe_mode && has_frames {
+        ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
+    }
+    if has_frames && (st.path_mode || st.path_start.is_some()) {
+        show_path_plot(st, ui);
+    }
+}
+
+/// The text over the section slider: the plane's coordinate on `overlay`, `X = 60.0 mm`.
+#[must_use]
+pub fn section_position_text(overlay: &OverlayMesh, cut: SectionCut) -> Option<String> {
+    let plane = section_plane(overlay, cut)?;
+    Some(format!("{} = {} mm", cut.axis.label(), fmt_mm1(plane.cut)))
+}
+
+/// Millimetres to one decimal (`—` when not finite).
+fn fmt_mm1(v: f32) -> String {
+    if v.is_finite() { format!("{v:.1}") } else { "—".to_owned() }
+}
+
+/// The section row: `Off | X | Y | Z`, and while a plane cuts: Flip and the plane's position
+/// (a share of the part's size along the axis, with its coordinate in millimetres).
+fn show_section_controls(st: &mut State, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let mut cut = st.section;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Section:").size(t.font_small).color(t.text_dim));
+        for axis in SectionAxis::ALL {
+            let on = cut.axis == *axis;
+            let tip = if *axis == SectionAxis::Off { "Show the whole part" } else { "Cut the part open across this axis to see the results inside" };
+            if ui.selectable_label(on, RichText::new(axis.label()).size(t.font_small)).backing_on_hover_text(tip).clicked() && !on {
+                cut.axis = *axis;
+            }
+        }
+        if cut.is_active() {
+            ui.toggle_value(&mut cut.flip, RichText::new("Flip").size(t.font_small)).backing_on_hover_text("Keep the other side of the plane");
+        }
+    });
+    if cut.is_active() {
+        if let Some(text) = st.cached_overlay.as_ref().and_then(|o| section_position_text(o, cut)) {
+            ui.label(RichText::new(text).size(t.font_small).color(t.text));
+        }
+        let mut pct = f64::from(if cut.fraction.is_finite() { cut.fraction.clamp(0.0, 1.0) } else { 0.5 }) * 100.0;
+        let slider_opts = Slider { format: format_pct, ..Default::default() };
+        if solidcraft_ui_kit::slider(ui, &mut pct, 0.0..=100.0, slider_opts).changed() && pct.is_finite() {
+            cut.fraction = (pct * 0.01).clamp(0.0, 1.0) as f32;
+        }
+    }
+    st.set_section(cut);
+}
+
+/// Size of the inline path plot.
+pub const PATH_PLOT_SIZE: Vec2 = Vec2::new(240.0, 115.0);
+
+/// The path plot's points inside `rect`: X = distance from A (`0 .. L`), Y = value (rising
+/// upwards, over the samples' own range). Samples with a non-finite value or distance are left out.
+#[must_use]
+pub fn path_plot_points(samples: &[PathSample], rect: Rect) -> Vec<egui::Pos2> {
+    let finite = |s: &&PathSample| s.dist_mm.is_finite() && s.value.is_finite();
+    let len = samples.iter().filter(finite).map(|s| f64::from(s.dist_mm)).fold(0.0, f64::max);
+    let span = if len > 0.0 { len } else { 1.0 };
+    let (lo, hi) = chart_range(samples.iter().filter(finite).map(|s| f64::from(s.value)));
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    samples
+        .iter()
+        .filter(finite)
+        .map(|s| {
+            let fx = (f64::from(s.dist_mm).max(0.0) / span) as f32;
+            let fy = ((f64::from(s.value) - lo) / (hi - lo)) as f32;
+            pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+        })
+        .collect()
+}
+
+/// What the path plot's readout says: the smallest, mean and largest value along the path and its length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathSummary {
+    pub min: f32,
+    pub mean: f32,
+    pub max: f32,
+    pub len_mm: f32,
+}
+
+/// The summary of the finite `samples` (`None` when none is finite).
+#[must_use]
+pub fn path_summary(samples: &[PathSample]) -> Option<PathSummary> {
+    let mut n = 0usize;
+    let (mut min, mut max, mut sum, mut len_mm) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0.0f32);
+    for s in samples.iter().filter(|s| s.value.is_finite()) {
+        n += 1;
+        min = min.min(s.value);
+        max = max.max(s.value);
+        sum += f64::from(s.value);
+        if s.dist_mm.is_finite() {
+            len_mm = len_mm.max(s.dist_mm);
+        }
+    }
+    (n > 0).then(|| PathSummary { min, mean: (sum / n as f64) as f32, max, len_mm })
+}
+
+/// The path plot card: its title and Clear, the plot of the field from A to B with its axes,
+/// and the Min / Mean / Max readout; a hint while a point is still to be picked.
+fn show_path_plot(st: &mut State, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let (quantity, mode_shape) = st.cached_overlay.as_ref().map_or((st.quantity, false), |o| (o.quantity, o.frame.is_mode));
+    let text = |v: f32| fmt_quantity(quantity, mode_shape, v);
+    let mut clear = false;
+    ui.add_space(t.space_4);
+    egui::Frame::new().fill(t.panel_header).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Path Plot (A → B)").strong().size(t.font_small).color(t.accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if st.path_start.is_some() && ui.small_button("Clear").clicked() {
+                    clear = true;
+                }
+            });
+        });
+        let samples = &st.path_samples;
+        if samples.len() < 2 {
+            let hint = match (st.path_start, st.path_end) {
+                (None, _) => "Click the model to pick point A.",
+                (Some(_), None) => "Click the model to pick point B.",
+                (Some(_), Some(_)) => "This field has no values along the path.",
+            };
+            ui.label(RichText::new(hint).size(t.font_small).color(t.text_dim));
+            return;
+        }
+        let (rect, resp) = ui.allocate_exact_size(PATH_PLOT_SIZE, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, t.radius_sm, t.overlay);
+        let plot = rect.shrink(LOAD_CURVE_PAD);
+        let axis = Stroke::new(1.0, t.border);
+        painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+        painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+        let summary = path_summary(samples);
+        let (lo, hi) = chart_range(samples.iter().map(|s| f64::from(s.value)));
+        if let Some(sum) = summary {
+            let fy = ((f64::from(sum.mean) - lo) / (hi - lo)) as f32;
+            let y = plot.bottom() - fy.clamp(0.0, 1.0) * plot.height();
+            painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(0.5, t.text_dim));
+        }
+        let points = path_plot_points(samples, rect);
+        painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, t.accent)));
+        for p in &points {
+            painter.circle_filled(*p, 1.6, t.accent);
+        }
+        let small = egui::FontId::proportional(t.font_small);
+        painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, text(hi as f32), small.clone(), t.text_dim);
+        painter.text(plot.left_bottom(), egui::Align2::LEFT_TOP, format!("A  {}", text(lo as f32)), small.clone(), t.text_dim);
+        let len = summary.map_or(0.0, |s| s.len_mm);
+        painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("B  {} mm", fmt_mm1(len)), small, t.text_dim);
+        resp.backing_on_hover_text(
+            "The field along the straight line from A to B, read at the surface node nearest each of 32 points; the faint line is the mean",
+        );
+        if let Some(sum) = summary {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Min {} | Mean {} | Max {}  (L = {} mm)",
+                        text(sum.min),
+                        text(sum.mean),
+                        text(sum.max),
+                        fmt_mm1(sum.len_mm)
+                    ))
+                    .size(t.font_small)
+                    .color(t.text),
+                )
+                .wrap(),
+            );
+        }
+    });
+    if clear {
+        st.clear_path();
     }
 }
 
@@ -4291,6 +4745,85 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "all", "use_cad_material": false})).unwrap();
         assert!(frame(&mut st, &s).is_empty());
         assert_eq!(st.yield_pa, Some(250e6));
+    }
+
+    #[test]
+    fn section_controls_and_path_plot_render_without_actions() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "cut", "name": "Cut", "body": "Bar"})).unwrap();
+        let mut st = crate::tests_support::armed_state(&s, "cut", "Bar");
+        assert!(frame(&mut st, &s).is_empty());
+        let ov = st.cached_overlay.clone().unwrap();
+        let x = SectionCut { axis: SectionAxis::X, fraction: 0.6, flip: false };
+        assert_eq!(section_position_text(&ov, x).as_deref(), Some("X = 60.0 mm"));
+        assert_eq!(section_position_text(&ov, SectionCut::default()), None);
+        for axis in SectionAxis::ALL {
+            for flip in [false, true] {
+                st.set_section(SectionCut { axis: *axis, fraction: 0.6, flip });
+                assert!(frame(&mut st, &s).is_empty());
+                assert_eq!(st.section, SectionCut { axis: *axis, fraction: 0.6, flip }, "drawing keeps the plane");
+            }
+        }
+        st.section.fraction = f32::NAN;
+        assert!(frame(&mut st, &s).is_empty());
+
+        // The path plot: picking A, then B, then the field changes; each frame sends nothing.
+        st.set_path_mode(true);
+        assert!(frame(&mut st, &s).is_empty());
+        st.pick_path_point(0);
+        assert!(frame(&mut st, &s).is_empty());
+        st.pick_path_point(1);
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.path_samples.len(), 32);
+        st.set_quantity(ResultQuantity::DisplacementMagMm);
+        assert!(frame(&mut st, &s).is_empty());
+        // Degenerate paths: one node twice, a path whose field is missing, a single sample.
+        st.pick_path_point(2);
+        st.pick_path_point(2);
+        assert!(frame(&mut st, &s).is_empty());
+        st.path_samples.truncate(1);
+        assert!(frame(&mut st, &s).is_empty());
+        st.path_samples.clear();
+        assert!(frame(&mut st, &s).is_empty());
+        // The path stays drawn with the picker off, in every results view.
+        st.set_path_mode(false);
+        assert!(frame(&mut st, &s).is_empty());
+        for mut other in [
+            crate::tests_support::armed_modal_state(&s, "cut", "Bar"),
+            crate::tests_support::armed_harmonic_state(&s, "cut", "Bar"),
+            crate::tests_support::armed_thermal_state(&s, "cut", "Bar", false),
+        ] {
+            other.set_section(x);
+            other.set_path_mode(true);
+            other.pick_path_point(0);
+            other.pick_path_point(1);
+            assert!(frame(&mut other, &s).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_path_plot_spans_zero_to_its_length_and_summarises_the_values() {
+        let sample = |dist_mm: f32, value: f32| PathSample { dist_mm, value, pos_mm: [0.0; 3], vertex: 0 };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), PATH_PLOT_SIZE);
+        let plot = rect.shrink(LOAD_CURVE_PAD);
+        let samples = [sample(0.0, 10.0), sample(5.0, 30.0), sample(10.0, 20.0)];
+        let pts = path_plot_points(&samples, rect);
+        assert_eq!(pts.len(), 3);
+        assert_eq!((pts[0].x, pts[2].x), (plot.left(), plot.right()), "A at the left, B at the right");
+        assert_eq!((pts[0].y, pts[1].y), (plot.bottom(), plot.top()), "the smallest value at the bottom, the largest at the top");
+        let sum = path_summary(&samples).unwrap();
+        assert_eq!((sum.min, sum.mean, sum.max, sum.len_mm), (10.0, 20.0, 30.0, 10.0));
+
+        // Degenerate: empty, one sample, a flat field, zero length and hostile values stay finite.
+        assert!(path_plot_points(&[], rect).is_empty());
+        assert!(path_summary(&[]).is_none());
+        assert_eq!(path_plot_points(&[sample(0.0, 1.0)], rect).len(), 1);
+        let flat = path_plot_points(&[sample(0.0, 4.0), sample(0.0, 4.0)], rect);
+        assert!(flat.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        let hostile = [sample(f32::NAN, 1.0), sample(1.0, f32::INFINITY), sample(2.0, 3.0)];
+        assert_eq!(path_plot_points(&hostile, rect).len(), 1);
+        assert_eq!(path_summary(&hostile).map(|s| (s.min, s.max)), Some((1.0, 3.0)));
     }
 
     #[test]
@@ -5029,5 +5562,131 @@ mod tests {
         assert_eq!(STUDY_TYPES.get(StudyKind::Harmonic.index()), Some(&"Harmonic"));
         assert_eq!(default_study_name(StudyKind::TransientThermal), TRANSIENT_THERMAL_STUDY_NAME);
         assert_eq!(default_study_name(StudyKind::Harmonic), HARMONIC_STUDY_NAME);
+    }
+
+    /// Every text the frame `out` paints, with its screen rectangle.
+    fn painted_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => acc.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// A bar with a `len` user parameter (when `with_param`) and a ready static study `bar`.
+    fn sweep_session(with_param: bool) -> (Session, FeaStudy) {
+        let mut s = bar_session();
+        if with_param {
+            s.execute("parameters.add", &json!({"name": "len", "expression": "100 mm"})).unwrap();
+        }
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "bar", "name": "Bar", "body": "Bar", "constraints": [named_bc(0, "F1:-x")], "loads": [named_load(0, "F1:+x")]}),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        (s, study)
+    }
+
+    /// One headless frame of the sweep card's body on `ctx` with `events`.
+    fn sweep_frame(
+        ctx: &egui::Context,
+        st: &mut State,
+        session: &Session,
+        study: &FeaStudy,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, Value)>, SweepActions, Vec<(String, Rect)>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let mut actions = Vec::new();
+        let mut asked = SweepActions::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            sweep_body(st, session, study, ui, &mut actions, &mut asked);
+        });
+        out.textures_delta.clear();
+        let texts = painted_texts(&out);
+        (actions, asked, texts)
+    }
+
+    #[test]
+    fn sweep_card_hints_at_parameters_when_the_design_has_none() {
+        let (s, study) = sweep_session(false);
+        assert!(fx_engine_fea::sweep::list_user_parameters(&s.doc).is_empty());
+        let mut st = State { open: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let (actions, asked, texts) = sweep_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(actions.is_empty() && !asked.run && !asked.cancel);
+        assert!(texts.iter().any(|(t, _)| t == SWEEP_NO_PARAMS_HINT), "the hint shows: {texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Run Sweep"), "nothing to sweep, so no Run Sweep");
+        assert!(st.sweep_param.is_empty());
+        // The defaults the card opens with.
+        assert_eq!((st.sweep_min, st.sweep_max, st.sweep_steps), (5.0, 20.0, 5));
+        // The whole card draws its collapsed header without asking for anything.
+        assert!(frame(&mut st, &s).is_empty());
+    }
+
+    #[test]
+    fn sweep_report_shows_a_table_and_chart_and_apply_sets_the_parameter() {
+        let (s, study) = sweep_session(true);
+        let point = |value: f64, stress_mpa: f64| {
+            let mut p = SweepPoint::new(value, format!("{value} mm"));
+            p.mass_kg = Some(0.0785 * value / 10.0);
+            p.max_von_mises_pa = Some(stress_mpa * 1e6);
+            p.min_safety_factor = Some(250.0 / stress_mpa);
+            p
+        };
+        let report = SweepReport {
+            study_id: "bar".into(),
+            parameter: "len".into(),
+            unit: "mm".into(),
+            original_expression: "100 mm".into(),
+            points: vec![point(10.0, 40.0), SweepPoint::failed(15.0, "15 mm", "rebuild failed"), point(20.0, 25.0)],
+        };
+        assert_eq!(SweepMetric::for_report(&report), Some(SweepMetric::Stress));
+        let mut st = State { open: true, sweep_report: Some(report.clone()), ..Default::default() };
+
+        let ctx = egui::Context::default();
+        let (actions, asked, texts) = sweep_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(actions.is_empty() && !asked.run, "drawing alone sends nothing");
+        assert_eq!(st.sweep_param, "len", "the only user parameter is picked");
+        let has = |want: &str| texts.iter().any(|(t, _)| t == want);
+        for want in ["Value", "Mass (g)", "SF", "10 mm", "20 mm", "failed", "Run Sweep", "6.25", "40", "25", "Steps (2–25)"] {
+            assert!(has(want), "`{want}` shows: {texts:?}");
+        }
+        // The metric heads the table column and labels the chart.
+        assert_eq!(texts.iter().filter(|(t, _)| t == "Stress (MPa)").count(), 2);
+        // Only the two solved points carry an Apply button.
+        let applies: Vec<Rect> = texts.iter().filter(|(t, _)| t == "Apply").map(|(_, r)| *r).collect();
+        assert_eq!(applies.len(), 2);
+
+        // The chart: two dots, rising swept value left to right, falling stress downwards.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), SWEEP_CHART_SIZE);
+        assert_eq!(SWEEP_CHART_SIZE, Vec2::new(240.0, 105.0));
+        let pts = sweep_chart_points(&report, SweepMetric::Stress, rect);
+        assert_eq!(pts.len(), 2);
+        assert!(pts[0].x < pts[1].x && pts[0].y < pts[1].y, "{pts:?}");
+        assert!(pts.iter().all(|p| rect.contains(*p)));
+
+        // Clicking the first point's Apply sets the parameter to its expression.
+        let at = applies[0].center();
+        let press =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        let _ = sweep_frame(&ctx, &mut st, &s, &study, vec![egui::Event::PointerMoved(at)]);
+        let _ = sweep_frame(&ctx, &mut st, &s, &study, vec![press(true)]);
+        let (actions, _, _) = sweep_frame(&ctx, &mut st, &s, &study, vec![press(false)]);
+        assert_eq!(actions, vec![("parameters.change".to_owned(), json!({"name": "len", "expression": "10 mm"}))]);
+        assert_eq!(sweep_apply_action(&report, &report.points[2]).1, json!({"name": "len", "expression": "20 mm"}));
+
+        // Another study's report is not shown.
+        st.sweep_report = Some(SweepReport { study_id: "other".into(), ..report });
+        let (_, _, texts) = sweep_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == "Apply"));
     }
 }

@@ -1862,6 +1862,120 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Fewest values a parametric sweep (`sim.sweep`) evaluates.
+pub const MIN_SWEEP_POINTS: usize = 2;
+/// Most values a parametric sweep (`sim.sweep`) evaluates.
+pub const MAX_SWEEP_POINTS: usize = 25;
+const _: () = assert!(MIN_SWEEP_POINTS < MAX_SWEEP_POINTS);
+
+/// One evaluated design point of a parametric FEA sweep (`sim.sweep`).
+///
+/// A point that could not be rebuilt, meshed or solved carries `error` and no metrics; the
+/// other points of the sweep still run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepPoint {
+    /// The swept parameter's value, in the parameter's own unit.
+    pub value: f64,
+    /// The expression the parameter was given for this point (e.g. `12.5 mm`).
+    pub expression: String,
+    /// Mass of every analysed body (CAD volume × density), when every density is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_kg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_displacement_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_von_mises_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor: Option<f64>,
+    /// First non-rigid natural frequency (modal studies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_freq_hz: Option<f64>,
+    /// Lowest positive buckling load factor (linear buckling studies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_blf: Option<f64>,
+    /// Highest temperature (steady or transient thermal studies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_c: Option<f64>,
+    /// The solve hash of this point's result (its sidecar cache key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_hash: Option<String>,
+    /// Why this point has no result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SweepPoint {
+    /// A point with no result yet.
+    #[must_use]
+    pub fn new(value: f64, expression: impl Into<String>) -> Self {
+        Self {
+            value,
+            expression: expression.into(),
+            mass_kg: None,
+            max_displacement_m: None,
+            max_von_mises_pa: None,
+            min_safety_factor: None,
+            first_freq_hz: None,
+            critical_blf: None,
+            max_temperature_c: None,
+            solve_hash: None,
+            error: None,
+        }
+    }
+
+    /// A point that failed with `error`.
+    #[must_use]
+    pub fn failed(value: f64, expression: impl Into<String>, error: impl Into<String>) -> Self {
+        Self { error: Some(error.into()), ..Self::new(value, expression) }
+    }
+}
+
+/// Complete report returned by `sim.sweep`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepReport {
+    pub study_id: String,
+    /// The swept user parameter's name.
+    pub parameter: String,
+    /// The parameter's unit (empty for a unitless parameter).
+    pub unit: String,
+    /// The parameter's expression before the sweep; the design keeps it.
+    pub original_expression: String,
+    /// One point per swept value, in sweep order.
+    pub points: Vec<SweepPoint>,
+}
+
+#[cfg(test)]
+mod sweep_type_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_report_roundtrips_and_omits_empty_metrics() {
+        let mut solved = SweepPoint::new(10.0, "10 mm");
+        solved.mass_kg = Some(0.785);
+        solved.max_displacement_m = Some(1.5e-5);
+        solved.max_von_mises_pa = Some(4.2e7);
+        solved.min_safety_factor = Some(5.9);
+        solved.first_freq_hz = Some(812.5);
+        solved.critical_blf = Some(14.0);
+        solved.max_temperature_c = Some(85.0);
+        solved.solve_hash = Some("abc123".into());
+        let report = SweepReport {
+            study_id: "bar".into(),
+            parameter: "width".into(),
+            unit: "mm".into(),
+            original_expression: "10 mm".into(),
+            points: vec![solved, SweepPoint::failed(0.5, "0.5 mm", "rebuild failed")],
+        };
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<SweepReport>(&text).unwrap(), report);
+
+        let failed = serde_json::to_value(&report.points[1]).unwrap();
+        assert_eq!(failed, serde_json::json!({"value": 0.5, "expression": "0.5 mm", "error": "rebuild failed"}));
+        let bare: SweepPoint = serde_json::from_str(r#"{"value": 2.0, "expression": "2"}"#).unwrap();
+        assert_eq!(bare, SweepPoint::new(2.0, "2"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

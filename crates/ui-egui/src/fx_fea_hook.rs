@@ -83,7 +83,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     // Pins and the probe project through the viewport's one camera; built only when needed.
     let proj = app.plugins.fea.wants_projection().then(|| crate::viewport::projection(app, rect));
     let project = |p: [f32; 3]| proj.as_ref().and_then(|pr| pr.on_screen_at([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]));
-    let pointer_covered = app.plugins.fea.probe_mode && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| crate::shell::covered(app, p));
+    let pointer_covered = (app.plugins.fea.probe_mode || app.plugins.fea.path_mode)
+        && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| crate::shell::covered(app, p));
     let actions = fx_ui_fea::show(&mut app.plugins.fea, &app.session, ui, rect, &project, pointer_covered);
     for (cmd_id, params) in actions {
         if let Err(why) = app.run(&cmd_id, params) {

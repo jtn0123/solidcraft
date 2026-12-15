@@ -5,14 +5,23 @@ on:
     branches: [sim]
   pull_request:
     branches: [sim]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The test threads' stack, as `cargo xtask test` and the upstream CI give it.
+  RUST_MIN_STACK: "8388608"
+  # viewport-gpu's offscreen tests draw on Mesa's lavapipe (software Vulkan); a test that would
+  # skip for want of an adapter fails instead.
+  VIEWPORT_TEST_GPU: software
+  VIEWPORT_TEST_REQUIRE_GPU: "1"
 
 jobs:
   fea-checks:
     name: Seam Ledger, Guardrails & FEA Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,6 +36,17 @@ jobs:
             ./scripts/check-seam-ledger.sh origin/main
           fi
 
+      - name: Syntax-check the FEA scripts
+        run: |
+          bash -n scripts/check-seam-ledger.sh
+          bash -n scripts/run-fea-dev.sh
+          bash -n scripts/bundle-fea-macos.sh
+
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
       - name: Install Rust toolchain & wasm32 target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,21 +56,43 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
+      - name: Router and skills (AGENTS.md, skills/solidcraft-fea)
+        run: cargo xtask skills
+
       - name: SolidCraft architectural guardrails
         run: |
           cargo xtask layers
+          cargo xtask app-geometry
           cargo xtask ui-containers
           cargo xtask ui-modules
-          cargo xtask app-geometry
           cargo xtask lists
           cargo xtask i18n --check
           cargo xtask shared
-          cargo xtask wasm
 
-      - name: Clippy on FEA crates
-        run: cargo clippy -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea --all-targets -- -D warnings
+      - name: Web build (wasm32)
+        run: cargo xtask wasm
 
-      - name: Unit tests on FEA crates
+      - name: Clippy on FEA crates and the viewport seams
+        run: >
+          cargo clippy
+          -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
+          -p solidcraft-viewport -p solidcraft-viewport-gpu
+          --all-targets -- -D warnings
+
+      # Phases 0-4: wire protocol and FXSF goldens, exchange, study CRUD, assemblies and ties,
+      # thermal, nonlinear, transient and harmonic contracts, mesh convergence, reports, VTU
+      # export and the Simulation panel. `fx-engine-fea`'s `tests/end_to_end.rs` drives a real
+      # `fea-worker` binary, which lives in a separate checkout: run it locally with
+      # `FX_FEA_WORKER_BIN=... cargo test -p fx-engine-fea --test end_to_end`.
+      - name: FEA unit tests (Phases 0-4)
         run: |
-          cargo test -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea --lib
+          cargo test -p fx-fea-types -p fx-fea-exchange
+          cargo test -p fx-engine-fea --lib
           cargo test -p fx-ui-fea
+
+      # The scalar-field (contour, isoline, safety factor, ghost) shader and its uniform layout:
+      # naga validation, the OpenGL fragment-shader rules and the offscreen draws.
+      - name: Viewport shader and analysis tests
+        run: |
+          cargo test -p solidcraft-viewport --lib
+          cargo test -p solidcraft-viewport-gpu --lib
