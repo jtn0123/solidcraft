@@ -9,12 +9,18 @@
 //! A modal or linear buckling (multi-frame) result also writes every mode's shape as
 //! `Mode_N_Shape` (vector) and `Mode_N_Mag` (scalar) point data; a single static frame's output
 //! is unchanged.
+//!
+//! A thermal result writes its temperature as `Temperature_C` and its heat-flux magnitude as
+//! `HeatFlux_W_m2` (plus the `HeatFlux_Vector_W_m2` vector when the worker sent its components).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
-use fx_fea_types::{FIELD_DISP_MAG, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField};
+use fx_fea_types::{
+    FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
+    FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField,
+};
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
 
@@ -50,8 +56,21 @@ fn array_name(raw: &str) -> String {
     if name.is_empty() { "field".to_owned() } else { name }
 }
 
-/// The point-data name of a field: `von_mises_avg` in `Pa` is `von_mises_avg_pa`.
+/// Point-data name of the temperature field (°C).
+pub const VTU_TEMPERATURE: &str = "Temperature_C";
+/// Point-data name of the heat-flux magnitude (W/m²).
+pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
+/// Point-data name of the heat-flux vector (W/m²).
+pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
+
+/// The point-data name of a field: `von_mises_avg` in `Pa` is `von_mises_avg_pa`; the thermal
+/// fields have fixed names ([`VTU_TEMPERATURE`], [`VTU_HEAT_FLUX`]).
 fn field_array_name(name: &str, unit: &str) -> String {
+    match name {
+        FIELD_TEMPERATURE => return VTU_TEMPERATURE.to_owned(),
+        FIELD_HEAT_FLUX_MAG => return VTU_HEAT_FLUX.to_owned(),
+        _ => {}
+    }
     let unit = array_name(unit).to_ascii_lowercase();
     if unit.is_empty() || unit == "field" || unit == "1" { array_name(name) } else { array_name(&format!("{name}_{unit}")) }
 }
@@ -147,11 +166,18 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
     let node_fields: Vec<_> =
         frame.map(|f| f.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect()).unwrap_or_default();
     let has_vm = node_fields.iter().any(|f| f.name == FIELD_VON_MISES_AVG);
+    let has_temperature = node_fields.iter().any(|f| f.name == FIELD_TEMPERATURE);
+    let flux_components: Vec<_> = [FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z]
+        .iter()
+        .filter_map(|name| node_fields.iter().find(|f| f.name == *name).copied())
+        .collect();
     let unavg = field.field(0, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
 
     let mut out = String::with_capacity(64 + nv * 80 + nt * 40);
     out.push_str("<?xml version=\"1.0\"?>\n");
-    out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals. cad_face_id indexes these CAD faces:\n");
+    out.push_str(
+        "<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2. cad_face_id indexes these CAD faces:\n",
+    );
     for (i, name) in field.face_names.iter().enumerate() {
         let _ = writeln!(out, "     {i}: {}", comment_text(name));
     }
@@ -163,6 +189,8 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
     out.push_str("      <PointData Vectors=\"Displacement\"");
     if has_vm {
         out.push_str(" Scalars=\"von_mises_avg_pa\"");
+    } else if has_temperature {
+        let _ = write!(out, " Scalars=\"{VTU_TEMPERATURE}\"");
     }
     out.push_str(">\n");
     open_array(&mut out, "Float32", "Displacement", 3);
@@ -175,6 +203,15 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
     for f in &node_fields {
         open_array(&mut out, "Float32", &field_array_name(&f.name, &f.unit), 1);
         f.values.iter().for_each(|v| push_f32(&mut out, *v));
+        close_array(&mut out);
+    }
+    if let [qx, qy, qz] = flux_components.as_slice() {
+        open_array(&mut out, "Float32", VTU_HEAT_FLUX_VECTOR, 3);
+        for i in 0..nv {
+            for c in [qx, qy, qz] {
+                push_f32(&mut out, c.values.get(i).copied().unwrap_or(0.0));
+            }
+        }
         close_array(&mut out);
     }
     let mut used = Vec::new();
@@ -499,5 +536,55 @@ mod tests {
         assert_eq!(field_array_name("von_mises_avg", "Pa"), "von_mises_avg_pa");
         assert_eq!(field_array_name("ratio", ""), "ratio");
         assert_eq!(array_name("a<b\"c"), "a_b_c");
+    }
+
+    fn thermal_field(with_components: bool, with_stress: bool) -> WireSurfaceField {
+        let node = |name: &str, unit: &str, values: Vec<f32>| NamedScalarField {
+            name: name.into(),
+            unit: unit.into(),
+            location: FieldLocation::Node,
+            min_val: values.iter().copied().fold(f32::INFINITY, f32::min),
+            max_val: values.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            values,
+        };
+        let mut sf = field();
+        let mut fields =
+            vec![node(FIELD_TEMPERATURE, "°C", vec![20.0, 42.5, 60.0, 100.0]), node(FIELD_HEAT_FLUX_MAG, "W/m²", vec![1e3, 4e4, 2e4, 0.0])];
+        if with_components {
+            fields.push(node(FIELD_HEAT_FLUX_X, "W/m²", vec![1e3, 4e4, 0.0, 0.0]));
+            fields.push(node(FIELD_HEAT_FLUX_Y, "W/m²", vec![0.0, 0.0, 2e4, 0.0]));
+            fields.push(node(FIELD_HEAT_FLUX_Z, "W/m²", vec![0.0, 0.0, 0.0, 0.0]));
+        }
+        if with_stress {
+            sf.frames[0].label = "Thermal Stress".into();
+            sf.frames[0].fields.extend(fields);
+        } else {
+            sf.frames[0] = SurfaceFrame { label: "Thermal".into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields };
+        }
+        sf
+    }
+
+    #[test]
+    fn thermal_vtu_writes_temperature_and_heat_flux_point_data() {
+        let xml = surface_vtu_string(&thermal_field(false, false)).unwrap();
+        assert!(xml.contains("<PointData Vectors=\"Displacement\" Scalars=\"Temperature_C\">"), "{xml}");
+        assert_eq!(array(&xml, VTU_TEMPERATURE), ["20", "42.5", "60", "100"]);
+        assert_eq!(array(&xml, VTU_HEAT_FLUX), ["1000", "40000", "20000", "0"]);
+        assert!(!xml.contains(VTU_HEAT_FLUX_VECTOR), "no vector without its components");
+        assert!(!xml.contains("von_mises") && !xml.contains("Mode_"));
+        assert!(!xml.contains("Name=\"temperature"), "the temperature is written once, under its fixed name");
+
+        let xml = surface_vtu_string(&thermal_field(true, false)).unwrap();
+        assert_eq!(array(&xml, VTU_HEAT_FLUX_VECTOR), ["1000", "0", "0", "40000", "0", "0", "0", "20000", "0", "0", "0", "0"]);
+        assert_eq!(xml.matches("<DataArray").count(), xml.matches("</DataArray>").count());
+
+        // Thermal stress: von Mises stays the active scalar, the temperature rides along.
+        let xml = surface_vtu_string(&thermal_field(false, true)).unwrap();
+        assert!(xml.contains("Scalars=\"von_mises_avg_pa\""));
+        assert_eq!(array(&xml, VTU_TEMPERATURE).len(), 4);
+        assert_eq!(array(&xml, VTU_HEAT_FLUX).len(), 4);
+        assert_eq!(array(&xml, "Displacement").len(), 12);
+        assert_eq!(field_array_name(FIELD_TEMPERATURE, "°C"), VTU_TEMPERATURE);
+        assert_eq!(field_array_name(FIELD_HEAT_FLUX_MAG, "W/m²"), VTU_HEAT_FLUX);
     }
 }

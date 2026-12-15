@@ -100,7 +100,9 @@ pub struct SimStudyCreateParams {
     pub limits: Option<WireLimits>,
     /// Analysis kind: `{"kind":"static"}` (default) or
     /// `{"kind":"modal","modes":6,"min_hz":..,"max_hz":..}` for natural frequencies, or
-    /// `{"kind":"buckle","modes":4,"shift":..}` for linear buckling load factors.
+    /// `{"kind":"buckle","modes":4,"shift":..}` for linear buckling load factors, or
+    /// `{"kind":"thermal"}` for steady heat conduction, or
+    /// `{"kind":"thermal_stress","reference_temp_c":20.0}` for thermally loaded static stress.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
     /// Bodies of a tied multi-body study, keyed by definition and occurrence path (order is the
@@ -145,7 +147,8 @@ pub struct SimStudyUpdateParams {
     pub loads: Option<Vec<WireLoad>>,
     #[serde(default)]
     pub limits: Option<WireLimits>,
-    /// Switch between static, modal and linear buckling analysis, or change their settings.
+    /// Switch between static, modal, linear buckling, thermal and thermal stress analysis, or
+    /// change their settings.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
     /// Replace the multi-body study's bodies (an empty list makes it single-body again).

@@ -7,7 +7,9 @@
 //! singularity, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
 //! results show one mode shape at a time, animated harmonically with a sine lookup table. Tied
 //! multi-body studies bind bodies by stable occurrence-path keys, draw every body's glyphs and
-//! bonded ties, and suggest ties off the window thread (`FeaSuggestJob`).
+//! bonded ties, and suggest ties off the window thread (`FeaSuggestJob`). Steady thermal and
+//! thermal stress studies add temperature and heat-flux contours, thermal boundary conditions
+//! and loads with their own glyphs, and the heat balance.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
 use fx_fea_types::{
     ConvergenceReport, FeaBodyKey, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress,
-    WireTieSuggestion, default_buckle_modes, default_modal_modes,
+    WireTieSuggestion, default_buckle_modes, default_modal_modes, default_reference_temp_c,
 };
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
@@ -74,11 +76,15 @@ pub enum StudyKind {
     Modal,
     /// Linear buckling load factors and mode shapes.
     Buckling,
+    /// Steady heat conduction: temperatures and heat flux.
+    Thermal,
+    /// Steady heat conduction, then the static stress of the thermal expansion it causes.
+    ThermalStress,
 }
 
 impl StudyKind {
     /// Every kind, in the selector's order.
-    pub const ALL: [StudyKind; 3] = [StudyKind::Static, StudyKind::Modal, StudyKind::Buckling];
+    pub const ALL: &'static [StudyKind] = &[StudyKind::Static, StudyKind::Modal, StudyKind::Buckling, StudyKind::Thermal, StudyKind::ThermalStress];
 
     /// The kind of `analysis`.
     #[must_use]
@@ -87,6 +93,8 @@ impl StudyKind {
             WireAnalysisType::Static => StudyKind::Static,
             WireAnalysisType::Modal { .. } => StudyKind::Modal,
             WireAnalysisType::Buckle { .. } => StudyKind::Buckling,
+            WireAnalysisType::Thermal => StudyKind::Thermal,
+            WireAnalysisType::ThermalStress { .. } => StudyKind::ThermalStress,
         }
     }
 
@@ -97,6 +105,8 @@ impl StudyKind {
             StudyKind::Static => 0,
             StudyKind::Modal => 1,
             StudyKind::Buckling => 2,
+            StudyKind::Thermal => 3,
+            StudyKind::ThermalStress => 4,
         }
     }
 
@@ -113,7 +123,15 @@ impl StudyKind {
             StudyKind::Static => WireAnalysisType::Static,
             StudyKind::Modal => WireAnalysisType::Modal { modes: default_modal_modes(), min_hz: None, max_hz: None },
             StudyKind::Buckling => WireAnalysisType::Buckle { modes: default_buckle_modes(), shift: None },
+            StudyKind::Thermal => WireAnalysisType::Thermal,
+            StudyKind::ThermalStress => WireAnalysisType::ThermalStress { reference_temp_c: default_reference_temp_c() },
         }
+    }
+
+    /// The kind solves temperatures (thermal or thermal stress).
+    #[must_use]
+    pub const fn uses_thermal(self) -> bool {
+        matches!(self, StudyKind::Thermal | StudyKind::ThermalStress)
     }
 }
 
@@ -141,7 +159,7 @@ pub struct State {
     pub draft_study_name: String,
     pub draft_body: String,
     pub draft_material_idx: usize,
-    /// The new study's analysis kind (Static | Modal | Buckling).
+    /// The new study's analysis kind (Static | Modal | Buckling | Thermal | Thermal Stress).
     pub draft_kind: StudyKind,
     /// Kind chosen in the "Add support" builder (index into the panel's support kinds).
     pub draft_bc_kind: usize,
@@ -479,6 +497,19 @@ impl State {
         self.last_result.as_ref().is_some_and(is_mode_solve)
     }
 
+    /// The results on screen are a pure (steady) thermal solve: temperatures and heat flux, no
+    /// stress or displacement.
+    #[must_use]
+    pub fn is_thermal_only_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_thermal_only_solve)
+    }
+
+    /// The results on screen carry thermal results (a thermal or thermal stress solve).
+    #[must_use]
+    pub fn has_thermal_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(|r| r.summary.thermal.is_some())
+    }
+
     /// The results on screen are a linear buckling solve.
     #[must_use]
     pub fn is_buckling_result(&self) -> bool {
@@ -559,6 +590,7 @@ impl State {
     fn adopt_display_defaults(&mut self, completed: &CompletedSolve, fresh: bool) {
         let same_study = self.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
         let was_modal = self.is_mode_result();
+        let was_thermal_only = self.is_thermal_only_result();
         let kind_changed = self.is_buckling_result() != completed.summary.buckling.is_some();
         let Some(sf) = completed.surface_field.as_ref() else {
             if !same_study {
@@ -577,13 +609,30 @@ impl State {
                 self.anim_was_reset = false;
                 self.range_override = None;
             }
-        } else if !same_study || was_modal {
-            self.deform_scale = auto_deform_scale(sf);
-            if was_modal {
+        } else if is_thermal_only_solve(completed) {
+            // Temperatures do not move the part: no deformation, and a thermal field to show.
+            if !same_study || was_modal || !was_thermal_only || !self.quantity.is_thermal() {
+                self.quantity = ResultQuantity::TemperatureC;
+                self.range_override = None;
+            }
+            self.deform_scale = 0.0;
+            if !same_study || was_modal {
+                self.reset_animation();
+            }
+        } else {
+            let thermal_gone = self.quantity.is_thermal() && completed.summary.thermal.is_none();
+            if !same_study || was_modal || was_thermal_only {
+                self.deform_scale = auto_deform_scale(sf);
+                if was_modal || was_thermal_only {
+                    self.quantity = ResultQuantity::VonMisesAvgMpa;
+                    self.range_override = None;
+                }
+                self.reset_animation();
+            }
+            if thermal_gone {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.range_override = None;
             }
-            self.reset_animation();
         }
     }
 
@@ -909,7 +958,9 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
     if let Some(refusal) = fx_engine_fea::converge_refusal(&study.analysis) {
         return Err(refusal.to_owned());
     }
-    if study.constraints.is_empty() || study.loads.is_empty() {
+    if study.analysis.is_thermal_stress() {
+        study_readiness(&study, None)?;
+    } else if !has_structural_setup(&study) {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
     let request = ConvergeRequest { probe_point_m: st.probe_point_m(), ..ConvergeRequest::default() };
@@ -1033,7 +1084,9 @@ pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
 /// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
 /// a positive density (`density_kg_m3`, the solved-with material's) but neither supports nor loads;
 /// a linear buckling study needs a support and a load (its preload), plus a density only when a
-/// gravity or centrifugal load needs mass.
+/// gravity or centrifugal load needs mass. A thermal study needs a temperature condition or a
+/// convection load (a heat sink); a thermal stress study needs that and a structural support
+/// (the thermal expansion is its load).
 ///
 /// # Errors
 /// What the study still lacks, in words for the panel.
@@ -1047,7 +1100,7 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             return Ok(());
         }
         WireAnalysisType::Buckle { .. } => {
-            if study.constraints.is_empty() || study.loads.is_empty() {
+            if !has_structural_setup(study) {
                 return Err(format!("Buckling study `{}` needs at least one support and one load (the preload)", study.name));
             }
             if needs_mass(study) && !has_density {
@@ -1055,18 +1108,52 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } => {
+            if !has_heat_sink(study) {
+                return Err(format!("Thermal study `{}` needs a fixed temperature or a convection load (somewhere for the heat to go)", study.name));
+            }
+            if study.analysis.is_thermal_stress() && !study.constraints.iter().any(|c| !c.is_thermal()) {
+                return Err(format!("Thermal stress study `{}` needs at least one support", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
-    if study.constraints.is_empty() || study.loads.is_empty() {
+    if !has_structural_setup(study) {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
     Ok(())
+}
+
+/// Whether `study` has a structural support and a structural load (thermal items do not count).
+fn has_structural_setup(study: &FeaStudy) -> bool {
+    study.constraints.iter().any(|c| !c.is_thermal()) && study.loads.iter().any(|l| !l.is_thermal())
 }
 
 /// Whether `study` has a load that needs the material's mass (gravity or centrifugal).
 #[must_use]
 pub fn needs_mass(study: &FeaStudy) -> bool {
     study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }))
+}
+
+/// Whether `study` has somewhere for heat to go: a fixed temperature or a convection load.
+#[must_use]
+pub fn has_heat_sink(study: &FeaStudy) -> bool {
+    study.constraints.iter().any(|c| matches!(c, WireConstraint::Temperature { .. }))
+        || study.loads.iter().any(|l| matches!(l, WireLoad::Convection { .. }))
+}
+
+/// Whether `completed` is a pure thermal solve: thermal results with no stress (a thermal stress
+/// solve carries its stress-free reference temperature and a von Mises field).
+fn is_thermal_only_solve(completed: &CompletedSolve) -> bool {
+    let Some(thermal) = completed.summary.thermal.as_ref() else { return false };
+    if thermal.reference_temp_c.is_some() {
+        return false;
+    }
+    match completed.surface_field.as_ref() {
+        Some(sf) => sf.field(0, fx_fea_types::FIELD_VON_MISES_AVG).is_none(),
+        None => completed.summary.max_von_mises_pa <= 0.0,
+    }
 }
 
 /// Whether `completed` holds mode shapes (a modal or a linear buckling solve).
@@ -1574,6 +1661,7 @@ pub(crate) mod tests_support {
                 volume_vtu_file: None,
                 modal: None,
                 buckling: None,
+                thermal: None,
             },
             surface_field: Some(sample_surface_field()),
         }
@@ -1658,6 +1746,64 @@ pub(crate) mod tests_support {
     pub(crate) fn armed_modal_state(session: &Session, study_id: &str, body: &str) -> State {
         let mut st = armed_state(session, study_id, body);
         let done = sample_completed_modal(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// The sample surface with temperatures (20..90 °C) and heat flux (1..40 kW/m²); a pure
+    /// thermal field (`stress` false) has no stress fields and no displacement.
+    pub(crate) fn sample_thermal_field(stress: bool) -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let node = |name: &str, unit: &str, values: Vec<f32>| {
+            let min_val = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_val = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            NamedScalarField { name: name.into(), unit: unit.into(), location: FieldLocation::Node, min_val, max_val, values }
+        };
+        if let Some(frame) = sf.frames.first_mut() {
+            if !stress {
+                frame.fields.clear();
+                frame.displacements_m.clear();
+                frame.max_displacement_m = 0.0;
+                frame.label = "Thermal".into();
+            }
+            frame.fields.push(node(fx_fea_types::FIELD_TEMPERATURE, "degC", vec![20.0, 90.0, 25.0, 80.0]));
+            frame.fields.push(node(fx_fea_types::FIELD_HEAT_FLUX_MAG, "W/m^2", vec![1e3, 4e4, 2e3, 3e4]));
+        }
+        sf
+    }
+
+    /// A thermal (`stress` false) or thermal stress solve of the sample bar.
+    pub(crate) fn sample_completed_thermal(study_id: &str, body: &str, stress: bool) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.thermal = Some(fx_fea_types::WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 90.0,
+            max_heat_flux_w_m2: 4e4,
+            total_heat_in_w: 12.5,
+            total_heat_out_w: 12.4,
+            heat_balance_error_rel: 0.008,
+            reference_temp_c: stress.then_some(20.0),
+        });
+        if !stress {
+            done.summary.max_von_mises_pa = 0.0;
+            done.summary.surface_max_von_mises_pa = 0.0;
+            done.summary.max_displacement_m = 0.0;
+            done.summary.min_safety_factor = None;
+            done.summary.applied_force_n = [0.0; 3];
+            done.summary.reaction_force_n = [0.0; 3];
+            done.summary.strain_energy_j = 0.0;
+        }
+        done.surface_field = Some(sample_thermal_field(stress));
+        done
+    }
+
+    pub(crate) fn armed_thermal_state(session: &Session, study_id: &str, body: &str, stress: bool) -> State {
+        let mut st = armed_state(session, study_id, body);
+        // The study's first results.
+        st.last_result = None;
+        let done = sample_completed_thermal(study_id, body, stress);
         st.adopt_display_defaults(&done, true);
         st.last_result = Some(done);
         st.rebuild_overlay();
@@ -1922,7 +2068,16 @@ mod tests {
             id: "b".into(),
             name: "Column".into(),
             body: "Bar".into(),
-            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            material: fx_fea_types::WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: fx_fea_types::WireMeshSettings::default(),
             constraints: Vec::new(),
             loads: Vec::new(),
@@ -1950,7 +2105,7 @@ mod tests {
         assert!(study_readiness(&study, Some(7850.0)).is_err());
 
         // StudyKind maps every analysis both ways.
-        for kind in StudyKind::ALL {
+        for &kind in StudyKind::ALL {
             assert_eq!(StudyKind::of(&kind.default_analysis()), kind);
             assert_eq!(StudyKind::from_index(kind.index()), kind);
         }
@@ -1966,7 +2121,16 @@ mod tests {
             id: "m".into(),
             name: "Modal".into(),
             body: "Bar".into(),
-            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            material: fx_fea_types::WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: fx_fea_types::WireMeshSettings::default(),
             constraints: Vec::new(),
             loads: Vec::new(),
@@ -2102,7 +2266,16 @@ mod tests {
             id: "study-1".into(),
             name: "Axial".into(),
             body: "Bar".into(),
-            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            material: fx_fea_types::WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: fx_fea_types::WireMeshSettings::default(),
             constraints: Vec::new(),
             loads: Vec::new(),
@@ -2248,5 +2421,123 @@ mod tests {
         assert_eq!(st.result_study_id.as_deref(), Some("study-1"));
         assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
         assert!(st.probe_point_m().is_none(), "no probe placed");
+    }
+
+    #[test]
+    fn thermal_results_default_to_temperature_without_deformation_and_offer_thermal_fields() {
+        use crate::tests_support::{armed_thermal_state, sample_completed_solve, sample_completed_thermal};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+
+        // A pure thermal solve: Temperature on screen, no deformation, only thermal chips.
+        let mut st = armed_thermal_state(&session, "heat", "Bar", false);
+        assert!(st.is_thermal_only_result() && st.has_thermal_result());
+        assert_eq!(st.quantity, ResultQuantity::TemperatureC);
+        assert_eq!(st.deform_scale, 0.0);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(ov.field_available);
+        assert_eq!((ov.field_min, ov.field_max), (20.0, 90.0), "temperatures plot in °C as they come");
+        assert_eq!(ov.unit(), "°C");
+        assert_eq!(panel::offered_quantities(&st), [ResultQuantity::TemperatureC, ResultQuantity::HeatFluxWm2]);
+
+        // Heat flux plots in W/m².
+        st.quantity = ResultQuantity::HeatFluxWm2;
+        st.rebuild_overlay();
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!((ov.field_min, ov.field_max, ov.unit()), (1e3, 4e4, "W/m²"));
+        // A re-solve of the same thermal study keeps the chosen thermal field.
+        st.adopt_display_defaults(&sample_completed_thermal("heat", "Bar", false), false);
+        assert_eq!(st.quantity, ResultQuantity::HeatFluxWm2);
+        // Stress is not in a pure thermal result.
+        assert!(!overlay::quantity_available(
+            st.last_result.as_ref().unwrap().surface_field.as_ref().unwrap(),
+            FrameSel::STATIC,
+            ResultQuantity::VonMisesAvgMpa
+        ));
+
+        // A thermal stress solve: stress by default with the deformation on, and every field offered.
+        let mut st = armed_thermal_state(&session, "ts", "Bar", true);
+        assert!(!st.is_thermal_only_result() && st.has_thermal_result());
+        assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
+        assert!(st.deform_scale > 0.0);
+        assert_eq!(panel::offered_quantities(&st).len(), ResultQuantity::ALL.len());
+        for &q in ResultQuantity::ALL {
+            st.quantity = q;
+            st.rebuild_overlay();
+            assert!(st.cached_overlay.as_ref().is_some_and(|o| o.field_available), "{q:?} is in a thermal stress result");
+        }
+
+        // Switching to a static result leaves the thermal field for von Mises and hides thermal chips.
+        st.quantity = ResultQuantity::TemperatureC;
+        let done = sample_completed_solve("ts", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
+        assert!(panel::offered_quantities(&st).iter().all(|q| q.is_structural()));
+
+        // From a static result to a pure thermal one of the same study: Temperature, no deformation.
+        let done = sample_completed_thermal("ts", "Bar", false);
+        st.adopt_display_defaults(&done, false);
+        assert_eq!((st.quantity, st.deform_scale), (ResultQuantity::TemperatureC, 0.0));
+    }
+
+    #[test]
+    fn thermal_studies_are_ready_with_a_heat_sink_and_thermal_stress_needs_a_support() {
+        let mut study = FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: "t".into(),
+            name: "Heat".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: Some(50.0),
+                thermal_expansion_1_k: Some(12e-6),
+                reference_temp_c: None,
+            },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: WireAnalysisType::Thermal,
+        };
+        study.loads = vec![WireLoad::HeatFlux { name: "In".into(), face_names: vec!["F1:+x".into()], face_refs: Vec::new(), flux_w_m2: 1e4 }];
+        assert!(study_readiness(&study, None).unwrap_err().contains("fixed temperature or a convection"));
+        study.loads.push(WireLoad::Convection {
+            name: "Air".into(),
+            face_names: vec!["F1:+y".into()],
+            face_refs: Vec::new(),
+            film_w_m2_k: 25.0,
+            ambient_temp_c: 20.0,
+        });
+        assert!(has_heat_sink(&study));
+        assert!(study_readiness(&study, None).is_ok(), "a pure thermal study needs no support and no density");
+
+        study.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        assert!(study_readiness(&study, None).unwrap_err().contains("support"));
+        study.constraints.push(WireConstraint::Temperature {
+            name: "Hot".into(),
+            face_names: vec!["F1:-x".into()],
+            face_refs: Vec::new(),
+            temperature_c: 100.0,
+        });
+        assert!(study_readiness(&study, None).is_err(), "a fixed temperature is not a support");
+        study.constraints.push(WireConstraint::Fixed { name: "Base".into(), face_names: vec!["F1:-x".into()], face_refs: Vec::new() });
+        assert!(study_readiness(&study, None).is_ok(), "the thermal expansion is the load: no mechanical load needed");
+
+        // A static study does not count thermal items as its supports and loads.
+        study.analysis = WireAnalysisType::Static;
+        assert!(study_readiness(&study, None).is_err());
+        study.loads.push(WireLoad::Pressure { name: "P".into(), face_names: vec!["F1:+x".into()], face_refs: Vec::new(), pressure_pa: 1e6 });
+        assert!(study_readiness(&study, None).is_ok());
+
+        // Every kind's default analysis maps back, and the thermal kinds say so.
+        assert_eq!(StudyKind::of(&StudyKind::ThermalStress.default_analysis()), StudyKind::ThermalStress);
+        assert_eq!(StudyKind::ThermalStress.default_analysis(), WireAnalysisType::ThermalStress { reference_temp_c: 20.0 });
+        assert!(StudyKind::Thermal.uses_thermal() && StudyKind::ThermalStress.uses_thermal() && !StudyKind::Static.uses_thermal());
     }
 }

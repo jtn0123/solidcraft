@@ -135,6 +135,21 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shift: Option<f64>,
     },
+    /// Steady-state heat conduction: temperatures and heat flux (Phase 3D).
+    Thermal,
+    /// Steady thermal solve followed by a linear static solve loaded by the thermal strain
+    /// `alpha * (T - reference_temp_c)` (Phase 3D).
+    ThermalStress {
+        /// Stress-free reference temperature in degrees Celsius.
+        #[serde(default = "default_reference_temp_c")]
+        reference_temp_c: f64,
+    },
+}
+
+/// Default stress-free reference temperature of a thermal-stress study (degrees Celsius).
+#[must_use]
+pub fn default_reference_temp_c() -> f64 {
+    20.0
 }
 
 /// Default number of modes a linear buckling study extracts.
@@ -166,6 +181,30 @@ impl WireAnalysisType {
     #[must_use]
     pub fn is_buckle(&self) -> bool {
         matches!(self, Self::Buckle { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::Thermal`] (pure heat conduction).
+    #[must_use]
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, Self::Thermal)
+    }
+
+    /// `true` for [`WireAnalysisType::ThermalStress`].
+    #[must_use]
+    pub fn is_thermal_stress(&self) -> bool {
+        matches!(self, Self::ThermalStress { .. })
+    }
+
+    /// `true` when the study solves a temperature field (thermal or thermal stress).
+    #[must_use]
+    pub fn uses_thermal(&self) -> bool {
+        self.is_thermal() || self.is_thermal_stress()
+    }
+
+    /// `true` when the study solves displacements and stresses (every kind but pure thermal).
+    #[must_use]
+    pub fn uses_structural(&self) -> bool {
+        !self.is_thermal()
     }
 }
 
@@ -286,6 +325,15 @@ pub struct WireMaterial {
     pub density_kg_m3: Option<f64>,
     #[serde(default)]
     pub yield_pa: Option<f64>,
+    /// Thermal conductivity in W/(m·K) (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductivity_w_m_k: Option<f64>,
+    /// Linear coefficient of thermal expansion in 1/K (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_expansion_1_k: Option<f64>,
+    /// Material reference (stress-free) temperature in degrees Celsius (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temp_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -389,6 +437,15 @@ pub enum WireConstraint {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tangential_m: Option<f64>,
     },
+    /// Prescribed temperature in degrees Celsius on the faces (thermal studies, Phase 3D).
+    Temperature {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        temperature_c: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -443,6 +500,32 @@ pub enum WireLoad {
     },
     /// Body spin about an axis through `point_m`, in rad/s.
     Centrifugal { name: String, angular_velocity_rad_s: f64, point_m: [f64; 3], axis: [f64; 3] },
+    /// Uniform heat flux into the faces in W/m² (positive heats the part; Phase 3D).
+    HeatFlux {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        flux_w_m2: f64,
+    },
+    /// Convection to an ambient fluid: film coefficient in W/(m²·K), ambient in °C (Phase 3D).
+    Convection {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        film_w_m2_k: f64,
+        ambient_temp_c: f64,
+    },
+    /// Volumetric heat generation in W/m³ (`body` = every body when `None`; Phase 3D).
+    HeatGeneration {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<u32>,
+        power_w_m3: f64,
+    },
 }
 
 impl WireConstraint {
@@ -454,7 +537,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { name, .. }
             | WireConstraint::Frictionless { name, .. }
             | WireConstraint::Symmetry { name, .. }
-            | WireConstraint::Cylindrical { name, .. } => name,
+            | WireConstraint::Cylindrical { name, .. }
+            | WireConstraint::Temperature { name, .. } => name,
         }
     }
 
@@ -466,7 +550,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { face_names, .. }
             | WireConstraint::Frictionless { face_names, .. }
             | WireConstraint::Symmetry { face_names, .. }
-            | WireConstraint::Cylindrical { face_names, .. } => face_names,
+            | WireConstraint::Cylindrical { face_names, .. }
+            | WireConstraint::Temperature { face_names, .. } => face_names,
         }
     }
 
@@ -478,7 +563,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { face_refs, .. }
             | WireConstraint::Frictionless { face_refs, .. }
             | WireConstraint::Symmetry { face_refs, .. }
-            | WireConstraint::Cylindrical { face_refs, .. } => face_refs,
+            | WireConstraint::Cylindrical { face_refs, .. }
+            | WireConstraint::Temperature { face_refs, .. } => face_refs,
         }
     }
 
@@ -489,7 +575,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { face_names, face_refs, .. }
             | WireConstraint::Frictionless { face_names, face_refs, .. }
             | WireConstraint::Symmetry { face_names, face_refs, .. }
-            | WireConstraint::Cylindrical { face_names, face_refs, .. } => (face_names, face_refs),
+            | WireConstraint::Cylindrical { face_names, face_refs, .. }
+            | WireConstraint::Temperature { face_names, face_refs, .. } => (face_names, face_refs),
         }
     }
 
@@ -498,6 +585,12 @@ impl WireConstraint {
     #[must_use]
     pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
         resolve_face_refs(self.face_refs(), self.face_names())
+    }
+
+    /// `true` for thermal boundary conditions (prescribed temperature).
+    #[must_use]
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, WireConstraint::Temperature { .. })
     }
 }
 
@@ -511,7 +604,10 @@ impl WireLoad {
             | WireLoad::Gravity { name, .. }
             | WireLoad::RemoteLoad { name, .. }
             | WireLoad::BearingLoad { name, .. }
-            | WireLoad::Centrifugal { name, .. } => name,
+            | WireLoad::Centrifugal { name, .. }
+            | WireLoad::HeatFlux { name, .. }
+            | WireLoad::Convection { name, .. }
+            | WireLoad::HeatGeneration { name, .. } => name,
         }
     }
 
@@ -522,8 +618,10 @@ impl WireLoad {
             WireLoad::ForceOnFaces { face_names, .. }
             | WireLoad::Pressure { face_names, .. }
             | WireLoad::RemoteLoad { face_names, .. }
-            | WireLoad::BearingLoad { face_names, .. } => face_names,
-            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+            | WireLoad::BearingLoad { face_names, .. }
+            | WireLoad::HeatFlux { face_names, .. }
+            | WireLoad::Convection { face_names, .. } => face_names,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => &[],
         }
     }
 
@@ -534,20 +632,24 @@ impl WireLoad {
             WireLoad::ForceOnFaces { face_refs, .. }
             | WireLoad::Pressure { face_refs, .. }
             | WireLoad::RemoteLoad { face_refs, .. }
-            | WireLoad::BearingLoad { face_refs, .. } => face_refs,
-            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+            | WireLoad::BearingLoad { face_refs, .. }
+            | WireLoad::HeatFlux { face_refs, .. }
+            | WireLoad::Convection { face_refs, .. } => face_refs,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => &[],
         }
     }
 
     /// Mutable access to the load's face names and body-qualified face references (`None` for
-    /// body loads: gravity, centrifugal).
+    /// body loads: gravity, centrifugal, heat generation).
     pub fn faces_mut(&mut self) -> Option<(&mut Vec<String>, &mut Vec<WireFaceRef>)> {
         match self {
             WireLoad::ForceOnFaces { face_names, face_refs, .. }
             | WireLoad::Pressure { face_names, face_refs, .. }
             | WireLoad::RemoteLoad { face_names, face_refs, .. }
-            | WireLoad::BearingLoad { face_names, face_refs, .. } => Some((face_names, face_refs)),
-            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => None,
+            | WireLoad::BearingLoad { face_names, face_refs, .. }
+            | WireLoad::HeatFlux { face_names, face_refs, .. }
+            | WireLoad::Convection { face_names, face_refs, .. } => Some((face_names, face_refs)),
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => None,
         }
     }
 
@@ -556,6 +658,12 @@ impl WireLoad {
     #[must_use]
     pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
         resolve_face_refs(self.face_refs(), self.face_names())
+    }
+
+    /// `true` for thermal loads (heat flux, convection, heat generation).
+    #[must_use]
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, WireLoad::HeatFlux { .. } | WireLoad::Convection { .. } | WireLoad::HeatGeneration { .. })
     }
 }
 
@@ -611,6 +719,12 @@ pub struct WireBodySummary {
     pub max_displacement_m: f64,
     pub max_von_mises_pa: f64,
     pub min_safety_factor: Option<f64>,
+    /// Lowest temperature on this body in °C (thermal studies, Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_temperature_c: Option<f64>,
+    /// Highest temperature on this body in °C (thermal studies, Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_c: Option<f64>,
 }
 
 /// Default contact search tolerance of `fea-worker suggest-ties` (metres).
@@ -762,6 +876,27 @@ pub struct WireResultSummary {
     /// Per-body results of a multi-body assembly (left out for a single body).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_summaries: Vec<WireBodySummary>,
+    /// Steady thermal results (Phase 3D); absent for non-thermal solves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<WireThermalSummary>,
+}
+
+/// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireThermalSummary {
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+    /// Largest heat-flux magnitude in W/m².
+    pub max_heat_flux_w_m2: f64,
+    /// Total heat entering the part (flux, convection gain, generation, fixed temperatures) in W.
+    pub total_heat_in_w: f64,
+    /// Total heat leaving the part in W.
+    pub total_heat_out_w: f64,
+    /// `|in - out| / max(in, out)`.
+    pub heat_balance_error_rel: f64,
+    /// Stress-free reference temperature of a thermal-stress solve (°C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temp_c: Option<f64>,
 }
 
 /// Volume-mesh quality statistics reported by `fea-worker`.
@@ -873,6 +1008,12 @@ pub const FIELD_DISP_MAG: &str = "disp_mag";
 pub const FIELD_DISP_X: &str = "disp_x";
 pub const FIELD_DISP_Y: &str = "disp_y";
 pub const FIELD_DISP_Z: &str = "disp_z";
+/// Phase 3D thermal surface fields (°C and W/m²).
+pub const FIELD_TEMPERATURE: &str = "temperature";
+pub const FIELD_HEAT_FLUX_MAG: &str = "heat_flux_mag";
+pub const FIELD_HEAT_FLUX_X: &str = "heat_flux_x";
+pub const FIELD_HEAT_FLUX_Y: &str = "heat_flux_y";
+pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
 
 /// Where the values of a [`NamedScalarField`] live on the surface mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1467,7 +1608,16 @@ mod tests {
             id: "study-1".into(),
             name: "Axial Bar".into(),
             body: "Body1".into(),
-            material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
+            material: WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: Some(7850.0),
+                yield_pa: Some(250e6),
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: WireMeshSettings { target_size_m: Some(0.005), quadratic: true, max_tets: 100_000, ..WireMeshSettings::default() },
             constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F1".into()] }],
             loads: vec![WireLoad::ForceOnFaces {
@@ -1773,6 +1923,7 @@ mod tests {
             volume_vtu_file: None,
             modal: None,
             buckling: None,
+            thermal: None,
         };
         let sum_json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
@@ -2384,5 +2535,218 @@ mod tests {
         })
         .unwrap();
         assert!(!text.contains("position_tolerance_m"), "{text}");
+    }
+
+    fn thermal_study() -> FeaStudy {
+        let mut study = sample_study();
+        study.analysis = WireAnalysisType::Thermal;
+        study.material.conductivity_w_m_k = Some(50.0);
+        study.constraints =
+            vec![WireConstraint::Temperature { name: "Hot".into(), face_names: vec!["F1".into()], face_refs: Vec::new(), temperature_c: 100.0 }];
+        study.loads = vec![WireLoad::Convection {
+            name: "Air".into(),
+            face_names: vec!["F2".into()],
+            face_refs: Vec::new(),
+            film_w_m2_k: 25.0,
+            ambient_temp_c: 20.0,
+        }];
+        study
+    }
+
+    #[test]
+    fn thermal_analysis_kinds_roundtrip_with_default_reference_temperature() {
+        assert_eq!(serde_json::to_value(WireAnalysisType::Thermal).unwrap(), serde_json::json!({"kind": "thermal"}));
+        let ts = WireAnalysisType::ThermalStress { reference_temp_c: default_reference_temp_c() };
+        assert_eq!(serde_json::to_value(&ts).unwrap(), serde_json::json!({"kind": "thermal_stress", "reference_temp_c": 20.0}));
+        let parsed: WireAnalysisType = serde_json::from_str(r#"{"kind":"thermal_stress"}"#).unwrap();
+        assert_eq!(parsed, ts, "reference temperature defaults to 20 °C");
+        let parsed: WireAnalysisType = serde_json::from_str(r#"{"kind":"thermal_stress","reference_temp_c":-40.5}"#).unwrap();
+        assert_eq!(parsed, WireAnalysisType::ThermalStress { reference_temp_c: -40.5 });
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(r#"{"kind":"thermal"}"#).unwrap(), WireAnalysisType::Thermal);
+
+        let kinds = [
+            WireAnalysisType::Static,
+            WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None },
+            WireAnalysisType::Buckle { modes: 4, shift: None },
+            WireAnalysisType::Thermal,
+            ts,
+        ];
+        let flags: Vec<(bool, bool, bool, bool)> =
+            kinds.iter().map(|k| (k.is_thermal(), k.is_thermal_stress(), k.uses_thermal(), k.uses_structural())).collect();
+        assert_eq!(
+            flags,
+            vec![
+                (false, false, false, true),
+                (false, false, false, true),
+                (false, false, false, true),
+                (true, false, true, false),
+                (false, true, true, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn thermal_material_bcs_and_loads_roundtrip_and_stay_off_the_wire_when_unset() {
+        let plain = sample_study().material;
+        let text = serde_json::to_string(&plain).unwrap();
+        assert_eq!(text, r#"{"name":"Steel","young_pa":200000000000.0,"poisson":0.3,"density_kg_m3":7850.0,"yield_pa":250000000.0}"#);
+        let mut hot = plain.clone();
+        hot.conductivity_w_m_k = Some(50.0);
+        hot.thermal_expansion_1_k = Some(12e-6);
+        hot.reference_temp_c = Some(22.0);
+        let text = serde_json::to_string(&hot).unwrap();
+        assert!(text.contains(r#""conductivity_w_m_k":50.0"#) && text.contains(r#""thermal_expansion_1_k":0.000012"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireMaterial>(&text).unwrap(), hot);
+
+        let bc: WireConstraint = serde_json::from_str(r#"{"kind":"temperature","name":"T","face_names":["F1"],"temperature_c":80.0}"#).unwrap();
+        assert_eq!(bc.name(), "T");
+        assert_eq!(bc.face_names(), ["F1".to_owned()].as_slice());
+        assert!(bc.face_refs().is_empty());
+        assert_eq!(bc.resolved_face_refs(), vec![WireFaceRef { body: 0, face: "F1".into() }]);
+        assert!(bc.is_thermal());
+        assert!(!WireConstraint::Fixed { name: "C".into(), face_names: Vec::new(), face_refs: Vec::new() }.is_thermal());
+        let text = serde_json::to_string(&bc).unwrap();
+        assert_eq!(text, r#"{"kind":"temperature","name":"T","face_names":["F1"],"temperature_c":80.0}"#);
+
+        let refs = vec![WireFaceRef { body: 1, face: "top".into() }];
+        let loads = vec![
+            WireLoad::HeatFlux { name: "Sun".into(), face_names: Vec::new(), face_refs: refs.clone(), flux_w_m2: 1000.0 },
+            WireLoad::Convection {
+                name: "Air".into(),
+                face_names: vec!["F2".into()],
+                face_refs: Vec::new(),
+                film_w_m2_k: 10.0,
+                ambient_temp_c: 25.0,
+            },
+            WireLoad::HeatGeneration { name: "Coil".into(), body: Some(1), power_w_m3: 5e5 },
+            WireLoad::HeatGeneration { name: "All".into(), body: None, power_w_m3: 1e3 },
+        ];
+        let text = serde_json::to_string(&loads).unwrap();
+        assert!(text.contains(r#""kind":"heat_flux""#) && text.contains(r#""kind":"convection""#) && text.contains(r#""kind":"heat_generation""#));
+        assert!(text.contains(r#"{"kind":"heat_generation","name":"All","power_w_m3":1000.0}"#), "absent body stays off the wire: {text}");
+        assert_eq!(serde_json::from_str::<Vec<WireLoad>>(&text).unwrap(), loads);
+        assert!(loads.iter().all(WireLoad::is_thermal));
+        assert_eq!(loads[0].resolved_face_refs(), refs);
+        assert_eq!(loads[1].face_names(), ["F2".to_owned()].as_slice());
+        assert!(loads[2].face_names().is_empty() && loads[2].face_refs().is_empty());
+        let mut gen_load = loads[2].clone();
+        assert!(gen_load.faces_mut().is_none(), "heat generation is a body load");
+        let mut flux = loads[0].clone();
+        assert!(flux.faces_mut().is_some());
+        assert!(!sample_study().loads[0].is_thermal());
+    }
+
+    #[test]
+    fn thermal_summary_and_body_temperatures_roundtrip_and_are_absent_otherwise() {
+        let thermal = WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 100.0,
+            max_heat_flux_w_m2: 4e4,
+            total_heat_in_w: 12.5,
+            total_heat_out_w: 12.4,
+            heat_balance_error_rel: 0.008,
+            reference_temp_c: None,
+        };
+        let text = serde_json::to_string(&thermal).unwrap();
+        assert!(!text.contains("reference_temp_c"), "{text}");
+        assert_eq!(serde_json::from_str::<WireThermalSummary>(&text).unwrap(), thermal);
+        let with_ref = WireThermalSummary { reference_temp_c: Some(20.0), ..thermal };
+        assert_eq!(serde_json::from_str::<WireThermalSummary>(&serde_json::to_string(&with_ref).unwrap()).unwrap(), with_ref);
+
+        let body = WireBodySummary {
+            id: "A".into(),
+            node_count: 1,
+            element_count: 1,
+            max_displacement_m: 0.0,
+            max_von_mises_pa: 0.0,
+            min_safety_factor: None,
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+        let text = serde_json::to_string(&body).unwrap();
+        assert!(!text.contains("temperature"), "{text}");
+        let hot = WireBodySummary { min_temperature_c: Some(20.0), max_temperature_c: Some(90.0), ..body };
+        assert_eq!(serde_json::from_str::<WireBodySummary>(&serde_json::to_string(&hot).unwrap()).unwrap(), hot);
+        // Thermal field names are distinct, stable strings.
+        let names = [FIELD_TEMPERATURE, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z];
+        assert_eq!(names, ["temperature", "heat_flux_mag", "heat_flux_x", "heat_flux_y", "heat_flux_z"]);
+    }
+
+    #[test]
+    fn thermal_settings_invalidate_stiffness_or_solve_but_never_the_mesh() {
+        let fp = "p2:fp";
+        let base_static = sample_study();
+        let static_keys = compute_staleness_keys("geo", &base_static, fp);
+        let mesh = hash_stage("mesh", "geo", &base_static.mesh);
+        let stiffness = hash_stage("stiffness", &mesh, &(&base_static.material, &base_static.constraints));
+        assert_eq!(static_keys.stiffness_hash, stiffness, "unset thermal properties leave static keys unchanged");
+
+        // Thermal material properties re-key stiffness and solve.
+        for edit in [
+            |m: &mut WireMaterial| m.conductivity_w_m_k = Some(16.0),
+            |m: &mut WireMaterial| m.thermal_expansion_1_k = Some(17e-6),
+            |m: &mut WireMaterial| m.reference_temp_c = Some(25.0),
+        ] {
+            let mut st = base_static.clone();
+            edit(&mut st.material);
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!(k.mesh_hash, static_keys.mesh_hash);
+            assert_ne!(k.stiffness_hash, static_keys.stiffness_hash);
+            assert_ne!(k.solve_hash, static_keys.solve_hash);
+        }
+
+        let thermal = thermal_study();
+        let base = compute_staleness_keys("geo", &thermal, fp);
+        // Analysis kind and reference temperature: solve only.
+        let mut ts = thermal.clone();
+        ts.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let k_ts = compute_staleness_keys("geo", &ts, fp);
+        assert_eq!((k_ts.mesh_hash.as_str(), k_ts.stiffness_hash.as_str()), (base.mesh_hash.as_str(), base.stiffness_hash.as_str()));
+        assert_ne!(k_ts.solve_hash, base.solve_hash);
+        ts.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 30.0 };
+        assert_ne!(compute_staleness_keys("geo", &ts, fp).solve_hash, k_ts.solve_hash);
+
+        // Thermal BCs and loads: solve (via stiffness for BCs), never the mesh.
+        let mut hotter = thermal.clone();
+        if let Some(WireConstraint::Temperature { temperature_c, .. }) = hotter.constraints.first_mut() {
+            *temperature_c = 120.0;
+        }
+        let k = compute_staleness_keys("geo", &hotter, fp);
+        assert_eq!(k.mesh_hash, base.mesh_hash);
+        assert_ne!(k.solve_hash, base.solve_hash);
+        let mut windy = thermal.clone();
+        windy.loads.push(WireLoad::HeatFlux { name: "Q".into(), face_names: vec!["F3".into()], face_refs: Vec::new(), flux_w_m2: 500.0 });
+        let k = compute_staleness_keys("geo", &windy, fp);
+        assert_eq!((k.mesh_hash.as_str(), k.stiffness_hash.as_str()), (base.mesh_hash.as_str(), base.stiffness_hash.as_str()));
+        assert_ne!(k.solve_hash, base.solve_hash);
+        let mut gen_study = thermal.clone();
+        gen_study.loads.push(WireLoad::HeatGeneration { name: "G".into(), body: None, power_w_m3: 1e4 });
+        assert_ne!(compute_staleness_keys("geo", &gen_study, fp).solve_hash, base.solve_hash);
+
+        // The multi-body path keys thermal materials too.
+        let study = two_body_study();
+        let hashes = vec!["geo-a".to_owned(), "geo-b".to_owned()];
+        let mats = vec![study.material.clone(), study.material.clone()];
+        let mb = compute_multibody_staleness_keys(&hashes, &mats, &study, fp);
+        let mut conductive = mats.clone();
+        conductive[1].conductivity_w_m_k = Some(385.0);
+        let k = compute_multibody_staleness_keys(&hashes, &conductive, &study, fp);
+        assert_eq!(k.mesh_hash, mb.mesh_hash);
+        assert_ne!(k.stiffness_hash, mb.stiffness_hash);
+        let mut thermal_mb = study.clone();
+        thermal_mb.analysis = WireAnalysisType::Thermal;
+        let k = compute_multibody_staleness_keys(&hashes, &mats, &thermal_mb, fp);
+        assert_eq!(k.stiffness_hash, mb.stiffness_hash);
+        assert_ne!(k.solve_hash, mb.solve_hash);
+    }
+
+    #[test]
+    fn thermal_jobs_roundtrip_and_static_job_json_is_unchanged() {
+        let study = thermal_study();
+        let text = serde_json::to_string(&study).unwrap();
+        assert!(text.contains(r#""analysis":{"kind":"thermal"}"#), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), study);
+        let plain = serde_json::to_string(&sample_study()).unwrap();
+        assert!(!plain.contains("analysis") && !plain.contains("conductivity") && !plain.contains("temperature"), "{plain}");
     }
 }

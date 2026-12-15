@@ -6,8 +6,8 @@ use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
 use fx_fea_types::WireStage;
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, FeaStudyBody, WireAnalysisType, WireBucklingSummary, WireConstraint, WireError, WireErrorCode,
-    WireFaceRef, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary, WireStressJumpStats, WireTie,
-    WireTieSuggestion,
+    WireFaceRef, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary, WireStressJumpStats,
+    WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -19,7 +19,7 @@ use crate::overlay::{
     BAND_COUNT, ContourStyle, OverlayMesh, ResultQuantity, auto_deform_scale, auto_deform_scale_for_frame, band_colors, colormap_rgb,
     quantity_available,
 };
-use crate::pins::{ProbeHit, fmt_value, probe_vertex};
+use crate::pins::{ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
 use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
@@ -31,13 +31,53 @@ struct MaterialPreset {
     poisson: f64,
     density_kg_m3: f64,
     yield_pa: f64,
+    /// Thermal conductivity, W/(m·K).
+    conductivity_w_m_k: f64,
+    /// Coefficient of thermal expansion, 1/K.
+    expansion_1_k: f64,
 }
 
 const MATERIAL_PRESETS: &[MaterialPreset] = &[
-    MaterialPreset { short: "Steel", label: "Structural Steel", young_pa: 200e9, poisson: 0.30, density_kg_m3: 7850.0, yield_pa: 250e6 },
-    MaterialPreset { short: "Al 6061", label: "Aluminum 6061-T6", young_pa: 68.9e9, poisson: 0.33, density_kg_m3: 2700.0, yield_pa: 276e6 },
-    MaterialPreset { short: "Ti-6Al-4V", label: "Titanium Ti-6Al-4V", young_pa: 114e9, poisson: 0.34, density_kg_m3: 4430.0, yield_pa: 880e6 },
-    MaterialPreset { short: "ABS", label: "ABS Plastic", young_pa: 2.2e9, poisson: 0.35, density_kg_m3: 1050.0, yield_pa: 40e6 },
+    MaterialPreset {
+        short: "Steel",
+        label: "Structural Steel",
+        young_pa: 200e9,
+        poisson: 0.30,
+        density_kg_m3: 7850.0,
+        yield_pa: 250e6,
+        conductivity_w_m_k: 50.0,
+        expansion_1_k: 12e-6,
+    },
+    MaterialPreset {
+        short: "Al 6061",
+        label: "Aluminum 6061-T6",
+        young_pa: 68.9e9,
+        poisson: 0.33,
+        density_kg_m3: 2700.0,
+        yield_pa: 276e6,
+        conductivity_w_m_k: 167.0,
+        expansion_1_k: 23.6e-6,
+    },
+    MaterialPreset {
+        short: "Ti-6Al-4V",
+        label: "Titanium Ti-6Al-4V",
+        young_pa: 114e9,
+        poisson: 0.34,
+        density_kg_m3: 4430.0,
+        yield_pa: 880e6,
+        conductivity_w_m_k: 6.7,
+        expansion_1_k: 8.6e-6,
+    },
+    MaterialPreset {
+        short: "ABS",
+        label: "ABS Plastic",
+        young_pa: 2.2e9,
+        poisson: 0.35,
+        density_kg_m3: 1050.0,
+        yield_pa: 40e6,
+        conductivity_w_m_k: 0.18,
+        expansion_1_k: 90e-6,
+    },
 ];
 
 fn preset_material(idx: usize) -> WireMaterial {
@@ -48,6 +88,9 @@ fn preset_material(idx: usize) -> WireMaterial {
         poisson: p.poisson,
         density_kg_m3: Some(p.density_kg_m3),
         yield_pa: Some(p.yield_pa),
+        conductivity_w_m_k: Some(p.conductivity_w_m_k),
+        thermal_expansion_1_k: Some(p.expansion_1_k),
+        reference_temp_c: None,
     }
 }
 
@@ -247,6 +290,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::Static => "Create a static FEA study on the body, using its CAD material",
             StudyKind::Modal => "Create a modal (natural frequency) study on the body, using its CAD material",
             StudyKind::Buckling => "Create a linear buckling study on the body, using its CAD material",
+            StudyKind::Thermal => "Create a steady thermal study on the body, using its CAD material",
+            StudyKind::ThermalStress => "Create a thermal stress study (heat, then the stress of the expansion), using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -263,11 +308,11 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             actions.push(("sim.study.create".to_owned(), params));
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Type:").size(t.font_small).color(t.text_dim));
         let mut idx = st.draft_kind.index();
         let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        let changed = ui.push_id("fx_fea_draft_kind", |ui| solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments)).inner;
+        let changed = ui.push_id("fx_fea_draft_kind", |ui| solidcraft_ui_kit::segmented(ui, &mut idx, STUDY_TYPES, segments)).inner;
         if changed {
             let from = default_study_name(st.draft_kind);
             st.draft_kind = StudyKind::from_index(idx);
@@ -290,11 +335,13 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: [&str; 3] = ["Static", "Modal", "Buckling"];
+const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
 pub const BUCKLING_STUDY_NAME: &str = "Buckling Study";
+pub const THERMAL_STUDY_NAME: &str = "Thermal Study";
+pub const THERMAL_STRESS_STUDY_NAME: &str = "Thermal Stress Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -303,6 +350,8 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::Static => STATIC_STUDY_NAME,
         StudyKind::Modal => MODAL_STUDY_NAME,
         StudyKind::Buckling => BUCKLING_STUDY_NAME,
+        StudyKind::Thermal => THERMAL_STUDY_NAME,
+        StudyKind::ThermalStress => THERMAL_STRESS_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -318,7 +367,29 @@ const LAYER_CHOICES: [&str; 4] = ["1", "2", "3", "4"];
 pub const BC_KINDS: [&str; 5] = ["Fixed", "Frictionless", "Symmetry", "Pin (Cyl)", "Displacement"];
 /// Load kinds the builder offers, in its dropdown's order.
 pub const LOAD_KINDS: [&str; 6] = ["Force", "Pressure", "Torque / Remote", "Bearing", "Gravity", "Centrifugal"];
+/// Thermal conditions and loads the thermal section adds, in its buttons' order.
+pub const THERMAL_KINDS: &[&str] = &["Temperature", "Heat Flux", "Convection", "Heat Gen"];
 
+/// A thermal condition (a fixed temperature, stored with the supports) or a thermal load (heat
+/// flux, convection or heat generation, stored with the loads).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThermalItem {
+    Constraint(WireConstraint),
+    Load(WireLoad),
+}
+
+/// A new thermal item of kind `kind` ([`THERMAL_KINDS`]) with typical values and no faces yet:
+/// 100 °C, 10 kW/m² in, still air (25 W/(m²·K) at 20 °C) or 1 MW/m³ over the whole study.
+#[must_use]
+pub fn thermal_template(kind: usize) -> ThermalItem {
+    let (name, face_names, face_refs) = (String::new(), Vec::new(), Vec::new());
+    match kind {
+        1 => ThermalItem::Load(WireLoad::HeatFlux { name, face_names, face_refs, flux_w_m2: 1e4 }),
+        2 => ThermalItem::Load(WireLoad::Convection { name, face_names, face_refs, film_w_m2_k: 25.0, ambient_temp_c: 20.0 }),
+        3 => ThermalItem::Load(WireLoad::HeatGeneration { name, body: None, power_w_m3: 1e6 }),
+        _ => ThermalItem::Constraint(WireConstraint::Temperature { name, face_names, face_refs, temperature_c: 100.0 }),
+    }
+}
 /// A new support of kind `kind` ([`BC_KINDS`]) with typical parameters and no faces yet.
 #[must_use]
 pub fn bc_template(kind: usize) -> WireConstraint {
@@ -362,6 +433,8 @@ fn bc_kind_index(c: &WireConstraint) -> usize {
         WireConstraint::Symmetry { .. } => 2,
         WireConstraint::Cylindrical { .. } => 3,
         WireConstraint::Displacement { .. } => 4,
+        // Not offered by the support builder.
+        WireConstraint::Temperature { .. } => usize::MAX,
     }
 }
 
@@ -373,6 +446,8 @@ fn load_kind_index(l: &WireLoad) -> usize {
         WireLoad::BearingLoad { .. } => 3,
         WireLoad::Gravity { .. } => 4,
         WireLoad::Centrifugal { .. } => 5,
+        // Not offered by the load builder.
+        WireLoad::HeatFlux { .. } | WireLoad::Convection { .. } | WireLoad::HeatGeneration { .. } => usize::MAX,
     }
 }
 
@@ -385,7 +460,8 @@ fn constraint_parts_mut(c: &mut WireConstraint) -> (&mut String, FacesMut<'_>) {
         | WireConstraint::Displacement { name, face_names, face_refs, .. }
         | WireConstraint::Frictionless { name, face_names, face_refs }
         | WireConstraint::Symmetry { name, face_names, face_refs, .. }
-        | WireConstraint::Cylindrical { name, face_names, face_refs, .. } => (name, (face_names, face_refs)),
+        | WireConstraint::Cylindrical { name, face_names, face_refs, .. }
+        | WireConstraint::Temperature { name, face_names, face_refs, .. } => (name, (face_names, face_refs)),
     }
 }
 
@@ -394,8 +470,10 @@ fn load_parts_mut(l: &mut WireLoad) -> (&mut String, Option<FacesMut<'_>>) {
         WireLoad::ForceOnFaces { name, face_names, face_refs, .. }
         | WireLoad::Pressure { name, face_names, face_refs, .. }
         | WireLoad::RemoteLoad { name, face_names, face_refs, .. }
-        | WireLoad::BearingLoad { name, face_names, face_refs, .. } => (name, Some((face_names, face_refs))),
-        WireLoad::Gravity { name, .. } | WireLoad::Centrifugal { name, .. } => (name, None),
+        | WireLoad::BearingLoad { name, face_names, face_refs, .. }
+        | WireLoad::HeatFlux { name, face_names, face_refs, .. }
+        | WireLoad::Convection { name, face_names, face_refs, .. } => (name, Some((face_names, face_refs))),
+        WireLoad::Gravity { name, .. } | WireLoad::Centrifugal { name, .. } | WireLoad::HeatGeneration { name, .. } => (name, None),
     }
 }
 
@@ -432,6 +510,7 @@ pub fn describe_constraint(c: &WireConstraint) -> String {
             let axis = |v: Option<f64>| v.map_or_else(|| "free".to_owned(), |m| fmt_num(m * 1e3));
             format!("Disp [{}, {}, {}] mm", axis(values_m[0]), axis(values_m[1]), axis(values_m[2]))
         }
+        WireConstraint::Temperature { temperature_c, .. } => format!("Temp {} °C", fmt_num(*temperature_c)),
     };
     format!("{detail} `{name}`: {}", faces.join(", "))
 }
@@ -439,6 +518,11 @@ pub fn describe_constraint(c: &WireConstraint) -> String {
 /// A one-line summary of a load for its row.
 #[must_use]
 pub fn describe_load(l: &WireLoad) -> String {
+    describe_load_in(l, &[])
+}
+
+/// A one-line summary of a load for its row, naming a heat generation's body by `labels`.
+fn describe_load_in(l: &WireLoad, labels: &[String]) -> String {
     let faces = fx_engine_fea::load_faces(l).map(|(_, f)| format!(": {}", f.join(", "))).unwrap_or_default();
     match l {
         WireLoad::ForceOnFaces { name, force_n, .. } => format!("Force `{name}` {} N{faces}", fmt_vec(*force_n, 1.0)),
@@ -450,6 +534,17 @@ pub fn describe_load(l: &WireLoad) -> String {
         WireLoad::Gravity { name, acceleration_m_s2 } => format!("Gravity `{name}` {} m/s²", fmt_vec(*acceleration_m_s2, 1.0)),
         WireLoad::Centrifugal { name, angular_velocity_rad_s, .. } => {
             format!("Centrifugal `{name}` {} rpm", fmt_num(rad_s_to_rpm(*angular_velocity_rad_s)))
+        }
+        WireLoad::HeatFlux { name, flux_w_m2, .. } => format!("Heat flux `{name}` {}{faces}", fmt_heat_flux(*flux_w_m2 as f32)),
+        WireLoad::Convection { name, film_w_m2_k, ambient_temp_c, .. } => {
+            format!("Convection `{name}` h {} W/(m²·K) at {} °C{faces}", fmt_num(*film_w_m2_k), fmt_num(*ambient_temp_c))
+        }
+        WireLoad::HeatGeneration { name, body, power_w_m3 } => {
+            let on = body.map_or_else(String::new, |b| {
+                let label = usize::try_from(b).ok().and_then(|i| labels.get(i)).map_or_else(|| format!("body #{b}"), Clone::clone);
+                format!(" in {label}")
+            });
+            format!("Heat gen `{name}` {} kW/m³{on}", fmt_num(power_w_m3 * 1e-3))
         }
     }
 }
@@ -536,6 +631,10 @@ fn constraint_params(ui: &mut egui::Ui, c: &mut WireConstraint) {
                 }
             });
         }
+        WireConstraint::Temperature { temperature_c, .. } => {
+            scalar_editor(ui, "T (°C):", temperature_c, 1.0, 1.0);
+            hint(ui, "Holds the faces at this temperature.");
+        }
     }
 }
 
@@ -571,7 +670,38 @@ fn load_params(ui: &mut egui::Ui, l: &mut WireLoad) {
             vec3_editor(ui, "Axis", "-", axis, 1.0, 0.01);
             vec3_editor(ui, "Through", "mm", point_m, 1e3, 1.0);
         }
+        WireLoad::HeatFlux { flux_w_m2, .. } => {
+            scalar_editor(ui, "q (kW/m²):", flux_w_m2, 1e-3, 0.1);
+            hint(ui, "Positive heats the faces; negative draws heat out.");
+        }
+        WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => {
+            scalar_editor(ui, "h (W/(m²·K)):", film_w_m2_k, 1.0, 1.0);
+            scalar_editor(ui, "T ambient (°C):", ambient_temp_c, 1.0, 1.0);
+        }
+        WireLoad::HeatGeneration { power_w_m3, .. } => {
+            scalar_editor(ui, "Q (kW/m³):", power_w_m3, 1e-3, 10.0);
+        }
     }
+}
+
+/// Which body a heat generation heats: every body (`None`) or one, by its label.
+fn heat_body_selector(ui: &mut egui::Ui, body: &mut Option<u32>, labels: &[String]) {
+    if labels.len() < 2 {
+        return;
+    }
+    let t = Tokens::get();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Body:").size(t.font_small).color(t.text_dim));
+        if ui.selectable_label(body.is_none(), "All").clicked() {
+            *body = None;
+        }
+        for (i, label) in labels.iter().enumerate() {
+            let Ok(index) = u32::try_from(i) else { continue };
+            if ui.selectable_label(*body == Some(index), label).clicked() {
+                *body = Some(index);
+            }
+        }
+    });
 }
 
 /// Picked face names on `body`, and a short summary of them.
@@ -737,6 +867,9 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         };
         let colour = if info.material.is_some() { t.text } else { t.warning };
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(colour)).wrap());
+        if study.analysis.uses_thermal() {
+            show_thermal_material(ui, info.material.as_ref().unwrap_or(&study.material), study.analysis.is_thermal_stress());
+        }
     } else {
         ui.label(RichText::new(describe(&study.material)).size(t.font_small).color(t.text));
         ui.horizontal_wrapped(|ui| {
@@ -747,6 +880,57 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
                 }
             }
         });
+        if study.analysis.uses_thermal() {
+            edit_thermal_material(study, ui, actions);
+        }
+    }
+}
+
+/// `k` in W/(m·K) and `α` in µm/(m·K) (µ/K) for display; `—` when unset.
+fn thermal_material_text(m: &WireMaterial) -> String {
+    let k = m.conductivity_w_m_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
+    let a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| fmt_num(v * 1e6));
+    format!("k = {k} W/(m·K), α = {a} µ/K")
+}
+
+/// The CAD material's thermal properties (read only), with a warning for what the study lacks.
+fn show_thermal_material(ui: &mut egui::Ui, m: &WireMaterial, needs_expansion: bool) {
+    let t = Tokens::get();
+    let missing =
+        !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) || (needs_expansion && !m.thermal_expansion_1_k.is_some_and(f64::is_finite));
+    let colour = if missing { t.warning } else { t.text };
+    ui.label(RichText::new(thermal_material_text(m)).size(t.font_small).color(colour));
+}
+
+/// The override material's thermal conductivity and expansion, editable.
+fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let m = &study.material;
+    let mut next = m.clone();
+    let mut changed = false;
+    ui.push_id(("fx_fea_thermal_material", &study.id), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
+            let mut k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let resp = ui.add(egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)"));
+            if edit_done(&resp) && k.is_finite() && Some(k) != m.conductivity_w_m_k {
+                next.conductivity_w_m_k = (k > 0.0).then_some(k);
+                changed = true;
+            }
+            ui.label(RichText::new("α:").size(t.font_small).color(t.text_dim));
+            let mut a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or(0.0, |v| v * 1e6);
+            let resp = ui.add(egui::DragValue::new(&mut a).speed(0.1).range(-1e4..=1e4).suffix(" µ/K"));
+            if edit_done(&resp) && a.is_finite() && Some(a * 1e-6) != m.thermal_expansion_1_k {
+                next.thermal_expansion_1_k = Some(a * 1e-6);
+                changed = true;
+            }
+        });
+    });
+    if changed {
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "material": next})));
+    }
+    if !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
+        ui.label(RichText::new("Set a thermal conductivity to solve heat flow.").size(t.font_small).color(t.warning));
     }
 }
 
@@ -880,10 +1064,13 @@ fn show_study_editor(
     }
 
     // Shared face picker status
+    let structural = study.analysis.uses_structural();
+    let thermal = study.analysis.uses_thermal();
     ui.add_space(t.space_4);
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Supports & Loads").strong().size(t.font_small).color(t.text_dim));
+        let title = if structural { "Supports & Loads" } else { "Thermal BCs & Loads" };
+        ui.label(RichText::new(title).strong().size(t.font_small).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.checkbox(&mut st.show_glyphs, "Show").backing_on_hover_text("Show supports and loads in the 3D view").changed() {
                 st.bump_revision();
@@ -892,7 +1079,8 @@ fn show_study_editor(
     });
     if picks.is_empty() {
         let on = if study.is_multibody() { "the study's bodies".to_owned() } else { format!("`{}`", study.body) };
-        hint(ui, &format!("Pick face(s) on {on} in the 3D view to bind supports or loads."));
+        let what = if structural { "supports or loads" } else { "temperatures, heat flux or convection" };
+        hint(ui, &format!("Pick face(s) on {on} in the 3D view to bind {what}."));
     } else if study.is_multibody() {
         let summary: Vec<String> = picks.refs.iter().map(|r| ref_label(&picks.labels, r)).collect();
         ui.add(egui::Label::new(RichText::new(format!("Picked: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
@@ -905,15 +1093,194 @@ fn show_study_editor(
         ui.add(egui::Label::new(RichText::new(format!("Picked: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
     }
 
-    show_constraints(st, study, &picks, ui, actions);
-    ui.add_space(t.space_4);
-    if study.analysis.is_modal() {
-        hint(ui, "Loads: not used. A modal study finds free vibration, which loads do not change.");
-    } else {
-        if study.analysis.is_buckle() {
-            hint(ui, "Loads are the buckling preload: each load factor (λ) multiplies them.");
+    if structural {
+        show_constraints(st, study, &picks, ui, actions);
+        ui.add_space(t.space_4);
+        if study.analysis.is_modal() {
+            hint(ui, "Loads: not used. A modal study finds free vibration, which loads do not change.");
+        } else {
+            if study.analysis.is_buckle() {
+                hint(ui, "Loads are the buckling preload: each load factor (λ) multiplies them.");
+            }
+            if study.analysis.is_thermal_stress() {
+                hint(ui, "The thermal expansion loads the part; add supports, and any mechanical loads on top.");
+            }
+            show_loads(st, study, &picks, ui, actions);
         }
-        show_loads(st, study, &picks, ui, actions);
+    } else {
+        let ignored = study.constraints.iter().filter(|c| !c.is_thermal()).count() + study.loads.iter().filter(|l| !l.is_thermal()).count();
+        if ignored > 0 {
+            hint(ui, &format!("{ignored} support(s) or load(s) are kept but not used: a thermal study solves heat flow only."));
+        }
+    }
+    if thermal {
+        if structural {
+            ui.add_space(t.space_4);
+            ui.label(RichText::new("Thermal BCs & Loads").strong().size(t.font_small).color(t.text_dim));
+        }
+        show_thermal_section(st, study, &picks, ui, actions);
+    } else {
+        let ignored = study.constraints.iter().filter(|c| c.is_thermal()).count() + study.loads.iter().filter(|l| l.is_thermal()).count();
+        if ignored > 0 {
+            hint(ui, &format!("{ignored} thermal item(s) are kept but not used: switch to Thermal or Th.Stress to solve them."));
+        }
+    }
+}
+
+/// The thermal conditions and loads: fixed temperatures (stored with the supports), heat flux,
+/// convection and heat generation (stored with the loads), each edited in place, then the
+/// `+ Temperature`, `+ Heat Flux`, `+ Convection` and `+ Heat Gen` buttons.
+fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let mut remove_bc: Option<usize> = None;
+    for (i, c) in study.constraints.iter().enumerate().filter(|(_, c)| c.is_thermal()) {
+        let editing_this =
+            st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Constraint(_)));
+        let (edit, rm, hovered) = ui.push_id(("fx_fea_thermal_bc", i), |ui| item_row(ui, describe_constraint(c), editing_this)).inner;
+        if hovered {
+            st.hovered_bc_idx = Some(i);
+        }
+        if rm {
+            remove_bc = Some(i);
+        }
+        if edit {
+            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Constraint(c.clone()) });
+        }
+        if editing_this && let Some(SetupEdit { item: SetupEditItem::Constraint(work), .. }) = st.editing.as_mut() {
+            let mut params = work.clone();
+            let (name, faces) = constraint_parts_mut(work);
+            let outcome = edit_frame(ui, name, Some((&mut *faces.0, &mut *faces.1)), picks, |ui| constraint_params(ui, &mut params));
+            let (name, names, refs) = (name.clone(), faces.0.clone(), faces.1.clone());
+            *work = params;
+            let (n, (f, r)) = constraint_parts_mut(work);
+            (*n, *f, *r) = (name, names, refs);
+            match outcome {
+                Some(true) => {
+                    let mut next = study.constraints.clone();
+                    if let Some(slot) = next.get_mut(i) {
+                        *slot = work.clone();
+                        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+                    }
+                    st.editing = None;
+                }
+                Some(false) => st.editing = None,
+                None => {}
+            }
+        }
+    }
+    let mut remove_load: Option<usize> = None;
+    for (i, load) in study.loads.iter().enumerate().filter(|(_, l)| l.is_thermal()) {
+        let editing_this = st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Load(_)));
+        let desc = describe_load_in(load, &picks.labels);
+        let (edit, rm, hovered) = ui.push_id(("fx_fea_thermal_load", i), |ui| item_row(ui, desc, editing_this)).inner;
+        if hovered {
+            st.hovered_load_idx = Some(i);
+        }
+        if rm {
+            remove_load = Some(i);
+        }
+        if edit {
+            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Load(load.clone()) });
+        }
+        if editing_this && let Some(SetupEdit { item: SetupEditItem::Load(work), .. }) = st.editing.as_mut() {
+            let mut params = work.clone();
+            let (name, faces) = load_parts_mut(work);
+            let labels = &picks.labels;
+            let outcome = edit_frame(ui, name, faces, picks, |ui| {
+                load_params(ui, &mut params);
+                if let WireLoad::HeatGeneration { body, .. } = &mut params {
+                    heat_body_selector(ui, body, labels);
+                }
+            });
+            let (name, faces) = {
+                let (n, f) = load_parts_mut(work);
+                (n.clone(), f.map(|(names, refs)| (names.clone(), refs.clone())))
+            };
+            *work = params;
+            let (n, f) = load_parts_mut(work);
+            *n = name;
+            if let (Some((names_slot, refs_slot)), Some((names, refs))) = (f, faces) {
+                (*names_slot, *refs_slot) = (names, refs);
+            }
+            match outcome {
+                Some(true) => {
+                    let mut next = study.loads.clone();
+                    if let Some(slot) = next.get_mut(i) {
+                        *slot = work.clone();
+                        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+                    }
+                    st.editing = None;
+                }
+                Some(false) => st.editing = None,
+                None => {}
+            }
+        }
+    }
+    if let Some(idx) = remove_bc {
+        let mut next = study.constraints.clone();
+        if idx < next.len() {
+            next.remove(idx);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+            st.editing = None;
+        }
+    } else if let Some(idx) = remove_load {
+        let mut next = study.loads.clone();
+        if idx < next.len() {
+            next.remove(idx);
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+            st.editing = None;
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        for (kind, label) in THERMAL_KINDS.iter().enumerate() {
+            let item = thermal_template(kind);
+            let needs_faces = !matches!(item, ThermalItem::Load(WireLoad::HeatGeneration { .. }));
+            let tip =
+                if needs_faces { "Add on the picked faces, then edit its value" } else { "Heat the whole study (or one body), then edit its value" };
+            let button = egui::Button::new(format!("+ {label}")).small();
+            if ui.add_enabled(!needs_faces || !picks.is_empty(), button).backing_on_hover_text(tip).clicked()
+                && let Some(action) = add_thermal_item(study, picks, item, label)
+            {
+                actions.push(action);
+            }
+        }
+    });
+    if !crate::has_heat_sink(study) {
+        hint(ui, "Add a Temperature or a Convection so the heat has somewhere to go.");
+    }
+}
+
+/// The `sim.study.update` that adds `item` (named after `kind`, bound to `picks` when it takes
+/// faces) to `study`.
+#[must_use]
+pub fn add_thermal_item(study: &FeaStudy, picks: &Picks, item: ThermalItem, kind: &str) -> Option<(String, Value)> {
+    match item {
+        ThermalItem::Constraint(mut c) => {
+            let taken: Vec<&str> = study.constraints.iter().map(WireConstraint::name).collect();
+            let (name, (names, refs)) = constraint_parts_mut(&mut c);
+            *name = next_name(kind, &taken);
+            picks.apply(names, refs);
+            if names.is_empty() {
+                return None;
+            }
+            let mut next = study.constraints.clone();
+            next.push(c);
+            Some(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})))
+        }
+        ThermalItem::Load(mut l) => {
+            let taken: Vec<&str> = study.loads.iter().map(WireLoad::name).collect();
+            let (name, faces) = load_parts_mut(&mut l);
+            *name = next_name(kind, &taken);
+            if let Some((names, refs)) = faces {
+                picks.apply(names, refs);
+                if names.is_empty() {
+                    return None;
+                }
+            }
+            let mut next = study.loads.clone();
+            next.push(l);
+            Some(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})))
+        }
     }
 }
 
@@ -923,18 +1290,35 @@ fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, v
         return;
     }
     let t = Tokens::get();
+    // A thermal solve lists body temperatures; a pure thermal one has no stress columns.
+    let temperatures = sum.thermal.is_some() || sum.body_summaries.iter().any(|b| b.max_temperature_c.is_some());
+    let structural = sum.thermal.as_ref().is_none_or(|th| th.reference_temp_c.is_some()) || sum.max_von_mises_pa > 0.0;
+    let mut heads: Vec<&str> = vec!["Body"];
+    if structural {
+        heads.extend(["Peak σ (MPa)", "|u| (mm)", "SF"]);
+    }
+    if temperatures {
+        heads.extend(["Min T (°C)", "Max T (°C)"]);
+    }
+    let temp = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
     ui.add_space(t.space_4);
-    egui::Grid::new("fx_fea_body_table").num_columns(4).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
-        for head in ["Body", "Peak σ (MPa)", "|u| (mm)", "SF"] {
-            ui.label(RichText::new(head).size(t.font_small).strong().color(t.text_dim));
+    egui::Grid::new("fx_fea_body_table").num_columns(heads.len()).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+        for head in &heads {
+            ui.label(RichText::new(*head).size(t.font_small).strong().color(t.text_dim));
         }
         ui.end_row();
         for body in &sum.body_summaries {
             ui.add(egui::Label::new(RichText::new(&body.id).size(t.font_small).color(t.text)).truncate());
-            ui.label(RichText::new(format!("{:.3}", body.max_von_mises_pa * 1e-6)).size(t.font_small).color(value_color));
-            ui.label(RichText::new(format!("{:.5}", body.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
-            let sf = body.min_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
-            ui.label(RichText::new(sf).size(t.font_small).color(value_color));
+            if structural {
+                ui.label(RichText::new(format!("{:.3}", body.max_von_mises_pa * 1e-6)).size(t.font_small).color(value_color));
+                ui.label(RichText::new(format!("{:.5}", body.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
+                let sf = body.min_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
+                ui.label(RichText::new(sf).size(t.font_small).color(value_color));
+            }
+            if temperatures {
+                ui.label(RichText::new(temp(body.min_temperature_c)).size(t.font_small).color(value_color));
+                ui.label(RichText::new(temp(body.max_temperature_c)).size(t.font_small).color(value_color));
+            }
             ui.end_row();
         }
     });
@@ -1232,12 +1616,12 @@ fn edit_done(resp: &egui::Response) -> bool {
 /// frequency window, or the buckling mode count and shift.
 fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Study type").strong().size(t.font_small).color(t.text_dim));
         let current = StudyKind::of(&study.analysis);
         let mut idx = current.index();
         let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments)).inner;
+        let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| solidcraft_ui_kit::segmented(ui, &mut idx, STUDY_TYPES, segments)).inner;
         if changed && StudyKind::from_index(idx) != current {
             let analysis = StudyKind::from_index(idx).default_analysis();
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
@@ -1245,6 +1629,10 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
     });
     if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
         show_buckle_settings(study, *modes, *shift, ui, actions);
+        return;
+    }
+    if study.analysis.uses_thermal() {
+        show_thermal_settings(study, ui, actions);
         return;
     }
     let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis else {
@@ -1287,6 +1675,32 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
     }
     if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
         ui.label(RichText::new("The material has no density: set one to compute mass and frequencies.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// The thermal settings: a thermal stress study's stress-free reference temperature, and what
+/// the study still lacks.
+fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    if let WireAnalysisType::ThermalStress { reference_temp_c } = study.analysis {
+        ui.push_id(("fx_fea_reference_temp", &study.id), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("T_ref:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("Stress-free temperature: the part has no thermal stress where it sits at this temperature");
+                let mut v = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
+                let resp = ui.add(egui::DragValue::new(&mut v).speed(0.5).range(-273.15..=10_000.0).suffix(" °C"));
+                if edit_done(&resp) && v.is_finite() && v != reference_temp_c {
+                    let analysis = WireAnalysisType::ThermalStress { reference_temp_c: v };
+                    actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+                }
+            });
+        });
+        if !study.constraints.iter().any(|c| !c.is_thermal()) {
+            hint(ui, "Thermal stress needs supports: the temperatures expand the part against them.");
+        }
+    }
+    if !crate::has_heat_sink(study) {
+        ui.label(RichText::new("Needs a fixed temperature or convection (somewhere for heat to go).").size(t.font_small).color(t.warning));
     }
 }
 
@@ -1345,7 +1759,7 @@ fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &m
 fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let mut remove: Option<usize> = None;
-    for (i, c) in study.constraints.iter().enumerate() {
+    for (i, c) in study.constraints.iter().enumerate().filter(|(_, c)| !c.is_thermal()) {
         let editing_this =
             st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Constraint(_)));
         let (edit, rm, hovered) = item_row(ui, describe_constraint(c), editing_this);
@@ -1416,7 +1830,7 @@ fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut eg
 fn show_loads(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let mut remove: Option<usize> = None;
-    for (i, load) in study.loads.iter().enumerate() {
+    for (i, load) in study.loads.iter().enumerate().filter(|(_, l)| !l.is_thermal()) {
         let editing_this = st.editing.as_ref().is_some_and(|e| e.study_id == study.id && e.index == i && matches!(e.item, SetupEditItem::Load(_)));
         let (edit, rm, hovered) = item_row(ui, describe_load(load), editing_this);
         if hovered {
@@ -1477,18 +1891,7 @@ fn show_loads(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui
         let can_add = !needs_faces || !picks.is_empty();
         let tip = if needs_faces { "Add this load on the picked faces" } else { "Add this load to the whole body" };
         if ui.add_enabled(can_add, egui::Button::new("+ Add")).backing_on_hover_text(tip).clicked() {
-            let taken: Vec<&str> = study
-                .loads
-                .iter()
-                .map(|l| match l {
-                    WireLoad::ForceOnFaces { name, .. }
-                    | WireLoad::Pressure { name, .. }
-                    | WireLoad::RemoteLoad { name, .. }
-                    | WireLoad::BearingLoad { name, .. }
-                    | WireLoad::Gravity { name, .. }
-                    | WireLoad::Centrifugal { name, .. } => name.as_str(),
-                })
-                .collect();
+            let taken: Vec<&str> = study.loads.iter().map(WireLoad::name).collect();
             let mut item = st.draft_load.clone();
             let (name, faces) = load_parts_mut(&mut item);
             *name = next_name(LOAD_KINDS.get(st.draft_load_kind).copied().unwrap_or("Load"), &taken);
@@ -1615,6 +2018,8 @@ fn show_solve_bar(
                 StudyKind::Static => "Mesh and run linear static FEA in fea-worker",
                 StudyKind::Modal => "Mesh and extract natural frequencies and mode shapes in fea-worker",
                 StudyKind::Buckling => "Mesh, solve the preload and extract buckling load factors and mode shapes in fea-worker",
+                StudyKind::Thermal => "Mesh and solve steady heat conduction (temperatures and heat flux) in fea-worker",
+                StudyKind::ThermalStress => "Mesh, solve the temperatures, then the stress of the thermal expansion in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -1625,6 +2030,8 @@ fn show_solve_bar(
                         StudyKind::Modal => "Needs a material density",
                         StudyKind::Buckling if crate::needs_mass(study) && !study.constraints.is_empty() => "Needs a material density",
                         StudyKind::Static | StudyKind::Buckling => "Add >=1 support & >=1 load",
+                        StudyKind::Thermal | StudyKind::ThermalStress if !crate::has_heat_sink(study) => "Add a Temperature or Convection",
+                        StudyKind::Thermal | StudyKind::ThermalStress => "Add >=1 support",
                     };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
@@ -1776,6 +2183,38 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         }
         return;
     }
+    let thermal_only = st.is_thermal_only_result();
+    if let Some(thermal) = &sum.thermal {
+        show_thermal_results(ui, thermal, value_color);
+    }
+    if thermal_only {
+        ui.label(
+            RichText::new(format!(
+                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
+                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+            ))
+            .size(t.font_small)
+            .color(t.text_dim),
+        );
+        show_body_results(ui, sum, value_color);
+        if is_up_to_date && let Some(sf) = &res.surface_field {
+            ui.add_space(t.space_4);
+            show_view_toggles(st, ui);
+            if st.show_overlay {
+                // Temperatures do not move the part: no deformation slider.
+                show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
+                if let Some(overlay) = st.cached_overlay.clone() {
+                    show_legend(st, ui, &overlay);
+                }
+            }
+            if let Some(hit) = st.probe.clone() {
+                show_probe_readout(st, ui, &hit);
+            } else if st.probe_mode {
+                ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
+            }
+        }
+        return;
+    }
     let headline_sf = headline_safety_factor(st);
     let sf_text = match headline_sf {
         HeadlineSafetyFactor::Value(sf) => format!("  (SF {sf:.2})"),
@@ -1849,6 +2288,37 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 }
 
+/// Heat balance error above which the thermal results warn (5%).
+pub const HEAT_BALANCE_WARN_REL: f64 = 0.05;
+
+/// The thermal results: temperature range, peak heat flux, heat in and out, and the balance.
+fn show_thermal_results(ui: &mut egui::Ui, thermal: &WireThermalSummary, value_color: Color32) {
+    let t = Tokens::get();
+    for line in thermal_result_lines(thermal) {
+        ui.label(RichText::new(line).size(t.font_small).color(value_color));
+    }
+    let balance = thermal.heat_balance_error_rel;
+    let off = !balance.is_finite() || balance > HEAT_BALANCE_WARN_REL;
+    let colour = if off { t.warning } else { t.text_dim };
+    let pct = if balance.is_finite() { format!("{:.2}%", balance * 100.0) } else { "—".to_owned() };
+    let resp = ui.label(RichText::new(format!("Heat Balance: {pct}")).size(t.font_small).color(colour));
+    if off {
+        resp.backing_on_hover_text("Heat in and heat out differ by more than 5%: refine the mesh near the boundary conditions");
+    }
+}
+
+/// The thermal results card's lines (Heat Balance aside): `Temperature: 20.0 °C … 90.0 °C`,
+/// `Max Heat Flux: 40.0 kW/m²` and `Heat In / Out: 12.5 W / 12.4 W`.
+#[must_use]
+pub fn thermal_result_lines(thermal: &WireThermalSummary) -> Vec<String> {
+    let watts = |w: f64| if w.is_finite() { format!("{} W", fmt_num(w)) } else { "—".to_owned() };
+    vec![
+        format!("Temperature: {} … {}", fmt_temperature(thermal.min_temperature_c as f32), fmt_temperature(thermal.max_temperature_c as f32)),
+        format!("Max Heat Flux: {}", fmt_heat_flux(thermal.max_heat_flux_w_m2 as f32)),
+        format!("Heat In / Out: {} / {}", watts(thermal.total_heat_in_w), watts(thermal.total_heat_out_w)),
+    ]
+}
+
 /// The 3D view controls of a mode result (modal or buckling): view toggles, the displacement
 /// chips, the amplitude (Auto at 8% of the model's size), the legend and the probe readout.
 fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurfaceField, rebuild_overlay_needed: &mut bool) {
@@ -1890,13 +2360,35 @@ fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurf
 /// The automatic mode-shape amplitude, as a percentage of the model's size.
 const AUTO_MODE_PCT: f32 = 8.0;
 
-/// The field selector chips: every quantity of a static result, the displacement ones of a mode.
+/// The quantities the field chips offer for the results on screen: the displacement ones of a
+/// mode, the thermal ones of a pure thermal solve, all of a thermal stress solve, else the
+/// structural ones.
+#[must_use]
+pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
+    let frame = st.active_frame();
+    let (thermal_only, thermal) = (st.is_thermal_only_result(), st.has_thermal_result());
+    ResultQuantity::ALL
+        .iter()
+        .copied()
+        .filter(|q| {
+            if frame.is_mode {
+                q.is_displacement()
+            } else if thermal_only {
+                q.is_thermal()
+            } else {
+                thermal || q.is_structural()
+            }
+        })
+        .collect()
+}
+
+/// The field selector chips (see [`offered_quantities`]).
 fn show_quantity_chips(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurfaceField, rebuild_overlay_needed: &mut bool) {
     let t = Tokens::get();
     let frame = st.active_frame();
     ui.add_space(t.space_2);
     ui.horizontal_wrapped(|ui| {
-        for q in ResultQuantity::ALL.into_iter().filter(|q| !frame.is_mode || q.is_displacement()) {
+        for q in offered_quantities(st) {
             let available = quantity_available(sf, frame, q);
             let chip = ui.add_enabled(available, egui::Button::selectable(st.quantity == q, q.short_label_for(frame.is_mode)));
             let chip =
@@ -2247,16 +2739,18 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.separator();
     ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
     if let Some(res) = current {
-        // A mode shape has no stress, so no stress-jump estimate.
-        if res.summary.modal.is_none() && res.summary.buckling.is_none() {
+        // A mode shape and a pure thermal solve have no stress, so no stress-jump estimate.
+        if res.summary.modal.is_none() && res.summary.buckling.is_none() && !st.is_thermal_only_result() {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
         }
         show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
     }
 
+    // Static and thermal stress studies converge on stress; the others are refused.
+    let convergible = fx_engine_fea::converge_refusal(&study.analysis).is_none();
     #[cfg(not(target_arch = "wasm32"))]
-    if study.analysis.is_static() {
-        let ready = !study.constraints.is_empty() && !study.loads.is_empty() && !st.is_running();
+    if convergible {
+        let ready = crate::study_readiness(study, None).is_ok() && !st.is_running();
         let tip = if st.probe.is_some() && st.is_overlay_valid() {
             "Solve on Coarse, Medium and Fine meshes and track the stress at the probe"
         } else {
@@ -2267,11 +2761,7 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
             out.converge = true;
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = study;
-    }
-    if let Some(why) = st.last_converge_error.as_ref().filter(|_| study.analysis.is_static()) {
+    if let Some(why) = st.last_converge_error.as_ref().filter(|_| convergible) {
         ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
     }
     if let Some(report) = st.current_convergence() {
@@ -2405,6 +2895,7 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
     let t = Tokens::get();
     let r = &hit.readout;
     let modal = st.active_frame().is_mode;
+    let (thermal_only, thermal) = (st.is_thermal_only_result(), st.has_thermal_result());
     let mut clear = false;
     ui.add_space(t.space_4);
     egui::Frame::new().fill(t.panel_header).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(ui, |ui| {
@@ -2425,7 +2916,15 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
             });
         };
         let opt = |v: Option<f32>, unit: &str| v.map_or_else(|| "—".to_owned(), |v| format!("{} {unit}", fmt_value(v)).trim_end().to_owned());
-        line(ui, hit.quantity.label_for(modal), opt(Some(hit.value), hit.quantity.unit_for(modal)));
+        let thermal_line = |ui: &mut egui::Ui| {
+            line(ui, "Temperature", r.temperature_c.map_or_else(|| "—".to_owned(), fmt_temperature));
+            line(ui, "Heat flux", r.heat_flux_w_m2.map_or_else(|| "—".to_owned(), fmt_heat_flux));
+        };
+        line(ui, hit.quantity.label_for(modal), fmt_quantity(hit.quantity, modal, hit.value));
+        if thermal_only {
+            thermal_line(ui);
+            return;
+        }
         if modal {
             // A mode shape is normalised: its displacements have no size, and it has no stress.
             if let Some(d) = r.disp_mm {
@@ -2448,6 +2947,9 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
             r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value)
         };
         line(ui, "Safety factor", sf);
+        if thermal {
+            thermal_line(ui);
+        }
     });
     if clear {
         st.probe = None;
@@ -2803,6 +3305,8 @@ mod tests {
                     max_displacement_m: 1e-5,
                     max_von_mises_pa: 2e6,
                     min_safety_factor: Some(125.0),
+                    min_temperature_c: None,
+                    max_temperature_c: None,
                 })
                 .collect();
         }
@@ -2829,5 +3333,177 @@ mod tests {
         assert_eq!(load_factor_color(1.5), t.warning);
         assert_eq!(load_factor_color(2.0), t.form_success);
         assert_eq!(load_factor_color(40.0), t.form_success);
+    }
+
+    fn named_thermal(kind: usize, face: &str) -> ThermalItem {
+        match thermal_template(kind) {
+            ThermalItem::Constraint(mut c) => {
+                let (name, faces) = constraint_parts_mut(&mut c);
+                *name = format!("th{kind}");
+                *faces.0 = vec![face.to_owned()];
+                ThermalItem::Constraint(c)
+            }
+            ThermalItem::Load(mut l) => {
+                let (name, faces) = load_parts_mut(&mut l);
+                *name = format!("th{kind}");
+                if let Some(faces) = faces {
+                    *faces.0 = vec![face.to_owned()];
+                }
+                ThermalItem::Load(l)
+            }
+        }
+    }
+
+    /// A thermal (or thermal stress) study `id` on the bar with every thermal kind, plus a fixed
+    /// support.
+    fn thermal_session(id: &str, analysis: Value) -> Session {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let mut constraints = vec![serde_json::to_value(named_bc(0, "F1:-x")).unwrap()];
+        let mut loads = Vec::new();
+        for k in 0..THERMAL_KINDS.len() {
+            match named_thermal(k, "F1:+x") {
+                ThermalItem::Constraint(c) => constraints.push(serde_json::to_value(c).unwrap()),
+                ThermalItem::Load(l) => loads.push(serde_json::to_value(l).unwrap()),
+            }
+        }
+        s.execute(
+            "sim.study.create",
+            &json!({"id": id, "name": "Heat", "body": "Bar", "analysis": analysis, "constraints": constraints, "loads": loads}),
+        )
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn thermal_templates_describe_in_display_units_and_pass_engine_validation() {
+        assert_eq!(describe_constraint(&named_bc(0, "F1:-x")), "Fixed `bc0`: F1:-x");
+        let rows: Vec<String> = (0..THERMAL_KINDS.len())
+            .map(|k| match named_thermal(k, "F1:+x") {
+                ThermalItem::Constraint(c) => describe_constraint(&c),
+                ThermalItem::Load(l) => describe_load(&l),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Temp 100 °C `th0`: F1:+x",
+                "Heat flux `th1` 10.0 kW/m²: F1:+x",
+                "Convection `th2` h 25 W/(m²·K) at 20 °C: F1:+x",
+                "Heat gen `th3` 1000 kW/m³",
+            ]
+        );
+        let gen1 = WireLoad::HeatGeneration { name: "G".into(), body: Some(1), power_w_m3: 5e5 };
+        assert_eq!(describe_load_in(&gen1, &["Plate".into(), "Coil".into()]), "Heat gen `G` 500 kW/m³ in Coil");
+        assert_eq!(describe_load(&gen1), "Heat gen `G` 500 kW/m³ in body #1");
+        // Thermal items are not offered by the mechanical builders.
+        assert_eq!(
+            bc_kind_index(&WireConstraint::Temperature { name: String::new(), face_names: Vec::new(), face_refs: Vec::new(), temperature_c: 0.0 }),
+            usize::MAX
+        );
+        assert_eq!(load_kind_index(&gen1), usize::MAX);
+        // Out-of-range kinds fall back to a temperature.
+        assert!(matches!(thermal_template(99), ThermalItem::Constraint(WireConstraint::Temperature { .. })));
+
+        // Every template, named and bound, is a study the engine accepts, for both thermal kinds.
+        for analysis in [json!({"kind": "thermal"}), json!({"kind": "thermal_stress", "reference_temp_c": 25.0})] {
+            let s = thermal_session("heat", analysis);
+            let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+            assert_eq!((study.constraints.len(), study.loads.len()), (2, 3));
+            assert!(crate::study_readiness(&study, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn add_thermal_item_binds_picks_and_names_uniquely() {
+        let s = thermal_session("heat", json!({"kind": "thermal"}));
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        let picks = Picks { names: vec!["F1:+y".into()], ..Picks::default() };
+
+        let (cmd, params) = add_thermal_item(&study, &picks, thermal_template(0), "Temperature").unwrap();
+        assert_eq!(cmd, "sim.study.update");
+        let added = params["constraints"].as_array().and_then(|a| a.last()).cloned().unwrap();
+        assert_eq!(added["kind"], "temperature");
+        assert_eq!(added["name"], "Temperature 1");
+        assert_eq!(added["face_names"], json!(["F1:+y"]));
+
+        let (_, params) = add_thermal_item(&study, &picks, thermal_template(2), "Convection").unwrap();
+        let added = params["loads"].as_array().and_then(|a| a.last()).cloned().unwrap();
+        assert_eq!(
+            (added["kind"].as_str(), added["film_w_m2_k"].as_f64(), added["ambient_temp_c"].as_f64()),
+            (Some("convection"), Some(25.0), Some(20.0))
+        );
+
+        // Heat generation takes no faces, so it adds with nothing picked; face items do not.
+        let none = Picks::default();
+        assert!(add_thermal_item(&study, &none, thermal_template(1), "Heat Flux").is_none());
+        let (_, params) = add_thermal_item(&study, &none, thermal_template(3), "Heat Gen").unwrap();
+        let added = params["loads"].as_array().and_then(|a| a.last()).cloned().unwrap();
+        assert_eq!(added["kind"], "heat_generation");
+        assert!(added.get("body").is_none(), "every body unless one is chosen");
+        assert_eq!(params["loads"].as_array().map(Vec::len), Some(study.loads.len() + 1));
+    }
+
+    #[test]
+    fn thermal_result_lines_format_temperatures_flux_and_heat() {
+        let th = WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 42.0,
+            max_heat_flux_w_m2: 4e4,
+            total_heat_in_w: 12.5,
+            total_heat_out_w: 12.4,
+            heat_balance_error_rel: 0.008,
+            reference_temp_c: None,
+        };
+        assert_eq!(thermal_result_lines(&th), ["Temperature: 20.0 °C … 42.0 °C", "Max Heat Flux: 40.0 kW/m²", "Heat In / Out: 12.5 W / 12.4 W"]);
+        let bad = WireThermalSummary { total_heat_in_w: f64::NAN, max_heat_flux_w_m2: f64::INFINITY, ..th };
+        assert_eq!(thermal_result_lines(&bad)[1..], ["Max Heat Flux: —".to_owned(), "Heat In / Out: — / 12.4 W".to_owned()]);
+    }
+
+    #[test]
+    fn thermal_study_cards_render_setup_editors_and_results_without_actions() {
+        for (analysis, stress) in [(json!({"kind": "thermal"}), false), (json!({"kind": "thermal_stress"}), true)] {
+            let mut s = thermal_session("heat", analysis);
+            let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+            assert_eq!(study.analysis.is_thermal_stress(), stress);
+
+            // Setup only, then every inline thermal editor open: drawing sends nothing.
+            let mut st = State { open: true, selected_study_id: Some("heat".into()), ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+            let edits = study
+                .constraints
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, SetupEditItem::Constraint(c.clone())))
+                .chain(study.loads.iter().enumerate().map(|(i, l)| (i, SetupEditItem::Load(l.clone()))));
+            for (index, item) in edits {
+                st.editing = Some(SetupEdit { study_id: "heat".into(), index, item });
+                assert!(frame(&mut st, &s).is_empty());
+                assert!(st.editing.is_some());
+            }
+            st.editing = None;
+
+            // With results on screen (and the probe placed): drawing sends nothing.
+            let mut st = crate::tests_support::armed_thermal_state(&s, "heat", "Bar", stress);
+            st.probe_mode = true;
+            st.probe = crate::pins::probe_vertex(&st, 1, None);
+            assert!(st.probe.is_some());
+            assert!(frame(&mut st, &s).is_empty());
+            let want = if stress { ResultQuantity::VonMisesAvgMpa } else { ResultQuantity::TemperatureC };
+            assert_eq!(st.quantity, want, "drawing keeps the default field");
+
+            // The override material shows its editable thermal properties.
+            s.execute("sim.study.update", &json!({"id": "heat", "use_cad_material": false})).unwrap();
+            assert!(frame(&mut st, &s).is_empty());
+        }
+
+        // The new-study row with the thermal types chosen.
+        let s = bar_session();
+        for kind in [StudyKind::Thermal, StudyKind::ThermalStress] {
+            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+        }
+        assert_eq!(default_study_name(StudyKind::ThermalStress), THERMAL_STRESS_STUDY_NAME);
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
     }
 }

@@ -331,13 +331,19 @@ pub fn run_convergence_study(
     converge_prepared(&prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
 }
 
-/// The 3-level study tracks peak stress, which modal and linear buckling studies do not compute.
+/// The 3-level study tracks peak stress, which modal, linear buckling and pure thermal studies do
+/// not compute.
 fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
     match crate::converge_refusal(&study.analysis) {
         None => Ok(()),
         Some(refusal) => {
-            let hint =
-                if study.analysis.is_buckle() { "Run the buckling study with Solve instead" } else { "Run the modal study with Solve instead" };
+            let hint = if study.analysis.is_buckle() {
+                "Run the buckling study with Solve instead"
+            } else if study.analysis.is_thermal() {
+                "Run the thermal study with Solve instead, or switch it to Thermal Stress to check stress convergence"
+            } else {
+                "Run the modal study with Solve instead"
+            };
             Err(crate::invalid_input(refusal, Some(&study.name), hint))
         }
     }
@@ -500,7 +506,16 @@ mod tests {
             id: "s".into(),
             name: "S".into(),
             body: "Bar".into(),
-            material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: Some(250e6) },
+            material: WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: Some(250e6),
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: WireMeshSettings {
                 local_sizes: vec![WireLocalMeshSize { face_refs: Vec::new(), name: "L".into(), face_names: vec!["F1".into()], target_size_m: 0.001 }],
                 ..WireMeshSettings::default()
@@ -529,6 +544,20 @@ mod tests {
         let err = refuse_modal(&buckle).unwrap_err();
         assert!(err.message.contains(crate::CONVERGE_BUCKLE_REFUSAL), "{}", err.message);
         assert!(err.wire_error.as_deref().and_then(|e| e.hint.as_deref()).is_some_and(|h| h.contains("buckling")));
+    }
+
+    #[test]
+    fn pure_thermal_studies_are_refused_and_thermal_stress_converges_like_static() {
+        let mut thermal = study();
+        thermal.analysis = fx_fea_types::WireAnalysisType::Thermal;
+        let err = refuse_modal(&thermal).unwrap_err();
+        assert_eq!(err.message, crate::CONVERGE_THERMAL_REFUSAL);
+        assert!(err.wire_error.as_deref().and_then(|e| e.hint.as_deref()).is_some_and(|h| h.contains("Thermal Stress")));
+        let err = run_convergence_study("{}", &thermal, crate::default_exchange_tolerance(), None, None, None, None, None, None).unwrap_err();
+        assert_eq!(err.message, crate::CONVERGE_THERMAL_REFUSAL);
+        let mut stress = study();
+        stress.analysis = fx_fea_types::WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        assert!(refuse_modal(&stress).is_ok(), "thermal stress ends in a static stress solve");
     }
 
     #[test]

@@ -1411,3 +1411,255 @@ fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase3d-thermal");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let steel = json!({
+        "name": "Steel",
+        "young_pa": 200e9,
+        "poisson": 0.3,
+        "density_kg_m3": 7850.0,
+        "yield_pa": 250e6,
+        "conductivity_w_m_k": 50.0,
+        "thermal_expansion_1_k": 12e-6
+    });
+
+    // --- Gate 1 & 2: 1D Steady Conduction + Convection+Flux + HTML/VTU exports + convergence refusal ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Slab"}));
+
+        // 1D steady conduction: T(0)=100 C, T(L)=20 C, k=50 -> q'' = 40,000 W/m^2, Q = 4.0 W.
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "thermal-slab",
+                "name": "1D Steady Conduction Slab",
+                "body": "Slab",
+                "analysis": {"kind": "thermal"},
+                "material": steel,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+                "constraints": [
+                    {"kind": "temperature", "name": "HotEnd", "face_names": ["F1:-x"], "temperature_c": 100.0},
+                    {"kind": "temperature", "name": "ColdEnd", "face_names": ["F1:+x"], "temperature_c": 20.0}
+                ],
+                "loads": []
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "thermal-slab", "worker_bin": wb, "cache_dir": cd}));
+        let th = &res["summary"]["thermal"];
+        let t_min = th["min_temperature_c"].as_f64().unwrap();
+        let t_max = th["max_temperature_c"].as_f64().unwrap();
+        let q_max = th["max_heat_flux_w_m2"].as_f64().unwrap();
+        let q_in = th["total_heat_in_w"].as_f64().unwrap();
+        let bal = th["heat_balance_error_rel"].as_f64().unwrap();
+        eprintln!("Phase 3D 1D Conduction (SolidCraft -> fea-worker): T=[{t_min:.4}, {t_max:.4}] C, q_max={q_max:.2} W/m^2, Q_in={q_in:.6} W, bal={bal:.2e}");
+        assert!((t_min - 20.0).abs() < 1e-4 && (t_max - 100.0).abs() < 1e-4);
+        assert!(((q_max - 40_000.0) / 40_000.0).abs() < 0.001, "expected q'' = 40,000 W/m^2, got {q_max}");
+        assert!(((q_in - 4.0) / 4.0).abs() < 0.001, "expected Q = 4.0 W, got {q_in}");
+        assert!(bal < 1e-10, "heat balance error too large: {bal}");
+        assert!(th["reference_temp_c"].is_null(), "pure thermal should omit reference_temp_c");
+
+        // FXSF v2 surface field contains temperature & heat_flux_mag.
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("FXSF v2 thermal surface field");
+        assert!(sf.field(0, fx_fea_types::FIELD_TEMPERATURE).is_some());
+        assert!(sf.field(0, fx_fea_types::FIELD_HEAT_FLUX_MAG).is_some());
+
+        // Static convergence cleanly refuses pure thermal studies.
+        assert!(s.execute("sim.converge", &json!({"study_id": "thermal-slab", "worker_bin": wb, "cache_dir": cd})).is_err());
+
+        // Thermal HTML report and both surface & volumetric VTU exports.
+        let html_path = cache_dir.join("thermal_slab.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "thermal-slab", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("<h2>Thermal Results</h2>") && html.contains("100 °C") && html.contains("20 °C"), "thermal HTML missing thermal results");
+
+        let surf_vtu = cache_dir.join("thermal_slab_surf.vtu");
+        run(&mut s, "sim.export.vtu", json!({"study_id": "thermal-slab", "out_path": surf_vtu.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let surf_xml = std::fs::read_to_string(&surf_vtu).unwrap();
+        assert!(surf_xml.contains("Temperature_C") && surf_xml.contains("HeatFlux_W_m2"), "surface thermal VTU missing thermal arrays");
+
+        let vol_vtu = cache_dir.join("thermal_slab_vol.vtu");
+        run(&mut s, "sim.export.vtu", json!({"study_id": "thermal-slab", "out_path": vol_vtu.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}));
+        let vol_xml = std::fs::read_to_string(&vol_vtu).unwrap();
+        assert!(vol_xml.contains("Temperature_C") && vol_xml.contains("HeatFlux_W_m2"), "volumetric thermal VTU missing thermal arrays");
+
+        // Convection + Heat Flux: q'' = 1000 W/m^2 at -x, h = 50 W/(m^2*K), T_amb = 20 C at +x -> T(L)=40 C, T(0)=42 C.
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "thermal-conv",
+                "name": "Flux + Convection",
+                "body": "Slab",
+                "analysis": {"kind": "thermal"},
+                "material": steel,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+                "constraints": [],
+                "loads": [
+                    {"kind": "heat_flux", "name": "Heater", "face_names": ["F1:-x"], "flux_w_m2": 1000.0},
+                    {"kind": "convection", "name": "AirCool", "face_names": ["F1:+x"], "film_w_m2_k": 50.0, "ambient_temp_c": 20.0}
+                ]
+            }),
+        );
+        let cres = run(&mut s, "sim.solve", json!({"study_id": "thermal-conv", "worker_bin": wb, "cache_dir": cd}));
+        let cth = &cres["summary"]["thermal"];
+        let ct_min = cth["min_temperature_c"].as_f64().unwrap();
+        let ct_max = cth["max_temperature_c"].as_f64().unwrap();
+        eprintln!("Phase 3D Flux+Convection (SolidCraft -> fea-worker): T=[{ct_min:.4}, {ct_max:.4}] C (exact [40.0, 42.0] C)");
+        assert!((ct_min - 40.0).abs() < 0.05 && (ct_max - 42.0).abs() < 0.05);
+    }
+
+    // --- Gate 3 & 4: Free Thermal Expansion (0 stress) & Constrained Bar (-E*alpha*dT = -240 MPa) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+
+        // Free thermal expansion: uniform T = 120 C, T_ref = 20 C -> dT = 100 K, delta_x = 1.2e-4 m, stress = 0 Pa!
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "free-exp",
+                "name": "Free Thermal Expansion",
+                "body": "Bar",
+                "analysis": {"kind": "thermal_stress", "reference_temp_c": 20.0},
+                "material": steel,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+                "constraints": [
+                    {"kind": "temperature", "name": "Hot", "face_names": ["F1:-x"], "temperature_c": 120.0},
+                    {"kind": "frictionless", "name": "SlideX", "face_names": ["F1:-x"]},
+                    {"kind": "frictionless", "name": "SlideY", "face_names": ["F1:-y"]},
+                    {"kind": "frictionless", "name": "SlideZ", "face_names": ["F1:-z"]}
+                ],
+                "loads": []
+            }),
+        );
+        let fres = run(&mut s, "sim.solve", json!({"study_id": "free-exp", "worker_bin": wb, "cache_dir": cd}));
+        let fsum = &fres["summary"];
+        let f_vm = fsum["max_von_mises_pa"].as_f64().unwrap();
+        // Corner diagonal disp is sqrt(dx^2 + dy^2 + dz^2) = 12e-6 * 100 * sqrt(0.1^2 + 0.01^2 + 0.01^2).
+        let exact_corner = 12e-6 * 100.0 * (0.1_f64 * 0.1 + 0.01 * 0.01 + 0.01 * 0.01).sqrt();
+        let f_disp = fsum["max_displacement_m"].as_f64().unwrap();
+        let f_disp_err = ((f_disp - exact_corner) / exact_corner).abs();
+        eprintln!(
+            "Phase 3D Free Expansion (SolidCraft -> fea-worker): disp={f_disp:.7e} m (exact {exact_corner:.7e} m, err={:.4}%), max_vm={f_vm:.3e} Pa",
+            f_disp_err * 100.0
+        );
+        assert!(f_disp_err < 0.001, "free thermal expansion displacement error: {:.3}%", f_disp_err * 100.0);
+        assert!(f_vm < 10.0, "free thermal expansion must have zero stress (<10 Pa), got {f_vm:.3e} Pa");
+        assert_eq!(fsum["thermal"]["reference_temp_c"], json!(20.0));
+
+        // Coupled FXSF v2 carries BOTH static stress and thermal fields!
+        let fhash = fres["staleness"]["solve_hash"].as_str().unwrap();
+        let fsf = fx_engine_fea::worker::load_cached_surface_field(fhash, Some(&cd)).expect("coupled FXSF v2");
+        assert!(fsf.field(0, fx_fea_types::FIELD_VON_MISES_AVG).is_some());
+        assert!(fsf.field(0, fx_fea_types::FIELD_TEMPERATURE).is_some());
+        assert!(fsf.field(0, fx_fea_types::FIELD_HEAT_FLUX_MAG).is_some());
+
+        // Constrained bar thermal stress: frictionless on -x, +x, -y, -z -> sigma_xx = -E*alpha*dT = -240 MPa!
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "constrained-ts",
+                "name": "Constrained Thermal Stress",
+                "body": "Bar",
+                "analysis": {"kind": "thermal_stress", "reference_temp_c": 20.0},
+                "material": steel,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+                "constraints": [
+                    {"kind": "temperature", "name": "Hot", "face_names": ["F1:-x"], "temperature_c": 120.0},
+                    {"kind": "frictionless", "name": "HoldX0", "face_names": ["F1:-x"]},
+                    {"kind": "frictionless", "name": "HoldXL", "face_names": ["F1:+x"]},
+                    {"kind": "frictionless", "name": "SlideY", "face_names": ["F1:-y"]},
+                    {"kind": "frictionless", "name": "SlideZ", "face_names": ["F1:-z"]}
+                ],
+                "loads": []
+            }),
+        );
+        let cres = run(&mut s, "sim.solve", json!({"study_id": "constrained-ts", "worker_bin": wb, "cache_dir": cd}));
+        let csum = &cres["summary"];
+        let c_vm = csum["max_von_mises_pa"].as_f64().unwrap();
+        let exact_vm = 200e9 * 12e-6 * 100.0; // 240 MPa
+        let c_err = ((c_vm - exact_vm) / exact_vm).abs();
+        let sf = csum["min_safety_factor"].as_f64().unwrap();
+        eprintln!(
+            "Phase 3D Constrained Bar Thermal Stress (SolidCraft -> fea-worker): vm={:.3} MPa (exact 240.000 MPa, err={:.4}%), SF={sf:.4}",
+            c_vm * 1e-6,
+            c_err * 100.0
+        );
+        assert!(c_err < 0.001, "constrained thermal stress error > 0.1%: {:.3}%", c_err * 100.0);
+        assert!((sf - 250.0 / 240.0).abs() < 0.01);
+
+        // Coupled HTML report includes BOTH Thermal Results and Static Stress / Safety Factor.
+        let html_path = cache_dir.join("constrained_ts.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "constrained-ts", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("<h2>Thermal Results</h2>") && html.contains("120 °C") && html.contains("240 MPa"), "coupled HTML missing thermal or stress values");
+    }
+
+    // --- Gate 5: Multi-Body Tied Thermal Conduction (Steel k=50 tied to Copper k=385) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelHalf"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "CopperHalf"}));
+
+        let copper = json!({
+            "name": "Copper",
+            "young_pa": 117e9,
+            "poisson": 0.34,
+            "density_kg_m3": 8960.0,
+            "yield_pa": 70e6,
+            "conductivity_w_m_k": 385.0,
+            "thermal_expansion_1_k": 16.5e-6
+        });
+
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "tied-thermal",
+                "name": "Steel-Copper Tied Conduction",
+                "analysis": {"kind": "thermal"},
+                "bodies": [
+                    {"key": {"definition": "SteelHalf", "occurrence_path": []}, "label": "SteelHalf", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.004, "quadratic": true}},
+                    {"key": {"definition": "CopperHalf", "occurrence_path": []}, "label": "CopperHalf", "use_cad_material": false, "material": copper, "mesh": {"target_size_m": 0.005, "quadratic": true}}
+                ],
+                "constraints": [
+                    {"kind": "temperature", "name": "HotSteel", "face_refs": [{"body": 0, "face": "F1:-x"}], "temperature_c": 100.0},
+                    {"kind": "temperature", "name": "ColdCopper", "face_refs": [{"body": 1, "face": "F2:+x"}], "temperature_c": 20.0}
+                ],
+                "loads": []
+            }),
+        );
+
+        let sug = run(&mut s, "sim.ties.suggest", json!({"study_id": "tied-thermal", "tolerance_mm": 0.1, "worker_bin": wb}));
+        let s0 = &sug["suggestions"].as_array().expect("suggestions")[0];
+        run(&mut s, "sim.study.update", json!({"id": "tied-thermal", "ties": [{"name": "ThermalBond", "main": [s0["main"]], "secondary": [s0["secondary"]]}]}));
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "tied-thermal", "worker_bin": wb, "cache_dir": cd}));
+        let bs = res["summary"]["body_summaries"].as_array().expect("body_summaries");
+        assert_eq!(bs.len(), 2);
+        let steel_min = bs[0]["min_temperature_c"].as_f64().unwrap();
+        let copper_max = bs[1]["max_temperature_c"].as_f64().unwrap();
+        let exact_tint = (50.0 * 100.0 + 385.0 * 20.0) / (50.0 + 385.0); // 29.195402 C
+        eprintln!(
+            "Phase 3D Steel+Copper Tied Conduction (SolidCraft -> fea-worker): steel_min={steel_min:.4} C, copper_max={copper_max:.4} C (exact {exact_tint:.4} C)"
+        );
+        assert!(((steel_min - exact_tint) / exact_tint).abs() < 0.005);
+        assert!(((copper_max - exact_tint) / exact_tint).abs() < 0.005);
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

@@ -98,14 +98,37 @@ pub const CONVERGE_BUCKLE_REFUSAL: &str = "3-level stress convergence applies to
 /// Message a linear buckling solve returns when the study has no loads.
 pub const BUCKLE_NEEDS_LOADS: &str = "linear buckling needs at least one load: buckling load factors scale the applied (preload) loads";
 
-/// The `sim.converge` refusal for a non-static study, if any.
+/// Message `sim.converge` returns for a pure thermal study.
+pub const CONVERGE_THERMAL_REFUSAL: &str = "mesh convergence checks static stress; run a Static or Thermal Stress study instead";
+/// Lowest temperature a study may name (°C): absolute zero.
+pub const MIN_TEMPERATURE_C: f64 = -273.15;
+/// Highest temperature a study may name (°C).
+pub const MAX_TEMPERATURE_C: f64 = 10_000.0;
+/// Largest heat-flux magnitude (W/m²).
+const MAX_HEAT_FLUX_W_M2: f64 = 1e12;
+/// Largest convection film coefficient (W/(m²·K)).
+const MAX_FILM_W_M2_K: f64 = 1e9;
+/// Largest volumetric heat generation magnitude (W/m³).
+const MAX_HEAT_GENERATION_W_M3: f64 = 1e15;
+/// Message a thermal solve returns when nothing fixes the temperature level.
+pub const THERMAL_NEEDS_SINK: &str =
+    "a steady thermal study needs at least one Temperature condition or Convection load: otherwise the temperature level is undetermined";
+
+/// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
+/// thermal-stress study ends in a static stress solve, so it converges like a static one.
 #[must_use]
 pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
     match analysis {
-        WireAnalysisType::Static => None,
+        WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } => None,
         WireAnalysisType::Modal { .. } => Some(CONVERGE_MODAL_REFUSAL),
         WireAnalysisType::Buckle { .. } => Some(CONVERGE_BUCKLE_REFUSAL),
+        WireAnalysisType::Thermal => Some(CONVERGE_THERMAL_REFUSAL),
     }
+}
+
+/// Whether `t` is a finite temperature in `[-273.15, 10000]` °C.
+fn valid_temperature_c(t: f64) -> bool {
+    t.is_finite() && (MIN_TEMPERATURE_C..=MAX_TEMPERATURE_C).contains(&t)
 }
 
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
@@ -142,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
@@ -259,6 +282,21 @@ fn validate_material(cmd: &str, mat: &WireMaterial) -> Result<()> {
         && (!y.is_finite() || y <= 0.0 || y > 1e14)
     {
         return Err(bad(cmd, "`material.yield_pa` must be finite and in (0, 1e14] Pa"));
+    }
+    if let Some(k) = mat.conductivity_w_m_k
+        && (!k.is_finite() || k <= 0.0 || k > fx_fea_exchange::MAX_CONDUCTIVITY_W_M_K)
+    {
+        return Err(bad(cmd, "`material.conductivity_w_m_k` must be finite and in (0, 1e6] W/(m*K)"));
+    }
+    if let Some(a) = mat.thermal_expansion_1_k
+        && (!a.is_finite() || a.abs() > fx_fea_exchange::MAX_THERMAL_EXPANSION_1_K)
+    {
+        return Err(bad(cmd, "`material.thermal_expansion_1_k` must be finite and in [-1e-2, 1e-2] 1/K"));
+    }
+    if let Some(t) = mat.reference_temp_c
+        && !valid_temperature_c(t)
+    {
+        return Err(bad(cmd, "`material.reference_temp_c` must be finite and in [-273.15, 10000] degC"));
     }
     Ok(())
 }
@@ -379,6 +417,11 @@ fn validate_constraints(cmd: &str, constraints: &[WireConstraint], n_bodies: usi
                     return Err(bad(cmd, "cylindrical support values must be finite and within +/-1000 m"));
                 }
             }
+            WireConstraint::Temperature { temperature_c, .. } => {
+                if !valid_temperature_c(*temperature_c) {
+                    return Err(bad(cmd, "temperature condition must be finite and in [-273.15, 10000] degC"));
+                }
+            }
         }
     }
     Ok(())
@@ -439,6 +482,32 @@ fn validate_loads(cmd: &str, loads: &[WireLoad], n_bodies: usize) -> Result<()> 
                 validate_point(cmd, "centrifugal.point_m", point_m)?;
                 validate_direction(cmd, "centrifugal.axis", axis)?;
             }
+            WireLoad::HeatFlux { flux_w_m2, .. } => {
+                let q = *flux_w_m2;
+                if !q.is_finite() || q == 0.0 || q.abs() > MAX_HEAT_FLUX_W_M2 {
+                    return Err(bad(cmd, "heat flux must be finite, non-zero and within +/-1e12 W/m^2"));
+                }
+            }
+            WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => {
+                let h = *film_w_m2_k;
+                if !h.is_finite() || h <= 0.0 || h > MAX_FILM_W_M2_K {
+                    return Err(bad(cmd, "convection film coefficient must be finite and in (0, 1e9] W/(m^2*K)"));
+                }
+                if !valid_temperature_c(*ambient_temp_c) {
+                    return Err(bad(cmd, "convection ambient temperature must be finite and in [-273.15, 10000] degC"));
+                }
+            }
+            WireLoad::HeatGeneration { body, power_w_m3, .. } => {
+                if let Some(b) = body
+                    && usize::try_from(*b).map_or(true, |b| b >= n_bodies)
+                {
+                    return Err(bad(cmd, format!("heat generation names body #{b} but the study has {n_bodies} body(ies)")));
+                }
+                let w = *power_w_m3;
+                if !w.is_finite() || w == 0.0 || w.abs() > MAX_HEAT_GENERATION_W_M3 {
+                    return Err(bad(cmd, "heat generation must be finite, non-zero and within +/-1e15 W/m^3"));
+                }
+            }
         }
     }
     Ok(())
@@ -465,7 +534,13 @@ fn validate_limits(cmd: &str, limits: &WireLimits) -> Result<()> {
 
 fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
     let (modes, min_hz, max_hz) = match analysis {
-        WireAnalysisType::Static => return Ok(()),
+        WireAnalysisType::Static | WireAnalysisType::Thermal => return Ok(()),
+        WireAnalysisType::ThermalStress { reference_temp_c } => {
+            if !valid_temperature_c(*reference_temp_c) {
+                return Err(bad(cmd, "`analysis.reference_temp_c` must be finite and in [-273.15, 10000] degC"));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Buckle { modes, shift } => return validate_buckle(cmd, *modes, *shift),
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
@@ -768,19 +843,23 @@ pub fn constraint_faces(c: &WireConstraint) -> (&str, &[String]) {
         | WireConstraint::Displacement { name, face_names, .. }
         | WireConstraint::Frictionless { name, face_names, .. }
         | WireConstraint::Symmetry { name, face_names, .. }
-        | WireConstraint::Cylindrical { name, face_names, .. } => (name, face_names),
+        | WireConstraint::Cylindrical { name, face_names, .. }
+        | WireConstraint::Temperature { name, face_names, .. } => (name, face_names),
     }
 }
 
-/// A load's name and the faces it binds (`None` for body loads: gravity, centrifugal).
+/// A load's name and the faces it binds (`None` for body loads: gravity, centrifugal, heat
+/// generation).
 #[must_use]
 pub fn load_faces(load: &WireLoad) -> Option<(&str, &[String])> {
     match load {
         WireLoad::ForceOnFaces { name, face_names, .. }
         | WireLoad::Pressure { name, face_names, .. }
         | WireLoad::RemoteLoad { name, face_names, .. }
-        | WireLoad::BearingLoad { name, face_names, .. } => Some((name, face_names)),
-        WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => None,
+        | WireLoad::BearingLoad { name, face_names, .. }
+        | WireLoad::HeatFlux { name, face_names, .. }
+        | WireLoad::Convection { name, face_names, .. } => Some((name, face_names)),
+        WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => None,
     }
 }
 
@@ -1127,8 +1206,13 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 /// Analysis-specific preconditions checked before any worker runs. A modal study needs a mass
 /// density but neither loads nor supports (0 supports gives a free-free study with rigid-body
 /// modes); a linear buckling study needs at least one load (its preload) and a density only when
-/// a gravity or centrifugal load needs mass; a static study keeps the worker's own checks.
+/// a gravity or centrifugal load needs mass; a thermal or thermal-stress study needs a positive
+/// conductivity (and an expansion coefficient for thermal stress) and a temperature or convection
+/// condition; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if study.analysis.uses_thermal() {
+        return check_thermal_ready(study, material);
+    }
     if study.analysis.is_buckle() {
         if study.loads.is_empty() {
             return Err(invalid_input(BUCKLE_NEEDS_LOADS, Some(&study.name), "Add a force, pressure or other load to the study, then solve again"));
@@ -1148,6 +1232,37 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
             format!("modal analysis needs a positive mass density, and material `{}` has none", material.name),
             Some(&study.name),
             "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+        ));
+    }
+    Ok(())
+}
+
+/// Thermal and thermal-stress preconditions: a positive conductivity, a thermal expansion
+/// coefficient for thermal stress, and at least one temperature or convection condition (a heat
+/// sink fixing the temperature level).
+fn check_thermal_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    let material_hint = "Set the material's thermal conductivity (W/(m*K)) on the study or assign a CAD material that has one";
+    if !material.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
+        return Err(invalid_input(
+            format!("a thermal study needs a positive thermal conductivity, and material `{}` has none", material.name),
+            Some(&study.name),
+            material_hint,
+        ));
+    }
+    if study.analysis.is_thermal_stress() && !material.thermal_expansion_1_k.is_some_and(f64::is_finite) {
+        return Err(invalid_input(
+            format!("a thermal stress study needs a coefficient of thermal expansion, and material `{}` has none", material.name),
+            Some(&study.name),
+            "Set the material's thermal expansion (1/K) on the study or assign a CAD material that has one",
+        ));
+    }
+    let has_sink = study.constraints.iter().any(|c| matches!(c, WireConstraint::Temperature { .. }))
+        || study.loads.iter().any(|l| matches!(l, WireLoad::Convection { .. }));
+    if !has_sink {
+        return Err(invalid_input(
+            THERMAL_NEEDS_SINK,
+            Some(&study.name),
+            "Add a Temperature condition or a Convection load to the study, then solve again",
         ));
     }
     Ok(())
@@ -2038,7 +2153,16 @@ mod tests {
         assert_ne!(rekey(&no_tie).solve_hash, keys.solve_hash, "removing a tie re-solves");
         assert_eq!(rekey(&no_tie).mesh_hash, keys.mesh_hash, "ties do not re-mesh");
         let mut soft = study.clone();
-        soft.bodies[0].material = Some(WireMaterial { name: "Soft".into(), young_pa: 1e9, poisson: 0.3, density_kg_m3: None, yield_pa: None });
+        soft.bodies[0].material = Some(WireMaterial {
+            name: "Soft".into(),
+            young_pa: 1e9,
+            poisson: 0.3,
+            density_kg_m3: None,
+            yield_pa: None,
+            conductivity_w_m_k: None,
+            thermal_expansion_1_k: None,
+            reference_temp_c: None,
+        });
         assert_ne!(rekey(&soft).stiffness_hash, keys.stiffness_hash, "a body's material re-assembles");
         let mut swapped = study.clone();
         swapped.bodies.reverse();
@@ -2078,5 +2202,252 @@ mod tests {
         assert_eq!(s.doc.metadata.get(FEA_METADATA_KEY).cloned(), before, "suggesting never changes a study");
         let err = s.execute("sim.ties.suggest", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
         assert!(err.contains("fea-worker"), "{err}");
+    }
+
+    const HOT_BC: &str = r#"[{"kind":"temperature","name":"Hot","face_names":["F1:-x"],"temperature_c":100.0}]"#;
+
+    #[test]
+    fn thermal_studies_create_update_switch_and_store_thermal_items() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(HOT_BC).unwrap();
+        let created = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "heat", "name": "Heat", "body": "Bar", "analysis": {"kind": "thermal"}, "constraints": bc,
+                "loads": [
+                    {"kind": "heat_flux", "name": "Sun", "face_names": ["F1:+z"], "flux_w_m2": 1000.0},
+                    {"kind": "convection", "name": "Air", "face_names": ["F1:+x"], "film_w_m2_k": 25.0, "ambient_temp_c": 20.0},
+                    {"kind": "heat_generation", "name": "Coil", "power_w_m3": 5e5}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!(created["study"]["analysis"], json!({"kind": "thermal"}));
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Thermal);
+        assert_eq!(
+            st.constraints,
+            vec![WireConstraint::Temperature { name: "Hot".into(), face_names: vec!["F1:-x".into()], face_refs: Vec::new(), temperature_c: 100.0 }]
+        );
+        assert_eq!(st.loads.len(), 3);
+        assert!(st.loads.iter().all(WireLoad::is_thermal));
+        assert_eq!(load_faces(&st.loads[0]), Some(("Sun", ["F1:+z".to_owned()].as_slice())));
+        assert_eq!(load_faces(&st.loads[2]), None, "heat generation is a body load");
+        assert_eq!(constraint_faces(&st.constraints[0]), ("Hot", ["F1:-x".to_owned()].as_slice()));
+
+        // Thermal stress defaults its reference temperature to 20 °C, and can name its own.
+        s.execute("sim.study.update", &json!({"id": "heat", "analysis": {"kind": "thermal_stress"}})).unwrap();
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::ThermalStress { reference_temp_c: 20.0 });
+        s.execute("sim.study.update", &json!({"id": "heat", "analysis": {"kind": "thermal_stress", "reference_temp_c": -40.0}})).unwrap();
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::ThermalStress { reference_temp_c: -40.0 });
+        let material = json!({"name": "Alloy", "young_pa": 70e9, "poisson": 0.33, "conductivity_w_m_k": 167.0, "thermal_expansion_1_k": 23.1e-6,
+            "reference_temp_c": 25.0});
+        s.execute("sim.study.update", &json!({"id": "heat", "material": material})).unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(
+            (st.material.conductivity_w_m_k, st.material.thermal_expansion_1_k, st.material.reference_temp_c),
+            (Some(167.0), Some(23.1e-6), Some(25.0))
+        );
+        s.execute("sim.study.update", &json!({"id": "heat", "analysis": {"kind": "static"}})).unwrap();
+        assert!(studies(&s)[0].analysis.is_static());
+        // Deleting thermal items works like any other.
+        s.execute("sim.study.update", &json!({"id": "heat", "constraints": [], "loads": []})).unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        assert!(st.constraints.is_empty() && st.loads.is_empty());
+    }
+
+    #[test]
+    fn thermal_settings_refuse_hostile_input() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(HOT_BC).unwrap();
+        s.execute("sim.study.create", &json!({"id": "heat", "name": "Heat", "body": "Bar", "analysis": {"kind": "thermal"}, "constraints": bc}))
+            .unwrap();
+        let before = studies(&s);
+        let mat = |extra: Value| {
+            let mut m = json!({"name": "M", "young_pa": 200e9, "poisson": 0.3});
+            if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"material": m})
+        };
+        let hostile = [
+            json!({"analysis": {"kind": "thermal_stress", "reference_temp_c": -300.0}}),
+            json!({"analysis": {"kind": "thermal_stress", "reference_temp_c": 2e4}}),
+            json!({"analysis": {"kind": "thermal_stress", "reference_temp_c": "hot"}}),
+            mat(json!({"conductivity_w_m_k": 0.0})),
+            mat(json!({"conductivity_w_m_k": -5.0})),
+            mat(json!({"conductivity_w_m_k": 2e6})),
+            mat(json!({"thermal_expansion_1_k": 0.5})),
+            mat(json!({"thermal_expansion_1_k": -0.5})),
+            mat(json!({"reference_temp_c": -274.0})),
+            mat(json!({"reference_temp_c": 1e5})),
+            json!({"constraints": [{"kind": "temperature", "name": "T", "face_names": ["F1:-x"], "temperature_c": -280.0}]}),
+            json!({"constraints": [{"kind": "temperature", "name": "T", "face_names": ["F1:-x"], "temperature_c": 1e6}]}),
+            json!({"constraints": [{"kind": "temperature", "name": "T", "face_names": [], "temperature_c": 50.0}]}),
+            json!({"constraints": [{"kind": "temperature", "name": " ", "face_names": ["F1:-x"], "temperature_c": 50.0}]}),
+            json!({"constraints": [{"kind": "temperature", "name": "T", "face_names": ["F1:-x"]}]}),
+            json!({"constraints": [{"kind": "temperature", "name": "T", "face_refs": [{"body": 3, "face": "F1:-x"}], "temperature_c": 50.0}]}),
+            json!({"loads": [{"kind": "heat_flux", "name": "Q", "face_names": ["F1:+x"], "flux_w_m2": 0.0}]}),
+            json!({"loads": [{"kind": "heat_flux", "name": "Q", "face_names": ["F1:+x"], "flux_w_m2": 1e13}]}),
+            json!({"loads": [{"kind": "heat_flux", "name": "Q", "face_names": [], "flux_w_m2": 10.0}]}),
+            json!({"loads": [{"kind": "heat_flux", "name": "", "face_names": ["F1:+x"], "flux_w_m2": 10.0}]}),
+            json!({"loads": [{"kind": "convection", "name": "H", "face_names": ["F1:+x"], "film_w_m2_k": 0.0, "ambient_temp_c": 20.0}]}),
+            json!({"loads": [{"kind": "convection", "name": "H", "face_names": ["F1:+x"], "film_w_m2_k": -3.0, "ambient_temp_c": 20.0}]}),
+            json!({"loads": [{"kind": "convection", "name": "H", "face_names": ["F1:+x"], "film_w_m2_k": 2e9, "ambient_temp_c": 20.0}]}),
+            json!({"loads": [{"kind": "convection", "name": "H", "face_names": ["F1:+x"], "film_w_m2_k": 10.0, "ambient_temp_c": -500.0}]}),
+            json!({"loads": [{"kind": "convection", "name": "H", "face_names": [], "film_w_m2_k": 10.0, "ambient_temp_c": 20.0}]}),
+            json!({"loads": [{"kind": "heat_generation", "name": "G", "power_w_m3": 0.0}]}),
+            json!({"loads": [{"kind": "heat_generation", "name": "G", "power_w_m3": 1e16}]}),
+            json!({"loads": [{"kind": "heat_generation", "name": "G", "body": 1, "power_w_m3": 1e3}]}),
+            json!({"loads": [{"kind": "heat_generation", "name": "\u{7}", "power_w_m3": 1e3}]}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("heat");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+            let mut create = patch.clone();
+            create["name"] = json!("H");
+            create["body"] = json!("Bar");
+            assert!(s.execute("sim.study.create", &create).is_err(), "created with hostile {patch}");
+        }
+        // NaN and infinities never even parse as JSON numbers; check the validators directly.
+        let mut st = before[0].clone();
+        st.analysis = WireAnalysisType::ThermalStress { reference_temp_c: f64::NAN };
+        assert!(validate_study("t", &st).is_err());
+        let mut st = before[0].clone();
+        st.material.conductivity_w_m_k = Some(f64::INFINITY);
+        assert!(validate_study("t", &st).is_err());
+        let mut st = before[0].clone();
+        st.loads = vec![WireLoad::HeatFlux { name: "Q".into(), face_names: vec!["F1:+x".into()], face_refs: Vec::new(), flux_w_m2: f64::NAN }];
+        assert!(validate_study("t", &st).is_err());
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+        // The boundaries themselves are accepted.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "heat", "analysis": {"kind": "thermal_stress", "reference_temp_c": -273.15},
+                "loads": [{"kind": "heat_generation", "name": "G", "body": 0, "power_w_m3": -1e15}]}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn thermal_solves_need_conductivity_expansion_and_a_heat_sink() {
+        let mut s = bar_session();
+        let no_k = json!({"name": "Plain", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0});
+        let bc: Value = serde_json::from_str(HOT_BC).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "t", "name": "T", "body": "Bar", "material": no_k, "analysis": {"kind": "thermal"}, "constraints": bc}),
+        )
+        .unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+        assert!(fail.message.contains("conductivity"), "{}", fail.message);
+        let err = s.execute("sim.solve", &json!({"study_id": "t", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("conductivity"), "refused before the worker: {err}");
+
+        // With conductivity, a thermal study passes; thermal stress also needs expansion.
+        let mut ready = st.clone();
+        ready.material.conductivity_w_m_k = Some(50.0);
+        assert!(check_analysis_ready(&ready, &ready.material).is_ok());
+        let mut ts = ready.clone();
+        ts.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let fail = check_analysis_ready(&ts, &ts.material).unwrap_err();
+        assert!(fail.message.contains("thermal expansion"), "{}", fail.message);
+        ts.material.thermal_expansion_1_k = Some(12e-6);
+        assert!(check_analysis_ready(&ts, &ts.material).is_ok());
+
+        // No temperature and no convection: the temperature level is undetermined.
+        for analysis in [WireAnalysisType::Thermal, WireAnalysisType::ThermalStress { reference_temp_c: 20.0 }] {
+            let mut floating = ts.clone();
+            floating.analysis = analysis;
+            floating.constraints.clear();
+            floating.loads = vec![WireLoad::HeatFlux { name: "Q".into(), face_names: vec!["F1:+x".into()], face_refs: Vec::new(), flux_w_m2: 100.0 }];
+            let fail = check_analysis_ready(&floating, &floating.material).unwrap_err();
+            assert_eq!(fail.message, THERMAL_NEEDS_SINK);
+            assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+            floating.loads.push(WireLoad::Convection {
+                name: "Air".into(),
+                face_names: vec!["F1:+x".into()],
+                face_refs: Vec::new(),
+                film_w_m2_k: 10.0,
+                ambient_temp_c: 20.0,
+            });
+            assert!(check_analysis_ready(&floating, &floating.material).is_ok(), "convection alone is a heat sink");
+        }
+
+        // A static study with the same plain material keeps its old checks.
+        let mut stat = st;
+        stat.analysis = WireAnalysisType::Static;
+        assert!(check_analysis_ready(&stat, &stat.material).is_ok());
+    }
+
+    #[test]
+    fn convergence_refuses_pure_thermal_but_not_thermal_stress() {
+        assert_eq!(converge_refusal(&WireAnalysisType::Thermal), Some(CONVERGE_THERMAL_REFUSAL));
+        assert_eq!(converge_refusal(&WireAnalysisType::ThermalStress { reference_temp_c: 20.0 }), None);
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(HOT_BC).unwrap();
+        s.execute("sim.study.create", &json!({"id": "t", "name": "T", "body": "Bar", "analysis": {"kind": "thermal"}, "constraints": bc})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "t", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("Thermal Stress"), "{err}");
+        let err =
+            s.execute("sim.report.html", &json!({"study_id": "t", "include_convergence": true, "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("include_convergence"), "{err}");
+        s.execute("sim.study.update", &json!({"id": "t", "analysis": {"kind": "thermal_stress"}})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "t", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(!err.contains("Thermal Stress study instead"), "thermal stress may converge; only the worker is missing: {err}");
+    }
+
+    #[test]
+    fn cad_materials_carry_thermal_properties() {
+        let mut s = bar_session();
+        let fallback = cad_material::fallback_material();
+        assert_eq!((fallback.conductivity_w_m_k, fallback.thermal_expansion_1_k, fallback.reference_temp_c), (Some(50.0), Some(12e-6), None));
+        let expected = [
+            ("Steel", 50.0, 12e-6),
+            ("Stainless Steel", 16.0, 17e-6),
+            ("Aluminum", 167.0, 23.1e-6),
+            ("Copper", 385.0, 16.5e-6),
+            ("Brass", 109.0, 19e-6),
+            ("Titanium", 6.7, 8.6e-6),
+            ("Cast Iron", 55.0, 10.8e-6),
+            ("Glass", 1.05, 8.5e-6),
+            ("ABS Plastic", 0.18, 90e-6),
+            ("Nylon", 0.25, 80e-6),
+            ("PLA", 0.13, 68e-6),
+            ("Polycarbonate", 0.20, 65e-6),
+        ];
+        for (name, k, alpha) in expected {
+            let m = cad_material::builtin_elastic_material(name, None).unwrap();
+            assert_eq!((m.conductivity_w_m_k, m.thermal_expansion_1_k, m.reference_temp_c), (Some(k), Some(alpha), None), "{name}");
+            assert!(validate_material("t", &m).is_ok(), "{name}");
+        }
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Copper"})).unwrap();
+        let cu = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert_eq!((cu.conductivity_w_m_k, cu.thermal_expansion_1_k), (Some(385.0), Some(16.5e-6)));
+
+        // A design material's card supplies its own (axis-averaged) thermal data.
+        let card = json!({"schema_version":1,"designation":"Synthetic","family":"other",
+        "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"test","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}},
+            {"source_id":"test","data":{"kind":"thermal_conductivity","w_m_k":[2.0,3.0,4.0],"axes":"material123"}},
+            {"source_id":"test","data":{"kind":"thermal_expansion","per_k":[5e-5,5e-5,5e-5],"axes":"material123"}}
+        ]});
+        s.execute("material.create", &json!({"name": "Fixture", "density_g_cm3": 1.5, "physical_card": card})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Fixture"})).unwrap();
+        let fixture = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert!((fixture.conductivity_w_m_k.unwrap() - 3.0).abs() < 1e-12);
+        assert!((fixture.thermal_expansion_1_k.unwrap() - 5e-5).abs() < 1e-18);
+
+        // A card without thermal data has none (the study refuses a thermal solve cleanly).
+        let plain = json!({"schema_version":1,"designation":"Plain","family":"other",
+            "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+            "properties":[{"source_id":"test","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}}]});
+        s.execute("material.create", &json!({"name": "PlainCard", "density_g_cm3": 1.5, "physical_card": plain})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "PlainCard"})).unwrap();
+        let plain = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert_eq!((plain.conductivity_w_m_k, plain.thermal_expansion_1_k), (None, None));
     }
 }

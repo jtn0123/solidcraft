@@ -5,14 +5,16 @@
 //! to reproduce the numbers: SolidCraft and worker versions, the worker fingerprint and all four
 //! staleness hashes, the material and where it came from, every support and load, the results
 //! with their trust indicators, the convergence table and every warning. When a convergence study
-//! found a probable singularity the safety factor is withheld, prominently.
+//! found a probable singularity the safety factor is withheld, prominently. A thermal result
+//! adds a Thermal Results section (temperatures, heat flux and heat balance); a pure thermal
+//! study shows no stress or safety factor, a thermal-stress study shows both.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireMaterial,
-    WireMeshQuality, WireModalSummary, WireModeInfo, WireWorkerInfo,
+    WireMeshQuality, WireModalSummary, WireModeInfo, WireThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -256,11 +258,18 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let sum = &done.summary;
     let modal = sum.modal.as_ref();
     let buckling = sum.buckling.as_ref();
+    let thermal = sum.thermal.as_ref();
+    // A pure thermal result carries no stress field (no stress, displacement or safety factor).
+    let pure_thermal = study.analysis.is_thermal();
     let mode_result = modal.is_some() || buckling.is_some();
     let analysis_label = if buckling.is_some() || study.analysis.is_buckle() {
         "Linear buckling analysis"
     } else if modal.is_some() || study.analysis.is_modal() {
         "Modal (natural frequency) analysis"
+    } else if pure_thermal {
+        "Steady thermal analysis"
+    } else if study.analysis.is_thermal_stress() {
+        "Thermal stress analysis"
     } else {
         "Linear static analysis"
     };
@@ -284,14 +293,21 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     } else if let Some(modal) = modal {
         modal_results(&mut out, study, sum, modal);
     } else {
-        static_results(&mut out, input);
+        if let Some(thermal) = thermal {
+            thermal_results(&mut out, study, sum, thermal);
+        } else if pure_thermal {
+            out.push_str("<h2>Thermal Results</h2>\n<p class=\"sub\">The worker reported no thermal results.</p>\n");
+        }
+        if !pure_thermal {
+            static_results(&mut out, input);
+        }
     }
     body_tables(&mut out, input);
 
     // Trust indicators.
     out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
-    if mode_result {
-        // Stress-jump statistics measure stress error; mode shapes carry no stress field.
+    if mode_result || pure_thermal {
+        // Stress-jump statistics measure stress error; mode shapes and temperatures carry no stress field.
     } else if let Some(jump) = &sum.stress_jump {
         out.push_str("<table>\n");
         row(&mut out, "Stress-jump error indicator (max, relative)", &format!("{:.1}%", jump.max_jump_rel * 100.0));
@@ -364,17 +380,28 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     row(&mut out, "Poisson's ratio", &fmt_sig(m.poisson));
     row(&mut out, "Density", &m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d))));
     row(&mut out, "Yield strength", &m.yield_pa.map_or_else(|| "—".to_owned(), mpa));
-    out.push_str("</table>\n<h2>Supports</h2>\n");
+    if study.analysis.uses_thermal() || m.conductivity_w_m_k.is_some() || m.thermal_expansion_1_k.is_some() {
+        row(&mut out, "Thermal conductivity", &m.conductivity_w_m_k.map_or_else(|| "—".to_owned(), |k| format!("{} W/(m·K)", fmt_sig(k))));
+        row(&mut out, "Thermal expansion", &m.thermal_expansion_1_k.map_or_else(|| "—".to_owned(), |a| format!("{} µm/(m·K)", fmt_sig(a * 1e6))));
+    }
+    if let Some(t) = m.reference_temp_c {
+        row(&mut out, "Material reference temperature", &celsius(t));
+    }
+    out.push_str("</table>\n");
     let to_values = |v: Vec<Value>| v;
-    item_rows(&mut out, &to_values(study.constraints.iter().filter_map(|c| serde_json::to_value(c).ok()).collect()));
-    out.push_str("<h2>Loads</h2>\n");
-    if modal.is_some() {
-        out.push_str("<p class=\"sub\">A modal analysis computes free vibration: loads do not affect natural frequencies.</p>\n");
-    } else {
-        if buckling.is_some() {
-            out.push_str("<p class=\"sub\">The buckling preload: every load factor (λ) multiplies these loads.</p>\n");
+    if study.analysis.uses_thermal() {
+        out.push_str("<h2>Thermal Boundary Conditions</h2>\n");
+        item_rows(&mut out, &to_values(study.constraints.iter().filter(|c| c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect()));
+        out.push_str("<h2>Thermal Loads</h2>\n");
+        item_rows(&mut out, &to_values(study.loads.iter().filter(|l| l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect()));
+        if let WireAnalysisType::ThermalStress { reference_temp_c } = &study.analysis {
+            out.push_str("<h2>Thermal stress settings</h2>\n<table>\n");
+            row(&mut out, "Stress-free reference temperature", &celsius(*reference_temp_c));
+            out.push_str("</table>\n");
         }
-        item_rows(&mut out, &to_values(study.loads.iter().filter_map(|l| serde_json::to_value(l).ok()).collect()));
+    }
+    if !pure_thermal {
+        mechanical_setup(&mut out, study, modal.is_some(), buckling.is_some());
     }
     if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
         out.push_str("<h2>Modal settings</h2>\n<table>\n");
@@ -442,11 +469,88 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     row(&mut out, "Solve hash", &done.staleness.solve_hash);
     row(&mut out, "Result source", if done.cached { "Cache" } else { "Fresh solve" });
     out.push_str("</table>\n");
-    out.push_str(
+    out.push_str(if pure_thermal {
+        "<footer>Generated by SolidCraft FEA. Steady-state conduction with constant material properties: check the assumptions \
+         before relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
+    } else {
         "<footer>Generated by SolidCraft FEA. Linear elastic, small-displacement analysis: check the assumptions before \
-         relying on these numbers.</footer>\n</main>\n</body>\n</html>\n",
-    );
+         relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
+    });
     out
+}
+
+fn celsius(t: f64) -> String {
+    format!("{} °C", fmt_sig(t))
+}
+
+/// The mechanical Supports and Loads tables (thermal conditions are listed on their own).
+fn mechanical_setup(out: &mut String, study: &FeaStudy, modal: bool, buckling: bool) {
+    let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
+    out.push_str("<h2>Supports</h2>\n");
+    item_rows(out, &supports);
+    out.push_str("<h2>Loads</h2>\n");
+    if modal {
+        out.push_str("<p class=\"sub\">A modal analysis computes free vibration: loads do not affect natural frequencies.</p>\n");
+        return;
+    }
+    if buckling {
+        out.push_str("<p class=\"sub\">The buckling preload: every load factor (λ) multiplies these loads.</p>\n");
+    }
+    let loads: Vec<Value> = study.loads.iter().filter(|l| !l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect();
+    item_rows(out, &loads);
+}
+
+/// Heat flux in W/m², switching to kW/m² or MW/m² for large values.
+fn heat_flux(q: f64) -> String {
+    let a = q.abs();
+    if a >= 1e6 {
+        format!("{} MW/m²", fmt_sig(q * 1e-6))
+    } else if a >= 1e3 {
+        format!("{} kW/m²", fmt_sig(q * 1e-3))
+    } else {
+        format!("{} W/m²", fmt_sig(q))
+    }
+}
+
+/// The Thermal Results section: temperature range, peak heat flux and the heat balance.
+fn thermal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, thermal: &WireThermalSummary) {
+    let balance = thermal.heat_balance_error_rel;
+    let (class, verdict) = if !balance.is_finite() || balance > 0.05 {
+        ("warn", "Heat balance error is above 5%: refine the mesh or check the thermal conditions")
+    } else {
+        ("ok", "Heat in and heat out balance")
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"banner {class}\" id=\"thermal-summary\"><strong>Temperature {} to {}</strong> {verdict}.</div>",
+        celsius(thermal.min_temperature_c),
+        celsius(thermal.max_temperature_c)
+    );
+    out.push_str("<h2>Thermal Results</h2>\n<table id=\"thermal-results\">\n");
+    row(out, "Minimum temperature", &celsius(thermal.min_temperature_c));
+    row(out, "Maximum temperature", &celsius(thermal.max_temperature_c));
+    row(out, "Maximum heat flux", &heat_flux(thermal.max_heat_flux_w_m2));
+    row(out, "Total heat in", &format!("{} W", fmt_sig(thermal.total_heat_in_w)));
+    row(out, "Total heat out", &format!("{} W", fmt_sig(thermal.total_heat_out_w)));
+    row(out, "Heat balance error", &pct(balance));
+    if let Some(t) = thermal.reference_temp_c {
+        row(out, "Reference temperature", &celsius(t));
+    }
+    if study.analysis.is_thermal() {
+        row(
+            out,
+            "Mesh",
+            &format!(
+                "{} nodes, {} elements ({}), {} DOFs",
+                sum.node_count,
+                sum.element_count,
+                if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+                sum.dof_count
+            ),
+        );
+        row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    }
+    out.push_str("</table>\n");
 }
 
 /// The static banner and Results table (von Mises, safety factor, equilibrium).
@@ -535,11 +639,17 @@ fn face_ref_label(input: &HtmlReportInput<'_>, r: &fx_fea_types::WireFaceRef) ->
 fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
     let sum = &input.completed.summary;
     if !sum.body_summaries.is_empty() {
+        let structural = input.study.analysis.uses_structural();
+        let temperatures = input.study.analysis.uses_thermal() || sum.body_summaries.iter().any(|b| b.max_temperature_c.is_some());
         out.push_str("<h2>Bodies</h2>\n");
-        out.push_str(
-            "<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>\
-             <th>Peak Stress</th><th>Max Disp</th><th>Min SF</th></tr>\n",
-        );
+        out.push_str("<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>");
+        if temperatures {
+            out.push_str("<th>Min T</th><th>Max T</th>");
+        }
+        if structural {
+            out.push_str("<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>");
+        }
+        out.push_str("</tr>\n");
         for body in &sum.body_summaries {
             let material = input
                 .body_materials
@@ -547,17 +657,22 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
                 .find(|(name, _, _)| *name == body.id)
                 .map_or_else(|| "—".to_owned(), |(_, m, from_cad)| if *from_cad { format!("{} (CAD)", m.name) } else { m.name.clone() });
             let sf = body.min_safety_factor.map_or_else(|| "—".to_owned(), fmt_sig);
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
                 html_escape(&body.id),
                 html_escape(&material),
                 body.node_count,
-                body.element_count,
-                mpa(body.max_von_mises_pa),
-                mm(body.max_displacement_m),
-                html_escape(&sf)
+                body.element_count
             );
+            if temperatures {
+                let t = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), celsius);
+                let _ = write!(out, "<td>{}</td><td>{}</td>", t(body.min_temperature_c), t(body.max_temperature_c));
+            }
+            if structural {
+                let _ = write!(out, "<td>{}</td><td>{}</td><td>{}</td>", mpa(body.max_von_mises_pa), mm(body.max_displacement_m), html_escape(&sf));
+            }
+            out.push_str("</tr>\n");
         }
         out.push_str("</table>\n");
     }
@@ -888,7 +1003,16 @@ mod tests {
             id: "bracket".into(),
             name: "Bracket <load> & \"test\"".into(),
             body: "Body".into(),
-            material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
+            material: WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: Some(7850.0),
+                yield_pa: Some(250e6),
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: WireMeshSettings::default(),
             constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp<script>".into(), face_names: vec!["F1:-x".into()] }],
             loads: vec![WireLoad::ForceOnFaces {
@@ -1050,9 +1174,20 @@ mod tests {
             max_displacement_m: 2e-6,
             max_von_mises_pa: stress,
             min_safety_factor: sf,
+            min_temperature_c: None,
+            max_temperature_c: None,
         };
         done.summary.body_summaries = vec![body("Block", 120e6, Some(2.08)), body("Block (Part:2)", 80e6, None)];
-        let aluminium = WireMaterial { name: "Aluminium".into(), young_pa: 70e9, poisson: 0.33, density_kg_m3: None, yield_pa: None };
+        let aluminium = WireMaterial {
+            name: "Aluminium".into(),
+            young_pa: 70e9,
+            poisson: 0.33,
+            density_kg_m3: None,
+            yield_pa: None,
+            conductivity_w_m_k: None,
+            thermal_expansion_1_k: None,
+            reference_temp_c: None,
+        };
         let materials = vec![("Block".to_owned(), st.material.clone(), false), ("Block (Part:2)".to_owned(), aluminium, true)];
         let info = info();
         let html = render_html_report(&HtmlReportInput { body_materials: &materials, ..input(&st, &done, None, &info) });
@@ -1300,5 +1435,165 @@ mod tests {
         assert!(!html.contains("NaN\"") && !html.contains("inf\""));
         let svg = buckling_load_factor_svg(&[]);
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+    }
+
+    fn thermal_summary(reference: Option<f64>) -> fx_fea_types::WireThermalSummary {
+        fx_fea_types::WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 100.0,
+            max_heat_flux_w_m2: 4e4,
+            total_heat_in_w: 12.5,
+            total_heat_out_w: 12.25,
+            heat_balance_error_rel: 0.02,
+            reference_temp_c: reference,
+        }
+    }
+
+    fn thermal_items(st: &mut FeaStudy) {
+        st.material.conductivity_w_m_k = Some(50.0);
+        st.material.thermal_expansion_1_k = Some(12e-6);
+        st.constraints.push(WireConstraint::Temperature {
+            name: "Hot<face>".into(),
+            face_names: vec!["F1:-x".into()],
+            face_refs: Vec::new(),
+            temperature_c: 100.0,
+        });
+        st.loads.push(WireLoad::Convection {
+            name: "Air".into(),
+            face_names: vec!["F1:+y".into()],
+            face_refs: Vec::new(),
+            film_w_m2_k: 25.0,
+            ambient_temp_c: 20.0,
+        });
+        st.loads.push(WireLoad::HeatGeneration { name: "Coil".into(), body: None, power_w_m3: 5e5 });
+    }
+
+    #[test]
+    fn thermal_report_shows_thermal_results_without_stress_or_safety_factor() {
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::Thermal;
+        st.loads.clear();
+        st.constraints.clear();
+        thermal_items(&mut st);
+        let mut done = completed();
+        done.summary.thermal = Some(thermal_summary(None));
+        done.summary.stress_jump = None;
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Steady thermal analysis",
+            "<h2>Thermal Results</h2>",
+            "id=\"thermal-results\"",
+            "id=\"thermal-summary\"",
+            "Temperature 20 °C to 100 °C",
+            "Minimum temperature",
+            "100 °C",
+            "Maximum heat flux",
+            "40 kW/m²",
+            "Total heat in",
+            "12.5 W",
+            "12.25 W",
+            "Heat balance error",
+            "2.0%",
+            "<h2>Thermal Boundary Conditions</h2>",
+            "Hot&lt;face&gt;",
+            "temperature_c = 100.0",
+            "<h2>Thermal Loads</h2>",
+            "convection",
+            "heat generation",
+            "(whole body)",
+            "Thermal conductivity",
+            "50 W/(m·K)",
+            "Thermal expansion",
+            "12 µm/(m·K)",
+            "Steady-state conduction",
+            "solve-hash-4",
+        ] {
+            assert!(html.contains(needle), "thermal report lacks `{needle}`");
+        }
+        for absent in [
+            "Peak von Mises",
+            "Safety factor",
+            "No mesh convergence study was run",
+            "Stress-jump error indicator",
+            "Reaction force",
+            "<h2>Supports</h2>",
+            "<h2>Loads</h2>",
+            "Reference temperature",
+        ] {
+            assert!(!html.contains(absent), "thermal report shows static `{absent}`");
+        }
+        // A result without its thermal block still says so, without inventing stress.
+        let mut bare = completed();
+        bare.summary.thermal = None;
+        let html = render_html_report(&input(&st, &bare, None, &info));
+        assert!(html.contains("The worker reported no thermal results") && !html.contains("Peak von Mises"));
+        // An unbalanced result is flagged.
+        let mut off = done.clone();
+        off.summary.thermal = Some(fx_fea_types::WireThermalSummary { heat_balance_error_rel: 0.2, ..thermal_summary(None) });
+        assert!(render_html_report(&input(&st, &off, None, &info)).contains("Heat balance error is above 5%"));
+    }
+
+    #[test]
+    fn thermal_stress_report_shows_thermal_and_static_results() {
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::ThermalStress { reference_temp_c: 22.5 };
+        thermal_items(&mut st);
+        let mut done = completed();
+        done.summary.thermal = Some(thermal_summary(Some(22.5)));
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Thermal stress analysis",
+            "<h2>Thermal Results</h2>",
+            "Reference temperature",
+            "22.5 °C",
+            "Stress-free reference temperature",
+            "<h2>Results</h2>",
+            "Peak von Mises (nodal averaged)",
+            "Safety factor",
+            "2.08",
+            "<h2>Supports</h2>",
+            "Clamp&lt;script&gt;",
+            "<h2>Loads</h2>",
+            "Pull",
+            "<h2>Thermal Boundary Conditions</h2>",
+            "<h2>Thermal Loads</h2>",
+            "Stress-jump error indicator",
+        ] {
+            assert!(html.contains(needle), "thermal stress report lacks `{needle}`");
+        }
+        // Mechanical and thermal items each appear once, in their own table.
+        assert_eq!(html.matches("Hot&lt;face&gt;").count(), 1);
+        assert_eq!(html.matches("<td>Pull</td>").count(), 1);
+    }
+
+    #[test]
+    fn multibody_thermal_report_lists_per_body_temperatures() {
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::Thermal;
+        let mut done = completed();
+        done.summary.thermal = Some(thermal_summary(None));
+        let body = |id: &str, lo: f64, hi: f64| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 10,
+            element_count: 5,
+            max_displacement_m: 0.0,
+            max_von_mises_pa: 0.0,
+            min_safety_factor: None,
+            min_temperature_c: Some(lo),
+            max_temperature_c: Some(hi),
+        };
+        done.summary.body_summaries = vec![body("Fin", 20.0, 55.5), body("Base", 55.0, 100.0)];
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("<th>Min T</th><th>Max T</th>"), "{html}");
+        assert!(html.contains("<td>20 °C</td><td>55.5 °C</td>") && html.contains("<td>55 °C</td><td>100 °C</td>"));
+        assert!(!html.contains("<th>Peak Stress</th>"), "a pure thermal body table shows no stress");
+        st.analysis = fx_fea_types::WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("<th>Min T</th><th>Max T</th><th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>"));
+        assert_eq!(heat_flux(250.0), "250 W/m²");
+        assert_eq!(heat_flux(2.5e6), "2.5 MW/m²");
     }
 }

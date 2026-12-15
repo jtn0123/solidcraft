@@ -170,14 +170,40 @@ fn convert_surface(surface: &Surface) -> Result<Option<WireAnalyticSurface>, Exc
     }
 }
 
+/// Largest thermal conductivity a material may carry (W/(m·K)).
+pub const MAX_CONDUCTIVITY_W_M_K: f64 = 1e6;
+/// Largest magnitude a coefficient of thermal expansion may carry (1/K).
+pub const MAX_THERMAL_EXPANSION_1_K: f64 = 1e-2;
+
+/// The isotropic (axis-averaged) thermal conductivity of a card's three axis values, when every
+/// value is finite and the average lies in `(0, 1e6]` W/(m·K).
+#[must_use]
+pub fn isotropic_conductivity(w_m_k: &[f64; 3]) -> Option<f64> {
+    axis_average(w_m_k).filter(|k| *k > 0.0 && *k <= MAX_CONDUCTIVITY_W_M_K)
+}
+
+/// The isotropic (axis-averaged) coefficient of thermal expansion of a card's three axis values,
+/// when every value is finite and the average lies in `[-1e-2, 1e-2]` 1/K.
+#[must_use]
+pub fn isotropic_expansion(per_k: &[f64; 3]) -> Option<f64> {
+    axis_average(per_k).filter(|a| a.abs() <= MAX_THERMAL_EXPANSION_1_K)
+}
+
+fn axis_average(v: &[f64; 3]) -> Option<f64> {
+    v.iter().all(|c| c.is_finite()).then(|| v.iter().sum::<f64>() / 3.0).filter(|a| a.is_finite())
+}
+
 /// Extract an isotropic [`WireMaterial`] from a `solidcraft-exchange` [`Material`] card if it
-/// specifies valid Young's modulus and Poisson's ratio.
+/// specifies valid Young's modulus and Poisson's ratio (thermal conductivity and expansion are
+/// picked up, axis-averaged, when the card has them).
 #[must_use]
 pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
     let mut young_pa: Option<f64> = None;
     let mut poisson: Option<f64> = None;
     let mut density_kg_m3: Option<f64> = mat.density_kg_m3.filter(|d| d.is_finite() && *d > 0.0);
     let mut yield_pa: Option<f64> = None;
+    let mut conductivity_w_m_k: Option<f64> = None;
+    let mut thermal_expansion_1_k: Option<f64> = None;
 
     for prop in &mat.properties {
         match &prop.property {
@@ -197,11 +223,26 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
             Property::YieldStrength { pa } if yield_pa.is_none() && pa.is_finite() && *pa > 0.0 => {
                 yield_pa = Some(*pa);
             }
+            Property::ThermalConductivity { w_m_k, .. } if conductivity_w_m_k.is_none() => {
+                conductivity_w_m_k = isotropic_conductivity(w_m_k);
+            }
+            Property::ThermalExpansion { per_k, .. } if thermal_expansion_1_k.is_none() => {
+                thermal_expansion_1_k = isotropic_expansion(per_k);
+            }
             _ => {}
         }
     }
 
-    Some(WireMaterial { name: mat.name.0.clone(), young_pa: young_pa?, poisson: poisson?, density_kg_m3, yield_pa })
+    Some(WireMaterial {
+        name: mat.name.0.clone(),
+        young_pa: young_pa?,
+        poisson: poisson?,
+        density_kg_m3,
+        yield_pa,
+        conductivity_w_m_k,
+        thermal_expansion_1_k,
+        reference_temp_c: None,
+    })
 }
 
 /// Deterministic content hash over positions, triangle connectivity, per-triangle face tags,
@@ -374,5 +415,50 @@ mod tests {
         let b = adapt_body(&body, None).unwrap();
         assert_eq!(a.geometry_hash, b.geometry_hash);
         assert_eq!(a.geometry_hash.len(), 64);
+    }
+
+    fn card(props: Vec<Property>) -> Material {
+        let mut m = Material::default();
+        m.name = solidcraft_exchange::MaterialName("Card".into());
+        m.properties = props
+            .into_iter()
+            .map(|property| {
+                let mut p = solidcraft_exchange::MaterialProperty::default();
+                p.property = property;
+                p
+            })
+            .collect();
+        m
+    }
+
+    #[test]
+    fn isotropic_material_picks_up_thermal_card_properties() {
+        let elastic = Property::Elasticity { elasticity: Elasticity::Isotropic { young_modulus_pa: 70e9, poisson_ratio: 0.33 } };
+        let axes = solidcraft_exchange::MaterialAxes::default();
+        let m = extract_isotropic_material(&card(vec![
+            elastic.clone(),
+            Property::ThermalConductivity { w_m_k: [160.0, 170.0, 171.0], axes },
+            Property::ThermalExpansion { per_k: [23e-6; 3], axes },
+        ]))
+        .unwrap();
+        assert!((m.conductivity_w_m_k.unwrap() - 167.0).abs() < 1e-9, "axis average");
+        assert!((m.thermal_expansion_1_k.unwrap() - 23e-6).abs() < 1e-18);
+        assert_eq!(m.reference_temp_c, None);
+
+        let plain = extract_isotropic_material(&card(vec![elastic.clone()])).unwrap();
+        assert_eq!((plain.conductivity_w_m_k, plain.thermal_expansion_1_k), (None, None));
+
+        // Hostile values are dropped, not passed to the solver.
+        let hostile = extract_isotropic_material(&card(vec![
+            elastic,
+            Property::ThermalConductivity { w_m_k: [f64::NAN, 1.0, 1.0], axes },
+            Property::ThermalExpansion { per_k: [1.0, 1.0, 1.0], axes },
+        ]))
+        .unwrap();
+        assert_eq!((hostile.conductivity_w_m_k, hostile.thermal_expansion_1_k), (None, None));
+        assert_eq!(isotropic_conductivity(&[-1.0, -1.0, -1.0]), None);
+        assert_eq!(isotropic_conductivity(&[2e6, 2e6, 2e6]), None);
+        assert_eq!(isotropic_expansion(&[-5e-6, -5e-6, -5e-6]), Some(-5e-6));
+        assert_eq!(isotropic_expansion(&[f64::INFINITY, 0.0, 0.0]), None);
     }
 }

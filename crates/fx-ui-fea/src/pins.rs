@@ -28,6 +28,10 @@ pub struct ProbeReadout {
     pub disp_mag_mm: Option<f32>,
     /// Local safety factor `yield / von Mises (avg)` when the material has a yield strength.
     pub safety_factor: Option<f32>,
+    /// Temperature (°C) of a thermal or thermal stress result.
+    pub temperature_c: Option<f32>,
+    /// Heat flux magnitude (W/m²) of a thermal or thermal stress result.
+    pub heat_flux_w_m2: Option<f32>,
 }
 
 /// A probed surface node.
@@ -96,6 +100,8 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
         disp_mm,
         disp_mag_mm: at(ResultQuantity::DisplacementMagMm),
         safety_factor,
+        temperature_c: at(ResultQuantity::TemperatureC),
+        heat_flux_w_m2: at(ResultQuantity::HeatFluxWm2),
     }
 }
 
@@ -172,6 +178,39 @@ pub fn fmt_value(v: f32) -> String {
     }
 }
 
+/// A temperature for pins and readouts: `42.0 °C`.
+#[must_use]
+pub fn fmt_temperature(v: f32) -> String {
+    if v.is_finite() { format!("{v:.1} °C") } else { "—".to_owned() }
+}
+
+/// A heat flux for pins and readouts, in W/m², kW/m² or MW/m² by size: `40.0 kW/m²`.
+#[must_use]
+pub fn fmt_heat_flux(v: f32) -> String {
+    let a = v.abs();
+    if !v.is_finite() {
+        "—".to_owned()
+    } else if a >= 1e6 {
+        format!("{:.1} MW/m²", v * 1e-6)
+    } else if a >= 1e3 {
+        format!("{:.1} kW/m²", v * 1e-3)
+    } else {
+        format!("{v:.1} W/m²")
+    }
+}
+
+/// A value of `quantity` (display units) with its unit, for pins and readouts; `mode_shape`
+/// drops the size of a normalised mode shape.
+#[must_use]
+pub fn fmt_quantity(quantity: ResultQuantity, mode_shape: bool, v: f32) -> String {
+    match quantity {
+        ResultQuantity::TemperatureC => fmt_temperature(v),
+        ResultQuantity::HeatFluxWm2 => fmt_heat_flux(v),
+        _ if !v.is_finite() => "—".to_owned(),
+        _ => format!("{} {}", fmt_value(v), quantity.unit_for(mode_shape)).trim_end().to_owned(),
+    }
+}
+
 fn to_color32(rgba: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
 }
@@ -205,7 +244,7 @@ fn paint_callout(painter: &Painter, anchor: Pos2, offset: Vec2, rect: Rect, gall
 pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &ProjectFn<'_>) {
     let tk = Tokens::get();
     let bands = band_colors(&tk);
-    let unit = overlay.unit();
+    let text_of = |v: f32| fmt_quantity(overlay.quantity, overlay.frame.is_mode, v);
     let clip = painter.clip_rect();
     let place = |s: &FieldSample| project(s.pos_mm).filter(|p| clip.contains(*p));
     let max = overlay.max_sample.as_ref().and_then(|s| place(s).map(|p| (p, s.value)));
@@ -213,12 +252,12 @@ pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &Pr
     let mut max_rect: Option<Rect> = None;
     if let Some((p, v)) = max {
         let offset = vec2(22.0, -26.0);
-        let (rect, galley) = callout_rect(painter, p, offset, format!("MAX {} {unit}", fmt_value(v)).trim_end());
+        let (rect, galley) = callout_rect(painter, p, offset, &format!("MAX {}", text_of(v)));
         paint_callout(painter, p, offset, rect, galley, to_color32(bands[bands.len() - 1]));
         max_rect = Some(rect);
     }
     if let Some((p, v)) = min {
-        let text = format!("MIN {} {unit}", fmt_value(v)).trim_end().to_owned();
+        let text = format!("MIN {}", text_of(v));
         let mut offset = vec2(-22.0, 26.0);
         let (mut rect, mut galley) = callout_rect(painter, p, offset, &text);
         if let Some(mr) = max_rect {
@@ -248,7 +287,7 @@ pub fn paint_probe(painter: &Painter, overlay: &OverlayMesh, hit: &ProbeHit, pro
     }
     painter.circle_stroke(pos, 5.5, Stroke::new(1.5, accent));
     let offset = vec2(24.0, 22.0);
-    let label = format!("PROBE {} {}", fmt_value(hit.value), overlay.unit()).trim_end().to_owned();
+    let label = format!("PROBE {}", fmt_quantity(hit.quantity, overlay.frame.is_mode, hit.value));
     let (rect, galley) = callout_rect(painter, pos, offset, &label);
     paint_callout(painter, pos, offset, rect, galley, accent);
 }
@@ -319,5 +358,56 @@ mod tests {
         let sf = sample_completed_solve("s", "B").surface_field.unwrap();
         let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
         assert!(ov.field_available);
+    }
+
+    #[test]
+    fn thermal_values_format_with_their_units() {
+        assert_eq!(fmt_temperature(42.0), "42.0 °C");
+        assert_eq!(fmt_temperature(-40.04), "-40.0 °C");
+        assert_eq!(fmt_temperature(f32::NAN), "—");
+        assert_eq!(fmt_heat_flux(40_000.0), "40.0 kW/m²");
+        assert_eq!(fmt_heat_flux(-40_000.0), "-40.0 kW/m²");
+        assert_eq!(fmt_heat_flux(2.5e6), "2.5 MW/m²");
+        assert_eq!(fmt_heat_flux(512.0), "512.0 W/m²");
+        assert_eq!(fmt_heat_flux(f32::INFINITY), "—");
+        assert_eq!(fmt_quantity(ResultQuantity::TemperatureC, false, 42.0), "42.0 °C");
+        assert_eq!(fmt_quantity(ResultQuantity::HeatFluxWm2, false, 4e4), "40.0 kW/m²");
+        assert_eq!(fmt_quantity(ResultQuantity::VonMisesAvgMpa, false, 115.27), "115.3 MPa");
+        assert_eq!(fmt_quantity(ResultQuantity::DisplacementMagMm, true, 1.0), "1.00", "a mode shape has no unit");
+        assert_eq!(fmt_quantity(ResultQuantity::DisplacementMagMm, false, f32::NAN), "—");
+    }
+
+    #[test]
+    fn probe_and_pins_read_temperature_and_heat_flux() {
+        use crate::tests_support::armed_thermal_state;
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Part"));
+
+        // Pure thermal: the probe reads °C and W/m², and has no stress or safety factor.
+        let mut st = armed_thermal_state(&session, "heat", "Bar", false);
+        st.yield_pa = Some(250e6);
+        let ov = st.cached_overlay.clone().unwrap();
+        let max_pos = ov.max_pos_mm().unwrap();
+        let hit = probe_at_screen_pos(&st, ortho(max_pos).unwrap(), &ortho).unwrap();
+        assert_eq!((hit.quantity, hit.value), (ResultQuantity::TemperatureC, 90.0));
+        assert_eq!(fmt_quantity(hit.quantity, ov.frame.is_mode, hit.value), "90.0 °C");
+        assert_eq!(fmt_quantity(ov.quantity, ov.frame.is_mode, ov.field_min), "20.0 °C", "the MIN pin's text");
+        let r = &hit.readout;
+        assert_eq!((r.temperature_c, r.heat_flux_w_m2), (Some(90.0), Some(4e4)));
+        assert!(r.von_mises_avg_mpa.is_none() && r.safety_factor.is_none() && r.disp_mm.is_none());
+
+        // Heat flux pins read in kW/m².
+        st.quantity = ResultQuantity::HeatFluxWm2;
+        st.rebuild_overlay();
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(fmt_quantity(ov.quantity, ov.frame.is_mode, ov.field_max), "40.0 kW/m²");
+        let hit = probe_vertex(&st, 1, None).unwrap();
+        assert_eq!(hit.value, 4e4);
+
+        // Thermal stress: stress, displacement and the safety factor beside the temperatures.
+        let mut st = armed_thermal_state(&session, "ts", "Bar", true);
+        st.yield_pa = Some(250e6);
+        let r = probe_vertex(&st, 1, None).unwrap().readout;
+        assert!(r.von_mises_avg_mpa.is_some() && r.safety_factor.is_some() && r.disp_mm.is_some());
+        assert_eq!((r.temperature_c, r.heat_flux_w_m2), (Some(90.0), Some(4e4)));
     }
 }

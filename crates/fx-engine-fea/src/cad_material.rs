@@ -2,51 +2,71 @@
 //!
 //! A design material with an engineering card supplies its own elastic data; a built-in library
 //! material (which carries only a density) supplies typical room-temperature handbook values
-//! from [`BUILTIN_ELASTIC`]. A body with no assignment, or a material with no isotropic elastic
-//! data (wood, the plain "Default"), has none: the study's own `material` is used instead.
+//! from [`BUILTIN_ELASTIC`], thermal conductivity and expansion included. A body with no
+//! assignment, or a material with no isotropic elastic data (wood, the plain "Default"), has
+//! none: the study's own `material` is used instead.
 
-use fx_fea_exchange::AdaptedBody;
+use fx_fea_exchange::{AdaptedBody, isotropic_conductivity, isotropic_expansion};
 use fx_fea_types::{FeaStudy, WireMaterial};
 use solidcraft_doc::Document;
 use solidcraft_doc::physical_material::{Elasticity, PropertyData};
 use solidcraft_engine::Session;
 use solidcraft_exchange::Snapshot;
 
-/// Typical isotropic elastic data for the built-in library materials, by library name:
-/// `(name, Young's modulus Pa, Poisson's ratio, yield strength Pa)`. Brittle materials have no
-/// yield strength (no safety factor is reported for them).
-const BUILTIN_ELASTIC: &[(&str, f64, f64, Option<f64>)] = &[
-    ("ABS Plastic", 2.2e9, 0.35, Some(40e6)),
-    ("Aluminum", 68.9e9, 0.33, Some(276e6)),
-    ("Brass", 100e9, 0.34, Some(200e6)),
-    ("Cast Iron", 110e9, 0.26, None),
-    ("Copper", 117e9, 0.34, Some(70e6)),
-    ("Glass", 70e9, 0.22, None),
-    ("Nylon", 2.7e9, 0.39, Some(70e6)),
-    ("PLA", 3.5e9, 0.36, Some(50e6)),
-    ("Polycarbonate", 2.4e9, 0.37, Some(62e6)),
-    ("Stainless Steel", 193e9, 0.29, Some(215e6)),
-    ("Steel", 200e9, 0.30, Some(250e6)),
-    ("Titanium", 114e9, 0.34, Some(880e6)),
+/// Typical isotropic room-temperature data for the built-in library materials, by library name:
+/// `(name, Young's modulus Pa, Poisson's ratio, yield strength Pa, thermal conductivity W/(m·K),
+/// coefficient of thermal expansion 1/K)`. Brittle materials have no yield strength (no safety
+/// factor is reported for them).
+const BUILTIN_ELASTIC: &[(&str, f64, f64, Option<f64>, f64, f64)] = &[
+    ("ABS Plastic", 2.2e9, 0.35, Some(40e6), 0.18, 90e-6),
+    ("Aluminum", 68.9e9, 0.33, Some(276e6), 167.0, 23.1e-6),
+    ("Brass", 100e9, 0.34, Some(200e6), 109.0, 19e-6),
+    ("Cast Iron", 110e9, 0.26, None, 55.0, 10.8e-6),
+    ("Copper", 117e9, 0.34, Some(70e6), 385.0, 16.5e-6),
+    ("Glass", 70e9, 0.22, None, 1.05, 8.5e-6),
+    ("Nylon", 2.7e9, 0.39, Some(70e6), 0.25, 80e-6),
+    ("PLA", 3.5e9, 0.36, Some(50e6), 0.13, 68e-6),
+    ("Polycarbonate", 2.4e9, 0.37, Some(62e6), 0.20, 65e-6),
+    ("Stainless Steel", 193e9, 0.29, Some(215e6), 16.0, 17e-6),
+    ("Steel", 200e9, 0.30, Some(250e6), 50.0, 12e-6),
+    ("Titanium", 114e9, 0.34, Some(880e6), 6.7, 8.6e-6),
 ];
 
 /// The material a new study falls back to when its body has none with elastic data.
 #[must_use]
 pub fn fallback_material() -> WireMaterial {
-    WireMaterial { name: "Structural Steel".to_owned(), young_pa: 200e9, poisson: 0.30, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) }
+    WireMaterial {
+        name: "Structural Steel".to_owned(),
+        young_pa: 200e9,
+        poisson: 0.30,
+        density_kg_m3: Some(7850.0),
+        yield_pa: Some(250e6),
+        conductivity_w_m_k: Some(50.0),
+        thermal_expansion_1_k: Some(12e-6),
+        reference_temp_c: None,
+    }
 }
 
 fn usable_density(d: Option<f64>) -> Option<f64> {
     d.filter(|d| d.is_finite() && *d > 0.0 && *d <= 1e6)
 }
 
-/// A built-in library material's typical elastic data, by name (case-insensitive), with the
+/// A built-in library material's typical elastic and thermal data, by name (case-insensitive), with the
 /// density SolidCraft computes its mass with (kg/m³).
 #[must_use]
 pub fn builtin_elastic_material(name: &str, density_kg_m3: Option<f64>) -> Option<WireMaterial> {
     let name = name.trim();
-    let &(lib_name, young_pa, poisson, yield_pa) = BUILTIN_ELASTIC.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
-    Some(WireMaterial { name: lib_name.to_owned(), young_pa, poisson, density_kg_m3: usable_density(density_kg_m3), yield_pa })
+    let &(lib_name, young_pa, poisson, yield_pa, conductivity, expansion) = BUILTIN_ELASTIC.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name))?;
+    Some(WireMaterial {
+        name: lib_name.to_owned(),
+        young_pa,
+        poisson,
+        density_kg_m3: usable_density(density_kg_m3),
+        yield_pa,
+        conductivity_w_m_k: Some(conductivity),
+        thermal_expansion_1_k: Some(expansion),
+        reference_temp_c: None,
+    })
 }
 
 /// What the CAD body says about its material: the assigned material's name (if any) and, when it
@@ -69,6 +89,8 @@ pub fn cad_material_info(doc: &Document, body: &str) -> CadMaterialInfo {
         let mut elastic: Option<(f64, f64)> = None;
         let mut card_density: Option<f64> = None;
         let mut yield_pa: Option<f64> = None;
+        let mut conductivity: Option<f64> = None;
+        let mut expansion: Option<f64> = None;
         for prop in &card.card().properties {
             match &prop.data {
                 PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } }
@@ -83,11 +105,22 @@ pub fn cad_material_info(doc: &Document, body: &str) -> CadMaterialInfo {
                 }
                 PropertyData::Density { kg_m3 } if card_density.is_none() => card_density = usable_density(Some(*kg_m3)),
                 PropertyData::YieldStrength { pa } if yield_pa.is_none() && pa.is_finite() && *pa > 0.0 => yield_pa = Some(*pa),
+                PropertyData::ThermalConductivity { w_m_k, .. } if conductivity.is_none() => conductivity = isotropic_conductivity(w_m_k),
+                PropertyData::ThermalExpansion { per_k, .. } if expansion.is_none() => expansion = isotropic_expansion(per_k),
                 _ => {}
             }
         }
         let (young_pa, poisson) = elastic?;
-        Some(WireMaterial { name: name.clone(), young_pa, poisson, density_kg_m3: density.or(card_density), yield_pa })
+        Some(WireMaterial {
+            name: name.clone(),
+            young_pa,
+            poisson,
+            density_kg_m3: density.or(card_density),
+            yield_pa,
+            conductivity_w_m_k: conductivity,
+            thermal_expansion_1_k: expansion,
+            reference_temp_c: None,
+        })
     });
     let material = from_card.or_else(|| builtin_elastic_material(&name, density));
     CadMaterialInfo { assigned: Some(name), material }

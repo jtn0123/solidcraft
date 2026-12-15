@@ -8,6 +8,9 @@
 //! A multi-body study draws every participating body's glyphs (each face reference on its own
 //! body) and its bonded ties: the main faces in the accent colour, the secondary faces in the
 //! success colour, joined by a link between the two patches.
+//!
+//! Thermal studies (Phase 3D) add a thermometer for a prescribed temperature, a wavy arrow for a
+//! heat flux, drifting air waves for convection and a small sun for volumetric heat generation.
 
 use fx_fea_types::{FeaStudy, WireConstraint, WireFaceRef, WireLoad};
 use solidcraft_engine::doc::ModelState;
@@ -41,6 +44,14 @@ pub enum GlyphKind {
     TieMain,
     /// A bonded tie's secondary faces.
     TieSecondary,
+    /// A prescribed temperature (thermal studies).
+    Temperature,
+    /// A heat flux into (or out of) faces.
+    HeatFlux,
+    /// Convection to an ambient fluid.
+    Convection,
+    /// Volumetric heat generation.
+    HeatGeneration,
 }
 
 impl GlyphKind {
@@ -58,6 +69,10 @@ impl GlyphKind {
         GlyphKind::Centrifugal,
         GlyphKind::TieMain,
         GlyphKind::TieSecondary,
+        GlyphKind::Temperature,
+        GlyphKind::HeatFlux,
+        GlyphKind::Convection,
+        GlyphKind::HeatGeneration,
     ];
 }
 
@@ -362,6 +377,104 @@ fn mirror_mark(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
     out.push(GlyphLine { a: corners[1], b: corners[3], kind, hovered });
 }
 
+/// A thermometer standing on the face at `a`: a bulb resting on the face, a two-rail stem along
+/// the normal, its cap and three scale ticks.
+fn thermometer(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Temperature;
+    let (u, v) = basis(a.n);
+    let r = 0.2 * h;
+    let bulb = add(a.p, scale(a.n, r));
+    ring(bulb, v, r, kind, hovered, out);
+    let half = 0.07 * h;
+    let (base, top) = (add(a.p, scale(a.n, 2.0 * r)), add(a.p, scale(a.n, 1.5 * h)));
+    for side in [half, -half] {
+        out.push(GlyphLine { a: add(base, scale(u, side)), b: add(top, scale(u, side)), kind, hovered });
+    }
+    out.push(GlyphLine { a: add(top, scale(u, half)), b: add(top, scale(u, -half)), kind, hovered });
+    for t in [0.45f32, 0.7, 0.95] {
+        let at = add(base, scale(sub(top, base), t));
+        out.push(GlyphLine { a: add(at, scale(u, half)), b: add(at, scale(u, half + 0.12 * h)), kind, hovered });
+    }
+}
+
+/// A zig-zag polyline from `from` along unit `dir` for `len`, swinging `amp` along unit `side`
+/// in `waves` full waves; returns its end.
+#[allow(clippy::too_many_arguments)]
+fn zigzag(
+    from: [f32; 3],
+    dir: [f32; 3],
+    side: [f32; 3],
+    len: f32,
+    amp: f32,
+    waves: usize,
+    kind: GlyphKind,
+    hovered: bool,
+    out: &mut Vec<GlyphLine>,
+) -> [f32; 3] {
+    let steps = 2 * waves.max(1);
+    let mut prev = from;
+    for k in 1..=steps {
+        let t = k as f32 / steps as f32;
+        let swing = if k == steps {
+            0.0
+        } else if k % 2 == 1 {
+            amp
+        } else {
+            -amp
+        };
+        let next = add(add(from, scale(dir, len * t)), scale(side, swing));
+        out.push(GlyphLine { a: prev, b: next, kind, hovered });
+        prev = next;
+    }
+    prev
+}
+
+/// A heat-flux arrow at `a`: a wavy shaft ending in an arrowhead on the face for heat flowing in
+/// (positive flux), or leaving the face for heat flowing out.
+fn heat_flux_mark(a: Anchor, h: f32, inward: bool, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::HeatFlux;
+    let (u, _) = basis(a.n);
+    let len = 1.5 * h;
+    let head = 0.3 * h;
+    let outside = add(a.p, scale(a.n, len));
+    if inward {
+        let shaft_end = zigzag(outside, scale(a.n, -1.0), u, len - head, 0.1 * h, 2, kind, hovered, out);
+        arrow(shaft_end, a.p, head, 0.13 * h, kind, hovered, out);
+    } else {
+        let shaft_end = zigzag(a.p, a.n, u, len - head, 0.1 * h, 2, kind, hovered, out);
+        arrow(shaft_end, outside, head, 0.13 * h, kind, hovered, out);
+    }
+}
+
+/// Convection at `a`: two air waves drifting across the face above it, the upper one ending in
+/// an arrowhead, and a short stub joining them to the face.
+fn convection_mark(a: Anchor, h: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::Convection;
+    let (u, _) = basis(a.n);
+    let len = 1.3 * h;
+    for (lift, tip) in [(0.45f32, false), (0.85, true)] {
+        let start = add(add(a.p, scale(a.n, lift * h)), scale(u, -0.5 * len));
+        let end = zigzag(start, u, a.n, len, 0.08 * h, 3, kind, hovered, out);
+        if tip {
+            for fin in [a.n, scale(a.n, -1.0)] {
+                out.push(GlyphLine { a: end, b: add(sub(end, scale(u, 0.22 * h)), scale(fin, 0.1 * h)), kind, hovered });
+            }
+        }
+    }
+    out.push(GlyphLine { a: a.p, b: add(a.p, scale(a.n, 0.3 * h)), kind, hovered });
+}
+
+/// Volumetric heat generation: a small sun (a ring and eight rays) beside the body's box at
+/// `center`, facing `axis`.
+fn sun_mark(center: [f32; 3], axis: [f32; 3], r: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let kind = GlyphKind::HeatGeneration;
+    ring(center, axis, r, kind, hovered, out);
+    let (u, v) = basis(axis);
+    for step in (0..RING_SEGMENTS as i32).step_by(3) {
+        out.push(GlyphLine { a: circle_point(center, u, v, 1.35 * r, step), b: circle_point(center, u, v, 1.9 * r, step), kind, hovered });
+    }
+}
+
 /// Triangles of the faces `names`, with the names the body lacks.
 fn face_tris<'n>(names: &'n [String], mesh: &BodyMesh<'_>, by_face: &[Vec<usize>]) -> (Vec<usize>, Vec<&'n String>) {
     let mut tris = Vec::new();
@@ -518,7 +631,8 @@ fn remote_marks(point: [f32; 3], leaders: &[[f32; 3]], force: [f32; 3], moment: 
     }
 }
 
-/// Build glyphs and highlights for `study` over a body's display mesh.
+/// Build glyphs and highlights for `study` over a body's display mesh: the supports and loads
+/// its analysis uses (structural, thermal or both).
 #[must_use]
 pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
     let mut out = SetupGlyphs::default();
@@ -577,7 +691,11 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
         anchors
     };
 
-    for (i, c) in study.constraints.iter().enumerate() {
+    // Items the analysis does not use (supports of a pure thermal study, thermal items of a
+    // structural one) are kept in the study but not drawn.
+    let (structural, thermal) = (study.analysis.uses_structural(), study.analysis.uses_thermal());
+    let used = |is_thermal: bool| if is_thermal { thermal } else { structural };
+    for (i, c) in study.constraints.iter().enumerate().filter(|(_, c)| used(c.is_thermal())) {
         let hov = hovered.bc == Some(i);
         match c {
             WireConstraint::Fixed { face_names, .. } | WireConstraint::Displacement { face_names, .. } => {
@@ -607,10 +725,19 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
                     cylinder_marks(&p, origin_m.map(m_to_mm).filter(|o| finite3(*o)), ax, h, hov, &mut out.lines);
                 }
             }
+            WireConstraint::Temperature { face_names, temperature_c, .. } => {
+                let anchors = faces_for(face_names, GlyphKind::Temperature, hov, &mut out);
+                if !temperature_c.is_finite() {
+                    continue;
+                }
+                for a in anchors {
+                    thermometer(a, h, hov, &mut out.lines);
+                }
+            }
         }
     }
 
-    for (i, load) in study.loads.iter().enumerate() {
+    for (i, load) in study.loads.iter().enumerate().filter(|(_, l)| used(l.is_thermal())) {
         let hov = hovered.load == Some(i);
         match load {
             WireLoad::ForceOnFaces { face_names, force_n, .. } => {
@@ -721,6 +848,32 @@ pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovere
                 let steps = if *angular_velocity_rad_s > 0.0 { 19 } else { -19 };
                 arc(sub(tip, scale(ax, 0.1 * diag)), ax, 0.1 * diag, steps, true, GlyphKind::Centrifugal, hov, &mut out.lines);
             }
+            WireLoad::HeatFlux { face_names, flux_w_m2, .. } => {
+                let anchors = faces_for(face_names, GlyphKind::HeatFlux, hov, &mut out);
+                if !(flux_w_m2.is_finite() && *flux_w_m2 != 0.0) {
+                    continue;
+                }
+                for a in anchors {
+                    heat_flux_mark(a, h, *flux_w_m2 > 0.0, hov, &mut out.lines);
+                }
+            }
+            WireLoad::Convection { face_names, film_w_m2_k, ambient_temp_c, .. } => {
+                let anchors = faces_for(face_names, GlyphKind::Convection, hov, &mut out);
+                if !(film_w_m2_k.is_finite() && *film_w_m2_k > 0.0 && ambient_temp_c.is_finite()) {
+                    continue;
+                }
+                for a in anchors {
+                    convection_mark(a, h, hov, &mut out.lines);
+                }
+            }
+            WireLoad::HeatGeneration { power_w_m3, .. } => {
+                if !(power_w_m3.is_finite() && *power_w_m3 != 0.0) {
+                    continue;
+                }
+                // Beside the box on the -x side (gravity's arrow stands on the +x side).
+                let center = [lo[0] - 0.1 * diag, 0.5 * (lo[1] + hi[1]), hi[2]];
+                sun_mark(center, [0.0, 0.0, 1.0], 0.035 * diag, hov, &mut out.lines);
+            }
         }
     }
     // Hostile parameters must never reach the GPU as NaN or infinite vertices.
@@ -734,8 +887,9 @@ fn finite3(p: [f32; 3]) -> bool {
 }
 
 /// `study` as seen from its body `body`: every face-bound item keeps only its faces on that body
-/// (as plain names), and body loads (gravity, spin) draw once, on the first body. Item order is
-/// kept so hover indices still match.
+/// (as plain names), body loads (gravity, spin) draw once, on the first body, and heat
+/// generation draws on the body it names (on every body when it names none). Item order is kept
+/// so hover indices still match.
 #[must_use]
 pub fn study_on_body(study: &FeaStudy, body: u32) -> FeaStudy {
     let mut out = study.clone();
@@ -748,6 +902,12 @@ pub fn study_on_body(study: &FeaStudy, body: u32) -> FeaStudy {
     }
     for load in &mut out.loads {
         let faces = on_body(load.resolved_face_refs());
+        if let WireLoad::HeatGeneration { body: named, power_w_m3, .. } = load {
+            if named.is_some_and(|b| b != body) {
+                *power_w_m3 = 0.0;
+            }
+            continue;
+        }
         match load.faces_mut() {
             Some((names, refs)) => {
                 *names = faces;
@@ -924,6 +1084,11 @@ fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
         GlyphKind::Centrifugal => tk.sketch_accent,
         GlyphKind::TieMain => tk.accent,
         GlyphKind::TieSecondary => tk.form_success,
+        // Warm hues for heat in, a cool one for the air carrying it away.
+        GlyphKind::Temperature => tk.axis_x,
+        GlyphKind::HeatFlux => tk.figure_axis_x,
+        GlyphKind::Convection => tk.figure_accent,
+        GlyphKind::HeatGeneration => tk.bend_down,
     }
 }
 
@@ -998,7 +1163,16 @@ mod tests {
             id: "s".into(),
             name: "S".into(),
             body: "Body1".into(),
-            material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            material: WireMaterial {
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
             mesh: WireMeshSettings::default(),
             constraints,
             loads,
@@ -1268,5 +1442,95 @@ mod tests {
         assert_eq!(unit_circle(-18), [0.0, 1.0]);
         assert_eq!(UNIT_CIRCLE[6], [0.0, 1.0]);
         assert_eq!(UNIT_CIRCLE[12], [-1.0, 0.0]);
+    }
+
+    fn thermal_study(hostile: bool) -> FeaStudy {
+        let faces = |f: &str| vec![f.to_owned()];
+        let v = |x: f64| if hostile { f64::NAN } else { x };
+        let mut st = study(
+            vec![WireConstraint::Temperature { face_refs: Vec::new(), name: "Hot".into(), face_names: faces("F0"), temperature_c: v(100.0) }],
+            vec![
+                WireLoad::HeatFlux { face_refs: Vec::new(), name: "In".into(), face_names: faces("F5"), flux_w_m2: v(1000.0) },
+                WireLoad::HeatFlux { face_refs: Vec::new(), name: "Out".into(), face_names: faces("F4"), flux_w_m2: v(-500.0) },
+                WireLoad::Convection {
+                    face_refs: Vec::new(),
+                    name: "Air".into(),
+                    face_names: faces("F1"),
+                    film_w_m2_k: v(25.0),
+                    ambient_temp_c: 20.0,
+                },
+                WireLoad::HeatGeneration { name: "Coil".into(), body: None, power_w_m3: v(5e5) },
+            ],
+        );
+        st.analysis = fx_fea_types::WireAnalysisType::Thermal;
+        st
+    }
+
+    #[test]
+    fn thermal_glyphs_draw_each_kind_in_its_own_theme_colour() {
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let g = build_setup_glyphs(&mesh, &thermal_study(false), Hovered::default());
+        let (lines, highlights) = g.count(GlyphKind::Temperature);
+        assert!(lines >= RING_SEGMENTS + 6 && highlights == 2, "thermometer: {lines} lines, {highlights} highlights");
+        let (lines, highlights) = g.count(GlyphKind::HeatFlux);
+        assert!(lines > 10 && highlights == 4, "two heat-flux faces: {lines} lines, {highlights} highlights");
+        let (lines, highlights) = g.count(GlyphKind::Convection);
+        assert!(lines > 10 && highlights == 2);
+        let (lines, highlights) = g.count(GlyphKind::HeatGeneration);
+        assert_eq!((lines, highlights), (RING_SEGMENTS + 8, 0), "a body load: a sun, no face highlight");
+        assert!(g.missing_faces.is_empty());
+        assert!(g.lines.iter().all(|l| finite3(l.a) && finite3(l.b)));
+
+        // Heat flowing in ends on the face (+z top face F5); heat flowing out starts on it (F4, -z).
+        let flux: Vec<&GlyphLine> = g.lines.iter().filter(|l| l.kind == GlyphKind::HeatFlux).collect();
+        assert!(flux.iter().any(|l| (l.b[2] - 10.0).abs() < 1e-3 && l.a[2] > 10.0), "inward arrow tip on the top face");
+        assert!(flux.iter().any(|l| l.b[2] < -1.0), "outward arrow leaves the bottom face");
+
+        // Thermal kinds have their own colours, distinct from every support and load.
+        let tk = Tokens::get();
+        let setup: Vec<GlyphKind> = GlyphKind::ALL.iter().copied().filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary)).collect();
+        let colours: Vec<_> = setup.iter().map(|k| kind_color(&tk, *k)).collect();
+        for (i, c) in colours.iter().enumerate() {
+            assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", setup[i]);
+        }
+        // Hovering the convection row marks only its glyphs hot.
+        let hot = build_setup_glyphs(&mesh, &thermal_study(false), Hovered { bc: None, load: Some(2), tie: None });
+        assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Convection).all(|l| l.hovered));
+        assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Temperature).all(|l| !l.hovered));
+
+        // Only the items the analysis uses are drawn: a structural study skips thermal items, a
+        // pure thermal one skips supports; a thermal stress study draws both.
+        let mut st = thermal_study(false);
+        st.constraints.push(WireConstraint::Fixed { face_refs: Vec::new(), name: "Fix".into(), face_names: vec!["F2".into()] });
+        let drawn = |st: &FeaStudy, kind: GlyphKind| build_setup_glyphs(&mesh, st, Hovered::default()).count(kind).0;
+        assert!(drawn(&st, GlyphKind::Temperature) > 0 && drawn(&st, GlyphKind::Support) == 0);
+        st.analysis = fx_fea_types::WireAnalysisType::Static;
+        assert!(drawn(&st, GlyphKind::Temperature) == 0 && drawn(&st, GlyphKind::HeatFlux) == 0 && drawn(&st, GlyphKind::Support) > 0);
+        st.analysis = fx_fea_types::WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        assert!(drawn(&st, GlyphKind::Temperature) > 0 && drawn(&st, GlyphKind::Support) > 0);
+    }
+
+    #[test]
+    fn thermal_glyphs_survive_hostile_input_and_follow_their_body() {
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let g = build_setup_glyphs(&mesh, &thermal_study(true), Hovered::default());
+        assert!(g.lines.iter().all(|l| finite3(l.a) && finite3(l.b)));
+        for kind in [GlyphKind::Temperature, GlyphKind::HeatFlux, GlyphKind::Convection, GlyphKind::HeatGeneration] {
+            assert_eq!(g.count(kind).0, 0, "{kind:?} drew a glyph from NaN values");
+        }
+        // The faces are still highlighted so the user sees what the bad item binds.
+        assert_eq!(g.count(GlyphKind::Temperature).1, 2);
+
+        // Heat generation on body 1 draws on body 1 only; with no body, on every body.
+        let mut st = thermal_study(false);
+        st.loads = vec![WireLoad::HeatGeneration { name: "G".into(), body: Some(1), power_w_m3: 1e4 }];
+        let on0 = build_setup_glyphs(&mesh, &study_on_body(&st, 0), Hovered::default());
+        let on1 = build_setup_glyphs(&mesh, &study_on_body(&st, 1), Hovered::default());
+        assert_eq!(on0.count(GlyphKind::HeatGeneration).0, 0);
+        assert!(on1.count(GlyphKind::HeatGeneration).0 > 0);
+        st.loads = vec![WireLoad::HeatGeneration { name: "G".into(), body: None, power_w_m3: 1e4 }];
+        assert!(build_setup_glyphs(&mesh, &study_on_body(&st, 2), Hovered::default()).count(GlyphKind::HeatGeneration).0 > 0);
     }
 }

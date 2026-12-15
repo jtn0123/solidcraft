@@ -9,8 +9,8 @@
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG,
-    NamedScalarField, WireSurfaceField,
+    FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE,
+    FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField,
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::AnalysisMode;
@@ -31,11 +31,15 @@ pub enum ResultQuantity {
     DisplacementXMm,
     DisplacementYMm,
     DisplacementZMm,
+    /// Temperature (°C), from a thermal or thermal stress solve.
+    TemperatureC,
+    /// Heat flux magnitude (W/m²), from a thermal or thermal stress solve.
+    HeatFluxWm2,
 }
 
 impl ResultQuantity {
     /// Every quantity, in panel order.
-    pub const ALL: [ResultQuantity; 8] = [
+    pub const ALL: &'static [ResultQuantity] = &[
         ResultQuantity::VonMisesAvgMpa,
         ResultQuantity::VonMisesUnavgMpa,
         ResultQuantity::PrincipalMaxMpa,
@@ -44,6 +48,8 @@ impl ResultQuantity {
         ResultQuantity::DisplacementXMm,
         ResultQuantity::DisplacementYMm,
         ResultQuantity::DisplacementZMm,
+        ResultQuantity::TemperatureC,
+        ResultQuantity::HeatFluxWm2,
     ];
 
     /// The frame-0 field name written by `fea-worker`.
@@ -58,6 +64,8 @@ impl ResultQuantity {
             ResultQuantity::DisplacementXMm => FIELD_DISP_X,
             ResultQuantity::DisplacementYMm => FIELD_DISP_Y,
             ResultQuantity::DisplacementZMm => FIELD_DISP_Z,
+            ResultQuantity::TemperatureC => FIELD_TEMPERATURE,
+            ResultQuantity::HeatFluxWm2 => FIELD_HEAT_FLUX_MAG,
         }
     }
 
@@ -72,6 +80,8 @@ impl ResultQuantity {
             ResultQuantity::DisplacementXMm => "Displacement Ux",
             ResultQuantity::DisplacementYMm => "Displacement Uy",
             ResultQuantity::DisplacementZMm => "Displacement Uz",
+            ResultQuantity::TemperatureC => "Temperature",
+            ResultQuantity::HeatFluxWm2 => "Heat Flux |q|",
         }
     }
 
@@ -87,6 +97,8 @@ impl ResultQuantity {
             ResultQuantity::DisplacementXMm => "Ux",
             ResultQuantity::DisplacementYMm => "Uy",
             ResultQuantity::DisplacementZMm => "Uz",
+            ResultQuantity::TemperatureC => "Temperature",
+            ResultQuantity::HeatFluxWm2 => "Heat Flux",
         }
     }
 
@@ -96,17 +108,20 @@ impl ResultQuantity {
             ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
                 "MPa"
             }
+            ResultQuantity::TemperatureC => "°C",
+            ResultQuantity::HeatFluxWm2 => "W/m²",
             _ => "mm",
         }
     }
 
-    /// Multiplier from the SI wire unit (Pa or m) to the display unit (MPa or mm).
+    /// Multiplier from the wire unit (Pa, m, °C or W/m²) to the display unit (MPa, mm, °C or W/m²).
     #[must_use]
     pub const fn scale(self) -> f32 {
         match self {
             ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
                 1e-6
             }
+            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 => 1.0,
             _ => 1e3,
         }
     }
@@ -118,6 +133,18 @@ impl ResultQuantity {
             self,
             ResultQuantity::DisplacementMagMm | ResultQuantity::DisplacementXMm | ResultQuantity::DisplacementYMm | ResultQuantity::DisplacementZMm
         )
+    }
+
+    /// A thermal quantity (temperature or heat flux), from a thermal or thermal stress solve.
+    #[must_use]
+    pub const fn is_thermal(self) -> bool {
+        matches!(self, ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2)
+    }
+
+    /// A structural quantity (stress or displacement).
+    #[must_use]
+    pub const fn is_structural(self) -> bool {
+        !self.is_thermal()
     }
 
     /// The legend label; a normalised mode shape (modal or buckling) has no physical size.
