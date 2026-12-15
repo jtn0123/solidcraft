@@ -356,7 +356,7 @@ pub(crate) fn converge_prepared(
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve), SolveFailure> {
     refuse_modal(study)?;
-    let h_med = base_mesh_size(study, prepared.body_size_m, &prepared.adapted.geometry.positions_m)
+    let h_med = base_mesh_size(study, prepared.body_size_m, &prepared.primary.adapted.geometry.positions_m)
         .ok_or_else(|| SolveFailure::plain(format!("body `{}` has no size to base the mesh study on", study.body)))?;
 
     let mut levels = Vec::with_capacity(LEVELS.len());
@@ -386,7 +386,7 @@ pub(crate) fn converge_prepared(
     let fine = fine.ok_or_else(|| SolveFailure::plain("the mesh study solved no levels"))?;
 
     let (disp_change_rel, stress_change_rel, verdict, safety_factor_withheld, safety_factor, mut explanation) =
-        classify_convergence(&levels, prepared.material.yield_pa);
+        classify_convergence(&levels, prepared.primary.material.yield_pa);
     let mut target = tracked_target(face_name, probe_point_m);
     if target_missing && target.is_some() {
         explanation.push_str(" The tracked target was not found on every mesh; the global peak stress stood in.");
@@ -495,12 +495,14 @@ mod tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "s".into(),
             name: "S".into(),
             body: "Bar".into(),
             material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: Some(250e6) },
             mesh: WireMeshSettings {
-                local_sizes: vec![WireLocalMeshSize { name: "L".into(), face_names: vec!["F1".into()], target_size_m: 0.001 }],
+                local_sizes: vec![WireLocalMeshSize { face_refs: Vec::new(), name: "L".into(), face_names: vec!["F1".into()], target_size_m: 0.001 }],
                 ..WireMeshSettings::default()
             },
             constraints: Vec::new(),

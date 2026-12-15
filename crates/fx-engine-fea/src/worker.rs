@@ -1,12 +1,16 @@
 //! Out-of-process `fea-worker` runner, content-addressed sidecar cache, non-blocking async
-//! solve job handle (`FeaSolveJob`), and off-thread staleness / BC check job (`FeaCheckJob`).
+//! solve job handle (`FeaSolveJob`), off-thread staleness / BC check job (`FeaCheckJob`), and
+//! off-thread bonded-tie suggestion job (`FeaSuggestJob`).
 //!
 //! On `wasm32`, process execution and background threads are cleanly stubbed out so the crate
 //! compiles for the browser build.
 
 use std::fmt;
 
-use fx_fea_types::{StalenessKeys, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSurfaceField, WireWorkerInfo};
+use fx_fea_types::{
+    StalenessKeys, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion,
+    WireWorkerInfo,
+};
 
 /// Environment variable overriding the `fea-worker` binary path.
 pub const WORKER_BIN_ENV: &str = "FX_FEA_WORKER_BIN";
@@ -31,7 +35,10 @@ const ORPHAN_JOB_AGE_SECS: u64 = 3600;
 #[derive(Debug, Clone)]
 pub struct CompletedSolve {
     pub study_id: String,
+    /// The (first) solved body's world name.
     pub body: String,
+    /// Every solved body's world name, in study order (one entry for a single-body study).
+    pub bodies: Vec<String>,
     pub cached: bool,
     pub staleness: StalenessKeys,
     pub inferred_face_warnings: Vec<String>,
@@ -256,7 +263,10 @@ mod native {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
 
-    use fx_fea_types::{PROTOCOL_VERSION, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSurfaceField, WireWorkerInfo};
+    use fx_fea_types::{
+        PROTOCOL_VERSION, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSuggestTiesResponse,
+        WireSurfaceField, WireWorkerInfo,
+    };
 
     use super::{
         APP_SUPPORT_DIR_NAME, CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure,
@@ -684,6 +694,71 @@ mod native {
         let _ = std::fs::remove_dir_all(&job_dir);
         Ok((summary, sf, sf_bytes))
     }
+
+    /// A worker reply in the wrong protocol version.
+    fn protocol_mismatch(got: u32) -> SolveFailure {
+        SolveFailure::from_wire(WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code: WireErrorCode::ProtocolMismatch,
+            message: format!("worker returned protocol_version {got}, expected {PROTOCOL_VERSION}"),
+            owner: None,
+            hint: Some("Rebuild fea-worker so its wire protocol matches SolidCraft FEA".into()),
+            free_motions: Vec::new(),
+        })
+    }
+
+    /// Run `fea-worker suggest-ties <dir>` on `request` (written as `<dir>/suggest_request.json`)
+    /// and read its `<dir>/suggestions.json` (or a JSON reply on stdout).
+    pub fn invoke_suggest_ties(
+        worker_bin: &Path,
+        cache_root: &Path,
+        request: &WireSuggestTiesRequest,
+    ) -> Result<WireSuggestTiesResponse, SolveFailure> {
+        let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let job_dir = cache_root.join("jobs").join(format!("suggest-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&job_dir).map_err(|e| SolveFailure::plain(format!("create job dir `{}`: {e}", job_dir.display())))?;
+        let outcome = suggest_in(worker_bin, &job_dir, request);
+        let _ = std::fs::remove_dir_all(&job_dir);
+        let response = outcome?;
+        if response.protocol_version != PROTOCOL_VERSION {
+            return Err(protocol_mismatch(response.protocol_version));
+        }
+        Ok(response)
+    }
+
+    fn suggest_in(worker_bin: &Path, job_dir: &Path, request: &WireSuggestTiesRequest) -> Result<WireSuggestTiesResponse, SolveFailure> {
+        let bytes = serde_json::to_vec(request).map_err(|e| SolveFailure::plain(format!("serialize suggest request: {e}")))?;
+        let tmp = job_dir.join("suggest_request.json.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| SolveFailure::plain(format!("write suggest_request.json: {e}")))?;
+        std::fs::rename(&tmp, job_dir.join("suggest_request.json")).map_err(|e| SolveFailure::plain(format!("commit suggest_request.json: {e}")))?;
+
+        let output = Command::new(worker_bin)
+            .arg("suggest-ties")
+            .arg(job_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| SolveFailure::plain(format!("failed to spawn fea-worker `{}`: {e}", worker_bin.display())))?;
+
+        if let Ok(bytes) = std::fs::read(job_dir.join("suggestions.json")) {
+            return serde_json::from_slice(&bytes).map_err(|e| SolveFailure::plain(format!("parse worker suggestions JSON: {e}")));
+        }
+        for error_path in [job_dir.join("error.json"), job_dir.join("results").join("error.json")] {
+            if let Ok(bytes) = std::fs::read(&error_path)
+                && let Ok(wire_err) = serde_json::from_slice::<WireError>(&bytes)
+            {
+                return Err(SolveFailure::from_wire(wire_err));
+            }
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(response) = stdout.lines().rev().find_map(|line| serde_json::from_str::<WireSuggestTiesResponse>(line.trim()).ok()) {
+            return Ok(response);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() { stdout.trim().to_owned() } else { stderr.trim().to_owned() };
+        Err(SolveFailure::plain(format!("fea-worker suggest-ties exited with {} and wrote no suggestions: {detail}", output.status)))
+    }
 }
 
 /// Probe `fea-worker version --json` directly for a known binary path (cached per `(path, mtime)`).
@@ -1045,9 +1120,7 @@ impl FeaConvergeJob {
             match self.rx.try_recv() {
                 Ok(res) => Some(res),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(SolveFailure::plain("FEA convergence thread terminated unexpectedly")))
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(SolveFailure::plain("FEA convergence thread terminated unexpectedly"))),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1111,6 +1184,93 @@ impl FeaCheckJob {
                 Ok(res) => Some(res),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(CheckOutcome::Error("FEA check thread terminated unexpectedly".into())),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.immediate.take()
+        }
+    }
+}
+
+/// Ask the worker for bonded-tie candidates between `request.bodies` (touching or nearly touching
+/// faces of different bodies). Never changes a study.
+///
+/// # Errors
+/// No worker, a worker failure, or the browser build (no worker process there).
+pub fn suggest_ties(
+    request: &WireSuggestTiesRequest,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+) -> Result<Vec<WireTieSuggestion>, SolveFailure> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (bin, _info) = require_worker_info(worker_bin)?;
+        let cache_root = native::resolve_cache_dir(cache_dir).map_err(SolveFailure::plain)?;
+        native::invoke_suggest_ties(&bin, &cache_root, request).map(|r| r.suggestions)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (request, worker_bin, cache_dir);
+        Err(SolveFailure::plain(SUGGEST_TIES_BROWSER))
+    }
+}
+
+/// Why tie suggestions are unavailable in the browser build.
+#[cfg(target_arch = "wasm32")]
+const SUGGEST_TIES_BROWSER: &str = "sim.ties.suggest requires the native fea-worker process and is not available in the browser build yet";
+
+/// Non-blocking background bonded-tie suggestion for desktop UI threads.
+pub struct FeaSuggestJob {
+    pub session_uid: u64,
+    pub doc_revision: u64,
+    pub study_id: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<Result<Vec<WireTieSuggestion>, SolveFailure>>,
+    #[cfg(target_arch = "wasm32")]
+    immediate: Option<Result<Vec<WireTieSuggestion>, SolveFailure>>,
+}
+
+impl FeaSuggestJob {
+    /// Spawn a background tie suggestion for `study` on `(session_uid, doc_revision)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        doc_json: String,
+        study: fx_fea_types::FeaStudy,
+        doc_revision: u64,
+        session_uid: u64,
+        tolerance: solidcraft_exchange::Tolerance,
+        tolerance_m: f64,
+        worker_bin: Option<String>,
+        cache_dir: Option<String>,
+    ) -> Self {
+        let study_id = study.id.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().name("fx-fea-suggest".into()).spawn(move || {
+                let outcome = crate::suggest_study_ties(&doc_json, &study, tolerance, tolerance_m, worker_bin.as_deref(), cache_dir.as_deref());
+                let _ = tx.send(outcome);
+            });
+            Self { session_uid, doc_revision, study_id, rx }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (doc_json, study, tolerance, tolerance_m, worker_bin, cache_dir);
+            Self { session_uid, doc_revision, study_id, immediate: Some(Err(SolveFailure::plain(SUGGEST_TIES_BROWSER))) }
+        }
+    }
+
+    /// Non-blocking poll for the suggestions.
+    pub fn try_poll(&mut self) -> Option<Result<Vec<WireTieSuggestion>, SolveFailure>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(SolveFailure::plain("FEA tie suggestion thread terminated unexpectedly")))
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]

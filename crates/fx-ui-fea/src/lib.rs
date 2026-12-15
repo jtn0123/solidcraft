@@ -5,7 +5,9 @@
 //! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
 //! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
 //! singularity, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
-//! results show one mode shape at a time, animated harmonically with a sine lookup table.
+//! results show one mode shape at a time, animated harmonically with a sine lookup table. Tied
+//! multi-body studies bind bodies by stable occurrence-path keys, draw every body's glyphs and
+//! bonded ties, and suggest ties off the window thread (`FeaSuggestJob`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -16,10 +18,10 @@ pub mod pins;
 
 use std::path::PathBuf;
 
-use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob};
+use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress, default_buckle_modes,
-    default_modal_modes,
+    ConvergenceReport, FeaBodyKey, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress,
+    WireTieSuggestion, default_buckle_modes, default_modal_modes,
 };
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
@@ -39,6 +41,8 @@ pub struct PickedFace {
     pub body: String,
     pub face_name: String,
     pub inferred: bool,
+    /// The picked body's stable key (definition and occurrence path), for multi-body studies.
+    pub body_key: Option<FeaBodyKey>,
 }
 
 /// Truthful lifecycle state of the currently displayed FEA results.
@@ -212,6 +216,16 @@ pub struct State {
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
     converge_job: Option<FeaConvergeJob>,
+    /// The confirmed-tie row under the pointer.
+    pub hovered_tie_idx: Option<usize>,
+    /// Candidate bonded ties from the last Suggest Ties run (never stored in the study until
+    /// confirmed); cleared when the session, revision or selected study changes.
+    pub tie_suggestions: Vec<WireTieSuggestion>,
+    /// The study the suggestions are for.
+    pub tie_suggestions_study: Option<String>,
+    /// Why the last Suggest Ties run failed.
+    pub tie_suggest_error: Option<String>,
+    suggest_job: Option<FeaSuggestJob>,
 }
 
 /// Default mode-shape animation speed (cycles per second).
@@ -374,6 +388,11 @@ impl Default for State {
             job: None,
             check_job: None,
             converge_job: None,
+            hovered_tie_idx: None,
+            tie_suggestions: Vec::new(),
+            tie_suggestions_study: None,
+            tie_suggest_error: None,
+            suggest_job: None,
         }
     }
 }
@@ -633,6 +652,43 @@ impl State {
     }
 
     /// Spawn a background `FeaCheckJob` for `study` at `(session.uid, session.doc_revision())`.
+    /// Drop the tie suggestions (and any running suggestion job).
+    pub fn clear_tie_suggestions(&mut self) {
+        let had = !self.tie_suggestions.is_empty() || self.suggest_job.is_some() || self.tie_suggest_error.is_some();
+        self.tie_suggestions.clear();
+        self.tie_suggestions_study = None;
+        self.tie_suggest_error = None;
+        self.suggest_job = None;
+        if had {
+            self.bump_revision();
+        }
+    }
+
+    /// Whether a Suggest Ties run is in flight.
+    #[must_use]
+    pub fn is_suggesting(&self) -> bool {
+        self.suggest_job.is_some()
+    }
+
+    /// Start Suggest Ties for `study` off the window thread (`tolerance_m`: the largest gap).
+    pub fn start_suggest_job(&mut self, session: &Session, study: FeaStudy, tolerance_m: f64) {
+        self.tie_suggestions.clear();
+        self.tie_suggest_error = None;
+        self.tie_suggestions_study = Some(study.id.clone());
+        let doc_json = session.doc.to_json();
+        self.suggest_job = Some(FeaSuggestJob::start(
+            doc_json,
+            study,
+            session.doc_revision(),
+            session.uid,
+            fx_engine_fea::default_exchange_tolerance(),
+            tolerance_m,
+            None,
+            None,
+        ));
+        self.bump_revision();
+    }
+
     fn start_check_job(&mut self, session: &Session, study: FeaStudy) {
         let doc_json = session.doc.to_json();
         self.check_job =
@@ -660,9 +716,9 @@ impl State {
         };
         let prev_normals = self.cached_overlay.as_ref().map(|o| o.normals.as_slice());
         let overlay = if self.is_mode_result() {
-            build_overlay_for_frame(res.body.clone(), sf, self.active_frame(), self.quantity, self.display_deform_scale(), prev_normals)
+            build_overlay_for_frame(result_bodies(res), sf, self.active_frame(), self.quantity, self.display_deform_scale(), prev_normals)
         } else {
-            build_overlay(res.body.clone(), sf, self.quantity, self.deform_scale, prev_normals)
+            build_overlay(result_bodies(res), sf, self.quantity, self.deform_scale, prev_normals)
         };
         self.cached_overlay = Some(overlay);
         let prev = self.probe.take();
@@ -695,19 +751,39 @@ impl State {
             session_uid: session.uid,
             doc_revision: session.doc_revision(),
             study_id,
-            hovered: Hovered { bc: self.hovered_bc_idx, load: self.hovered_load_idx },
+            hovered: Hovered { bc: self.hovered_bc_idx, load: self.hovered_load_idx, tie: self.hovered_tie_idx },
         };
         if self.glyph_key.as_ref() == Some(&key) {
             return;
         }
         let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == key.study_id);
         self.glyphs = match (study, session.world_state()) {
-            (Some(study), Ok(world)) => build_from_world(&world, &study, key.hovered),
+            (Some(study), Ok(world)) => {
+                let names = study_body_world_names(session, &study);
+                build_from_world(&world, &names, &study, key.hovered)
+            }
             _ => None,
         };
         self.glyph_key = Some(key);
         self.bump_revision();
     }
+}
+
+/// Every body a result covers (its world names; the single body for an older result).
+#[must_use]
+pub fn result_bodies(res: &CompletedSolve) -> Vec<String> {
+    if res.bodies.is_empty() { vec![res.body.clone()] } else { res.bodies.clone() }
+}
+
+/// The current world name of each body of a multi-body `study`, in order (`None` for an
+/// instance that no longer exists). Empty for a single-body study.
+#[must_use]
+pub fn study_body_world_names(session: &Session, study: &FeaStudy) -> Vec<Option<String>> {
+    if !study.is_multibody() {
+        return Vec::new();
+    }
+    let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
+    study.bodies.iter().map(|b| fx_engine_fea::assembly::resolve_in(&live, &b.key)).collect()
 }
 
 /// Whether the floating Simulation panel is currently open.
@@ -725,6 +801,7 @@ pub fn set_open(st: &mut State, visible: Option<bool>) {
             st.panel_rect = None;
             st.hovered_bc_idx = None;
             st.hovered_load_idx = None;
+            st.hovered_tie_idx = None;
         }
         // Glyph visibility follows the panel.
         st.bump_revision();
@@ -766,7 +843,13 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     st.last_seen_doc_revision = Some(session.doc_revision());
     st.last_seen_study_id = Some(study_id.clone());
     st.status = ResultStatus::UpToDate;
-    let completed = CompletedSolve { study_id, body, cached, staleness, inferred_face_warnings, summary, surface_field };
+    let bodies = reply
+        .get("bodies")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| vec![body.clone()]);
+    let completed = CompletedSolve { study_id, body, bodies, cached, staleness, inferred_face_warnings, summary, surface_field };
     // A command reply is a fresh result: reset the view as a new solve does.
     st.last_result = None;
     st.adopt_display_defaults(&completed, true);
@@ -885,6 +968,20 @@ pub fn export_report_selected(st: &mut State, session: &Session) -> Result<PathB
         let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
         let (material, material_from_cad) = fx_engine_fea::solved_material(&study, cad);
         let worker_info = fx_engine_fea::worker::probe_runtime(None).worker_info;
+        let body_materials: Vec<(String, WireMaterial, bool)> = if study.is_multibody() {
+            study
+                .bodies
+                .iter()
+                .zip(res.bodies.iter())
+                .map(|(body, name)| {
+                    let cad = fx_engine_fea::cad_material::cad_material_for_body(session, name);
+                    let (m, from_cad) = fx_engine_fea::body_solved_material(&study, body, cad);
+                    (name.clone(), m, from_cad)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let input = fx_engine_fea::report_html::HtmlReportInput {
             solidcraft_version: fx_engine_fea::SOLIDCRAFT_VERSION,
             worker_info: worker_info.as_ref(),
@@ -892,6 +989,7 @@ pub fn export_report_selected(st: &mut State, session: &Session) -> Result<PathB
             material: &material,
             material_from_cad,
             completed: res,
+            body_materials: &body_materials,
             convergence: st.current_convergence(),
             screenshot_png: None,
         };
@@ -1028,6 +1126,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     if st.last_seen_session_uid != Some(cur_uid) {
         st.cancel_job();
         st.check_job = None;
+        st.clear_tie_suggestions();
         st.selected_study_id = None;
         st.clear_results();
         st.last_seen_session_uid = Some(cur_uid);
@@ -1054,7 +1153,8 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             st.cancel_converge();
         }
         st.check_job = None;
-        // A mesh study and an export describe the old revision's results.
+        // Suggestions, a mesh study and an export describe the old revision.
+        st.clear_tie_suggestions();
         st.clear_trust();
         st.reset_animation();
 
@@ -1079,6 +1179,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     if st.last_seen_study_id != st.selected_study_id {
         st.last_seen_study_id = st.selected_study_id.clone();
         st.check_job = None;
+        st.clear_tie_suggestions();
         st.clear_trust();
         st.reset_animation();
         let active_study = find_selected_study(st, session);
@@ -1124,13 +1225,23 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                     st.bump_revision();
                 }
                 CheckOutcome::BrokenBody => {
-                    let body_name = fx_engine_fea::load_studies(&session.doc)
-                        .studies
-                        .into_iter()
-                        .find(|s| s.id == done_check.study_id)
-                        .map_or_else(|| "<unknown>".to_owned(), |s| s.body);
+                    let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == done_check.study_id);
+                    let missing_faces = match study {
+                        Some(study) if study.is_multibody() => {
+                            let names = study_body_world_names(session, &study);
+                            let gone: Vec<String> = names
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, n)| n.is_none())
+                                .map(|(i, _)| format!("Body '{}' missing", fx_engine_fea::assembly::study_body_label(&study, i)))
+                                .collect();
+                            if gone.is_empty() { vec!["A study body is missing".to_owned()] } else { gone }
+                        }
+                        Some(study) => vec![format!("Body '{}' missing", study.body)],
+                        None => vec!["Body '<unknown>' missing".to_owned()],
+                    };
                     st.cached_overlay = None;
-                    st.status = ResultStatus::BrokenBc { missing_faces: vec![format!("Body '{body_name}' missing")] };
+                    st.status = ResultStatus::BrokenBc { missing_faces };
                     st.bump_revision();
                 }
                 CheckOutcome::Stale { .. } => {
@@ -1154,6 +1265,34 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             }
             ctx.request_repaint();
         }
+    }
+
+    // 4b. Poll Suggest Ties: suggestions for another revision, session or study are dropped.
+    let suggest_done = st.suggest_job.as_mut().and_then(FeaSuggestJob::try_poll);
+    if st.suggest_job.is_some() && suggest_done.is_none() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+    if let Some(outcome) = suggest_done
+        && let Some(done) = st.suggest_job.take()
+    {
+        let current = done.session_uid == cur_uid && done.doc_revision == cur_rev && st.selected_study_id.as_deref() == Some(done.study_id.as_str());
+        if current {
+            match outcome {
+                Ok(suggestions) => {
+                    st.tie_suggestions = suggestions;
+                    st.tie_suggest_error = None;
+                }
+                Err(fail) => {
+                    st.tie_suggestions.clear();
+                    st.tie_suggest_error = Some(fail.message);
+                }
+            }
+        } else {
+            st.tie_suggestions.clear();
+            st.tie_suggestions_study = None;
+        }
+        st.bump_revision();
+        ctx.request_repaint();
     }
 
     // 5. Poll active background solve job and stream live stage progress.
@@ -1249,6 +1388,7 @@ pub fn picked_faces(session: &Session) -> Vec<PickedFace> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut live: Option<Vec<fx_engine_fea::assembly::LiveBodyEntry>> = None;
     for sel in &session.selection {
         if let Sel::Face { body, index, .. } = sel
             && let Some(mb) = world.body(body.as_str())
@@ -1256,7 +1396,9 @@ pub fn picked_faces(session: &Session) -> Vec<PickedFace> {
         {
             let inferred = !solidcraft_engine::doc::naming::face_name_exact(mb, *index);
             if !out.iter().any(|p: &PickedFace| p.body == *body && p.face_name == face_name) {
-                out.push(PickedFace { body: body.clone(), face_name, inferred });
+                let live = live.get_or_insert_with(|| fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state()));
+                let body_key = live.iter().find(|e| e.world_name == *body).map(|e| e.key.clone());
+                out.push(PickedFace { body: body.clone(), face_name, inferred, body_key });
             }
         }
     }
@@ -1309,6 +1451,7 @@ pub fn show(
         st.panel_rect = None;
         st.hovered_bc_idx = None;
         st.hovered_load_idx = None;
+        st.hovered_tie_idx = None;
         return Vec::new();
     }
     panel::show_card(st, session, ui, rect)
@@ -1348,7 +1491,7 @@ pub fn scene_key(st: &State) -> Option<u64> {
 /// Whether the undeformed CAD body `name` should be hidden while its FEA contour overlay is drawn.
 #[must_use]
 pub fn hides_body(st: &State, name: &str) -> bool {
-    st.is_overlay_valid() && st.cached_overlay.as_ref().is_some_and(|o| o.body == name)
+    st.is_overlay_valid() && st.cached_overlay.as_ref().is_some_and(|o| o.bodies.iter().any(|b| b == name))
 }
 
 #[cfg(test)]
@@ -1393,10 +1536,12 @@ pub(crate) mod tests_support {
         CompletedSolve {
             study_id: study_id.to_owned(),
             body: body.to_owned(),
+            bodies: vec![body.to_owned()],
             cached: false,
             staleness: StalenessKeys::default(),
             inferred_face_warnings: Vec::new(),
             summary: WireResultSummary {
+                body_summaries: Vec::new(),
                 protocol_version: fx_fea_types::PROTOCOL_VERSION,
                 job_id: "job-1".into(),
                 study_id: study_id.to_owned(),
@@ -1580,8 +1725,8 @@ mod tests {
     #[test]
     fn signed_mode_deformation_flips_the_shape() {
         let sf = sample_modal_field();
-        let up = build_overlay_for_frame("Bar".into(), &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, 0.002, None);
-        let down = build_overlay_for_frame("Bar".into(), &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, -0.002, None);
+        let up = build_overlay_for_frame(vec!["Bar".into()], &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, 0.002, None);
+        let down = build_overlay_for_frame(vec!["Bar".into()], &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, -0.002, None);
         // Vertex 1 sits at x = 100 mm and moves 1 (normalised) x 0.002 m = 2 mm along X.
         assert!((up.positions_mm[1][0] - 102.0).abs() < 1e-3, "{:?}", up.positions_mm[1]);
         assert!((down.positions_mm[1][0] - 98.0).abs() < 1e-3, "{:?}", down.positions_mm[1]);
@@ -1592,7 +1737,7 @@ mod tests {
         assert_eq!(up.quantity_label(), "Mode Amplitude");
         assert_eq!(up.unit(), "");
         // The static path keeps its clamp: a negative scale draws undeformed.
-        let flat = build_overlay("Bar".into(), &sample_surface_field(), ResultQuantity::DisplacementMagMm, -5.0, None);
+        let flat = build_overlay(vec!["Bar".into()], &sample_surface_field(), ResultQuantity::DisplacementMagMm, -5.0, None);
         assert!((flat.positions_mm[1][0] - 100.0).abs() < 1e-4);
     }
 
@@ -1772,6 +1917,8 @@ mod tests {
     #[test]
     fn buckling_readiness_needs_supports_loads_and_density_only_for_body_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "b".into(),
             name: "Column".into(),
             body: "Bar".into(),
@@ -1784,9 +1931,14 @@ mod tests {
             analysis: fx_fea_types::WireAnalysisType::Buckle { modes: 4, shift: None },
         };
         assert!(study_readiness(&study, Some(7850.0)).is_err_and(|e| e.contains("support") && e.contains("load")));
-        study.constraints.push(WireConstraint::Fixed { name: "Base".into(), face_names: vec!["F1:-x".into()] });
+        study.constraints.push(WireConstraint::Fixed { face_refs: Vec::new(), name: "Base".into(), face_names: vec!["F1:-x".into()] });
         assert!(study_readiness(&study, Some(7850.0)).is_err_and(|e| e.contains("load")), "a support alone is not enough");
-        study.loads.push(WireLoad::ForceOnFaces { name: "Press".into(), face_names: vec!["F1:+x".into()], force_n: [-1000.0, 0.0, 0.0] });
+        study.loads.push(WireLoad::ForceOnFaces {
+            face_refs: Vec::new(),
+            name: "Press".into(),
+            face_names: vec!["F1:+x".into()],
+            force_n: [-1000.0, 0.0, 0.0],
+        });
         assert!(study_readiness(&study, None).is_ok(), "no density needed for a surface preload");
         assert!(!needs_mass(&study));
         study.loads.push(WireLoad::Gravity { name: "G".into(), acceleration_m_s2: [0.0, 0.0, -9.81] });
@@ -1809,6 +1961,8 @@ mod tests {
     #[test]
     fn modal_readiness_needs_density_but_no_supports_or_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "m".into(),
             name: "Modal".into(),
             body: "Bar".into(),
@@ -1838,7 +1992,7 @@ mod tests {
     #[test]
     fn overlay_builds_deformed_banded_contour_without_shader_mode() {
         let sf = sample_surface_field();
-        let ov = build_overlay("Bar".into(), &sf, ResultQuantity::VonMisesAvgMpa, 100.0, None);
+        let ov = build_overlay(vec!["Bar".into()], &sf, ResultQuantity::VonMisesAvgMpa, 100.0, None);
         assert_eq!(ov.positions_mm.len(), 4);
         assert!((ov.positions_mm[1][0] - 100.5).abs() < 1e-4, "expected 100.5 mm deformed x, got {}", ov.positions_mm[1][0]);
         assert_eq!(ov.field_max, 12.0);
@@ -1863,6 +2017,33 @@ mod tests {
         let mut sc = GpuScene::default();
         draw(&st, &mut sc);
         assert!(!sc.tris.is_empty());
+    }
+
+    #[test]
+    fn hides_body_hides_every_body_of_a_multibody_result() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Block");
+        if let Some(res) = st.last_result.as_mut() {
+            res.bodies = vec!["Block".into(), "Block (Part:2)".into()];
+        }
+        st.rebuild_overlay();
+        assert_eq!(st.cached_overlay.as_ref().map(|o| o.bodies.clone()), Some(vec!["Block".to_owned(), "Block (Part:2)".to_owned()]));
+        // Every participating body gives way to the contour; others stay.
+        assert!(hides_body(&st, "Block"));
+        assert!(hides_body(&st, "Block (Part:2)"));
+        assert!(!hides_body(&st, "Bracket"));
+        // Stale results reveal every body at once.
+        st.status = ResultStatus::Stale { reason: "Edited".into() };
+        assert!(!hides_body(&st, "Block"));
+        assert!(!hides_body(&st, "Block (Part:2)"));
+        // A single-body result still names just its body.
+        st.status = ResultStatus::UpToDate;
+        if let Some(res) = st.last_result.as_mut() {
+            res.bodies.clear();
+        }
+        st.rebuild_overlay();
+        assert!(hides_body(&st, "Block"));
+        assert!(!hides_body(&st, "Block (Part:2)"));
     }
 
     #[test]
@@ -1916,6 +2097,8 @@ mod tests {
         let mut s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
         // Attach a minimal study into s1's metadata so doc_revision change starts a check job.
         let study = fx_fea_types::FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "study-1".into(),
             name: "Axial".into(),
             body: "Bar".into(),

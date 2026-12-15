@@ -201,7 +201,8 @@ pub struct FieldSample {
 /// Prepared display-space (millimetres) triangle mesh + per-corner scalar values ready for `GpuScene`.
 #[derive(Clone, Debug)]
 pub struct OverlayMesh {
-    pub body: String,
+    /// Every body the result covers (world names): all are hidden while the overlay shows.
+    pub bodies: Vec<String>,
     /// Deformed positions in display millimetres.
     pub positions_mm: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -340,21 +341,21 @@ pub fn quantity_available(field: &WireSurfaceField, frame: FrameSel, quantity: R
 /// from a SI [`WireSurfaceField`]; a negative or non-finite `deform_scale` draws the undeformed shape.
 #[must_use]
 pub fn build_overlay(
-    body: String,
+    bodies: Vec<String>,
     field: &WireSurfaceField,
     quantity: ResultQuantity,
     deform_scale: f32,
     fallback_normals: Option<&[[f32; 3]]>,
 ) -> OverlayMesh {
     let scale = if deform_scale.is_finite() && deform_scale >= 0.0 { deform_scale } else { 0.0 };
-    build_overlay_for_frame(body, field, FrameSel::STATIC, quantity, scale, fallback_normals)
+    build_overlay_for_frame(bodies, field, FrameSel::STATIC, quantity, scale, fallback_normals)
 }
 
 /// Build an [`OverlayMesh`] of `frame` with a signed deformation scale: a mode shape animates by
 /// swinging `deform_scale` through negative values, while the contour stays the frame's own values.
 #[must_use]
 pub fn build_overlay_for_frame(
-    body: String,
+    bodies: Vec<String>,
     field: &WireSurfaceField,
     frame: FrameSel,
     quantity: ResultQuantity,
@@ -423,7 +424,7 @@ pub fn build_overlay_for_frame(
     };
 
     OverlayMesh {
-        body,
+        bodies,
         positions_mm,
         normals,
         tri_indices: field.tri_indices.clone(),
@@ -822,7 +823,7 @@ mod tests {
     #[test]
     fn overlay_tracks_exact_extremes_for_corner_and_derived_fields() {
         let sf = corner_field();
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
         assert!(ov.field_available);
         assert_eq!(ov.field_max, 9.0);
         assert_eq!(ov.field_min, 1.0);
@@ -834,16 +835,16 @@ mod tests {
         assert!(matches!(overlay_analysis_mode(ContourStyle::Smooth, (1.0, 9.0)), Some(AnalysisMode::Thickness { .. })));
 
         // Missing stress field: unavailable, bare deformed shape.
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
         assert!(!ov.field_available);
         assert!(ov.max_sample.is_none());
 
         // Displacement fields derive from frame-0 displacements when not sent.
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::DisplacementZMm, 0.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::DisplacementZMm, 0.0, None);
         assert!(ov.field_available);
         assert!((ov.field_max - 3e-3).abs() < 1e-9);
         assert_eq!(ov.max_sample.unwrap().vertex, 3);
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::DisplacementMagMm, 1000.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::DisplacementMagMm, 1000.0, None);
         assert!((ov.field_max - 3e-3).abs() < 1e-9);
         // Deformed position includes the 1000x exaggeration: z = 3e-6 m * 1000 -> 3 mm.
         assert!((ov.max_pos_mm().unwrap()[2] - 3.0).abs() < 1e-4);
@@ -856,7 +857,7 @@ mod tests {
     #[test]
     fn draw_overlay_emits_band_triangles_and_edges() {
         let sf = corner_field();
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
         let mut sc = GpuScene::default();
         draw_overlay(&ov, &mut sc, DrawOptions { style: ContourStyle::Banded, range: ov.active_range(None), show_edges: true });
         let tri_size = solidcraft_viewport_gpu::view::TRI_SIZE;

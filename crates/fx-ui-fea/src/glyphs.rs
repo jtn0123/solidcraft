@@ -4,8 +4,12 @@
 //! mesh (display only: nothing here decides anything about the model; axes and radii estimated
 //! here only place a picture) and drawn as on-top lines plus translucent glass triangles, before
 //! and after solving.
+//!
+//! A multi-body study draws every participating body's glyphs (each face reference on its own
+//! body) and its bonded ties: the main faces in the accent colour, the secondary faces in the
+//! success colour, joined by a link between the two patches.
 
-use fx_fea_types::{FeaStudy, WireConstraint, WireLoad};
+use fx_fea_types::{FeaStudy, WireConstraint, WireFaceRef, WireLoad};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport_gpu::view::GpuScene;
@@ -33,11 +37,15 @@ pub enum GlyphKind {
     Remote,
     Bearing,
     Centrifugal,
+    /// A bonded tie's main faces.
+    TieMain,
+    /// A bonded tie's secondary faces.
+    TieSecondary,
 }
 
 impl GlyphKind {
     /// Every kind, in palette order.
-    pub const ALL: [GlyphKind; 10] = [
+    pub const ALL: &[GlyphKind] = &[
         GlyphKind::Support,
         GlyphKind::Frictionless,
         GlyphKind::Symmetry,
@@ -48,6 +56,8 @@ impl GlyphKind {
         GlyphKind::Remote,
         GlyphKind::Bearing,
         GlyphKind::Centrifugal,
+        GlyphKind::TieMain,
+        GlyphKind::TieSecondary,
     ];
 }
 
@@ -74,6 +84,8 @@ pub struct GlyphTri {
 pub struct Hovered {
     pub bc: Option<usize>,
     pub load: Option<usize>,
+    /// The hovered confirmed tie row.
+    pub tie: Option<usize>,
 }
 
 /// Cache identity for [`SetupGlyphs`].
@@ -102,6 +114,7 @@ impl SetupGlyphs {
 }
 
 /// A body's display triangulation, as plain arrays.
+#[derive(Clone, Copy)]
 pub struct BodyMesh<'a> {
     pub positions: &'a [[f32; 3]],
     pub normals: &'a [[f32; 3]],
@@ -720,16 +733,181 @@ fn finite3(p: [f32; 3]) -> bool {
     p.iter().all(|c| c.is_finite())
 }
 
-/// Build glyphs for `study` from the live world state, when its body exists.
+/// `study` as seen from its body `body`: every face-bound item keeps only its faces on that body
+/// (as plain names), and body loads (gravity, spin) draw once, on the first body. Item order is
+/// kept so hover indices still match.
 #[must_use]
-pub fn build_from_world(world: &ModelState, study: &FeaStudy, hovered: Hovered) -> Option<SetupGlyphs> {
-    let mb = world.body(&study.body)?;
-    let mesh = mb.mesh();
-    let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|p| p.to_f32()).collect();
-    let normals: Vec<[f32; 3]> = mesh.normals.iter().map(|n| n.to_f32()).collect();
-    let names = solidcraft_engine::doc::naming::face_names(mb);
-    let body = BodyMesh { positions: &positions, normals: &normals, tris: mesh.triangle_indices(), tri_face: &mesh.tri_face, face_names: &names };
-    Some(build_setup_glyphs(&body, study, hovered))
+pub fn study_on_body(study: &FeaStudy, body: u32) -> FeaStudy {
+    let mut out = study.clone();
+    let on_body = |refs: Vec<WireFaceRef>| -> Vec<String> { refs.into_iter().filter(|r| r.body == body).map(|r| r.face).collect() };
+    for c in &mut out.constraints {
+        let faces = on_body(c.resolved_face_refs());
+        let (names, refs) = c.faces_mut();
+        *names = faces;
+        refs.clear();
+    }
+    for load in &mut out.loads {
+        let faces = on_body(load.resolved_face_refs());
+        match load.faces_mut() {
+            Some((names, refs)) => {
+                *names = faces;
+                refs.clear();
+            }
+            None if body > 0 => match load {
+                // A zero vector or rate draws nothing (the item keeps its index).
+                WireLoad::Gravity { acceleration_m_s2, .. } => *acceleration_m_s2 = [0.0; 3],
+                WireLoad::Centrifugal { angular_velocity_rad_s, .. } => *angular_velocity_rad_s = 0.0,
+                _ => {}
+            },
+            None => {}
+        }
+    }
+    out.ties.clear();
+    out.bodies.clear();
+    out
+}
+
+/// Highlight one side of every tie on `body` and return each drawn side's patch centroid as
+/// `(tie index, main side, centroid)`.
+fn tie_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, body: u32, hovered: Hovered, out: &mut SetupGlyphs) -> Vec<(usize, bool, [f32; 3])> {
+    let mut centroids = Vec::new();
+    let diag = mesh_diagonal(mesh);
+    if !(diag.is_finite() && diag > 0.0) {
+        return centroids;
+    }
+    let lift = 0.003 * diag;
+    let mut by_face: Vec<Vec<usize>> = vec![Vec::new(); mesh.face_names.len()];
+    for (ti, &f) in mesh.tri_face.iter().enumerate() {
+        if let Some(list) = by_face.get_mut(f as usize) {
+            list.push(ti);
+        }
+    }
+    for (i, tie) in study.ties.iter().enumerate() {
+        let hov = hovered.tie == Some(i);
+        for (side, kind, main) in [(&tie.main, GlyphKind::TieMain, true), (&tie.secondary, GlyphKind::TieSecondary, false)] {
+            let names: Vec<String> = side.iter().filter(|r| r.body == body).map(|r| r.face.clone()).collect();
+            if names.is_empty() {
+                continue;
+            }
+            let (tris, missing) = face_tris(&names, mesh, &by_face);
+            for name in missing {
+                if !out.missing_faces.contains(name) {
+                    out.missing_faces.push(name.clone());
+                }
+            }
+            for &ti in &tris {
+                let Some(t) = mesh.tris.get(ti) else { continue };
+                let corner = |i: u32| -> Option<([f32; 3], [f32; 3])> {
+                    let p = *mesh.positions.get(i as usize)?;
+                    let n = mesh.normals.get(i as usize).copied().and_then(unit3).unwrap_or([0.0, 0.0, 1.0]);
+                    Some((add(p, scale(n, lift)), n))
+                };
+                if let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) {
+                    out.highlights.push(GlyphTri { p: [a.0, b.0, c.0], n: [a.1, b.1, c.1], kind, hovered: hov });
+                }
+            }
+            if let Some(p) = patch(mesh, &tris) {
+                // A small cross marks each side's patch so a tie reads even without highlights.
+                let r = 0.03 * diag;
+                let (u, v) = p.mean_normal().map_or(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), basis);
+                for d in [u, v] {
+                    out.lines.push(GlyphLine { a: sub(p.centroid, scale(d, r)), b: add(p.centroid, scale(d, r)), kind, hovered: hov });
+                }
+                centroids.push((i, main, p.centroid));
+            }
+        }
+    }
+    centroids
+}
+
+/// The diagonal of a mesh's bounding box.
+fn mesh_diagonal(mesh: &BodyMesh<'_>) -> f32 {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in mesh.positions {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    length3(sub(hi, lo))
+}
+
+/// Glyphs of `study` over the bodies `meshes` (in study body order): each body's own items and
+/// tie sides, then a link between every tie's main and secondary patches.
+#[must_use]
+pub fn build_multibody_glyphs(meshes: &[Option<BodyMesh<'_>>], study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
+    let mut out = SetupGlyphs::default();
+    let mut centroids = Vec::new();
+    for (b, mesh) in meshes.iter().enumerate() {
+        let (Some(mesh), Ok(body)) = (mesh, u32::try_from(b)) else { continue };
+        let g = build_setup_glyphs(mesh, &study_on_body(study, body), hovered);
+        out.lines.extend(g.lines);
+        out.highlights.extend(g.highlights);
+        for name in g.missing_faces {
+            if !out.missing_faces.contains(&name) {
+                out.missing_faces.push(name);
+            }
+        }
+        centroids.extend(tie_glyphs(mesh, study, body, hovered, &mut out));
+    }
+    for (i, _) in study.ties.iter().enumerate() {
+        let hov = hovered.tie == Some(i);
+        let main = centroids.iter().find(|(t, m, _)| *t == i && *m).map(|c| c.2);
+        let secondary = centroids.iter().find(|(t, m, _)| *t == i && !*m).map(|c| c.2);
+        if let (Some(a), Some(b)) = (main, secondary) {
+            let mid = scale(add(a, b), 0.5);
+            out.lines.push(GlyphLine { a, b: mid, kind: GlyphKind::TieMain, hovered: hov });
+            out.lines.push(GlyphLine { a: mid, b, kind: GlyphKind::TieSecondary, hovered: hov });
+        }
+    }
+    out.lines.retain(|l| finite3(l.a) && finite3(l.b));
+    out.highlights.retain(|t| t.p.iter().all(|p| finite3(*p)));
+    out
+}
+
+/// A world body's display mesh as plain arrays (owned).
+struct OwnedMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    tri_face: Vec<u32>,
+    names: std::sync::Arc<Vec<String>>,
+}
+
+impl OwnedMesh {
+    fn of(world: &ModelState, name: &str) -> Option<Self> {
+        let mb = world.body(name)?;
+        let mesh = mb.mesh();
+        Some(Self {
+            positions: mesh.positions.iter().map(|p| p.to_f32()).collect(),
+            normals: mesh.normals.iter().map(|n| n.to_f32()).collect(),
+            tris: mesh.triangle_indices().to_vec(),
+            tri_face: mesh.tri_face.clone(),
+            names: solidcraft_engine::doc::naming::face_names(mb),
+        })
+    }
+
+    fn view(&self) -> BodyMesh<'_> {
+        BodyMesh { positions: &self.positions, normals: &self.normals, tris: &self.tris, tri_face: &self.tri_face, face_names: &self.names }
+    }
+}
+
+/// Build glyphs for `study` from the live world state. `body_names` are the world names of a
+/// multi-body study's bodies in order (`None` for a body that no longer resolves); a single-body
+/// study uses its own `body`. `None` when no body exists.
+#[must_use]
+pub fn build_from_world(world: &ModelState, body_names: &[Option<String>], study: &FeaStudy, hovered: Hovered) -> Option<SetupGlyphs> {
+    if !study.is_multibody() {
+        let mesh = OwnedMesh::of(world, &study.body)?;
+        return Some(build_setup_glyphs(&mesh.view(), study, hovered));
+    }
+    let owned: Vec<Option<OwnedMesh>> = body_names.iter().map(|n| n.as_deref().and_then(|n| OwnedMesh::of(world, n))).collect();
+    if owned.iter().all(Option::is_none) {
+        return None;
+    }
+    let views: Vec<Option<BodyMesh<'_>>> = owned.iter().map(|m| m.as_ref().map(OwnedMesh::view)).collect();
+    Some(build_multibody_glyphs(&views, study, hovered))
 }
 
 fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
@@ -744,6 +922,8 @@ fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
         GlyphKind::Remote => tk.form_accent,
         GlyphKind::Bearing => tk.render_accent,
         GlyphKind::Centrifugal => tk.sketch_accent,
+        GlyphKind::TieMain => tk.accent,
+        GlyphKind::TieSecondary => tk.form_success,
     }
 }
 
@@ -758,9 +938,8 @@ fn with_alpha(c: egui::Color32, alpha: f32) -> [u8; 4] {
 pub fn draw_setup_glyphs(g: &SetupGlyphs, sc: &mut GpuScene, highlights: bool) {
     let tk = Tokens::get();
     let kinds = GlyphKind::ALL;
-    let line_cols = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 1.0)));
-    let glass_cols = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 0.28)));
-    let glass_hot = kinds.map(|k| sc.color(with_alpha(kind_color(&tk, k), 0.6)));
+    let mut colours = |alpha: f32| -> Vec<_> { kinds.iter().map(|k| sc.color(with_alpha(kind_color(&tk, *k), alpha))).collect() };
+    let (line_cols, glass_cols, glass_hot) = (colours(1.0), colours(0.28), colours(0.6));
     let slot = |k: GlyphKind| kinds.iter().position(|x| *x == k).unwrap_or(0);
     for t in &g.highlights {
         if !(highlights || t.hovered) {
@@ -814,6 +993,8 @@ mod tests {
 
     fn study(constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> FeaStudy {
         FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "s".into(),
             name: "S".into(),
             body: "Body1".into(),
@@ -828,16 +1009,77 @@ mod tests {
     }
 
     #[test]
+    fn bonded_tie_glyphs_draw_on_both_bodies_and_brighten_on_hover() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireFaceRef, WireTie};
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        // The second body sits on top of the first (its -z face on the first's +z face).
+        let pos_b: Vec<[f32; 3]> = pos.iter().map(|p| [p[0], p[1], p[2] + 10.0]).collect();
+        let a = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let b = BodyMesh { positions: &pos_b, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let body = |path: u64| FeaStudyBody {
+            key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
+            label: format!("Block {path}"),
+            use_cad_material: false,
+            material: None,
+            mesh: None,
+        };
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let mut s = study(
+            vec![WireConstraint::Fixed { name: "Base".into(), face_names: vec!["F4".into()], face_refs: vec![r(0, "F4")] }],
+            vec![WireLoad::Pressure { name: "Top".into(), face_names: vec!["F5".into()], face_refs: vec![r(1, "F5")], pressure_pa: 1e6 }],
+        );
+        s.bodies = vec![body(2), body(4)];
+        s.ties = vec![WireTie { name: "Tie 1".into(), main: vec![r(0, "F5")], secondary: vec![r(1, "F4")], position_tolerance_m: None }];
+        assert!(s.is_multibody());
+
+        let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
+        // Each side: 2 highlight triangles and a 2-line cross; plus one half-link line per side.
+        assert_eq!(g.count(GlyphKind::TieMain), (3, 2));
+        assert_eq!(g.count(GlyphKind::TieSecondary), (3, 2));
+        assert!(g.missing_faces.is_empty());
+        // The support is on body 0 (z = 0) and the pressure on body 1's top (z = 20).
+        assert!(g.highlights.iter().filter(|t| t.kind == GlyphKind::Support).all(|t| t.p.iter().all(|p| p[2] < 0.0)));
+        assert!(g.lines.iter().filter(|l| l.kind == GlyphKind::Pressure).all(|l| l.b[2] > 19.9));
+        // Both tie sides sit on the shared face (z = 10).
+        assert!(
+            g.highlights
+                .iter()
+                .filter(|t| matches!(t.kind, GlyphKind::TieMain | GlyphKind::TieSecondary))
+                .all(|t| t.p.iter().all(|p| (p[2] - 10.0).abs() < 0.5))
+        );
+        assert!(g.lines.iter().all(|l| !l.hovered));
+
+        // Hovering the tie row marks only the tie hot, and it draws brighter.
+        let hot = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered { bc: None, load: None, tie: Some(0) });
+        assert!(hot.lines.iter().filter(|l| matches!(l.kind, GlyphKind::TieMain | GlyphKind::TieSecondary)).all(|l| l.hovered));
+        assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Support).all(|l| !l.hovered));
+        let (mut cold_sc, mut hot_sc) = (GpuScene::default(), GpuScene::default());
+        draw_setup_glyphs(&g, &mut cold_sc, false);
+        draw_setup_glyphs(&hot, &mut hot_sc, false);
+        let tri = solidcraft_viewport_gpu::view::TRI_SIZE;
+        assert_eq!(cold_sc.glass.len() / tri, 0, "unhovered ties show no highlight unless asked");
+        assert_eq!(hot_sc.glass.len() / tri, 3 * 4, "a hovered tie lights both of its faces");
+
+        // A missing body draws nothing for its side; a tie face the body lacks is reported.
+        let g = build_multibody_glyphs(&[Some(a), None], &s, Hovered::default());
+        assert_eq!(g.count(GlyphKind::TieSecondary), (0, 0));
+        assert_eq!(g.count(GlyphKind::TieMain), (2, 2), "no link without the other side");
+        s.ties[0].main = vec![r(0, "F99")];
+        let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
+        assert_eq!(g.missing_faces, vec!["F99".to_owned()]);
+    }
+
+    #[test]
     fn setup_glyphs_build_supports_loads_and_highlights() {
         let (pos, nrm, tris, tf, names) = box_mesh();
         let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
         let s = study(
-            vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["F0".into()] }],
+            vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F0".into()] }],
             vec![
-                WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F1".into()], force_n: [1000.0, 0.0, 0.0] },
-                WireLoad::Pressure { name: "P".into(), face_names: vec!["F5".into()], pressure_pa: 1e6 },
+                WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Pull".into(), face_names: vec!["F1".into()], force_n: [1000.0, 0.0, 0.0] },
+                WireLoad::Pressure { face_refs: Vec::new(), name: "P".into(), face_names: vec!["F5".into()], pressure_pa: 1e6 },
                 WireLoad::Gravity { name: "G".into(), acceleration_m_s2: [0.0, 0.0, -9.81] },
-                WireLoad::ForceOnFaces { name: "Ghost".into(), face_names: vec!["F99".into()], force_n: [0.0, 1.0, 0.0] },
+                WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Ghost".into(), face_names: vec!["F99".into()], force_n: [0.0, 1.0, 0.0] },
             ],
         );
         let g = build_setup_glyphs(&mesh, &s, Hovered::default());
@@ -866,7 +1108,7 @@ mod tests {
         assert!(h.p.iter().all(|p| p[0] < 0.0));
 
         // Hovering the load row marks only its glyphs hot.
-        let hot = build_setup_glyphs(&mesh, &s, Hovered { bc: None, load: Some(0) });
+        let hot = build_setup_glyphs(&mesh, &s, Hovered { bc: None, load: Some(0), tie: None });
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Force).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Support).all(|l| !l.hovered));
 
@@ -884,10 +1126,15 @@ mod tests {
     #[test]
     fn setup_glyphs_survive_hostile_input() {
         let s = study(
-            vec![WireConstraint::Displacement { name: "D".into(), face_names: vec!["F0".into()], values_m: [Some(0.0), None, None] }],
+            vec![WireConstraint::Displacement {
+                face_refs: Vec::new(),
+                name: "D".into(),
+                face_names: vec!["F0".into()],
+                values_m: [Some(0.0), None, None],
+            }],
             vec![
-                WireLoad::ForceOnFaces { name: "Zero".into(), face_names: vec!["F1".into()], force_n: [0.0; 3] },
-                WireLoad::Pressure { name: "NaN".into(), face_names: vec!["F1".into()], pressure_pa: f64::NAN },
+                WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Zero".into(), face_names: vec!["F1".into()], force_n: [0.0; 3] },
+                WireLoad::Pressure { face_refs: Vec::new(), name: "NaN".into(), face_names: vec!["F1".into()], pressure_pa: f64::NAN },
                 WireLoad::Gravity { name: "None".into(), acceleration_m_s2: [0.0; 3] },
             ],
         );
@@ -914,9 +1161,15 @@ mod tests {
         let faces = |f: &str| vec![f.to_owned()];
         study(
             vec![
-                WireConstraint::Frictionless { name: "Slide".into(), face_names: faces("F4") },
-                WireConstraint::Symmetry { name: "Mirror".into(), face_names: faces("F2"), normal: hostile.then_some([0.0; 3]) },
+                WireConstraint::Frictionless { face_refs: Vec::new(), name: "Slide".into(), face_names: faces("F4") },
+                WireConstraint::Symmetry {
+                    face_refs: Vec::new(),
+                    name: "Mirror".into(),
+                    face_names: faces("F2"),
+                    normal: hostile.then_some([0.0; 3]),
+                },
                 WireConstraint::Cylindrical {
+                    face_refs: Vec::new(),
                     name: "Pin".into(),
                     face_names: faces("F0"),
                     origin_m: hostile.then_some([f64::INFINITY; 3]),
@@ -928,13 +1181,21 @@ mod tests {
             ],
             vec![
                 WireLoad::RemoteLoad {
+                    face_refs: Vec::new(),
                     name: "Torque".into(),
                     face_names: faces("F1"),
                     point_m: Some([0.15, 0.005, 0.005 * bad]),
                     force_n: [0.0, -100.0 * bad, 0.0],
                     moment_n_m: [10.0 * bad, 0.0, 0.0],
                 },
-                WireLoad::BearingLoad { name: "Bore".into(), face_names: faces("F3"), origin_m: None, axis: None, force_n: [0.0, 500.0 * bad, 0.0] },
+                WireLoad::BearingLoad {
+                    face_refs: Vec::new(),
+                    name: "Bore".into(),
+                    face_names: faces("F3"),
+                    origin_m: None,
+                    axis: None,
+                    force_n: [0.0, 500.0 * bad, 0.0],
+                },
                 WireLoad::Centrifugal {
                     name: "Spin".into(),
                     angular_velocity_rad_s: 100.0 * bad,
@@ -961,14 +1222,20 @@ mod tests {
         assert!(g.missing_faces.is_empty());
         // Every line is finite.
         assert!(g.lines.iter().all(|l| l.a.iter().chain(l.b.iter()).all(|v| v.is_finite())));
-        // Every kind has its own colour.
+        // Every support and load kind has its own colour.
         let tk = Tokens::get();
-        let colours: Vec<_> = GlyphKind::ALL.iter().map(|k| kind_color(&tk, *k)).collect();
+        let setup: Vec<GlyphKind> = GlyphKind::ALL.iter().copied().filter(|k| !matches!(k, GlyphKind::TieMain | GlyphKind::TieSecondary)).collect();
+        let colours: Vec<_> = setup.iter().map(|k| kind_color(&tk, *k)).collect();
         for (i, c) in colours.iter().enumerate() {
-            assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", GlyphKind::ALL[i]);
+            assert!(!colours[i + 1..].contains(c), "{:?} shares a colour", setup[i]);
         }
+        // Bonded ties use the accent (main) and success (secondary) tokens, told apart from
+        // gravity and supports by their shape (a cross per side and a link), and from each other.
+        assert_eq!(kind_color(&tk, GlyphKind::TieMain), tk.accent);
+        assert_eq!(kind_color(&tk, GlyphKind::TieSecondary), tk.form_success);
+        assert_ne!(tk.accent, tk.form_success);
         // Hovering the bearing row marks only its glyphs hot.
-        let hot = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered { bc: None, load: Some(1) });
+        let hot = build_setup_glyphs(&mesh, &phase_2c_study(false), Hovered { bc: None, load: Some(1), tie: None });
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Bearing).all(|l| l.hovered));
         assert!(hot.lines.iter().filter(|l| l.kind == GlyphKind::Remote).all(|l| !l.hovered));
     }

@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod assembly;
 pub mod cad_material;
 pub mod converge;
 pub mod export_vtu;
@@ -17,9 +18,9 @@ use std::collections::BTreeMap;
 
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
-    FEA_METADATA_KEY, FeaDocumentData, FeaStudy, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES, PROTOCOL_VERSION,
-    StalenessKeys, WireAnalysisType, WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
-    WireWorkerInfo, compute_staleness_keys_with_material,
+    FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
+    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireError, WireErrorCode, WireFaceRef, WireJob, WireLimits,
+    WireLoad, WireMaterial, WireMeshSettings, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -32,7 +33,8 @@ use solidcraft_exchange::{BodyName, Options, Tolerance};
 use crate::schema::{
     SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult,
     SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams,
-    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
+    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult, SimTiesSuggestParams,
+    SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -46,6 +48,7 @@ const SOLVE_CMD: &str = "sim.solve";
 const CONVERGE_CMD: &str = "sim.converge";
 const EXPORT_VTU_CMD: &str = "sim.export.vtu";
 const REPORT_HTML_CMD: &str = "sim.report.html";
+const SUGGEST_TIES_CMD: &str = "sim.ties.suggest";
 
 /// SolidCraft's version (the workspace's), as reports record it.
 pub const SOLIDCRAFT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,10 +63,19 @@ const SOLVE_CONTRACT: TypedContract<SimSolveParams> = TypedContract::new();
 const CONVERGE_CONTRACT: TypedContract<SimConvergeParams> = TypedContract::new();
 const EXPORT_VTU_CONTRACT: TypedContract<SimExportVtuParams> = TypedContract::new();
 const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::new();
+const SUGGEST_TIES_CONTRACT: TypedContract<SimTiesSuggestParams> = TypedContract::new();
 /// Longest file path a command accepts.
 const MAX_PATH_LEN: usize = 4096;
 
 const MAX_NAME_LEN: usize = 128;
+/// Most bodies one multi-body study may name.
+pub const MAX_STUDY_BODIES: usize = 64;
+/// Deepest occurrence path a study body key may hold.
+const MAX_OCCURRENCE_DEPTH: usize = 64;
+/// Largest tie position tolerance (m).
+const MAX_TIE_TOLERANCE_M: f64 = 1.0;
+/// Smallest and largest `sim.ties.suggest` search tolerance (mm).
+const SUGGEST_TOLERANCE_MM: (f64, f64) = (1e-6, 100.0);
 const MAX_TETS_LIMIT: usize = 5_000_000;
 const MAX_THREADS_LIMIT: usize = 256;
 const MAX_THICKNESS_LAYERS: f64 = 32.0;
@@ -171,6 +183,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REPORT_HTML_CONTRACT)
         .output(output_schema_for::<SimReportHtmlResult>)
         .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir? -> path, bytes, solve_hash, safety_factor_withheld"),
+    CommandSpec::new(SUGGEST_TIES_CMD, "Suggest Bonded Ties", solidcraft_engine::checked!("sim.ties.suggest", run_suggest_ties))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&SUGGEST_TIES_CONTRACT)
+        .output(output_schema_for::<SimTiesSuggestResult>)
+        .params("study_id, tolerance_mm? (default 0.1), worker_bin? -> study_id, suggestions (never changes the study)"),
 ];
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
@@ -244,7 +263,7 @@ fn validate_material(cmd: &str, mat: &WireMaterial) -> Result<()> {
     Ok(())
 }
 
-fn validate_mesh(cmd: &str, mesh: &WireMeshSettings) -> Result<()> {
+fn validate_mesh(cmd: &str, mesh: &WireMeshSettings, n_bodies: usize) -> Result<()> {
     if let Some(h) = mesh.target_size_m
         && (!h.is_finite() || h <= 0.0 || h > 1e3)
     {
@@ -263,7 +282,7 @@ fn validate_mesh(cmd: &str, mesh: &WireMeshSettings) -> Result<()> {
     }
     for local in &mesh.local_sizes {
         validate_non_empty_text(cmd, "mesh.local_sizes.name", &local.name)?;
-        validate_face_list(cmd, "mesh.local_sizes.face_names", &local.face_names)?;
+        validate_faces(cmd, "mesh.local_sizes.face_names", &local.face_names, &local.face_refs, n_bodies)?;
         let h = local.target_size_m;
         if !h.is_finite() || h <= 0.0 || h > 1e3 {
             return Err(bad(cmd, "`mesh.local_sizes.target_size_m` must be finite and in (0, 1000] m"));
@@ -272,12 +291,28 @@ fn validate_mesh(cmd: &str, mesh: &WireMeshSettings) -> Result<()> {
     Ok(())
 }
 
-fn validate_face_list(cmd: &str, field: &str, faces: &[String]) -> Result<()> {
-    if faces.is_empty() || faces.len() > MAX_FACES_PER_ITEM {
+/// A bound item's faces: 1..=[`MAX_FACES_PER_ITEM`] names or body-qualified references (the
+/// references win when both are given), each a valid name on one of the study's `n_bodies`.
+fn validate_faces(cmd: &str, field: &str, names: &[String], refs: &[WireFaceRef], n_bodies: usize) -> Result<()> {
+    if names.len() > MAX_FACES_PER_ITEM || refs.len() > MAX_FACES_PER_ITEM || (names.is_empty() && refs.is_empty()) {
         return Err(bad(cmd, format!("`{field}` must list 1..={MAX_FACES_PER_ITEM} face names")));
     }
-    for f in faces {
+    for f in names {
         validate_non_empty_text(cmd, field, f)?;
+    }
+    validate_face_refs(cmd, field, refs, n_bodies)
+}
+
+/// Body-qualified face references: each body index names one of the study's `n_bodies`.
+fn validate_face_refs(cmd: &str, field: &str, refs: &[WireFaceRef], n_bodies: usize) -> Result<()> {
+    if refs.len() > MAX_FACES_PER_ITEM {
+        return Err(bad(cmd, format!("`{field}` must list at most {MAX_FACES_PER_ITEM} faces")));
+    }
+    for r in refs {
+        validate_non_empty_text(cmd, field, &r.face)?;
+        if usize::try_from(r.body).map_or(true, |b| b >= n_bodies) {
+            return Err(bad(cmd, format!("`{field}`: face `{}` names body #{} but the study has {n_bodies} body(ies)", r.face, r.body)));
+        }
     }
     Ok(())
 }
@@ -305,19 +340,16 @@ fn validate_point(cmd: &str, field: &str, v: &[f64; 3]) -> Result<()> {
     Ok(())
 }
 
-fn validate_constraints(cmd: &str, constraints: &[WireConstraint]) -> Result<()> {
+fn validate_constraints(cmd: &str, constraints: &[WireConstraint], n_bodies: usize) -> Result<()> {
     if constraints.len() > MAX_BC_OR_LOADS {
         return Err(bad(cmd, format!("at most {MAX_BC_OR_LOADS} constraints are allowed")));
     }
     for c in constraints {
+        validate_non_empty_text(cmd, "constraint.name", c.name())?;
+        validate_faces(cmd, "constraint.face_names", c.face_names(), c.face_refs(), n_bodies)?;
         match c {
-            WireConstraint::Fixed { name, face_names } => {
-                validate_non_empty_text(cmd, "constraint.name", name)?;
-                validate_face_list(cmd, "constraint.face_names", face_names)?;
-            }
-            WireConstraint::Displacement { name, face_names, values_m } => {
-                validate_non_empty_text(cmd, "constraint.name", name)?;
-                validate_face_list(cmd, "constraint.face_names", face_names)?;
+            WireConstraint::Fixed { .. } | WireConstraint::Frictionless { .. } => {}
+            WireConstraint::Displacement { values_m, .. } => {
                 if values_m.iter().all(Option::is_none) {
                     return Err(bad(cmd, "displacement constraint must prescribe at least one axis"));
                 }
@@ -327,20 +359,12 @@ fn validate_constraints(cmd: &str, constraints: &[WireConstraint]) -> Result<()>
                     }
                 }
             }
-            WireConstraint::Frictionless { name, face_names } => {
-                validate_non_empty_text(cmd, "constraint.name", name)?;
-                validate_face_list(cmd, "constraint.face_names", face_names)?;
-            }
-            WireConstraint::Symmetry { name, face_names, normal } => {
-                validate_non_empty_text(cmd, "constraint.name", name)?;
-                validate_face_list(cmd, "constraint.face_names", face_names)?;
+            WireConstraint::Symmetry { normal, .. } => {
                 if let Some(n) = normal {
                     validate_direction(cmd, "symmetry.normal", n)?;
                 }
             }
-            WireConstraint::Cylindrical { name, face_names, origin_m, axis, radial_m, axial_m, tangential_m } => {
-                validate_non_empty_text(cmd, "constraint.name", name)?;
-                validate_face_list(cmd, "constraint.face_names", face_names)?;
+            WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
                 if let Some(o) = origin_m {
                     validate_point(cmd, "cylindrical.origin_m", o)?;
                 }
@@ -360,35 +384,32 @@ fn validate_constraints(cmd: &str, constraints: &[WireConstraint]) -> Result<()>
     Ok(())
 }
 
-fn validate_loads(cmd: &str, loads: &[WireLoad]) -> Result<()> {
+fn validate_loads(cmd: &str, loads: &[WireLoad], n_bodies: usize) -> Result<()> {
     if loads.len() > MAX_BC_OR_LOADS {
         return Err(bad(cmd, format!("at most {MAX_BC_OR_LOADS} loads are allowed")));
     }
     for load in loads {
+        validate_non_empty_text(cmd, "load.name", load.name())?;
+        if load_faces(load).is_some() {
+            validate_faces(cmd, "load.face_names", load.face_names(), load.face_refs(), n_bodies)?;
+        }
         match load {
-            WireLoad::ForceOnFaces { name, face_names, force_n } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
-                validate_face_list(cmd, "load.face_names", face_names)?;
+            WireLoad::ForceOnFaces { force_n, .. } => {
                 if !force_n.iter().all(|v| v.is_finite() && v.abs() <= 1e12) {
                     return Err(bad(cmd, "force load components must be finite and within +/-1e12 N"));
                 }
             }
-            WireLoad::Pressure { name, face_names, pressure_pa } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
-                validate_face_list(cmd, "load.face_names", face_names)?;
+            WireLoad::Pressure { pressure_pa, .. } => {
                 if !pressure_pa.is_finite() || pressure_pa.abs() > 1e14 {
                     return Err(bad(cmd, "pressure load must be finite and within +/-1e14 Pa"));
                 }
             }
-            WireLoad::Gravity { name, acceleration_m_s2 } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
+            WireLoad::Gravity { acceleration_m_s2, .. } => {
                 if !acceleration_m_s2.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
                     return Err(bad(cmd, "gravity acceleration must be finite and within +/-1e6 m/s^2"));
                 }
             }
-            WireLoad::RemoteLoad { name, face_names, point_m, force_n, moment_n_m } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
-                validate_face_list(cmd, "load.face_names", face_names)?;
+            WireLoad::RemoteLoad { point_m, force_n, moment_n_m, .. } => {
                 if let Some(p) = point_m {
                     validate_point(cmd, "remote_load.point_m", p)?;
                 }
@@ -399,9 +420,7 @@ fn validate_loads(cmd: &str, loads: &[WireLoad]) -> Result<()> {
                     return Err(bad(cmd, "remote load needs a non-zero force or moment"));
                 }
             }
-            WireLoad::BearingLoad { name, face_names, origin_m, axis, force_n } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
-                validate_face_list(cmd, "load.face_names", face_names)?;
+            WireLoad::BearingLoad { origin_m, axis, force_n, .. } => {
                 if let Some(o) = origin_m {
                     validate_point(cmd, "bearing_load.origin_m", o)?;
                 }
@@ -412,8 +431,7 @@ fn validate_loads(cmd: &str, loads: &[WireLoad]) -> Result<()> {
                     return Err(bad(cmd, "bearing load force must be finite, non-zero and within +/-1e12 N"));
                 }
             }
-            WireLoad::Centrifugal { name, angular_velocity_rad_s, point_m, axis } => {
-                validate_non_empty_text(cmd, "load.name", name)?;
+            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
                 let w = *angular_velocity_rad_s;
                 if !w.is_finite() || w == 0.0 || w.abs() > MAX_ANGULAR_VELOCITY {
                     return Err(bad(cmd, "centrifugal angular velocity must be finite, non-zero and within +/-1e6 rad/s"));
@@ -491,11 +509,73 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_non_empty_text(cmd, "name", &study.name)?;
     validate_non_empty_text(cmd, "body", &study.body)?;
     validate_material(cmd, &study.material)?;
-    validate_mesh(cmd, &study.mesh)?;
-    validate_constraints(cmd, &study.constraints)?;
-    validate_loads(cmd, &study.loads)?;
+    let n_bodies = study.bodies.len().max(1);
+    validate_mesh(cmd, &study.mesh, n_bodies)?;
+    validate_constraints(cmd, &study.constraints, n_bodies)?;
+    validate_loads(cmd, &study.loads, n_bodies)?;
     validate_limits(cmd, &study.limits)?;
     validate_analysis(cmd, &study.analysis)?;
+    validate_study_bodies(cmd, &study.bodies)?;
+    validate_ties(cmd, &study.ties, study.bodies.len())?;
+    Ok(())
+}
+
+/// A multi-body study's bodies: at most [`MAX_STUDY_BODIES`], distinct keys, valid overrides.
+fn validate_study_bodies(cmd: &str, bodies: &[FeaStudyBody]) -> Result<()> {
+    if bodies.len() > MAX_STUDY_BODIES {
+        return Err(bad(cmd, format!("at most {MAX_STUDY_BODIES} bodies may take part in one study")));
+    }
+    for (i, body) in bodies.iter().enumerate() {
+        validate_non_empty_text(cmd, "bodies.key.definition", &body.key.definition)?;
+        if body.key.occurrence_path.len() > MAX_OCCURRENCE_DEPTH {
+            return Err(bad(cmd, format!("`bodies.key.occurrence_path` may be at most {MAX_OCCURRENCE_DEPTH} levels deep")));
+        }
+        if !body.label.is_empty() {
+            validate_non_empty_text(cmd, "bodies.label", &body.label)?;
+        }
+        if let Some(m) = &body.material {
+            validate_material(cmd, m)?;
+        }
+        if let Some(mesh) = &body.mesh {
+            if !mesh.local_sizes.is_empty() {
+                return Err(bad(cmd, "`bodies.mesh.local_sizes` is not supported: refine faces with the study's `mesh.local_sizes` and `face_refs`"));
+            }
+            validate_mesh(cmd, mesh, 1)?;
+        }
+        if bodies.iter().take(i).any(|other| other.key == body.key) {
+            return Err(bad(cmd, format!("body `{}` is listed twice", body.key.definition)));
+        }
+    }
+    Ok(())
+}
+
+/// Bonded ties: each joins faces of different bodies of the study (both sides on one body each).
+fn validate_ties(cmd: &str, ties: &[WireTie], n_bodies: usize) -> Result<()> {
+    if ties.is_empty() {
+        return Ok(());
+    }
+    if n_bodies < 2 {
+        return Err(bad(cmd, "ties need a study with at least two `bodies`"));
+    }
+    if ties.len() > MAX_BC_OR_LOADS {
+        return Err(bad(cmd, format!("at most {MAX_BC_OR_LOADS} ties are allowed")));
+    }
+    for tie in ties {
+        validate_non_empty_text(cmd, "ties.name", &tie.name)?;
+        if tie.main.is_empty() || tie.secondary.is_empty() {
+            return Err(bad(cmd, format!("tie `{}` needs at least one main and one secondary face", tie.name)));
+        }
+        validate_face_refs(cmd, "ties.main", &tie.main, n_bodies)?;
+        validate_face_refs(cmd, "ties.secondary", &tie.secondary, n_bodies)?;
+        if tie.main.iter().any(|m| tie.secondary.iter().any(|s| s.body == m.body)) {
+            return Err(bad(cmd, format!("tie `{}` must join faces of two different bodies", tie.name)));
+        }
+        if let Some(tol) = tie.position_tolerance_m
+            && (!tol.is_finite() || tol <= 0.0 || tol > MAX_TIE_TOLERANCE_M)
+        {
+            return Err(bad(cmd, format!("`ties.position_tolerance_m` must be finite and in (0, {MAX_TIE_TOLERANCE_M}] m")));
+        }
+    }
     Ok(())
 }
 
@@ -581,10 +661,20 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => (m, params.use_cad_material.unwrap_or(false)),
         None => (cad_material::fallback_material(), params.use_cad_material.unwrap_or(true)),
     };
+    let bodies = params.bodies.unwrap_or_default();
+    let body = match params.body {
+        Some(b) => b.trim().to_owned(),
+        None => {
+            bodies.first().map(|b| if b.label.trim().is_empty() { b.key.definition.clone() } else { b.label.trim().to_owned() }).unwrap_or_default()
+        }
+    };
+    if body.is_empty() {
+        return Err(bad(CREATE_CMD, "`body` is required (or `bodies` for a multi-body study)"));
+    }
     let study = FeaStudy {
         id,
         name: params.name.trim().to_owned(),
-        body: params.body.trim().to_owned(),
+        body,
         material,
         mesh: params.mesh.unwrap_or_default(),
         constraints: params.constraints,
@@ -592,6 +682,8 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         limits: params.limits.unwrap_or_default(),
         use_cad_material,
         analysis: params.analysis.unwrap_or_default(),
+        bodies,
+        ties: params.ties.unwrap_or_default(),
     };
     validate_study(CREATE_CMD, &study)?;
 
@@ -611,6 +703,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = params.name {
         updated.name = name.trim().to_owned();
     }
+    let params_body_missing = params.body.is_none();
     if let Some(body) = params.body {
         updated.body = body.trim().to_owned();
     }
@@ -634,6 +727,16 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(analysis) = params.analysis {
         updated.analysis = analysis;
+    }
+    if let Some(bodies) = params.bodies {
+        // A study turned multi-body without naming its body follows its first body.
+        if params_body_missing && let Some(first) = bodies.first() {
+            updated.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
+        }
+        updated.bodies = bodies;
+    }
+    if let Some(ties) = params.ties {
+        updated.ties = ties;
     }
     validate_study(UPDATE_CMD, &updated)?;
 
@@ -661,9 +764,9 @@ fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
 #[must_use]
 pub fn constraint_faces(c: &WireConstraint) -> (&str, &[String]) {
     match c {
-        WireConstraint::Fixed { name, face_names }
+        WireConstraint::Fixed { name, face_names, .. }
         | WireConstraint::Displacement { name, face_names, .. }
-        | WireConstraint::Frictionless { name, face_names }
+        | WireConstraint::Frictionless { name, face_names, .. }
         | WireConstraint::Symmetry { name, face_names, .. }
         | WireConstraint::Cylindrical { name, face_names, .. } => (name, face_names),
     }
@@ -681,53 +784,77 @@ pub fn load_faces(load: &WireLoad) -> Option<(&str, &[String])> {
     }
 }
 
-/// The material `study` solves with, given the CAD body's (`cad`): a CAD material that would not
-/// validate falls back to the study's own.
-fn resolve_material(study: &FeaStudy, cad: Option<WireMaterial>) -> WireMaterial {
-    solved_material(study, cad).0
-}
+/// A face a study item binds that the body no longer has: `(owner, body index, face name)`.
+type MissingFace = (String, usize, String);
 
-fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> (Vec<(String, String)>, Vec<String>) {
-    let mut missing: Vec<(String, String)> = Vec::new();
-    let mut inferred_warnings = Vec::new();
-    let mut check = |owner: &str, face_name: &str| match face_inferred.get(face_name) {
-        Some(&is_inferred) => {
-            if is_inferred {
-                inferred_warnings.push(format!("{owner}: bound to inferred face `{face_name}` (topology may shift after CAD edits)"));
-            }
-        }
-        None => {
-            if !missing.iter().any(|(_, f)| f == face_name) {
-                missing.push((owner.to_owned(), face_name.to_owned()));
-            }
-        }
-    };
-
+/// Every face binding of `study` (constraints, loads, local mesh sizes and ties), each with its
+/// owner's name, as `(owner, face ref)`.
+fn study_face_bindings(study: &FeaStudy) -> Vec<(String, WireFaceRef)> {
+    let mut out = Vec::new();
     for c in &study.constraints {
-        let (name, face_names) = constraint_faces(c);
-        for f in face_names {
-            check(name, f);
-        }
+        out.extend(c.resolved_face_refs().into_iter().map(|r| (c.name().to_owned(), r)));
     }
     for load in &study.loads {
-        if let Some((name, face_names)) = load_faces(load) {
-            for f in face_names {
-                check(name, f);
-            }
-        }
+        out.extend(load.resolved_face_refs().into_iter().map(|r| (load.name().to_owned(), r)));
     }
     for local in &study.mesh.local_sizes {
-        for f in &local.face_names {
-            check(&local.name, f);
+        out.extend(local.resolved_face_refs().into_iter().map(|r| (local.name.clone(), r)));
+    }
+    for tie in &study.ties {
+        out.extend(tie.main.iter().chain(tie.secondary.iter()).map(|r| (tie.name.clone(), r.clone())));
+    }
+    out
+}
+
+/// Check every face binding against each body's faces (`faces[i]`: persistent name → inferred).
+/// Returns the missing faces (first owner of each) and inferred-face warnings. `labels` names the
+/// bodies in warnings when there are several.
+fn inspect_body_bindings(study: &FeaStudy, faces: &[BTreeMap<&str, bool>], labels: &[String]) -> (Vec<MissingFace>, Vec<String>) {
+    let mut missing: Vec<MissingFace> = Vec::new();
+    let mut inferred_warnings = Vec::new();
+    let body_index = |r: &WireFaceRef| usize::try_from(r.body).unwrap_or(usize::MAX);
+    for (owner, face_ref) in study_face_bindings(study) {
+        let body = body_index(&face_ref);
+        match faces.get(body).and_then(|m| m.get(face_ref.face.as_str())) {
+            Some(&is_inferred) => {
+                if is_inferred {
+                    let on_body = match labels.get(body) {
+                        Some(label) if faces.len() > 1 => format!(" on body `{label}`"),
+                        _ => String::new(),
+                    };
+                    inferred_warnings
+                        .push(format!("{owner}: bound to inferred face `{}`{on_body} (topology may shift after CAD edits)", face_ref.face));
+                }
+            }
+            None => {
+                if !missing.iter().any(|(_, b, f)| *b == body && *f == face_ref.face) {
+                    missing.push((owner, body, face_ref.face));
+                }
+            }
         }
     }
     (missing, inferred_warnings)
 }
 
-fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> std::result::Result<Vec<String>, SolveFailure> {
-    let (missing, inferred_warnings) = inspect_face_bindings(study, face_inferred);
-    if let Some((owner, face_name)) = missing.first() {
-        let message = format!("{owner}: referenced face `{face_name}` does not exist on body `{}` (never auto-repaired by proximity)", study.body);
+/// [`inspect_body_bindings`] for one body: missing `(owner, face)` pairs and warnings.
+#[cfg(test)]
+fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> (Vec<(String, String)>, Vec<String>) {
+    let (missing, warnings) = inspect_body_bindings(study, std::slice::from_ref(face_inferred), &[]);
+    (missing.into_iter().map(|(owner, _, face)| (owner, face)).collect(), warnings)
+}
+
+/// The label a body of a prepared study is shown with in messages.
+fn body_label(bodies: &[PreparedBody], index: usize) -> String {
+    bodies.get(index).map_or_else(|| format!("body #{index}"), |b| b.label.clone())
+}
+
+fn check_body_bindings(study: &FeaStudy, bodies: &[PreparedBody]) -> std::result::Result<Vec<String>, SolveFailure> {
+    let faces: Vec<BTreeMap<&str, bool>> = bodies.iter().map(PreparedBody::face_map).collect();
+    let labels: Vec<String> = bodies.iter().map(|b| b.label.clone()).collect();
+    let (missing, inferred_warnings) = inspect_body_bindings(study, &faces, &labels);
+    if let Some((owner, body, face_name)) = missing.first() {
+        let label = if study.is_multibody() { body_label(bodies, *body) } else { study.body.clone() };
+        let message = format!("{owner}: referenced face `{face_name}` does not exist on body `{label}` (never auto-repaired by proximity)");
         return Err(SolveFailure::from_wire(WireError {
             protocol_version: PROTOCOL_VERSION,
             code: WireErrorCode::UnknownFace,
@@ -757,34 +884,138 @@ pub fn default_exchange_tolerance() -> Tolerance {
     Tolerance::Relative(2e-3)
 }
 
+/// One body of a prepared study: its geometry, its solved-with material and its size.
+pub(crate) struct PreparedBody {
+    pub(crate) adapted: fx_fea_exchange::AdaptedBody,
+    pub(crate) material: WireMaterial,
+    /// `material` is the body's CAD material (else the study's or the body's own override).
+    pub(crate) material_from_cad: bool,
+    /// The kernel's size of the body (its bounding-box diagonal) in metres.
+    pub(crate) size_m: f64,
+    /// The body's label in messages (its world name for a single-body study).
+    pub(crate) label: String,
+    /// The body's mesh override (multi-body studies only).
+    pub(crate) mesh: Option<WireMeshSettings>,
+}
+
+impl PreparedBody {
+    fn face_map(&self) -> BTreeMap<&str, bool> {
+        self.adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect()
+    }
+
+    fn wire_body(&self) -> WireBody {
+        WireBody {
+            id: self.adapted.body_name.clone(),
+            geometry: self.adapted.geometry.clone(),
+            material: self.material.clone(),
+            mesh: self.mesh.clone(),
+        }
+    }
+}
+
+/// Why a study's bodies could not be read from the design.
+enum BodyLoadFailure {
+    /// A body (or a multi-body study's body key) is gone from the design.
+    Missing(String),
+    /// The design could not be read or meshed for analysis.
+    Error(String),
+}
+
+/// The material a multi-body study's `body` solves with given its CAD material (`cad`), and
+/// whether it is that CAD material.
+#[must_use]
+pub fn body_solved_material(study: &FeaStudy, body: &FeaStudyBody, cad: Option<WireMaterial>) -> (WireMaterial, bool) {
+    if body.use_cad_material
+        && let Some(cad) = cad.filter(|m| validate_material("", m).is_ok())
+    {
+        return (cad, true);
+    }
+    (body.material.clone().unwrap_or_else(|| study.material.clone()), false)
+}
+
+/// The current world name of every body `study` analyses, in order (one for a single-body study).
+fn study_world_names(doc_json: &str, study: &FeaStudy) -> std::result::Result<Vec<String>, BodyLoadFailure> {
+    if !study.is_multibody() {
+        return Ok(vec![study.body.clone()]);
+    }
+    let live = assembly::list_live_bodies_from_json(doc_json).map_err(BodyLoadFailure::Error)?;
+    assembly::resolve_study_bodies(&live, study).map_err(|missing| {
+        let names: Vec<String> = missing.iter().map(assembly::MissingBody::describe).collect();
+        BodyLoadFailure::Missing(names.join("; "))
+    })
+}
+
+/// Read every body `study` analyses from one exchange snapshot of the design.
+fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> std::result::Result<Vec<PreparedBody>, BodyLoadFailure> {
+    let world_names = study_world_names(doc_json, study)?;
+    let opts = Options::default().with_mass(true).with_bodies(world_names.iter().cloned().map(BodyName).collect()).with_tolerance(tolerance);
+    let snapshot =
+        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| BodyLoadFailure::Error(format!("exchange snapshot failed: {e}")))?;
+    let mut bodies = Vec::with_capacity(world_names.len());
+    for (index, name) in world_names.iter().enumerate() {
+        let adapted = match adapt_snapshot_body(&snapshot, Some(name)) {
+            Ok(a) => a,
+            Err(ExchangeAdaptError::BodyNotFound(_)) => {
+                return Err(BodyLoadFailure::Missing(format!("exchange adaptation failed: body `{name}` not found")));
+            }
+            Err(e) => return Err(BodyLoadFailure::Error(format!("exchange adaptation failed: {e}"))),
+        };
+        let cad = cad_material::snapshot_cad_material(&snapshot, &adapted);
+        let (material, material_from_cad, label, mesh) = match study.bodies.get(index) {
+            Some(body) => {
+                let (m, from_cad) = body_solved_material(study, body, cad);
+                (m, from_cad, assembly::study_body_label(study, index), body.mesh.clone())
+            }
+            None => {
+                let (m, from_cad) = solved_material(study, cad);
+                (m, from_cad, name.clone(), None)
+            }
+        };
+        let size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == name).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
+        bodies.push(PreparedBody { adapted, material, material_from_cad, size_m, label, mesh });
+    }
+    Ok(bodies)
+}
+
+/// The staleness keys of `study` over its loaded bodies.
+fn bodies_staleness(bodies: &[PreparedBody], study: &FeaStudy, solver_fingerprint: &str) -> StalenessKeys {
+    let hashes: Vec<String> = bodies.iter().map(|b| b.adapted.geometry_hash.clone()).collect();
+    let materials: Vec<WireMaterial> = bodies.iter().map(|b| b.material.clone()).collect();
+    compute_multibody_staleness_keys(&hashes, &materials, study, solver_fingerprint)
+}
+
 /// Lightweight off-thread check verifying body existence, persistent face bindings, and sidecar cache hits.
 #[must_use]
 pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance, worker_bin: Option<&str>, cache_dir: Option<&str>) -> CheckOutcome {
-    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
-    let snapshot = match solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts) {
-        Ok(s) => s,
-        Err(e) => return CheckOutcome::Error(format!("exchange snapshot failed: {e}")),
+    let bodies = match load_study_bodies(doc_json, study, tolerance) {
+        Ok(b) => b,
+        Err(BodyLoadFailure::Missing(_)) => return CheckOutcome::BrokenBody,
+        Err(BodyLoadFailure::Error(e)) => return CheckOutcome::Error(e),
     };
-    let adapted = match adapt_snapshot_body(&snapshot, Some(&study.body)) {
-        Ok(a) => a,
-        Err(ExchangeAdaptError::BodyNotFound(_)) => return CheckOutcome::BrokenBody,
-        Err(e) => return CheckOutcome::Error(format!("exchange adaptation failed: {e}")),
-    };
-
-    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
-    let (missing, inferred_face_warnings) = inspect_face_bindings(study, &face_inferred);
+    let faces: Vec<BTreeMap<&str, bool>> = bodies.iter().map(PreparedBody::face_map).collect();
+    let labels: Vec<String> = bodies.iter().map(|b| b.label.clone()).collect();
+    let (missing, inferred_face_warnings) = inspect_body_bindings(study, &faces, &labels);
     if !missing.is_empty() {
-        let missing_faces = missing.into_iter().map(|(owner, face)| format!("{owner}: {face}")).collect();
+        let multibody = study.is_multibody();
+        let missing_faces = missing
+            .into_iter()
+            .map(
+                |(owner, body, face)| {
+                    if multibody { format!("{owner}: {} :: {face}", body_label(&bodies, body)) } else { format!("{owner}: {face}") }
+                },
+            )
+            .collect();
         return CheckOutcome::BrokenBc { missing_faces };
     }
 
     let fingerprint = worker::probe_worker_fingerprint(worker_bin).unwrap_or_default();
-    let material = resolve_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
-    let staleness = compute_staleness_keys_with_material(&adapted.geometry_hash, study, &material, &fingerprint);
+    let staleness = bodies_staleness(&bodies, study, &fingerprint);
     if let Some((summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
+        let names: Vec<String> = bodies.into_iter().map(|b| b.adapted.body_name).collect();
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
             study_id: study.id.clone(),
-            body: adapted.body_name,
+            body: names.first().cloned().unwrap_or_else(|| study.body.clone()),
+            bodies: names,
             cached: true,
             staleness,
             inferred_face_warnings,
@@ -795,18 +1026,18 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     CheckOutcome::Stale { keys: staleness }
 }
 
-/// A study's geometry, face bindings, worker identity and solved-with material, read once from
+/// A study's geometry, face bindings, worker identity and solved-with materials, read once from
 /// the design so several solves (a convergence study's mesh levels) can share it.
 pub(crate) struct PreparedStudy {
-    pub(crate) adapted: fx_fea_exchange::AdaptedBody,
+    /// The study's first (for a single-body study, only) body.
+    pub(crate) primary: PreparedBody,
+    /// A multi-body study's other bodies, in [`FeaStudy::bodies`] order.
+    pub(crate) rest: Vec<PreparedBody>,
     pub(crate) inferred_face_warnings: Vec<String>,
     pub(crate) solver_fingerprint: String,
-    pub(crate) material: WireMaterial,
-    /// `material` is the body's CAD material (else the study's own).
-    pub(crate) material_from_cad: bool,
     /// The worker's identity (`None` where no worker runs: the browser).
     pub(crate) worker_info: Option<WireWorkerInfo>,
-    /// The kernel's size of the body (its bounding-box diagonal) in metres.
+    /// The largest body's size (its bounding-box diagonal) in metres.
     pub(crate) body_size_m: f64,
 }
 
@@ -820,16 +1051,22 @@ pub(crate) fn prepare_study(
     if cancel.is_some_and(CancelHandle::is_cancelled) {
         return Err(SolveFailure::cancelled());
     }
-    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
-    let snapshot =
-        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| SolveFailure::plain(format!("exchange snapshot failed: {e}")))?;
-    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
-    let body_size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == study.body).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
-
-    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
-    let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
-    let (material, material_from_cad) = solved_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
-    check_analysis_ready(study, &material)?;
+    let bodies = load_study_bodies(doc_json, study, tolerance).map_err(|e| match e {
+        BodyLoadFailure::Missing(message) if study.is_multibody() => {
+            invalid_input(message, Some(&study.name), "Remove the missing body from the study (and its ties, supports and loads) or pick it again")
+        }
+        BodyLoadFailure::Missing(message) | BodyLoadFailure::Error(message) => SolveFailure::plain(message),
+    })?;
+    let inferred_face_warnings = check_body_bindings(study, &bodies)?;
+    let body_size_m = bodies.iter().map(|b| b.size_m).fold(0.0, f64::max);
+    let mut bodies = bodies.into_iter();
+    let Some(primary) = bodies.next() else {
+        return Err(SolveFailure::plain("the study has no bodies"));
+    };
+    let rest: Vec<PreparedBody> = bodies.collect();
+    for body in std::iter::once(&primary).chain(rest.iter()) {
+        check_analysis_ready(study, &body.material)?;
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     let worker_info = Some(worker::require_worker_info(worker_bin)?.1);
@@ -839,13 +1076,30 @@ pub(crate) fn prepare_study(
         None
     };
     let solver_fingerprint = worker_info.as_ref().map(WireWorkerInfo::cache_fingerprint).unwrap_or_default();
-    Ok(PreparedStudy { adapted, inferred_face_warnings, solver_fingerprint, material, material_from_cad, worker_info, body_size_m })
+    Ok(PreparedStudy { primary, rest, inferred_face_warnings, solver_fingerprint, worker_info, body_size_m })
 }
 
 impl PreparedStudy {
+    /// Every body, the primary first.
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = &PreparedBody> {
+        std::iter::once(&self.primary).chain(self.rest.iter())
+    }
+
     /// The staleness keys `study` (perhaps a convergence level of it) solves under.
     pub(crate) fn staleness(&self, study: &FeaStudy) -> StalenessKeys {
-        compute_staleness_keys_with_material(&self.adapted.geometry_hash, study, &self.material, &self.solver_fingerprint)
+        let hashes: Vec<String> = self.bodies().map(|b| b.adapted.geometry_hash.clone()).collect();
+        let materials: Vec<WireMaterial> = self.bodies().map(|b| b.material.clone()).collect();
+        compute_multibody_staleness_keys(&hashes, &materials, study, &self.solver_fingerprint)
+    }
+
+    /// The world names of the bodies, in order.
+    pub(crate) fn body_names(&self) -> Vec<String> {
+        self.bodies().map(|b| b.adapted.body_name.clone()).collect()
+    }
+
+    /// The materials the bodies solve with, labelled, in order.
+    pub(crate) fn body_materials(&self) -> Vec<(String, WireMaterial, bool)> {
+        self.bodies().map(|b| (b.adapted.body_name.clone(), b.material.clone(), b.material_from_cad)).collect()
     }
 }
 
@@ -917,21 +1171,24 @@ pub(crate) fn solve_prepared(
         protocol_version: PROTOCOL_VERSION,
         job_id: staleness.solve_hash.clone(),
         study_id: study.id.clone(),
-        geometry: prepared.adapted.geometry.clone(),
-        material: prepared.material.clone(),
+        geometry: prepared.primary.adapted.geometry.clone(),
+        material: prepared.primary.material.clone(),
         mesh: study.mesh.clone(),
         constraints: study.constraints.clone(),
         loads: study.loads.clone(),
         limits: study.limits.clone(),
         export_volume_vtu,
         analysis: study.analysis.clone(),
+        bodies: if study.is_multibody() { prepared.bodies().map(PreparedBody::wire_body).collect() } else { Vec::new() },
+        ties: study.ties.clone(),
     };
 
     let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
 
     Ok(CompletedSolve {
         study_id: study.id.clone(),
-        body: prepared.adapted.body_name.clone(),
+        body: prepared.primary.adapted.body_name.clone(),
+        bodies: prepared.body_names(),
         cached,
         staleness,
         inferred_face_warnings: prepared.inferred_face_warnings.clone(),
@@ -995,6 +1252,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
         SimSolveResult {
             study_id: completed.study_id,
             body: completed.body,
+            bodies: if completed.bodies.len() > 1 { completed.bodies } else { Vec::new() },
             cached: completed.cached,
             staleness: completed.staleness,
             inferred_face_warnings: completed.inferred_face_warnings,
@@ -1084,6 +1342,57 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Bonded-tie candidates between the bodies of multi-body `study`: touching (or within
+/// `tolerance_m`) faces of different bodies. Read-only: the study is never changed.
+///
+/// # Errors
+/// A single-body study, a missing body, or a worker failure.
+pub fn suggest_study_ties(
+    doc_json: &str,
+    study: &FeaStudy,
+    tolerance: Tolerance,
+    tolerance_m: f64,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+) -> std::result::Result<Vec<WireTieSuggestion>, SolveFailure> {
+    if study.bodies.len() < 2 {
+        return Err(invalid_input(
+            "tie suggestions need a multi-body study with at least two bodies",
+            Some(&study.name),
+            "Add a second body to the study's Bodies list, then suggest ties again",
+        ));
+    }
+    let bodies = load_study_bodies(doc_json, study, tolerance).map_err(|e| match e {
+        BodyLoadFailure::Missing(message) => invalid_input(message, Some(&study.name), "Remove the missing body from the study or pick it again"),
+        BodyLoadFailure::Error(message) => SolveFailure::plain(message),
+    })?;
+    let request =
+        WireSuggestTiesRequest { protocol_version: PROTOCOL_VERSION, bodies: bodies.iter().map(PreparedBody::wire_body).collect(), tolerance_m };
+    worker::suggest_ties(&request, worker_bin, cache_dir)
+}
+
+fn run_suggest_ties(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimTiesSuggestParams = parse_params(SUGGEST_TIES_CMD, p)?;
+    validate_non_empty_text(SUGGEST_TIES_CMD, "study_id", &params.study_id)?;
+    if let Some(bin) = &params.worker_bin {
+        validate_path_text(SUGGEST_TIES_CMD, "worker_bin", bin)?;
+    }
+    let (lo, hi) = SUGGEST_TOLERANCE_MM;
+    let tolerance_m = match params.tolerance_mm {
+        Some(mm) if mm.is_finite() && (lo..=hi).contains(&mm) => mm * 1e-3,
+        Some(_) => return Err(bad(SUGGEST_TIES_CMD, format!("`tolerance_mm` must be finite and in [{lo}, {hi}] mm"))),
+        None => fx_fea_types::default_suggest_tolerance_m(),
+    };
+    let study = stored_study(SUGGEST_TIES_CMD, s, &params.study_id)?;
+    if study.bodies.len() < 2 {
+        return Err(bad(SUGGEST_TIES_CMD, format!("study `{}` has fewer than two bodies: add bodies before suggesting ties", study.id)));
+    }
+    let doc_json = s.doc.to_json();
+    let suggestions = suggest_study_ties(&doc_json, &study, default_exchange_tolerance(), tolerance_m, params.worker_bin.as_deref(), None)
+        .map_err(|fail| solve_error(SUGGEST_TIES_CMD, &fail))?;
+    reply(SUGGEST_TIES_CMD, SimTiesSuggestResult { study_id: study.id, suggestions, param_warnings: Vec::new() })
+}
+
 fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimExportVtuParams = parse_params(EXPORT_VTU_CMD, p)?;
     if let Some(out) = &params.out_path {
@@ -1157,13 +1466,15 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, None, None).map_err(failed)?, None)
     };
+    let body_materials = if study.is_multibody() { prepared.body_materials() } else { Vec::new() };
     let input = report_html::HtmlReportInput {
         solidcraft_version: SOLIDCRAFT_VERSION,
         worker_info: prepared.worker_info.as_ref(),
         study: &study,
-        material: &prepared.material,
-        material_from_cad: prepared.material_from_cad,
+        material: &prepared.primary.material,
+        material_from_cad: prepared.primary.material_from_cad,
         completed: &completed,
+        body_materials: &body_materials,
         convergence: convergence.as_ref(),
         screenshot_png: screenshot.as_deref(),
     };
@@ -1552,5 +1863,220 @@ mod tests {
         assert_eq!(converge_refusal(&WireAnalysisType::Static), None);
         assert_eq!(converge_refusal(&WireAnalysisType::Buckle { modes: 4, shift: None }), Some(CONVERGE_BUCKLE_REFUSAL));
         assert_eq!(converge_refusal(&WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None }), Some(CONVERGE_MODAL_REFUSAL));
+    }
+
+    // ----- Phase 3C: tied multi-body assemblies -----
+
+    /// A component `Part` holding body `Block`, instanced twice (the second 40 mm along y).
+    /// Returns the session and the two occurrence ids.
+    fn two_instance_session() -> (Session, u64, u64) {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        let made = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        let first = made["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let second = s.execute("occurrence.copy", &json!({"component": "Part", "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        (s, first, second)
+    }
+
+    fn live(s: &Session) -> Vec<assembly::LiveBodyEntry> {
+        assembly::list_live_bodies(&s.doc, &s.model.state())
+    }
+
+    fn key(definition: &str, path: &[u64]) -> fx_fea_types::FeaBodyKey {
+        fx_fea_types::FeaBodyKey { definition: definition.into(), occurrence_path: path.to_vec() }
+    }
+
+    /// Both resolution paths agree: the live session and a fresh evaluation of the saved design.
+    fn resolve_both(s: &Session, k: &fx_fea_types::FeaBodyKey) -> Option<String> {
+        let live_name = assembly::resolve_body_key(&s.doc, &s.model.state(), k);
+        let from_json = assembly::list_live_bodies_from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(assembly::resolve_in(&from_json, k), live_name, "session and saved-design resolution agree for {k:?}");
+        live_name
+    }
+
+    #[test]
+    fn assembly_instance_keys_survive_reorder_rename_and_sibling_delete() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        assert_eq!(resolve_both(&s, &k1).as_deref(), Some("Block"));
+        assert_eq!(resolve_both(&s, &k2).as_deref(), Some("Block (Part:2)"));
+        assert_eq!(assembly::key_for_world_name(&s.doc, &s.model.state(), "Block (Part:2)"), Some(k2.clone()));
+
+        // A two-body study bound by key, solved-with world names resolved off the saved design.
+        let bodies = json!([{"key": k1, "label": "Block"}, {"key": k2, "label": "Block (Part:2)"}]);
+        s.execute("sim.study.create", &json!({"id": "pair", "name": "Pair", "bodies": bodies})).unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        assert_eq!(study.body, "Block", "an omitted `body` follows the first body");
+        let names = |s: &Session| study_world_names(&s.doc.to_json(), &study);
+        assert!(matches!(names(&s), Ok(n) if n == ["Block", "Block (Part:2)"]));
+
+        // Reorder the instances: world names may swap, keys do not.
+        let before: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        {
+            let occ = &mut s.doc_mut().occurrences;
+            let i = occ.iter().position(|o| o.id == first).unwrap();
+            let j = occ.iter().position(|o| o.id == second).unwrap();
+            occ.swap(i, j);
+        }
+        s.refresh();
+        let after: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        assert_ne!(before, after, "the instances were reordered");
+        let (r1, r2) = (resolve_both(&s, &k1).unwrap(), resolve_both(&s, &k2).unwrap());
+        assert_ne!(r1, r2, "two instances keep two distinct bodies");
+        eprintln!(
+            "PROOF reorder: occurrences {before:?} -> {after:?}; key {:?} -> `{r1}`, key {:?} -> `{r2}`",
+            k1.occurrence_path, k2.occurrence_path
+        );
+
+        // Rename the component: world names follow, keys still resolve.
+        s.execute("component.rename", &json!({"component": "Part", "name": "Widget"})).unwrap();
+        let (r1, r2) = (resolve_both(&s, &k1).unwrap(), resolve_both(&s, &k2).unwrap());
+        assert_ne!(r1, r2);
+        eprintln!("PROOF rename Part->Widget: key {:?} -> `{r1}`, key {:?} -> `{r2}`", k1.occurrence_path, k2.occurrence_path);
+
+        // Delete Instance 1: Instance 2's world name becomes `Block`, its key still finds it,
+        // and Instance 1's key is gone (never re-bound to the survivor by name).
+        s.execute("selection.delete", &json!({"occurrences": [first]})).unwrap();
+        let world: Vec<String> = live(&s).into_iter().map(|e| e.world_name).collect();
+        assert_eq!(world, ["Block"]);
+        assert_eq!(resolve_both(&s, &k2).as_deref(), Some("Block"), "Instance 2 resolves to its new world name");
+        assert_eq!(resolve_both(&s, &k1), None, "deleted Instance 1 resolves to nothing");
+        eprintln!("PROOF delete Instance 1: key {:?} -> `Block`, key {:?} -> None", k2.occurrence_path, k1.occurrence_path);
+
+        // The study reports the missing instance by name and path instead of solving the wrong body.
+        match names(&s) {
+            Err(BodyLoadFailure::Missing(message)) => {
+                assert!(message.contains("`Block`") && message.contains(&format!("instance path {first}")), "{message}");
+            }
+            _ => panic!("a deleted instance must be reported missing"),
+        }
+        assert!(matches!(
+            check_study_status(&s.doc.to_json(), &study, default_exchange_tolerance(), Some(NO_WORKER), None),
+            CheckOutcome::BrokenBody
+        ));
+        let err = s.execute("sim.solve", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("no longer exists") && err.contains(&format!("instance path {first}")), "{err}");
+    }
+
+    fn check_label(outcome: &CheckOutcome) -> String {
+        match outcome {
+            CheckOutcome::CacheHit(_) => "cache hit".into(),
+            CheckOutcome::Stale { .. } => "stale".into(),
+            CheckOutcome::BrokenBc { missing_faces } => format!("broken bc {missing_faces:?}"),
+            CheckOutcome::BrokenBody => "broken body".into(),
+            CheckOutcome::Error(e) => format!("error {e}"),
+        }
+    }
+
+    #[test]
+    fn multibody_studies_create_update_validate_and_check_bindings() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        let bodies = json!([{"key": k1, "label": "Block"}, {"key": k2, "label": "Block (Part:2)", "use_cad_material": true}]);
+        let tie = json!({"name": "Glue", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 1, "face": "F3:-y"}]});
+        let fixed = json!([{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F3:-y"}]}]);
+        let created = s
+            .execute("sim.study.create", &json!({"id": "pair", "name": "Pair", "bodies": bodies, "ties": [tie.clone()], "constraints": fixed}))
+            .unwrap();
+        assert_eq!(created["study"]["bodies"].as_array().unwrap().len(), 2);
+        assert_eq!(created["study"]["ties"][0]["name"], "Glue");
+        let study = studies(&s).into_iter().next().unwrap();
+        assert!(study.is_multibody());
+        assert_eq!(study.constraints[0].face_names(), &[] as &[String], "face_names may be omitted when face_refs are given");
+
+        // Hostile or inconsistent shapes are refused without changing the study.
+        for (field, bad_value) in [
+            ("ties", json!([{"name": "Self", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 0, "face": "F3:-y"}]}])),
+            ("ties", json!([{"name": "Far", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 7, "face": "F3:-y"}]}])),
+            ("ties", json!([{"name": "Empty", "main": [], "secondary": [{"body": 1, "face": "F3:-y"}]}])),
+            (
+                "ties",
+                json!([{"name": "Loose", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 1, "face": "F3:-y"}], "position_tolerance_m": -1.0}]),
+            ),
+            ("ties", json!([{"name": " ", "main": [{"body": 0, "face": "F3:+y"}], "secondary": [{"body": 1, "face": "F3:-y"}]}])),
+            ("bodies", json!([{"key": k1}, {"key": k1}])),
+            ("bodies", json!([{"key": {"definition": "", "occurrence_path": []}}])),
+            ("bodies", json!([{"key": k1, "material": {"name": "Bad", "young_pa": -1.0, "poisson": 0.3}}])),
+            ("constraints", json!([{"kind": "fixed", "name": "Off", "face_refs": [{"body": 2, "face": "F3:-y"}]}])),
+            ("constraints", json!([{"kind": "fixed", "name": "Nothing"}])),
+            ("loads", json!([{"kind": "pressure", "name": "P", "face_refs": [{"body": 9, "face": "F3:+y"}], "pressure_pa": 1.0}])),
+        ] {
+            let res = s.execute("sim.study.update", &json!({"id": "pair", field: bad_value}));
+            assert!(res.is_err(), "{field} = {bad_value} must be refused");
+        }
+        assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+
+        // Ties need two bodies; removing the bodies needs removing the ties too.
+        let res = s.execute("sim.study.update", &json!({"id": "pair", "bodies": []}));
+        assert!(res.is_err(), "ties without two bodies are refused");
+        assert!(s.execute("sim.study.create", &json!({"name": "Lonely", "body": "Block", "ties": [tie]})).is_err());
+        assert!(s.execute("sim.study.create", &json!({"name": "Nameless"})).is_err(), "a study needs `body` or `bodies`");
+
+        // Every binding checks against its own body: a face missing on body 1 names that body.
+        let doc_json = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        let keys = match check_study_status(&doc_json, &study, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("a valid two-body study is stale (never solved): {}", check_label(&other)),
+        };
+        let mut broken = study.clone();
+        broken.ties[0].secondary[0].face = "F3:nowhere".into();
+        match check_study_status(&doc_json, &broken, tol, Some(NO_WORKER), None) {
+            CheckOutcome::BrokenBc { missing_faces } => assert_eq!(missing_faces, ["Glue: Block (Part:2) :: F3:nowhere"]),
+            _ => panic!("a tie bound to a missing face is a broken binding"),
+        }
+
+        // Ties, per-body materials and the body list all re-key the solve.
+        let rekey = |st: &FeaStudy| match check_study_status(&doc_json, st, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            _ => panic!("stale expected"),
+        };
+        let mut no_tie = study.clone();
+        no_tie.ties.clear();
+        assert_ne!(rekey(&no_tie).solve_hash, keys.solve_hash, "removing a tie re-solves");
+        assert_eq!(rekey(&no_tie).mesh_hash, keys.mesh_hash, "ties do not re-mesh");
+        let mut soft = study.clone();
+        soft.bodies[0].material = Some(WireMaterial { name: "Soft".into(), young_pa: 1e9, poisson: 0.3, density_kg_m3: None, yield_pa: None });
+        assert_ne!(rekey(&soft).stiffness_hash, keys.stiffness_hash, "a body's material re-assembles");
+        let mut swapped = study.clone();
+        swapped.bodies.reverse();
+        assert_ne!(rekey(&swapped).geometry_hash, keys.geometry_hash, "body order is part of the key (face_refs index it)");
+
+        // Prepare reads both bodies from one snapshot (the missing worker is the only failure left).
+        let err = s.execute("sim.solve", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("fea-worker"), "only the missing worker remains: {err}");
+
+        // Going back to one body: clear ties and bodies together.
+        s.execute("sim.study.update", &json!({"id": "pair", "bodies": [], "ties": [], "constraints": []})).unwrap();
+        let single = studies(&s).into_iter().next().unwrap();
+        assert!(!single.is_multibody() && single.ties.is_empty());
+        assert_eq!(single.body, "Block");
+    }
+
+    #[test]
+    fn suggest_ties_is_read_only_and_refuses_hostile_input() {
+        let (mut s, first, second) = two_instance_session();
+        let bodies = json!([{"key": key("Block", &[first])}, {"key": key("Block", &[second])}]);
+        s.execute("sim.study.create", &json!({"id": "pair", "name": "Pair", "bodies": bodies})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "one", "name": "One", "body": "Block"})).unwrap();
+        let before = s.doc.metadata.get(FEA_METADATA_KEY).cloned();
+        for params in [
+            json!({"study_id": "one"}),
+            json!({"study_id": "missing"}),
+            json!({"study_id": " "}),
+            json!({"study_id": "pair", "tolerance_mm": -1.0}),
+            json!({"study_id": "pair", "tolerance_mm": 1e9}),
+            json!({"study_id": "pair", "tolerance_mm": 0.0}),
+            json!({"study_id": "pair", "unknown": true}),
+            json!({"study_id": "pair", "worker_bin": NO_WORKER}),
+            json!({"study_id": "pair", "tolerance_mm": 0.5, "worker_bin": NO_WORKER}),
+        ] {
+            assert!(s.execute("sim.ties.suggest", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.metadata.get(FEA_METADATA_KEY).cloned(), before, "suggesting never changes a study");
+        let err = s.execute("sim.ties.suggest", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("fea-worker"), "{err}");
     }
 }

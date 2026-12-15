@@ -92,6 +92,14 @@ pub struct WireJob {
     /// Analysis kind (Phase 3A). Static jobs omit the key, so Phase 2 requests stay byte-identical.
     #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
     pub analysis: WireAnalysisType,
+    /// Phase 3C multi-body assembly: when not empty, these bodies replace `geometry` and
+    /// `material` (each meshed separately; `mesh` is the default of a body without its own), and
+    /// face references go through [`WireFaceRef`]. Single-body jobs leave it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<WireBody>,
+    /// Bonded (mortar) ties between faces of different bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<WireTie>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -310,7 +318,11 @@ impl Default for WireMeshSettings {
 #[schemars(deny_unknown_fields)]
 pub struct WireLocalMeshSize {
     pub name: String,
+    #[serde(default)]
     pub face_names: Vec<String>,
+    /// Body-qualified faces (multi-body jobs); when not empty these replace `face_names`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_refs: Vec<WireFaceRef>,
     pub target_size_m: f64,
 }
 
@@ -327,30 +339,45 @@ fn default_max_tets() -> usize {
 pub enum WireConstraint {
     Fixed {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
     },
     Displacement {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         /// Prescribed displacement in metres (`None` = free).
         values_m: [Option<f64>; 3],
     },
     /// Zero normal displacement; the faces slide freely in their own plane.
     Frictionless {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
     },
     /// Mirror symmetry: zero displacement along the face normal (`normal` = inferred when `None`).
     Symmetry {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         normal: Option<[f64; 3]>,
     },
     /// Cylindrical support in local radial / axial / tangential directions (metres; `None` = free).
     Cylindrical {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_m: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,15 +395,32 @@ pub enum WireConstraint {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireLoad {
     /// Total force distributed over faces in newtons (converted to uniform face traction = F / A).
-    ForceOnFaces { name: String, face_names: Vec<String>, force_n: [f64; 3] },
+    ForceOnFaces {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        force_n: [f64; 3],
+    },
     /// Uniform pressure in pascals (positive pushing inward against outward normal).
-    Pressure { name: String, face_names: Vec<String>, pressure_pa: f64 },
+    Pressure {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        pressure_pa: f64,
+    },
     /// Body gravity acceleration in m/s².
     Gravity { name: String, acceleration_m_s2: [f64; 3] },
     /// Force and moment acting at a remote point (`None` = the faces' centroid), carried by the faces.
     RemoteLoad {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point_m: Option<[f64; 3]>,
         #[serde(default)]
@@ -387,7 +431,10 @@ pub enum WireLoad {
     /// Bearing (pin) load spread over the loaded half of a cylindrical bore.
     BearingLoad {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_m: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,6 +443,208 @@ pub enum WireLoad {
     },
     /// Body spin about an axis through `point_m`, in rad/s.
     Centrifugal { name: String, angular_velocity_rad_s: f64, point_m: [f64; 3], axis: [f64; 3] },
+}
+
+impl WireConstraint {
+    /// The constraint's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            WireConstraint::Fixed { name, .. }
+            | WireConstraint::Displacement { name, .. }
+            | WireConstraint::Frictionless { name, .. }
+            | WireConstraint::Symmetry { name, .. }
+            | WireConstraint::Cylindrical { name, .. } => name,
+        }
+    }
+
+    /// The persistent face names the constraint is bound to (body 0 of a multi-body study).
+    #[must_use]
+    pub fn face_names(&self) -> &[String] {
+        match self {
+            WireConstraint::Fixed { face_names, .. }
+            | WireConstraint::Displacement { face_names, .. }
+            | WireConstraint::Frictionless { face_names, .. }
+            | WireConstraint::Symmetry { face_names, .. }
+            | WireConstraint::Cylindrical { face_names, .. } => face_names,
+        }
+    }
+
+    /// The body-qualified face references the constraint is bound to, as given (may be empty).
+    #[must_use]
+    pub fn face_refs(&self) -> &[WireFaceRef] {
+        match self {
+            WireConstraint::Fixed { face_refs, .. }
+            | WireConstraint::Displacement { face_refs, .. }
+            | WireConstraint::Frictionless { face_refs, .. }
+            | WireConstraint::Symmetry { face_refs, .. }
+            | WireConstraint::Cylindrical { face_refs, .. } => face_refs,
+        }
+    }
+
+    /// Mutable access to the constraint's face names and body-qualified face references.
+    pub fn faces_mut(&mut self) -> (&mut Vec<String>, &mut Vec<WireFaceRef>) {
+        match self {
+            WireConstraint::Fixed { face_names, face_refs, .. }
+            | WireConstraint::Displacement { face_names, face_refs, .. }
+            | WireConstraint::Frictionless { face_names, face_refs, .. }
+            | WireConstraint::Symmetry { face_names, face_refs, .. }
+            | WireConstraint::Cylindrical { face_names, face_refs, .. } => (face_names, face_refs),
+        }
+    }
+
+    /// The faces the constraint is bound to: `face_refs` when given, otherwise `face_names` on
+    /// body 0.
+    #[must_use]
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(self.face_refs(), self.face_names())
+    }
+}
+
+impl WireLoad {
+    /// The load's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            WireLoad::ForceOnFaces { name, .. }
+            | WireLoad::Pressure { name, .. }
+            | WireLoad::Gravity { name, .. }
+            | WireLoad::RemoteLoad { name, .. }
+            | WireLoad::BearingLoad { name, .. }
+            | WireLoad::Centrifugal { name, .. } => name,
+        }
+    }
+
+    /// The persistent face names the load acts on (empty for body loads).
+    #[must_use]
+    pub fn face_names(&self) -> &[String] {
+        match self {
+            WireLoad::ForceOnFaces { face_names, .. }
+            | WireLoad::Pressure { face_names, .. }
+            | WireLoad::RemoteLoad { face_names, .. }
+            | WireLoad::BearingLoad { face_names, .. } => face_names,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+        }
+    }
+
+    /// The body-qualified face references the load acts on, as given (empty for body loads).
+    #[must_use]
+    pub fn face_refs(&self) -> &[WireFaceRef] {
+        match self {
+            WireLoad::ForceOnFaces { face_refs, .. }
+            | WireLoad::Pressure { face_refs, .. }
+            | WireLoad::RemoteLoad { face_refs, .. }
+            | WireLoad::BearingLoad { face_refs, .. } => face_refs,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+        }
+    }
+
+    /// Mutable access to the load's face names and body-qualified face references (`None` for
+    /// body loads: gravity, centrifugal).
+    pub fn faces_mut(&mut self) -> Option<(&mut Vec<String>, &mut Vec<WireFaceRef>)> {
+        match self {
+            WireLoad::ForceOnFaces { face_names, face_refs, .. }
+            | WireLoad::Pressure { face_names, face_refs, .. }
+            | WireLoad::RemoteLoad { face_names, face_refs, .. }
+            | WireLoad::BearingLoad { face_names, face_refs, .. } => Some((face_names, face_refs)),
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => None,
+        }
+    }
+
+    /// The faces the load acts on: `face_refs` when given, otherwise `face_names` on body 0
+    /// (empty for body loads).
+    #[must_use]
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(self.face_refs(), self.face_names())
+    }
+}
+
+impl WireLocalMeshSize {
+    /// The faces the size applies to: `face_refs` when given, otherwise `face_names` on body 0.
+    #[must_use]
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(&self.face_refs, &self.face_names)
+    }
+}
+
+/// `refs` when not empty, otherwise every name in `names` on body 0.
+fn resolve_face_refs(refs: &[WireFaceRef], names: &[String]) -> Vec<WireFaceRef> {
+    if refs.is_empty() { names.iter().map(|n| WireFaceRef { body: 0, face: n.clone() }).collect() } else { refs.to_vec() }
+}
+
+/// One solid body in a multi-body assembly job (SI units).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBody {
+    /// World/display identifier for diagnostics, face tags, and per-body summaries.
+    pub id: String,
+    pub geometry: WireGeometry,
+    pub material: WireMaterial,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<WireMeshSettings>,
+}
+
+/// Body-qualified face reference in a multi-body `WireJob` (or, in a stored [`FeaStudy`], an
+/// index into [`FeaStudy::bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct WireFaceRef {
+    /// 0-based index into `WireJob.bodies`.
+    pub body: u32,
+    pub face: String,
+}
+
+/// Bonded mortar tie between two non-matching body surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTie {
+    pub name: String,
+    pub main: Vec<WireFaceRef>,
+    pub secondary: Vec<WireFaceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_tolerance_m: Option<f64>,
+}
+
+/// Per-body result summary for multi-body assemblies (zero cross-body stress averaging).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBodySummary {
+    pub id: String,
+    pub node_count: usize,
+    pub element_count: usize,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub min_safety_factor: Option<f64>,
+}
+
+/// Default contact search tolerance of `fea-worker suggest-ties` (metres).
+#[must_use]
+pub fn default_suggest_tolerance_m() -> f64 {
+    1e-4
+}
+
+/// `<dir>/suggest_request.json` of `fea-worker suggest-ties <dir>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSuggestTiesRequest {
+    pub protocol_version: u32,
+    pub bodies: Vec<WireBody>,
+    #[serde(default = "default_suggest_tolerance_m")]
+    pub tolerance_m: f64,
+}
+
+/// One face pair of two bodies that touch (a candidate [`WireTie`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTieSuggestion {
+    pub main: WireFaceRef,
+    pub secondary: WireFaceRef,
+    pub main_body_id: String,
+    pub secondary_body_id: String,
+    pub gap_m: f64,
+    pub overlap_area_m2: f64,
+    pub exact: bool,
+}
+
+/// `<dir>/suggestions.json` written by `fea-worker suggest-ties <dir>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSuggestTiesResponse {
+    pub protocol_version: u32,
+    pub suggestions: Vec<WireTieSuggestion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -510,6 +759,9 @@ pub struct WireResultSummary {
     /// Linear buckling results (Phase 3B); absent for static and modal solves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckling: Option<WireBucklingSummary>,
+    /// Per-body results of a multi-body assembly (left out for a single body).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_summaries: Vec<WireBodySummary>,
 }
 
 /// Volume-mesh quality statistics reported by `fea-worker`.
@@ -1057,6 +1309,51 @@ pub struct FeaStudy {
     /// Analysis kind (Phase 3A). Static studies omit the key, so saved Phase 2 designs are unchanged.
     #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
     pub analysis: WireAnalysisType,
+    /// Phase 3C multi-body assembly: the participating bodies, by stable key. When empty, the
+    /// legacy single-body [`FeaStudy::body`] applies (saved single-body designs are unchanged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<FeaStudyBody>,
+    /// Bonded ties between faces of different bodies; each [`WireFaceRef::body`] indexes
+    /// [`FeaStudy::bodies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<WireTie>,
+}
+
+impl FeaStudy {
+    /// Whether this is a Phase 3C multi-body study (else the single body [`FeaStudy::body`]).
+    #[must_use]
+    pub fn is_multibody(&self) -> bool {
+        !self.bodies.is_empty()
+    }
+}
+
+/// Stable body key surviving assembly instance reordering, component renaming, and first-instance deletion.
+/// Derived from `Document::body_frames_with_source`: `definition` is the source body name in its
+/// component and `occurrence_path` is the chain of stable `Occurrence.id` values (`[]` for root bodies).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct FeaBodyKey {
+    pub definition: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrence_path: Vec<u64>,
+}
+
+/// One body taking part in a multi-body study, with its own material and mesh choices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FeaStudyBody {
+    pub key: FeaBodyKey,
+    /// The body's world name when it was added (display only; never used to resolve it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Solve with the material assigned to the CAD body (falling back to `material`, then to the
+    /// study's own material).
+    #[serde(default)]
+    pub use_cad_material: bool,
+    /// This body's material override (`None`: the study's material).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<WireMaterial>,
+    /// This body's mesh settings (`None`: the study's mesh).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<WireMeshSettings>,
 }
 
 /// Top-level payload stored under `document.metadata["com.jtn0123.fea"]`.
@@ -1105,6 +1402,36 @@ pub fn compute_staleness_keys_with_material(
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
 }
 
+/// The 4-stage staleness chain of a study given each participating body's geometry hash and
+/// solved-with material (in [`FeaStudy::bodies`] order). A single-body study (no
+/// [`FeaStudy::bodies`]) keys exactly as [`compute_staleness_keys_with_material`] on its first
+/// entry. A multi-body study hashes every body's key and geometry, its mesh override, its
+/// effective material, and the study's ties, so changing any of them re-solves.
+#[must_use]
+pub fn compute_multibody_staleness_keys(
+    body_geometry_hashes: &[String],
+    effective_materials: &[WireMaterial],
+    study: &FeaStudy,
+    solver_fingerprint: &str,
+) -> StalenessKeys {
+    if !study.is_multibody() {
+        let geometry = body_geometry_hashes.first().map_or("", String::as_str);
+        let material = effective_materials.first().unwrap_or(&study.material);
+        return compute_staleness_keys_with_material(geometry, study, material, solver_fingerprint);
+    }
+    let keyed: Vec<(&FeaBodyKey, Option<&String>)> = study.bodies.iter().enumerate().map(|(i, b)| (&b.key, body_geometry_hashes.get(i))).collect();
+    let geometry_hash = hash_stage("geometry-multi", "", &keyed);
+    let body_meshes: Vec<Option<&WireMeshSettings>> = study.bodies.iter().map(|b| b.mesh.as_ref()).collect();
+    let mesh_hash = hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes));
+    let stiffness_hash = hash_stage("stiffness-multi", &mesh_hash, &(effective_materials, &study.constraints, &study.ties));
+    let solve_hash = if study.analysis.is_static() {
+        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
+    } else {
+        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
+    };
+    StalenessKeys { geometry_hash, mesh_hash, stiffness_hash, solve_hash }
+}
+
 fn hash_stage<T: Serialize>(tag: &str, parent_hash: &str, payload: &T) -> String {
     let mut hasher = Sha256::new();
     hasher.update(tag.as_bytes());
@@ -1135,13 +1462,20 @@ mod tests {
 
     fn sample_study() -> FeaStudy {
         FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "study-1".into(),
             name: "Axial Bar".into(),
             body: "Body1".into(),
             material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
             mesh: WireMeshSettings { target_size_m: Some(0.005), quadratic: true, max_tets: 100_000, ..WireMeshSettings::default() },
-            constraints: vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["F1".into()] }],
-            loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F2".into()], force_n: [1000.0, 0.0, 0.0] }],
+            constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F1".into()] }],
+            loads: vec![WireLoad::ForceOnFaces {
+                face_refs: Vec::new(),
+                name: "Pull".into(),
+                face_names: vec!["F2".into()],
+                force_n: [1000.0, 0.0, 0.0],
+            }],
             limits: WireLimits::default(),
             use_cad_material: false,
             analysis: WireAnalysisType::Static,
@@ -1308,7 +1642,8 @@ mod tests {
 
         // Changing a load keeps geometry, mesh, and stiffness hashes identical, changing only solve_hash.
         let mut load_changed = base.clone();
-        load_changed.loads = vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F2".into()], force_n: [2000.0, 0.0, 0.0] }];
+        load_changed.loads =
+            vec![WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Pull".into(), face_names: vec!["F2".into()], force_n: [2000.0, 0.0, 0.0] }];
         let k_load = compute_staleness_keys("geo-aaa", &load_changed, fp);
         assert_eq!(k0.geometry_hash, k_load.geometry_hash);
         assert_eq!(k0.mesh_hash, k_load.mesh_hash);
@@ -1344,6 +1679,8 @@ mod tests {
     #[test]
     fn wire_job_roundtrips_json() {
         let job = WireJob {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
             job_id: "j1".into(),
             study_id: "s1".into(),
@@ -1403,6 +1740,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireError>(&err_json).unwrap(), err);
 
         let summary = WireResultSummary {
+            body_summaries: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
             job_id: "hash-1".into(),
             study_id: "study-1".into(),
@@ -1454,10 +1792,11 @@ mod tests {
     #[test]
     fn phase_2c_constraints_and_loads_roundtrip_with_snake_case_tags() {
         let constraints = vec![
-            WireConstraint::Frictionless { name: "Slide".into(), face_names: vec!["F3".into()] },
-            WireConstraint::Symmetry { name: "Mirror".into(), face_names: vec!["F4".into()], normal: None },
-            WireConstraint::Symmetry { name: "MirrorN".into(), face_names: vec!["F4".into()], normal: Some([0.0, 1.0, 0.0]) },
+            WireConstraint::Frictionless { face_refs: Vec::new(), name: "Slide".into(), face_names: vec!["F3".into()] },
+            WireConstraint::Symmetry { face_refs: Vec::new(), name: "Mirror".into(), face_names: vec!["F4".into()], normal: None },
+            WireConstraint::Symmetry { face_refs: Vec::new(), name: "MirrorN".into(), face_names: vec!["F4".into()], normal: Some([0.0, 1.0, 0.0]) },
             WireConstraint::Cylindrical {
+                face_refs: Vec::new(),
                 name: "Pin".into(),
                 face_names: vec!["F5".into()],
                 origin_m: Some([0.0, 0.0, 0.0]),
@@ -1469,13 +1808,21 @@ mod tests {
         ];
         let loads = vec![
             WireLoad::RemoteLoad {
+                face_refs: Vec::new(),
                 name: "Lever".into(),
                 face_names: vec!["F6".into()],
                 point_m: Some([0.1, 0.0, 0.0]),
                 force_n: [0.0, -100.0, 0.0],
                 moment_n_m: [0.0, 0.0, 5.0],
             },
-            WireLoad::BearingLoad { name: "Bore".into(), face_names: vec!["F5".into()], origin_m: None, axis: None, force_n: [0.0, -500.0, 0.0] },
+            WireLoad::BearingLoad {
+                face_refs: Vec::new(),
+                name: "Bore".into(),
+                face_names: vec!["F5".into()],
+                origin_m: None,
+                axis: None,
+                force_n: [0.0, -500.0, 0.0],
+            },
             WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 314.0, point_m: [0.0; 3], axis: [0.0, 0.0, 1.0] },
         ];
         let json = serde_json::to_value((&constraints, &loads)).unwrap();
@@ -1495,7 +1842,14 @@ mod tests {
             serde_json::from_str(r#"{"kind":"remote_load","name":"M","face_names":["F1"],"moment_n_m":[0.0,0.0,2.0]}"#).unwrap();
         assert_eq!(
             only_moment,
-            WireLoad::RemoteLoad { name: "M".into(), face_names: vec!["F1".into()], point_m: None, force_n: [0.0; 3], moment_n_m: [0.0, 0.0, 2.0] }
+            WireLoad::RemoteLoad {
+                face_refs: Vec::new(),
+                name: "M".into(),
+                face_names: vec!["F1".into()],
+                point_m: None,
+                force_n: [0.0; 3],
+                moment_n_m: [0.0, 0.0, 2.0]
+            }
         );
     }
 
@@ -1510,7 +1864,12 @@ mod tests {
 
         let mesh = WireMeshSettings {
             layers_through_thickness: Some(3.0),
-            local_sizes: vec![WireLocalMeshSize { name: "Fillet".into(), face_names: vec!["F7".into(), "F8".into()], target_size_m: 0.0005 }],
+            local_sizes: vec![WireLocalMeshSize {
+                face_refs: Vec::new(),
+                name: "Fillet".into(),
+                face_names: vec!["F7".into(), "F8".into()],
+                target_size_m: 0.0005,
+            }],
             ..WireMeshSettings::default()
         };
         let json = serde_json::to_string(&mesh).unwrap();
@@ -1655,7 +2014,12 @@ mod tests {
 
         // Local mesh refinement re-meshes.
         let mut refined = sample_study();
-        refined.mesh.local_sizes.push(WireLocalMeshSize { name: "R".into(), face_names: vec!["F1".into()], target_size_m: 0.001 });
+        refined.mesh.local_sizes.push(WireLocalMeshSize {
+            face_refs: Vec::new(),
+            name: "R".into(),
+            face_names: vec!["F1".into()],
+            target_size_m: 0.001,
+        });
         assert_ne!(compute_staleness_keys("geo", &refined, fp).mesh_hash, base.mesh_hash);
     }
 
@@ -1859,5 +2223,166 @@ mod tests {
         assert!(field.frame(0).is_some());
         assert_eq!(field.frame(0), field.frame0());
         assert!(field.frame(field.frames.len()).is_none());
+    }
+
+    // ----- Phase 3C: tied multi-body assemblies -----
+
+    fn two_body_study() -> FeaStudy {
+        let mut study = sample_study();
+        study.bodies = vec![
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![2] },
+                label: "Block".into(),
+                use_cad_material: false,
+                material: None,
+                mesh: None,
+            },
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![4] },
+                label: "Block (Part:2)".into(),
+                use_cad_material: true,
+                material: None,
+                mesh: None,
+            },
+        ];
+        study.ties = vec![WireTie {
+            name: "Glue".into(),
+            main: vec![WireFaceRef { body: 0, face: "F1:+y".into() }],
+            secondary: vec![WireFaceRef { body: 1, face: "F1:-y".into() }],
+            position_tolerance_m: None,
+        }];
+        study
+    }
+
+    #[test]
+    fn face_refs_default_empty_and_resolve_names_on_body_zero() {
+        // Older encodings (no face_refs) still parse and resolve to body 0.
+        let c: WireConstraint = serde_json::from_str(r#"{"kind":"fixed","name":"Clamp","face_names":["F1","F2"]}"#).unwrap();
+        assert!(c.face_refs().is_empty());
+        assert_eq!(c.resolved_face_refs(), vec![WireFaceRef { body: 0, face: "F1".into() }, WireFaceRef { body: 0, face: "F2".into() }]);
+        assert!(!serde_json::to_string(&c).unwrap().contains("face_refs"), "empty face_refs stay off the wire");
+
+        // Multi-body items may carry face_refs only; they win over face_names.
+        let l: WireLoad =
+            serde_json::from_str(r#"{"kind":"pressure","name":"P","face_refs":[{"body":1,"face":"F3:+z"}],"pressure_pa":5.0}"#).unwrap();
+        assert!(l.face_names().is_empty());
+        assert_eq!(l.resolved_face_refs(), vec![WireFaceRef { body: 1, face: "F3:+z".into() }]);
+        let both: WireConstraint =
+            serde_json::from_str(r#"{"kind":"fixed","name":"C","face_names":["Shown"],"face_refs":[{"body":1,"face":"Real"}]}"#).unwrap();
+        assert_eq!(both.resolved_face_refs(), vec![WireFaceRef { body: 1, face: "Real".into() }]);
+
+        // Body loads have no faces.
+        let mut g = WireLoad::Gravity { name: "G".into(), acceleration_m_s2: [0.0, 0.0, -9.81] };
+        assert!(g.resolved_face_refs().is_empty() && g.faces_mut().is_none());
+
+        let local: WireLocalMeshSize = serde_json::from_str(r#"{"name":"L","face_refs":[{"body":1,"face":"F1"}],"target_size_m":0.001}"#).unwrap();
+        assert_eq!(local.resolved_face_refs(), vec![WireFaceRef { body: 1, face: "F1".into() }]);
+    }
+
+    #[test]
+    fn multibody_study_and_job_roundtrip_and_single_body_encodings_stay_unchanged() {
+        let single = sample_study();
+        let text = serde_json::to_string(&single).unwrap();
+        assert!(!text.contains("bodies") && !text.contains("ties"), "single-body studies keep their encoding: {text}");
+        assert!(!single.is_multibody());
+
+        let multi = two_body_study();
+        assert!(multi.is_multibody());
+        let text = serde_json::to_string(&multi).unwrap();
+        assert!(text.contains(r#""occurrence_path":[4]"#) && text.contains(r#""ties":[{"name":"Glue""#), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), multi);
+
+        // A minimal study body needs only its key.
+        let body: FeaStudyBody = serde_json::from_str(r#"{"key":{"definition":"Block"}}"#).unwrap();
+        assert!(body.key.occurrence_path.is_empty() && body.label.is_empty() && !body.use_cad_material && body.material.is_none());
+
+        // Summaries carry per-body results only when the worker sent them.
+        let summary: WireBodySummary = serde_json::from_str(
+            r#"{"id":"Block","node_count":10,"element_count":4,"max_displacement_m":1e-6,"max_von_mises_pa":2e6,"min_safety_factor":null}"#,
+        )
+        .unwrap();
+        assert_eq!(summary.id, "Block");
+
+        // Suggest-ties requests default their tolerance; responses roundtrip.
+        let req: WireSuggestTiesRequest = serde_json::from_str(r#"{"protocol_version":2,"bodies":[]}"#).unwrap();
+        assert!((req.tolerance_m - default_suggest_tolerance_m()).abs() < f64::EPSILON);
+        let resp = WireSuggestTiesResponse {
+            protocol_version: PROTOCOL_VERSION,
+            suggestions: vec![WireTieSuggestion {
+                main: WireFaceRef { body: 0, face: "F1:+y".into() },
+                secondary: WireFaceRef { body: 1, face: "F1:-y".into() },
+                main_body_id: "Block".into(),
+                secondary_body_id: "Block (Part:2)".into(),
+                gap_m: 0.0,
+                overlap_area_m2: 1e-4,
+                exact: true,
+            }],
+        };
+        let text = serde_json::to_string(&resp).unwrap();
+        assert_eq!(serde_json::from_str::<WireSuggestTiesResponse>(&text).unwrap(), resp);
+    }
+
+    #[test]
+    fn single_body_staleness_is_unchanged_and_multibody_keys_cover_every_body() {
+        let single = sample_study();
+        let fp = "p2:fp";
+        assert_eq!(
+            compute_multibody_staleness_keys(&["geo".into()], std::slice::from_ref(&single.material), &single, fp),
+            compute_staleness_keys_with_material("geo", &single, &single.material, fp),
+            "a single-body study keys exactly as before"
+        );
+
+        let study = two_body_study();
+        let hashes = vec!["geo-a".to_owned(), "geo-b".to_owned()];
+        let mats = vec![study.material.clone(), study.material.clone()];
+        let base = compute_multibody_staleness_keys(&hashes, &mats, &study, fp);
+        assert_ne!(base, compute_staleness_keys_with_material("geo-a", &study, &study.material, fp));
+
+        // Second body's geometry: everything re-keys.
+        let moved = compute_multibody_staleness_keys(&["geo-a".into(), "geo-b2".into()], &mats, &study, fp);
+        assert_ne!(moved.geometry_hash, base.geometry_hash);
+        assert_ne!(moved.solve_hash, base.solve_hash);
+
+        // Second body's material: stiffness and solve, not mesh.
+        let mut soft = mats.clone();
+        soft[1].young_pa = 70e9;
+        let k = compute_multibody_staleness_keys(&hashes, &soft, &study, fp);
+        assert_eq!(k.mesh_hash, base.mesh_hash);
+        assert_ne!(k.stiffness_hash, base.stiffness_hash);
+
+        // A body's mesh override re-meshes.
+        let mut fine = study.clone();
+        fine.bodies[1].mesh = Some(WireMeshSettings { target_size_m: Some(0.001), ..WireMeshSettings::default() });
+        let k = compute_multibody_staleness_keys(&hashes, &mats, &fine, fp);
+        assert_eq!(k.geometry_hash, base.geometry_hash);
+        assert_ne!(k.mesh_hash, base.mesh_hash);
+
+        // Ties re-assemble (stiffness) without re-meshing.
+        let mut loose = study.clone();
+        loose.ties[0].position_tolerance_m = Some(1e-3);
+        let k = compute_multibody_staleness_keys(&hashes, &mats, &loose, fp);
+        assert_eq!(k.mesh_hash, base.mesh_hash);
+        assert_ne!(k.stiffness_hash, base.stiffness_hash);
+        assert_ne!(k.solve_hash, base.solve_hash);
+
+        // An instance key (not its world-name label) is what binds.
+        let mut relabelled = study.clone();
+        relabelled.bodies[1].label = "Block".into();
+        assert_eq!(compute_multibody_staleness_keys(&hashes, &mats, &relabelled, fp), base, "labels are display only");
+        let mut other_instance = study;
+        other_instance.bodies[1].key.occurrence_path = vec![6];
+        assert_ne!(compute_multibody_staleness_keys(&hashes, &mats, &other_instance, fp).geometry_hash, base.geometry_hash);
+    }
+
+    #[test]
+    fn tie_tolerance_stays_off_the_wire_when_default() {
+        let text = serde_json::to_string(&WireTie {
+            name: "T".into(),
+            main: vec![WireFaceRef { body: 0, face: "a".into() }],
+            secondary: vec![WireFaceRef { body: 1, face: "b".into() }],
+            position_tolerance_m: None,
+        })
+        .unwrap();
+        assert!(!text.contains("position_tolerance_m"), "{text}");
     }
 }

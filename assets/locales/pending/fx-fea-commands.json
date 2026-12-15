@@ -24,7 +24,8 @@
     "cmd.sim.study.create": "Create Simulation Study",
     "cmd.sim.study.delete": "Delete Simulation Study",
     "cmd.sim.study.list": "List Simulation Studies",
-    "cmd.sim.study.update": "Update Simulation Study"
+    "cmd.sim.study.update": "Update Simulation Study",
+    "cmd.sim.ties.suggest": "Suggest Bonded Ties"
   },
   "ar": {
     "Check Worker": "فحص العامل",
@@ -51,7 +52,8 @@
     "cmd.sim.study.create": "إنشاء دراسة محاكاة",
     "cmd.sim.study.delete": "حذف دراسة محاكاة",
     "cmd.sim.study.list": "قائمة دراسات المحاكاة",
-    "cmd.sim.study.update": "تحديث دراسة محاكاة"
+    "cmd.sim.study.update": "تحديث دراسة محاكاة",
+    "cmd.sim.ties.suggest": "اقتراح روابط ملتصقة"
   },
   "he": {
     "Check Worker": "בדיקת מעבד",
@@ -78,7 +80,8 @@
     "cmd.sim.study.create": "יצירת מחקר סימולציה",
     "cmd.sim.study.delete": "מחיקת מחקר סימולציה",
     "cmd.sim.study.list": "רשימת מחקרי סימולציה",
-    "cmd.sim.study.update": "עדכון מחקר סימולציה"
+    "cmd.sim.study.update": "עדכון מחקר סימולציה",
+    "cmd.sim.ties.suggest": "הצעת קשרים מודבקים"
   },
   "ja": {
     "Check Worker": "接続確認",
@@ -105,7 +108,8 @@
     "cmd.sim.study.create": "シミュレーションスタディを作成",
     "cmd.sim.study.delete": "シミュレーションスタディを削除",
     "cmd.sim.study.list": "シミュレーションスタディ一覧",
-    "cmd.sim.study.update": "シミュレーションスタディを更新"
+    "cmd.sim.study.update": "シミュレーションスタディを更新",
+    "cmd.sim.ties.suggest": "結合タイを提案"
   },
   "vi": {
     "Check Worker": "Kiểm tra bộ giải",
@@ -132,7 +136,8 @@
     "cmd.sim.study.create": "Tạo nghiên cứu mô phỏng",
     "cmd.sim.study.delete": "Xóa nghiên cứu mô phỏng",
     "cmd.sim.study.list": "Danh sách nghiên cứu mô phỏng",
-    "cmd.sim.study.update": "Cập nhật nghiên cứu mô phỏng"
+    "cmd.sim.study.update": "Cập nhật nghiên cứu mô phỏng",
+    "cmd.sim.ties.suggest": "Đề xuất liên kết dính"
   },
   "zh": {
     "Check Worker": "连通性检查",
@@ -159,6 +164,7 @@
     "cmd.sim.study.create": "创建仿真算例",
     "cmd.sim.study.delete": "删除仿真算例",
     "cmd.sim.study.list": "列出仿真算例",
-    "cmd.sim.study.update": "更新仿真算例"
+    "cmd.sim.study.update": "更新仿真算例",
+    "cmd.sim.ties.suggest": "建议绑定连接"
   }
 }

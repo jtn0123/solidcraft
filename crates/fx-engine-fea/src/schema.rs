@@ -1,8 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, StalenessKeys, WireAnalysisType, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
-    WireResultSummary, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, WireAnalysisType, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
+    WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -74,8 +74,10 @@ pub struct SimStudyCreateParams {
     pub id: Option<String>,
     /// Human-readable study name.
     pub name: String,
-    /// Persistent name of the SolidCraft body to analyse.
-    pub body: String,
+    /// Persistent name of the SolidCraft body to analyse. May be omitted when `bodies` is given
+    /// (it then follows the first body's label or definition name).
+    #[serde(default)]
+    pub body: Option<String>,
     /// Isotropic material properties in SI units. Omitted: a structural steel fallback, and the
     /// study follows the body's assigned CAD material (`use_cad_material` defaults to `true`).
     #[serde(default)]
@@ -101,6 +103,13 @@ pub struct SimStudyCreateParams {
     /// `{"kind":"buckle","modes":4,"shift":..}` for linear buckling load factors.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
+    /// Bodies of a tied multi-body study, keyed by definition and occurrence path (order is the
+    /// `face_refs` body index). Omitted: a single-body study of `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<FeaStudyBody>>,
+    /// Bonded ties between faces of different `bodies`.
+    #[serde(default)]
+    pub ties: Option<Vec<WireTie>>,
 }
 
 /// Result returned by `sim.study.create`.
@@ -139,6 +148,12 @@ pub struct SimStudyUpdateParams {
     /// Switch between static, modal and linear buckling analysis, or change their settings.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
+    /// Replace the multi-body study's bodies (an empty list makes it single-body again).
+    #[serde(default)]
+    pub bodies: Option<Vec<FeaStudyBody>>,
+    /// Replace the bonded ties.
+    #[serde(default)]
+    pub ties: Option<Vec<WireTie>>,
 }
 
 /// Result returned by `sim.study.update`.
@@ -198,6 +213,9 @@ pub struct SimSolveParams {
 pub struct SimSolveResult {
     pub study_id: String,
     pub body: String,
+    /// A multi-body study's solved bodies (world names, in study order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<String>,
     pub cached: bool,
     pub staleness: StalenessKeys,
     pub inferred_face_warnings: Vec<String>,
@@ -303,6 +321,30 @@ pub struct SimReportHtmlResult {
     pub solve_hash: String,
     /// The mesh study found a probable singularity, so the report withholds the safety factor.
     pub safety_factor_withheld: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.ties.suggest`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimTiesSuggestParams {
+    /// Identifier of a multi-body study.
+    pub study_id: String,
+    /// Largest gap between candidate faces, in millimetres (default 0.1 mm).
+    #[serde(default)]
+    pub tolerance_mm: Option<f64>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+}
+
+/// Result returned by `sim.ties.suggest`. The study is never changed: confirm a suggestion by
+/// adding it to the study's `ties` with `sim.study.update`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimTiesSuggestResult {
+    pub study_id: String,
+    pub suggestions: Vec<WireTieSuggestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

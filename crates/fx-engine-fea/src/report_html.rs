@@ -37,6 +37,9 @@ pub struct HtmlReportInput<'a> {
     /// `material` is the body's CAD material (else the study's own override).
     pub material_from_cad: bool,
     pub completed: &'a CompletedSolve,
+    /// A multi-body study's bodies, in order: world name, solved-with material and whether that
+    /// is the body's CAD material (empty for a single-body study).
+    pub body_materials: &'a [(String, WireMaterial, bool)],
     pub convergence: Option<&'a ConvergenceReport>,
     /// A PNG screenshot to embed (refused unless it starts with [`PNG_MAGIC`]).
     pub screenshot_png: Option<&'a [u8]>,
@@ -283,6 +286,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     } else {
         static_results(&mut out, input);
     }
+    body_tables(&mut out, input);
 
     // Trust indicators.
     out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
@@ -518,6 +522,66 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     }
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
+}
+
+/// The label of face `r` in a multi-body report: `Body :: face`.
+fn face_ref_label(input: &HtmlReportInput<'_>, r: &fx_fea_types::WireFaceRef) -> String {
+    let index = usize::try_from(r.body).unwrap_or(usize::MAX);
+    let body = input.completed.bodies.get(index).cloned().unwrap_or_else(|| crate::assembly::study_body_label(input.study, index));
+    format!("{body} :: {}", r.face)
+}
+
+/// The per-body summary and bonded-tie tables of a multi-body result (nothing for one body).
+fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
+    let sum = &input.completed.summary;
+    if !sum.body_summaries.is_empty() {
+        out.push_str("<h2>Bodies</h2>\n");
+        out.push_str(
+            "<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>\
+             <th>Peak Stress</th><th>Max Disp</th><th>Min SF</th></tr>\n",
+        );
+        for body in &sum.body_summaries {
+            let material = input
+                .body_materials
+                .iter()
+                .find(|(name, _, _)| *name == body.id)
+                .map_or_else(|| "—".to_owned(), |(_, m, from_cad)| if *from_cad { format!("{} (CAD)", m.name) } else { m.name.clone() });
+            let sf = body.min_safety_factor.map_or_else(|| "—".to_owned(), fmt_sig);
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&body.id),
+                html_escape(&material),
+                body.node_count,
+                body.element_count,
+                mpa(body.max_von_mises_pa),
+                mm(body.max_displacement_m),
+                html_escape(&sf)
+            );
+        }
+        out.push_str("</table>\n");
+    }
+    let ties = &input.study.ties;
+    if !ties.is_empty() {
+        out.push_str("<h2>Bonded Ties</h2>\n");
+        out.push_str(
+            "<table class=\"grid\" id=\"tie-table\"><tr><th>Tie Name</th><th>Main Faces</th><th>Secondary Faces</th><th>Tolerance</th></tr>\n",
+        );
+        for tie in ties {
+            let main: Vec<String> = tie.main.iter().map(|r| face_ref_label(input, r)).collect();
+            let secondary: Vec<String> = tie.secondary.iter().map(|r| face_ref_label(input, r)).collect();
+            let tolerance = tie.position_tolerance_m.map_or_else(|| "default".to_owned(), mm);
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&tie.name),
+                html_escape(&main.join(", ")),
+                html_escape(&secondary.join(", ")),
+                html_escape(&tolerance)
+            );
+        }
+        out.push_str("</table>\n");
+    }
 }
 
 /// A mode's percentage of the total mass along one axis.
@@ -819,13 +883,20 @@ mod tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            bodies: Vec::new(),
+            ties: Vec::new(),
             id: "bracket".into(),
             name: "Bracket <load> & \"test\"".into(),
             body: "Body".into(),
             material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
             mesh: WireMeshSettings::default(),
-            constraints: vec![WireConstraint::Fixed { name: "Clamp<script>".into(), face_names: vec!["F1:-x".into()] }],
-            loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F1:+x".into()], force_n: [1000.0, 0.0, 0.0] }],
+            constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp<script>".into(), face_names: vec!["F1:-x".into()] }],
+            loads: vec![WireLoad::ForceOnFaces {
+                face_refs: Vec::new(),
+                name: "Pull".into(),
+                face_names: vec!["F1:+x".into()],
+                force_n: [1000.0, 0.0, 0.0],
+            }],
             limits: WireLimits::default(),
             use_cad_material: true,
             analysis: fx_fea_types::WireAnalysisType::Static,
@@ -843,6 +914,7 @@ mod tests {
                 "min_radius_ratio":0.3,"sliver_count":1,"inadmissible_count":0,"jacobian_bins":[0,2,40,200,358]}}))
         .unwrap();
         CompletedSolve {
+            bodies: vec!["Body".into()],
             study_id: "bracket".into(),
             body: "Body".into(),
             cached: true,
@@ -900,6 +972,7 @@ mod tests {
 
     fn input<'a>(st: &'a FeaStudy, done: &'a CompletedSolve, conv: Option<&'a ConvergenceReport>, info: &'a WireWorkerInfo) -> HtmlReportInput<'a> {
         HtmlReportInput {
+            body_materials: &[],
             solidcraft_version: "9.9.9",
             worker_info: Some(info),
             study: st,
@@ -951,6 +1024,57 @@ mod tests {
             assert_eq!(hits, allowed, "the report must be self-contained: found `{banned}`");
         }
         assert!(!html.contains("WITHHELD"));
+    }
+
+    #[test]
+    fn multibody_report_lists_every_body_and_bonded_tie() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireBodySummary, WireFaceRef, WireTie};
+        let key = |path: u64| FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] };
+        let mut st = study();
+        st.bodies = vec![
+            FeaStudyBody { key: key(2), label: "Block".into(), use_cad_material: false, material: None, mesh: None },
+            FeaStudyBody { key: key(4), label: "Block (Part:2)".into(), use_cad_material: true, material: None, mesh: None },
+        ];
+        st.ties = vec![WireTie {
+            name: "Glue <seam>".into(),
+            main: vec![WireFaceRef { body: 0, face: "F1:+y".into() }],
+            secondary: vec![WireFaceRef { body: 1, face: "F1:-y".into() }],
+            position_tolerance_m: Some(1e-4),
+        }];
+        let mut done = completed();
+        done.bodies = vec!["Block".into(), "Block (Part:2)".into()];
+        let body = |id: &str, stress: f64, sf: Option<f64>| WireBodySummary {
+            id: id.into(),
+            node_count: 600,
+            element_count: 300,
+            max_displacement_m: 2e-6,
+            max_von_mises_pa: stress,
+            min_safety_factor: sf,
+        };
+        done.summary.body_summaries = vec![body("Block", 120e6, Some(2.08)), body("Block (Part:2)", 80e6, None)];
+        let aluminium = WireMaterial { name: "Aluminium".into(), young_pa: 70e9, poisson: 0.33, density_kg_m3: None, yield_pa: None };
+        let materials = vec![("Block".to_owned(), st.material.clone(), false), ("Block (Part:2)".to_owned(), aluminium, true)];
+        let info = info();
+        let html = render_html_report(&HtmlReportInput { body_materials: &materials, ..input(&st, &done, None, &info) });
+        for needle in [
+            "<h2>Bodies</h2>",
+            "id=\"body-table\"",
+            "<th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>",
+            "<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>",
+            "<td>Block</td><td>Steel</td><td>600</td><td>300</td><td>120 MPa</td><td>0.002 mm</td><td>2.08</td>",
+            "<td>Block (Part:2)</td><td>Aluminium (CAD)</td>",
+            "<td>80 MPa</td><td>0.002 mm</td><td>—</td>",
+            "<h2>Bonded Ties</h2>",
+            "<th>Tie Name</th><th>Main Faces</th><th>Secondary Faces</th><th>Tolerance</th>",
+            "<td>Glue &lt;seam&gt;</td><td>Block :: F1:+y</td><td>Block (Part:2) :: F1:-y</td><td>0.1 mm</td>",
+        ] {
+            assert!(html.contains(needle), "multi-body report lacks `{needle}`");
+        }
+        assert!(!html.contains("<seam>"));
+
+        // A single-body report has neither table.
+        let single = render_html_report(&input(&study(), &completed(), None, &info));
+        assert!(!single.contains("id=\"body-table\"") && !single.contains("Bonded Ties"));
     }
 
     #[test]

@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(fmt_value(f32::NAN), "—");
         assert_eq!(fmt_value(2.5), "2.50");
         let sf = sample_completed_solve("s", "B").surface_field.unwrap();
-        let ov = build_overlay("B".into(), &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
         assert!(ov.field_available);
     }
 }

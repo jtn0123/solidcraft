@@ -1180,3 +1180,234 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase3c-multibody");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // --- Gate 1: Two-material series bar (Steel 200 GPa + Al 70 GPa), suggest-ties -> confirm -> solve -> HTML + VTU ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "AlBar"}));
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let alu = json!({"name": "Aluminum", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 276e6});
+        let bodies = json!([
+            {
+                "key": {"definition": "SteelBar", "occurrence_path": []},
+                "label": "SteelBar",
+                "use_cad_material": false,
+                "material": steel,
+                "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 80000}
+            },
+            {
+                "key": {"definition": "AlBar", "occurrence_path": []},
+                "label": "AlBar",
+                "use_cad_material": false,
+                "material": alu,
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000}
+            }
+        ]);
+
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "series-bar",
+                "name": "Steel-Al Series Bar",
+                "bodies": bodies,
+                "constraints": [{"kind": "fixed", "name": "Wall", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [1000.0, 0.0, 0.0]}]
+            }),
+        );
+
+        // Suggest ties via real fea-worker suggest-ties (read-only: never mutates stored study).
+        let before_meta = s.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY).cloned();
+        let sug = run(&mut s, "sim.ties.suggest", json!({"study_id": "series-bar", "tolerance_mm": 0.1, "worker_bin": wb}));
+        assert_eq!(s.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY).cloned(), before_meta, "suggest-ties must not mutate document metadata");
+        let suggestions = sug["suggestions"].as_array().expect("suggestions array");
+        assert_eq!(suggestions.len(), 1, "expected exactly 1 touching face pair: {sug}");
+        let s0 = &suggestions[0];
+        assert_eq!(s0["exact"], true, "touching planar faces must use exact analytic check: {s0}");
+        assert!(s0["gap_m"].as_f64().unwrap() < 1e-6, "gap should be ~0: {s0}");
+        assert!((s0["overlap_area_m2"].as_f64().unwrap() - 1e-4).abs() < 1e-6, "overlap area should be 10x10 mm = 1e-4 m^2: {s0}");
+
+        // Explicit confirmation: add suggested tie to study.
+        let tie = json!({
+            "name": "WeldJoint",
+            "main": [s0["main"]],
+            "secondary": [s0["secondary"]]
+        });
+        run(&mut s, "sim.study.update", json!({"id": "series-bar", "ties": [tie]}));
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "series-bar", "worker_bin": wb, "cache_dir": cd}));
+        let summary = &res["summary"];
+        // Exact analytical elongation: F*L1/(E1*A) + F*L2/(E2*A) with F=1000, L1=L2=0.05, A=1e-4.
+        let exact_disp = 1000.0 * 0.05 / (200e9 * 1e-4) + 1000.0 * 0.05 / (70e9 * 1e-4);
+        let disp = summary["max_displacement_m"].as_f64().unwrap();
+        let disp_err = ((disp - exact_disp) / exact_disp).abs();
+        let eq_err = summary["equilibrium_error_rel"].as_f64().unwrap();
+        let body_summaries = summary["body_summaries"].as_array().expect("body_summaries");
+        assert_eq!(body_summaries.len(), 2, "must report per-body summary for each body");
+        eprintln!(
+            "Phase 3C Steel+Al Series Bar (SolidCraft -> fea-worker): disp={disp:.7e} m (exact {exact_disp:.7e} m, err={:.4}%), eq_err={eq_err:.2e}, bodies={body_summaries:?}",
+            disp_err * 100.0
+        );
+        assert!(disp_err < 0.005, "series bar elongation error > 0.5%: {:.3}%", disp_err * 100.0);
+        assert!(eq_err < 1e-4, "equilibrium error too large: {eq_err}");
+        // Realistic Poisson ratios (0.30 / 0.33) + Fixed root produce a corner concentration (~14.4 MPa) above nominal 10 MPa.
+        for bs in body_summaries {
+            let vm_mpa = bs["max_von_mises_pa"].as_f64().unwrap() * 1e-6;
+            assert!((9.5..=18.0).contains(&vm_mpa), "body {} stress outside physical 3D range: {vm_mpa:.3} MPa", bs["id"]);
+            assert!(bs["min_safety_factor"].as_f64().is_some_and(|sf| sf > 10.0), "missing/bad safety factor: {bs}");
+        }
+        let steel_disp = body_summaries[0]["max_displacement_m"].as_f64().unwrap();
+        let exact_steel_disp = 1000.0 * 0.05 / (200e9 * 1e-4);
+        assert!(
+            ((steel_disp - exact_steel_disp) / exact_steel_disp).abs() < 0.05,
+            "SteelBar interface disp {steel_disp:.3e} vs 1D {exact_steel_disp:.3e}"
+        );
+
+        // FXSF v2 surface field loads cleanly from cache.
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("FXSF v2 multi-body surface field");
+        assert!(!sf.positions_m.is_empty() && !sf.tri_indices.is_empty());
+
+        // HTML report includes Bodies and Bonded Ties sections.
+        let html_path = cache_dir.join("series_bar.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "series-bar", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("SteelBar") && html.contains("AlBar") && html.contains("WeldJoint"), "HTML report missing multi-body or tie entries");
+
+        // Volumetric VTU export carries body_id cell data.
+        let vtu_path = cache_dir.join("series_bar_vol.vtu");
+        let vtu = run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": "series-bar", "out_path": vtu_path.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(vtu["volumetric"], true);
+        let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
+        assert!(vtu_xml.contains("body_id"), "multi-body volumetric VTU missing body_id array");
+    }
+
+    // --- Gate 2: Two tied steel blocks vs. one solid steel block (cantilever bending, non-matching meshes) ---
+    {
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+
+        let mut s_mono = solidcraft_engine_app::session();
+        s_mono.param_check = ParamCheck::Strict;
+        run(&mut s_mono, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Mono"}));
+        run(
+            &mut s_mono,
+            "sim.study.create",
+            json!({
+                "id": "mono-cantilever",
+                "name": "Monolithic Cantilever",
+                "body": "Mono",
+                "material": steel,
+                "mesh": {"target_size_m": 0.0045, "quadratic": true, "max_tets": 100000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, -100.0, 0.0]}]
+            }),
+        );
+        let mono_res = run(&mut s_mono, "sim.solve", json!({"study_id": "mono-cantilever", "worker_bin": wb, "cache_dir": cd}));
+        let mono_disp = mono_res["summary"]["max_displacement_m"].as_f64().unwrap();
+
+        let mut s_tied = solidcraft_engine_app::session();
+        s_tied.param_check = ParamCheck::Strict;
+        run(&mut s_tied, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "HalfA"}));
+        run(&mut s_tied, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "HalfB"}));
+        run(
+            &mut s_tied,
+            "sim.study.create",
+            json!({
+                "id": "tied-cantilever",
+                "name": "Tied Cantilever",
+                "bodies": [
+                    {"key": {"definition": "HalfA", "occurrence_path": []}, "label": "HalfA", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.004, "quadratic": true}},
+                    {"key": {"definition": "HalfB", "occurrence_path": []}, "label": "HalfB", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.005, "quadratic": true}}
+                ],
+                "ties": [{"name": "MidTie", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}],
+                "constraints": [{"kind": "fixed", "name": "Root", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0.0, -100.0, 0.0]}]
+            }),
+        );
+        let tied_res = run(&mut s_tied, "sim.solve", json!({"study_id": "tied-cantilever", "worker_bin": wb, "cache_dir": cd}));
+        let tied_disp = tied_res["summary"]["max_displacement_m"].as_f64().unwrap();
+        let diff_rel = ((tied_disp - mono_disp) / mono_disp).abs();
+        eprintln!(
+            "Phase 3C Tied vs Monolithic Cantilever (SolidCraft -> fea-worker): tied={tied_disp:.7e} m, mono={mono_disp:.7e} m, diff={:.4}%",
+            diff_rel * 100.0
+        );
+        assert!(diff_rel < 0.01, "tied cantilever differs from monolithic by {:.3}% (> 1%)", diff_rel * 100.0);
+    }
+
+    // --- Gate 3: Reordered & renamed assembly instances stay stably bound and produce identical solve ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        let made = run(&mut s, "component.create", json!({"name": "BlockPart"}));
+        let first = made["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": "BlockPart", "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let bodies = json!([
+            {"key": {"definition": "Block", "occurrence_path": [first]}, "label": "Inst1", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.005, "quadratic": true}},
+            {"key": {"definition": "Block", "occurrence_path": [second]}, "label": "Inst2", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.005, "quadratic": true}}
+        ]);
+
+        // Discover the persistent face name of the Block inside the component via suggest-ties.
+        run(&mut s, "sim.study.create", json!({"id": "asm-pair", "name": "Assembly Pair", "bodies": bodies}));
+        let sug = run(&mut s, "sim.ties.suggest", json!({"study_id": "asm-pair", "tolerance_mm": 0.1, "worker_bin": wb}));
+        let s0 = &sug["suggestions"].as_array().expect("assembly suggestions")[0];
+        let main_face = s0["main"]["face"].as_str().unwrap();
+        // Extract the feature prefix (e.g. "F3") from the touching face "F3:+x" / "F3:-x".
+        let prefix = main_face.split(':').next().unwrap();
+        let root_face = format!("{prefix}:-x");
+        let tip_face = format!("{prefix}:+x");
+
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "asm-pair",
+                "ties": [{"name": "AsmTie", "main": [s0["main"]], "secondary": [s0["secondary"]]}],
+                "constraints": [{"kind": "fixed", "name": "Root", "face_refs": [{"body": 0, "face": root_face}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": tip_face}], "force_n": [500.0, 0.0, 0.0]}]
+            }),
+        );
+
+        let before_res = run(&mut s, "sim.solve", json!({"study_id": "asm-pair", "worker_bin": wb, "cache_dir": cd}));
+        let disp_before = before_res["summary"]["max_displacement_m"].as_f64().unwrap();
+
+        // Reorder the occurrences AND rename the component: world names change, FeaBodyKeys survive!
+        {
+            let occ = &mut s.doc_mut().occurrences;
+            let i = occ.iter().position(|o| o.id == first).unwrap();
+            let j = occ.iter().position(|o| o.id == second).unwrap();
+            occ.swap(i, j);
+        }
+        s.refresh();
+        run(&mut s, "component.rename", json!({"component": "BlockPart", "name": "BlockRenamed"}));
+
+        let after_res = run(&mut s, "sim.solve", json!({"study_id": "asm-pair", "worker_bin": wb, "cache_dir": cd, "bypass_cache": true}));
+        let disp_after = after_res["summary"]["max_displacement_m"].as_f64().unwrap();
+        let drift = ((disp_after - disp_before) / disp_before).abs();
+        eprintln!(
+            "Phase 3C Reordered+Renamed Assembly (SolidCraft -> fea-worker): disp_before={disp_before:.7e} m, disp_after={disp_after:.7e} m, drift={drift:.2e}, solved_bodies={}",
+            after_res["bodies"]
+        );
+        assert!(drift < 1e-6, "reordered/renamed assembly solve drifted by {drift:.2e}");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
