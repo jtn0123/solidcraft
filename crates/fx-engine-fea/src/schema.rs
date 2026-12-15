@@ -97,7 +97,8 @@ pub struct SimStudyCreateParams {
     #[serde(default)]
     pub limits: Option<WireLimits>,
     /// Analysis kind: `{"kind":"static"}` (default) or
-    /// `{"kind":"modal","modes":6,"min_hz":..,"max_hz":..}` for natural frequencies.
+    /// `{"kind":"modal","modes":6,"min_hz":..,"max_hz":..}` for natural frequencies, or
+    /// `{"kind":"buckle","modes":4,"shift":..}` for linear buckling load factors.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
 }
@@ -135,7 +136,7 @@ pub struct SimStudyUpdateParams {
     pub loads: Option<Vec<WireLoad>>,
     #[serde(default)]
     pub limits: Option<WireLimits>,
-    /// Switch between static and modal analysis, or change the modal settings.
+    /// Switch between static, modal and linear buckling analysis, or change their settings.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
 }

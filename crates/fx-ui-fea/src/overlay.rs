@@ -111,7 +111,7 @@ impl ResultQuantity {
         }
     }
 
-    /// A displacement quantity (the ones a modal frame carries).
+    /// A displacement quantity (the ones a mode-shape frame carries: modal or buckling).
     #[must_use]
     pub const fn is_displacement(self) -> bool {
         matches!(
@@ -120,10 +120,10 @@ impl ResultQuantity {
         )
     }
 
-    /// The legend label; a modal frame's normalised mode shape has no physical size.
+    /// The legend label; a normalised mode shape (modal or buckling) has no physical size.
     #[must_use]
-    pub const fn label_for(self, modal: bool) -> &'static str {
-        match (modal, self) {
+    pub const fn label_for(self, mode_shape: bool) -> &'static str {
+        match (mode_shape, self) {
             (true, ResultQuantity::DisplacementMagMm) => "Mode Amplitude",
             (true, ResultQuantity::DisplacementXMm) => "Ux (norm)",
             (true, ResultQuantity::DisplacementYMm) => "Uy (norm)",
@@ -134,8 +134,8 @@ impl ResultQuantity {
 
     /// The field-selector chip label.
     #[must_use]
-    pub const fn short_label_for(self, modal: bool) -> &'static str {
-        match (modal, self) {
+    pub const fn short_label_for(self, mode_shape: bool) -> &'static str {
+        match (mode_shape, self) {
             (true, ResultQuantity::DisplacementMagMm) => "Amplitude",
             (true, ResultQuantity::DisplacementXMm) => "Ux (norm)",
             (true, ResultQuantity::DisplacementYMm) => "Uy (norm)",
@@ -144,35 +144,36 @@ impl ResultQuantity {
         }
     }
 
-    /// The display unit: none for a modal frame's normalised displacements.
+    /// The display unit: none for a mode shape's normalised displacements.
     #[must_use]
-    pub const fn unit_for(self, modal: bool) -> &'static str {
-        if modal && self.is_displacement() { "" } else { self.unit() }
+    pub const fn unit_for(self, mode_shape: bool) -> &'static str {
+        if mode_shape && self.is_displacement() { "" } else { self.unit() }
     }
 
     /// Multiplier from the wire value to the display value (1 for normalised mode shapes).
     #[must_use]
-    pub const fn scale_for(self, modal: bool) -> f32 {
-        if modal && self.is_displacement() { 1.0 } else { self.scale() }
+    pub const fn scale_for(self, mode_shape: bool) -> f32 {
+        if mode_shape && self.is_displacement() { 1.0 } else { self.scale() }
     }
 }
 
-/// Which frame of a surface field is shown: frame 0 of a static solve, or one mode of a modal
-/// solve (frame `idx` is mode `idx + 1`).
+/// Which frame of a surface field is shown: frame 0 of a static solve, or one mode of a modal or
+/// linear buckling solve (frame `idx` is mode `idx + 1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameSel {
     pub idx: usize,
-    pub modal: bool,
+    /// The frame is a normalised mode shape (modal or buckling), not a physical static result.
+    pub is_mode: bool,
 }
 
 impl FrameSel {
     /// Frame 0 of a static solve.
-    pub const STATIC: FrameSel = FrameSel { idx: 0, modal: false };
+    pub const STATIC: FrameSel = FrameSel { idx: 0, is_mode: false };
 
-    /// Mode frame `idx` of a modal solve.
+    /// Mode frame `idx` of a modal or linear buckling solve.
     #[must_use]
     pub const fn mode(idx: usize) -> Self {
-        Self { idx, modal: true }
+        Self { idx, is_mode: true }
     }
 }
 
@@ -227,13 +228,13 @@ impl OverlayMesh {
     /// The legend label of the plotted quantity in this frame.
     #[must_use]
     pub fn quantity_label(&self) -> &'static str {
-        self.quantity.label_for(self.frame.modal)
+        self.quantity.label_for(self.frame.is_mode)
     }
 
     /// The display unit of the plotted quantity in this frame (empty for mode shapes).
     #[must_use]
     pub fn unit(&self) -> &'static str {
-        self.quantity.unit_for(self.frame.modal)
+        self.quantity.unit_for(self.frame.is_mode)
     }
 
     /// The range the colormap spans: a finite fixed override (ordered), else the field's own extremes.
@@ -273,7 +274,7 @@ fn magnitude3(v: [f32; 3]) -> f32 {
 }
 
 fn source_for(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity) -> Option<Source<'_>> {
-    if frame.modal && !quantity.is_displacement() {
+    if frame.is_mode && !quantity.is_displacement() {
         // Mode shapes carry no stress.
         return None;
     }
@@ -325,7 +326,7 @@ pub fn corner_value(
 ) -> Option<f32> {
     let src = source_for(field, frame, quantity)?;
     let v = *source_corner_values(&src, tri, corners)?.get(corner)?;
-    let scaled = v * quantity.scale_for(frame.modal);
+    let scaled = v * quantity.scale_for(frame.is_mode);
     scaled.is_finite().then_some(scaled)
 }
 
@@ -380,7 +381,7 @@ pub fn build_overlay_for_frame(
 
     let src = source_for(field, frame, quantity);
     let field_available = src.is_some();
-    let qscale = quantity.scale_for(frame.modal);
+    let qscale = quantity.scale_for(frame.is_mode);
     let mut tri_values = Vec::with_capacity(field.tri_indices.len());
     let mut min_sample: Option<FieldSample> = None;
     let mut max_sample: Option<FieldSample> = None;

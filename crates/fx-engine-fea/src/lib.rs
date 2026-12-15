@@ -77,6 +77,24 @@ const MAX_ANGULAR_VELOCITY: f64 = 1e6;
 pub const MAX_MODAL_MODES: u32 = 64;
 /// Message `sim.converge` returns for a modal study.
 pub const CONVERGE_MODAL_REFUSAL: &str = "3-level stress convergence applies to static studies; modal studies compute natural frequencies";
+/// Most modes a linear buckling study may extract.
+pub const MAX_BUCKLE_MODES: u32 = 64;
+/// Largest magnitude a buckling `shift` may name.
+const MAX_BUCKLE_SHIFT: f64 = 1e12;
+/// Message `sim.converge` returns for a linear buckling study.
+pub const CONVERGE_BUCKLE_REFUSAL: &str = "3-level stress convergence applies to static studies; linear buckling computes load factors";
+/// Message a linear buckling solve returns when the study has no loads.
+pub const BUCKLE_NEEDS_LOADS: &str = "linear buckling needs at least one load: buckling load factors scale the applied (preload) loads";
+
+/// The `sim.converge` refusal for a non-static study, if any.
+#[must_use]
+pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
+    match analysis {
+        WireAnalysisType::Static => None,
+        WireAnalysisType::Modal { .. } => Some(CONVERGE_MODAL_REFUSAL),
+        WireAnalysisType::Buckle { .. } => Some(CONVERGE_BUCKLE_REFUSAL),
+    }
+}
 
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
 pub static COMMANDS: &[CommandSpec] = &[
@@ -112,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
@@ -428,8 +446,10 @@ fn validate_limits(cmd: &str, limits: &WireLimits) -> Result<()> {
 }
 
 fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
-    let WireAnalysisType::Modal { modes, min_hz, max_hz } = analysis else {
-        return Ok(());
+    let (modes, min_hz, max_hz) = match analysis {
+        WireAnalysisType::Static => return Ok(()),
+        WireAnalysisType::Buckle { modes, shift } => return validate_buckle(cmd, *modes, *shift),
+        WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
     if !(1..=MAX_MODAL_MODES).contains(modes) {
         return Err(bad(cmd, format!("`analysis.modes` must be in 1..={MAX_MODAL_MODES}")));
@@ -448,6 +468,20 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         && lo >= hi
     {
         return Err(bad(cmd, "`analysis.min_hz` must be below `analysis.max_hz`"));
+    }
+    Ok(())
+}
+
+/// Linear buckling settings. Loads may still be empty here (a new study picks its load faces
+/// later); [`check_analysis_ready`] refuses an unloaded buckling solve.
+fn validate_buckle(cmd: &str, modes: u32, shift: Option<f64>) -> Result<()> {
+    if !(1..=MAX_BUCKLE_MODES).contains(&modes) {
+        return Err(bad(cmd, format!("`analysis.modes` must be in 1..={MAX_BUCKLE_MODES}")));
+    }
+    if let Some(shift) = shift
+        && (!shift.is_finite() || shift.abs() > MAX_BUCKLE_SHIFT)
+    {
+        return Err(bad(cmd, "`analysis.shift` must be a finite load factor"));
     }
     Ok(())
 }
@@ -838,8 +872,23 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 
 /// Analysis-specific preconditions checked before any worker runs. A modal study needs a mass
 /// density but neither loads nor supports (0 supports gives a free-free study with rigid-body
-/// modes); a static study keeps the worker's own checks.
+/// modes); a linear buckling study needs at least one load (its preload) and a density only when
+/// a gravity or centrifugal load needs mass; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if study.analysis.is_buckle() {
+        if study.loads.is_empty() {
+            return Err(invalid_input(BUCKLE_NEEDS_LOADS, Some(&study.name), "Add a force, pressure or other load to the study, then solve again"));
+        }
+        let body_load = study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }));
+        if body_load && !material.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(invalid_input(
+                format!("a gravity or centrifugal load needs a positive mass density, and material `{}` has none", material.name),
+                Some(&study.name),
+                "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+            ));
+        }
+        return Ok(());
+    }
     if study.analysis.is_modal() && !material.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
         return Err(invalid_input(
             format!("modal analysis needs a positive mass density, and material `{}` has none", material.name),
@@ -1006,8 +1055,8 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         validate_point(CONVERGE_CMD, "probe_point_m", point)?;
     }
     let study = stored_study(CONVERGE_CMD, s, &params.study_id)?;
-    if study.analysis.is_modal() {
-        return Err(bad(CONVERGE_CMD, CONVERGE_MODAL_REFUSAL));
+    if let Some(refusal) = converge_refusal(&study.analysis) {
+        return Err(bad(CONVERGE_CMD, refusal));
     }
     let doc_json = s.doc.to_json();
     let (report, fine) = converge::run_convergence_study(
@@ -1090,8 +1139,10 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         validate_path_text(REPORT_HTML_CMD, "screenshot_path", shot)?;
     }
     let study = stored_study(REPORT_HTML_CMD, s, &params.study_id)?;
-    if params.include_convergence && study.analysis.is_modal() {
-        return Err(bad(REPORT_HTML_CMD, format!("`include_convergence`: {CONVERGE_MODAL_REFUSAL}")));
+    if params.include_convergence
+        && let Some(refusal) = converge_refusal(&study.analysis)
+    {
+        return Err(bad(REPORT_HTML_CMD, format!("`include_convergence`: {refusal}")));
     }
     let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
     let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
@@ -1405,5 +1456,101 @@ mod tests {
         let err =
             s.execute("sim.report.html", &json!({"study_id": "m", "include_convergence": true, "worker_bin": NO_WORKER})).unwrap_err().to_string();
         assert!(err.contains(CONVERGE_MODAL_REFUSAL), "{err}");
+    }
+
+    #[test]
+    fn buckling_studies_create_without_loads_update_and_refuse_hostile_settings() {
+        let mut s = bar_session();
+        let created = s.execute("sim.study.create", &json!({"id": "bk", "name": "Buckle", "body": "Bar", "analysis": {"kind": "buckle"}})).unwrap();
+        assert_eq!(created["study"]["analysis"], json!({"kind": "buckle", "modes": 4}), "modes default to 4, no shift stored");
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Buckle { modes: 4, shift: None });
+        assert!(st.loads.is_empty(), "a new buckling study may be created before its loads are picked");
+
+        s.execute("sim.study.update", &json!({"id": "bk", "analysis": {"kind": "buckle", "modes": 10, "shift": 1.5}})).unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Buckle { modes: 10, shift: Some(1.5) });
+        // Switch static <-> buckling <-> modal.
+        s.execute("sim.study.update", &json!({"id": "bk", "analysis": {"kind": "static"}})).unwrap();
+        assert!(studies(&s)[0].analysis.is_static());
+        s.execute("sim.study.update", &json!({"id": "bk", "analysis": {"kind": "modal"}})).unwrap();
+        assert!(studies(&s)[0].analysis.is_modal());
+        s.execute("sim.study.update", &json!({"id": "bk", "analysis": {"kind": "buckle", "modes": 64, "shift": -2.0}})).unwrap();
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::Buckle { modes: 64, shift: Some(-2.0) });
+
+        let before = studies(&s);
+        for analysis in [
+            json!({"kind": "buckle", "modes": 0}),
+            json!({"kind": "buckle", "modes": 65}),
+            json!({"kind": "buckle", "modes": -3}),
+            json!({"kind": "buckle", "modes": 1.5}),
+            json!({"kind": "buckle", "shift": 1e300}),
+            json!({"kind": "buckle", "shift": "high"}),
+            json!({"kind": "buckle", "shift": [1.0]}),
+            json!({"kind": "buckling"}),
+        ] {
+            assert!(s.execute("sim.study.update", &json!({"id": "bk", "analysis": analysis})).is_err(), "accepted hostile {analysis}");
+            assert!(
+                s.execute("sim.study.create", &json!({"name": "H", "body": "Bar", "analysis": analysis})).is_err(),
+                "created with hostile {analysis}"
+            );
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the studies unchanged");
+    }
+
+    #[test]
+    fn buckling_solve_needs_loads_and_density_only_for_body_loads() {
+        let mut s = bar_session();
+        let no_density = json!({"name": "Plastic", "young_pa": 2e9, "poisson": 0.35});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "bk", "name": "Column", "body": "Bar", "material": no_density, "analysis": {"kind": "buckle"},
+            "constraints": [{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}]}),
+        )
+        .unwrap();
+        let err = s.execute("sim.solve", &json!({"study_id": "bk", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(BUCKLE_NEEDS_LOADS), "{err}");
+        let st = studies(&s).into_iter().next().unwrap();
+        let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+
+        // A surface load passes without a density: only the missing worker remains.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "bk", "loads": [{"kind": "force_on_faces", "name": "Press", "face_names": ["F1:+x"], "force_n": [-1000.0, 0.0, 0.0]}]}),
+        )
+        .unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        assert!(check_analysis_ready(&st, &st.material).is_ok(), "no density needed without gravity or spin");
+        let err = s.execute("sim.solve", &json!({"study_id": "bk", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(!err.contains("density") && !err.contains(BUCKLE_NEEDS_LOADS), "only the missing worker remains: {err}");
+
+        // Gravity or spin needs a density.
+        for body_load in [
+            json!({"kind": "gravity", "name": "G", "acceleration_m_s2": [0.0, 0.0, -9.81]}),
+            json!({"kind": "centrifugal", "name": "Spin", "angular_velocity_rad_s": 100.0, "point_m": [0, 0, 0], "axis": [0, 0, 1]}),
+        ] {
+            s.execute("sim.study.update", &json!({"id": "bk", "loads": [body_load]})).unwrap();
+            let st = studies(&s).into_iter().next().unwrap();
+            let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+            assert!(fail.message.contains("density"), "{}", fail.message);
+            let mut dense = st.clone();
+            dense.material.density_kg_m3 = Some(1200.0);
+            assert!(check_analysis_ready(&dense, &dense.material).is_ok());
+        }
+    }
+
+    #[test]
+    fn convergence_and_convergence_reports_refuse_buckling_studies() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "b", "name": "B", "body": "Bar", "analysis": {"kind": "buckle"}})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "b", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_BUCKLE_REFUSAL), "{err}");
+        let err =
+            s.execute("sim.report.html", &json!({"study_id": "b", "include_convergence": true, "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_BUCKLE_REFUSAL), "{err}");
+        assert_eq!(converge_refusal(&WireAnalysisType::Static), None);
+        assert_eq!(converge_refusal(&WireAnalysisType::Buckle { modes: 4, shift: None }), Some(CONVERGE_BUCKLE_REFUSAL));
+        assert_eq!(converge_refusal(&WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None }), Some(CONVERGE_MODAL_REFUSAL));
     }
 }

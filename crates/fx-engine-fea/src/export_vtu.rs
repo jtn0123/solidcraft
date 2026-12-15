@@ -6,8 +6,9 @@
 //! `fea-worker` for its full volume mesh ([`fx_fea_types::WireJob::export_volume_vtu`]), keeps it
 //! in the result's cache entry and copies it out.
 //!
-//! A modal (multi-frame) result also writes every mode's shape as `Mode_N_Shape` (vector) and
-//! `Mode_N_Mag` (scalar) point data; a single static frame's output is unchanged.
+//! A modal or linear buckling (multi-frame) result also writes every mode's shape as
+//! `Mode_N_Shape` (vector) and `Mode_N_Mag` (scalar) point data; a single static frame's output
+//! is unchanged.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -77,18 +78,26 @@ fn close_array(out: &mut String) {
     out.push_str("\n        </DataArray>\n");
 }
 
-/// The mode number of frame `idx` when it is a mode shape: its `Mode N` label's `N`, else (in a
-/// multi-frame field) `idx + 1`; `None` for a static frame.
+/// The mode number of frame `idx` when it is a mode shape: the `N` of a `Mode N` in its label
+/// (`Mode 2`, `Buckling Mode 2 (λ = 3.1)`), else (in a multi-frame field) `idx + 1`; `None` for
+/// a static frame.
 #[must_use]
 pub fn frame_mode_number(field: &WireSurfaceField, idx: usize) -> Option<usize> {
     let frame = field.frame(idx)?;
     let label = frame.label.trim();
-    if let Some(rest) = label.strip_prefix("Mode")
-        && let Ok(n) = rest.trim().parse::<usize>()
-    {
+    if let Some(n) = labelled_mode_number(label) {
         return Some(n);
     }
     (field.frames.len() > 1 && !label.eq_ignore_ascii_case("static")).then_some(idx + 1)
+}
+
+/// The number right after the first `Mode` (any case) in `label`.
+fn labelled_mode_number(label: &str) -> Option<usize> {
+    let lower = label.to_ascii_lowercase();
+    let at = lower.find("mode")?;
+    let rest = lower.get(at + 4..)?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<usize>().ok()
 }
 
 /// A displacement's length, through solidcore's maths (a zero vector has length 0).
@@ -432,6 +441,49 @@ mod tests {
         assert_eq!(frame_mode_number(&mixed, 1), Some(1));
         mixed.frames[1].label = "Shape".into();
         assert_eq!(frame_mode_number(&mixed, 1), Some(2));
+    }
+
+    #[test]
+    fn buckling_vtu_writes_every_mode_shape_like_modal() {
+        let mode = |label: &str, disp: Vec<[f32; 3]>| SurfaceFrame {
+            label: label.into(),
+            max_displacement_m: 1.0,
+            fields: vec![NamedScalarField {
+                name: fx_fea_types::FIELD_DISP_MAG.into(),
+                unit: "m".into(),
+                location: FieldLocation::Node,
+                min_val: 0.0,
+                max_val: 1.0,
+                values: vec![0.0, 1.0, 0.5, 0.0],
+            }],
+            displacements_m: disp,
+        };
+        let mut buckle = field();
+        buckle.frames = vec![
+            mode("Buckling Mode 1 (λ = 3.25)", vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.5, 0.0], [0.0; 3]]),
+            mode("Buckling Mode 2 (λ = 12.5)", vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]),
+            mode("Mode 3", vec![[0.0, 0.0, 1.0]; 4]),
+        ];
+        assert_eq!((1..=3).map(|i| frame_mode_number(&buckle, i - 1)).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+        let xml = surface_vtu_string(&buckle).unwrap();
+        for k in 1..=3 {
+            assert_eq!(array(&xml, &format!("Mode_{k}_Shape")).len(), 12, "mode {k} shape");
+            assert_eq!(array(&xml, &format!("Mode_{k}_Mag")).len(), 4, "mode {k} magnitude");
+        }
+        assert_eq!(array(&xml, "Mode_2_Shape")[3..6], ["1", "0", "0"]);
+        assert_eq!(xml.matches("<DataArray").count(), xml.matches("</DataArray>").count());
+        // A single labelled buckling mode is still a mode; zero frames (tension only) export geometry alone.
+        let mut one = buckle.clone();
+        one.frames.truncate(1);
+        assert_eq!(frame_mode_number(&one, 0), Some(1));
+        assert!(surface_vtu_string(&one).unwrap().contains("Mode_1_Shape"));
+        let mut none = buckle;
+        none.frames.clear();
+        let xml = surface_vtu_string(&none).unwrap();
+        assert!(!xml.contains("Mode_"));
+        assert_eq!(labelled_mode_number("Static"), None);
+        assert_eq!(labelled_mode_number("mode"), None);
+        assert_eq!(labelled_mode_number("MODE 7x"), Some(7));
     }
 
     #[test]

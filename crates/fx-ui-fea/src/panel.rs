@@ -4,8 +4,8 @@ use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireErrorCode, WireLoad, WireLocalMeshSize,
-    WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary, WireStressJumpStats, default_modal_modes,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, WireAnalysisType, WireBucklingSummary, WireConstraint, WireError, WireErrorCode, WireLoad,
+    WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary, WireStressJumpStats,
 };
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -18,7 +18,7 @@ use crate::overlay::{
     quantity_available,
 };
 use crate::pins::{ProbeHit, fmt_value, probe_vertex};
-use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, headline_safety_factor, picked_faces};
+use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -240,10 +240,10 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             name.scroll_to_me(Some(egui::Align::TOP));
         }
         let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
-        let tip = if st.draft_modal {
-            "Create a modal (natural frequency) study on the body, using its CAD material"
-        } else {
-            "Create a static FEA study on the body, using its CAD material"
+        let tip = match st.draft_kind {
+            StudyKind::Static => "Create a static FEA study on the body, using its CAD material",
+            StudyKind::Modal => "Create a modal (natural frequency) study on the body, using its CAD material",
+            StudyKind::Buckling => "Create a linear buckling study on the body, using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -254,22 +254,23 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
                 "use_cad_material": true,
                 "mesh": mesh
             });
-            if st.draft_modal {
-                params["analysis"] = json!(WireAnalysisType::Modal { modes: default_modal_modes(), min_hz: None, max_hz: None });
+            if st.draft_kind != StudyKind::Static {
+                params["analysis"] = json!(st.draft_kind.default_analysis());
             }
             actions.push(("sim.study.create".to_owned(), params));
         }
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Type:").size(t.font_small).color(t.text_dim));
-        let mut idx = usize::from(st.draft_modal);
+        let mut idx = st.draft_kind.index();
         let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        if solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments) {
-            st.draft_modal = idx == 1;
+        let changed = ui.push_id("fx_fea_draft_kind", |ui| solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments)).inner;
+        if changed {
+            let from = default_study_name(st.draft_kind);
+            st.draft_kind = StudyKind::from_index(idx);
             // Follow the default name to the new type; a name the user typed stays.
-            let (from, to) = if st.draft_modal { (STATIC_STUDY_NAME, MODAL_STUDY_NAME) } else { (MODAL_STUDY_NAME, STATIC_STUDY_NAME) };
             if st.draft_study_name.trim() == from {
-                st.draft_study_name = to.to_owned();
+                st.draft_study_name = default_study_name(st.draft_kind).to_owned();
             }
         }
     });
@@ -285,11 +286,22 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     }
 }
 
-/// The study type selector's choices (index 1 is modal).
-const STUDY_TYPES: [&str; 2] = ["Static", "Modal"];
+/// The study type selector's choices, in [`StudyKind::ALL`]'s order.
+const STUDY_TYPES: [&str; 3] = ["Static", "Modal", "Buckling"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
+pub const BUCKLING_STUDY_NAME: &str = "Buckling Study";
+
+/// The default name of a new study of `kind`.
+#[must_use]
+pub const fn default_study_name(kind: StudyKind) -> &'static str {
+    match kind {
+        StudyKind::Static => STATIC_STUDY_NAME,
+        StudyKind::Modal => MODAL_STUDY_NAME,
+        StudyKind::Buckling => BUCKLING_STUDY_NAME,
+    }
+}
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
 pub const MAX_PANEL_MODES: u32 = 24;
 /// Animation speed choices, as multiples of the default speed.
@@ -800,6 +812,9 @@ fn show_study_editor(
     if study.analysis.is_modal() {
         hint(ui, "Loads: not used. A modal study finds free vibration, which loads do not change.");
     } else {
+        if study.analysis.is_buckle() {
+            hint(ui, "Loads are the buckling preload: each load factor (λ) multiplies them.");
+        }
         show_loads(st, study, &picks, ui, actions);
     }
 }
@@ -809,22 +824,26 @@ fn edit_done(resp: &egui::Response) -> bool {
     resp.drag_stopped() || (resp.changed() && !resp.dragged())
 }
 
-/// The study type (Static | Modal) and the modal settings: mode count and frequency window.
+/// The study type (Static | Modal | Buckling) and its settings: the modal mode count and
+/// frequency window, or the buckling mode count and shift.
 fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Study type").strong().size(t.font_small).color(t.text_dim));
-        let mut idx = usize::from(study.analysis.is_modal());
+        let current = StudyKind::of(&study.analysis);
+        let mut idx = current.index();
         let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        if solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments) {
-            let analysis = if idx == 1 {
-                WireAnalysisType::Modal { modes: default_modal_modes(), min_hz: None, max_hz: None }
-            } else {
-                WireAnalysisType::Static
-            };
+        let changed =
+            ui.push_id(("fx_fea_study_kind", &study.id), |ui| solidcraft_ui_kit::segmented(ui, &mut idx, &STUDY_TYPES, segments)).inner;
+        if changed && StudyKind::from_index(idx) != current {
+            let analysis = StudyKind::from_index(idx).default_analysis();
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
         }
     });
+    if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
+        show_buckle_settings(study, *modes, *shift, ui, actions);
+        return;
+    }
     let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis else {
         return;
     };
@@ -835,21 +854,9 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
         }
     };
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Modes:").size(t.font_small).color(t.text_dim));
-        let top = MAX_PANEL_MODES.max(*modes);
-        if ui.add_enabled(*modes > 1, egui::Button::new("−").small()).backing_on_hover_text("One mode fewer").clicked() {
-            push(actions, modes.saturating_sub(1).max(1), *min_hz, *max_hz);
-        }
-        let mut n = *modes;
-        let resp = ui.add(egui::DragValue::new(&mut n).speed(0.1).range(1..=top));
-        if edit_done(&resp) && n != *modes {
-            push(actions, n.clamp(1, top), *min_hz, *max_hz);
-        }
-        if ui.add_enabled(*modes < MAX_PANEL_MODES, egui::Button::new("+").small()).backing_on_hover_text("One mode more").clicked() {
-            push(actions, (modes + 1).min(MAX_PANEL_MODES), *min_hz, *max_hz);
-        }
-    });
+    if let Some(n) = modes_stepper(ui, *modes) {
+        push(actions, n, *min_hz, *max_hz);
+    }
     ui.horizontal_wrapped(|ui| {
         let mut window = [*min_hz, *max_hz];
         let mut changed = false;
@@ -877,6 +884,58 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
     }
     if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
         ui.label(RichText::new("The material has no density: set one to compute mass and frequencies.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// A mode-count stepper (`−`, the count, `+`) over `1..=MAX_PANEL_MODES`; returns a new count.
+fn modes_stepper(ui: &mut egui::Ui, modes: u32) -> Option<u32> {
+    let t = Tokens::get();
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Modes:").size(t.font_small).color(t.text_dim));
+        let top = MAX_PANEL_MODES.max(modes);
+        if ui.add_enabled(modes > 1, egui::Button::new("−").small()).backing_on_hover_text("One mode fewer").clicked() {
+            out = Some(modes.saturating_sub(1).max(1));
+        }
+        let mut n = modes;
+        let resp = ui.add(egui::DragValue::new(&mut n).speed(0.1).range(1..=top));
+        if edit_done(&resp) && n != modes {
+            out = Some(n.clamp(1, top));
+        }
+        if ui.add_enabled(modes < MAX_PANEL_MODES, egui::Button::new("+").small()).backing_on_hover_text("One mode more").clicked() {
+            out = Some((modes + 1).min(MAX_PANEL_MODES));
+        }
+    });
+    out
+}
+
+/// The buckling settings: the mode count and an optional load-factor shift.
+fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let push = |actions: &mut Vec<(String, Value)>, modes: u32, shift: Option<f64>| {
+        let analysis = WireAnalysisType::Buckle { modes, shift: shift.filter(|v| v.is_finite()) };
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+    };
+    if let Some(n) = modes_stepper(ui, modes) {
+        push(actions, n, shift);
+    }
+    ui.horizontal(|ui| {
+        let mut slot = shift;
+        let mut changed = false;
+        let mut on = slot.is_some();
+        if ui.checkbox(&mut on, "Shift").backing_on_hover_text("Look for load factors near this value").changed() {
+            slot = on.then_some(1.0);
+            changed = true;
+        }
+        if let Some(v) = slot.as_mut() {
+            let resp = ui.add(egui::DragValue::new(v).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ "));
+            changed |= edit_done(&resp);
+        }
+        if changed && slot != shift {
+            push(actions, modes, slot);
+        }
+    });
+    if study.constraints.is_empty() || study.loads.is_empty() {
+        hint(ui, "Linear buckling needs supports and at least one load: the load factors scale that preload.");
     }
 }
 
@@ -1148,18 +1207,22 @@ fn show_solve_bar(
             }
         } else {
             let ready = readiness.is_ok();
-            let modal = study.analysis.is_modal();
-            let tip = if modal {
-                "Mesh and extract natural frequencies and mode shapes in fea-worker"
-            } else {
-                "Mesh and run linear static FEA in fea-worker"
+            let kind = StudyKind::of(&study.analysis);
+            let tip = match kind {
+                StudyKind::Static => "Mesh and run linear static FEA in fea-worker",
+                StudyKind::Modal => "Mesh and extract natural frequencies and mode shapes in fea-worker",
+                StudyKind::Buckling => "Mesh, solve the preload and extract buckling load factors and mode shapes in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
                     *start_solve_study = Some(study.clone());
                 }
                 if !ready {
-                    let why = if modal { "Needs a material density" } else { "Add >=1 support & >=1 load" };
+                    let why = match kind {
+                        StudyKind::Modal => "Needs a material density",
+                        StudyKind::Buckling if crate::needs_mass(study) && !study.constraints.is_empty() => "Needs a material density",
+                        StudyKind::Static | StudyKind::Buckling => "Add >=1 support & >=1 load",
+                    };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
             });
@@ -1291,8 +1354,12 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 
     let sum = &res.summary;
-    if let Some(modal) = &sum.modal {
-        show_modal_results(st, ui, modal, value_color);
+    if sum.modal.is_some() || sum.buckling.is_some() {
+        if let Some(buckling) = &sum.buckling {
+            show_buckling_results(st, ui, buckling, value_color);
+        } else if let Some(modal) = &sum.modal {
+            show_modal_results(st, ui, modal, value_color);
+        }
         ui.label(
             RichText::new(format!(
                 "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
@@ -1302,38 +1369,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             .color(t.text_dim),
         );
         if is_up_to_date && let Some(sf) = &res.surface_field {
-            ui.add_space(t.space_4);
-            show_view_toggles(st, ui);
-            if st.show_overlay {
-                show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
-                // Amplitude: the mode's peak deflection as a share of the model's size.
-                let frame = st.active_frame();
-                let auto = auto_deform_scale_for_frame(sf, frame.idx);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Amplitude:").size(t.font_small).color(t.text_dim));
-                    if ui.small_button("Auto").backing_on_hover_text("Peak deflection at 8% of the model's size").clicked() {
-                        st.deform_scale = auto;
-                        *rebuild_overlay_needed = true;
-                    }
-                });
-                if auto > 0.0 && auto.is_finite() {
-                    let mut pct = f64::from(st.deform_scale / auto * AUTO_MODE_PCT);
-                    let slider_opts = Slider { format: format_pct, ..Default::default() };
-                    let top = pct.max(f64::from(4.0 * AUTO_MODE_PCT));
-                    if solidcraft_ui_kit::slider(ui, &mut pct, 0.0..=top, slider_opts).changed() && pct.is_finite() {
-                        st.deform_scale = (pct as f32) / AUTO_MODE_PCT * auto;
-                        *rebuild_overlay_needed = true;
-                    }
-                }
-                if let Some(overlay) = st.cached_overlay.clone() {
-                    show_legend(st, ui, &overlay);
-                }
-            }
-            if let Some(hit) = st.probe.clone() {
-                show_probe_readout(st, ui, &hit);
-            } else if st.probe_mode {
-                ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
-            }
+            show_mode_view(st, ui, sf, rebuild_overlay_needed);
         }
         return;
     }
@@ -1409,6 +1445,44 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 }
 
+/// The 3D view controls of a mode result (modal or buckling): view toggles, the displacement
+/// chips, the amplitude (Auto at 8% of the model's size), the legend and the probe readout.
+fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurfaceField, rebuild_overlay_needed: &mut bool) {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    show_view_toggles(st, ui);
+    if st.show_overlay && !sf.frames.is_empty() {
+        show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
+        // Amplitude: the mode's peak deflection as a share of the model's size.
+        let frame = st.active_frame();
+        let auto = auto_deform_scale_for_frame(sf, frame.idx);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Amplitude:").size(t.font_small).color(t.text_dim));
+            if ui.small_button("Auto").backing_on_hover_text("Peak deflection at 8% of the model's size").clicked() {
+                st.deform_scale = auto;
+                *rebuild_overlay_needed = true;
+            }
+        });
+        if auto > 0.0 && auto.is_finite() {
+            let mut pct = f64::from(st.deform_scale / auto * AUTO_MODE_PCT);
+            let slider_opts = Slider { format: format_pct, ..Default::default() };
+            let top = pct.max(f64::from(4.0 * AUTO_MODE_PCT));
+            if solidcraft_ui_kit::slider(ui, &mut pct, 0.0..=top, slider_opts).changed() && pct.is_finite() {
+                st.deform_scale = (pct as f32) / AUTO_MODE_PCT * auto;
+                *rebuild_overlay_needed = true;
+            }
+        }
+        if let Some(overlay) = st.cached_overlay.clone() {
+            show_legend(st, ui, &overlay);
+        }
+    }
+    if let Some(hit) = st.probe.clone() {
+        show_probe_readout(st, ui, &hit);
+    } else if st.probe_mode && !sf.frames.is_empty() {
+        ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
+    }
+}
+
 /// The automatic mode-shape amplitude, as a percentage of the model's size.
 const AUTO_MODE_PCT: f32 = 8.0;
 
@@ -1418,11 +1492,11 @@ fn show_quantity_chips(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::Wir
     let frame = st.active_frame();
     ui.add_space(t.space_2);
     ui.horizontal_wrapped(|ui| {
-        for q in ResultQuantity::ALL.into_iter().filter(|q| !frame.modal || q.is_displacement()) {
+        for q in ResultQuantity::ALL.into_iter().filter(|q| !frame.is_mode || q.is_displacement()) {
             let available = quantity_available(sf, frame, q);
-            let chip = ui.add_enabled(available, egui::Button::selectable(st.quantity == q, q.short_label_for(frame.modal)));
+            let chip = ui.add_enabled(available, egui::Button::selectable(st.quantity == q, q.short_label_for(frame.is_mode)));
             let chip =
-                if available { chip.backing_on_hover_text(q.label_for(frame.modal)) } else { chip.backing_on_hover_text("Not in these results") };
+                if available { chip.backing_on_hover_text(q.label_for(frame.is_mode)) } else { chip.backing_on_hover_text("Not in these results") };
             if chip.clicked() && st.quantity != q {
                 st.quantity = q;
                 st.range_override = None;
@@ -1456,21 +1530,129 @@ fn show_modal_results(st: &mut State, ui: &mut egui::Ui, modal: &WireModalSummar
 
     let active = st.active_frame().idx;
     let mut pick: Option<usize> = None;
-    egui::Grid::new("fx_fea_mode_table").num_columns(5).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
-        for head in ["#", "Freq (Hz)", "Eff X %", "Eff Y %", "Eff Z %"] {
+    egui::Grid::new("fx_fea_mode_table")
+        .num_columns(5)
+        .min_col_width(24.0)
+        .spacing(Vec2::new(t.space_6, t.space_2))
+        .striped(true)
+        .show(ui, |ui| {
+            for head in ["#", "Freq (Hz)", "X %", "Y %", "Z %"] {
+                ui.label(RichText::new(head).size(t.font_small).strong().color(t.text_dim));
+            }
+            ui.end_row();
+            for (i, m) in modal.modes.iter().enumerate() {
+                let label = if m.is_rigid_body { format!("{} (rigid)", m.mode_number) } else { m.mode_number.to_string() };
+                if ui
+                    .add(egui::Button::selectable(i == active, RichText::new(label).size(t.font_small)).wrap_mode(egui::TextWrapMode::Extend))
+                    .backing_on_hover_text("Show this mode shape")
+                    .clicked()
+                {
+                    pick = Some(i);
+                }
+                if ui
+                    .add(
+                        egui::Button::selectable(i == active, RichText::new(fmt_value(m.frequency_hz as f32)).size(t.font_small))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .clicked()
+                {
+                    pick = Some(i);
+                }
+                for r in m.effective_mass_ratio {
+                    ui.label(RichText::new(format!("{:.1}", r * 100.0)).size(t.font_small).color(t.text));
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(i) = pick {
+        st.set_active_mode(i);
+    }
+    let title = modal.modes.get(st.active_frame().idx).map(|m| format!("Mode {} · {} Hz", m.mode_number, fmt_value(m.frequency_hz as f32)));
+    show_animation_bar(st, ui, title);
+}
+
+/// The colour of a buckling load factor: at or below 1 the part buckles under its preload
+/// (`error`), below 2 the margin is low (`warning`), else it is a healthy margin.
+#[must_use]
+pub fn load_factor_color(lambda: f64) -> Color32 {
+    let t = Tokens::get();
+    if !lambda.is_finite() || lambda <= 1.0 {
+        t.error
+    } else if lambda < 2.0 {
+        t.warning
+    } else {
+        t.form_success
+    }
+}
+
+/// Fallback conservative note when the worker sent none.
+const BUCKLING_CONSERVATIVE_NOTE: &str =
+    "Linear buckling assumes perfect geometry and elastic material: real parts with imperfections usually buckle at a lower load.";
+
+/// Linear buckling results: the always-shown conservative warning, the BLF₁ headline, the
+/// clickable load-factor table and the shared animation bar.
+fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBucklingSummary, value_color: Color32) {
+    let t = Tokens::get();
+    let warning = if buckling.conservative_warning.trim().is_empty() { BUCKLING_CONSERVATIVE_NOTE } else { buckling.conservative_warning.as_str() };
+    egui::Frame::new()
+        .fill(t.warning.gamma_multiply(0.18))
+        .stroke(Stroke::new(1.0, t.warning))
+        .corner_radius(t.radius_sm)
+        .inner_margin(t.space_6)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Conservative upper bound").strong().size(t.font_small).color(t.warning));
+            ui.add(egui::Label::new(RichText::new(warning).size(t.font_small).color(t.text)).wrap());
+        });
+    ui.add_space(t.space_2);
+    match buckling.modes.first() {
+        Some(first) => {
+            let color = load_factor_color(first.load_factor);
+            ui.label(RichText::new(format!("Critical BLF₁ = {}", fmt_value(first.load_factor as f32))).strong().color(color));
+            if !first.load_factor.is_finite() || first.load_factor <= 1.0 {
+                ui.add(egui::Label::new(RichText::new("Buckles at or below the applied preload (λ ≤ 1).").size(t.font_small).color(t.error)).wrap());
+            }
+        }
+        None => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No positive buckling load factor: the loads do not buckle the part (for example pure tension).")
+                        .size(t.font_small)
+                        .color(value_color),
+                )
+                .wrap(),
+            );
+        }
+    }
+    if !buckling.negative_load_factors.is_empty() {
+        let list: Vec<String> = buckling.negative_load_factors.iter().map(|l| fmt_value(*l as f32)).collect();
+        ui.add(
+            egui::Label::new(RichText::new(format!("Reversed loads would buckle at λ = {}", list.join(", "))).size(t.font_small).color(t.text_dim))
+                .wrap(),
+        )
+        .backing_on_hover_text("Negative load factors: the part buckles if the loads are reversed, at that magnitude");
+    }
+    if buckling.modes.is_empty() {
+        return;
+    }
+
+    let active = st.active_frame().idx;
+    let mut pick: Option<usize> = None;
+    egui::Grid::new("fx_fea_buckling_mode_table").num_columns(2).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+        for head in ["Mode", "Load Factor (λ)"] {
             ui.label(RichText::new(head).size(t.font_small).strong().color(t.text_dim));
         }
         ui.end_row();
-        for (i, m) in modal.modes.iter().enumerate() {
-            let label = if m.is_rigid_body { format!("{} (rigid)", m.mode_number) } else { m.mode_number.to_string() };
-            if ui.selectable_label(i == active, RichText::new(label).size(t.font_small)).backing_on_hover_text("Show this mode shape").clicked() {
+        for (i, m) in buckling.modes.iter().enumerate() {
+            if ui
+                .selectable_label(i == active, RichText::new(m.mode_number.to_string()).size(t.font_small))
+                .backing_on_hover_text("Show this buckling mode shape")
+                .clicked()
+            {
                 pick = Some(i);
             }
-            if ui.selectable_label(i == active, RichText::new(fmt_value(m.frequency_hz as f32)).size(t.font_small)).clicked() {
+            let text = RichText::new(fmt_value(m.load_factor as f32)).size(t.font_small).color(load_factor_color(m.load_factor));
+            if ui.selectable_label(i == active, text).clicked() {
                 pick = Some(i);
-            }
-            for r in m.effective_mass_ratio {
-                ui.label(RichText::new(format!("{:.1}", r * 100.0)).size(t.font_small).color(t.text));
             }
             ui.end_row();
         }
@@ -1478,17 +1660,18 @@ fn show_modal_results(st: &mut State, ui: &mut egui::Ui, modal: &WireModalSummar
     if let Some(i) = pick {
         st.set_active_mode(i);
     }
-    show_animation_bar(st, ui, modal);
+    if st.mode_frame_count() == 0 {
+        return;
+    }
+    let title = buckling.modes.get(st.active_frame().idx).map(|m| format!("Mode {} · λ = {}", m.mode_number, fmt_value(m.load_factor as f32)));
+    show_animation_bar(st, ui, title);
 }
 
-/// Play / Pause, speed chips and the phase slider (which works while paused).
-fn show_animation_bar(st: &mut State, ui: &mut egui::Ui, modal: &WireModalSummary) {
+/// Play / Pause, speed chips and the phase slider (which works while paused), under `title`.
+fn show_animation_bar(st: &mut State, ui: &mut egui::Ui, title: Option<String>) {
     let t = Tokens::get();
-    let idx = st.active_frame().idx;
-    if let Some(m) = modal.modes.get(idx) {
-        ui.label(
-            RichText::new(format!("Mode {} · {} Hz", m.mode_number, fmt_value(m.frequency_hz as f32))).size(t.font_small).strong().color(t.text),
-        );
+    if let Some(title) = title {
+        ui.label(RichText::new(title).size(t.font_small).strong().color(t.text));
     }
     ui.horizontal_wrapped(|ui| {
         let (label, tip) = if st.anim_playing { ("Pause", "Hold the mode shape where it is") } else { ("Play", "Animate the mode shape") };
@@ -1666,14 +1849,14 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
     if let Some(res) = current {
         // A mode shape has no stress, so no stress-jump estimate.
-        if res.summary.modal.is_none() {
+        if res.summary.modal.is_none() && res.summary.buckling.is_none() {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
         }
         show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if !study.analysis.is_modal() {
+    if study.analysis.is_static() {
         let ready = !study.constraints.is_empty() && !study.loads.is_empty() && !st.is_running();
         let tip = if st.probe.is_some() && st.is_overlay_valid() {
             "Solve on Coarse, Medium and Fine meshes and track the stress at the probe"
@@ -1689,7 +1872,7 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     {
         let _ = study;
     }
-    if let Some(why) = st.last_converge_error.as_ref().filter(|_| !study.analysis.is_modal()) {
+    if let Some(why) = st.last_converge_error.as_ref().filter(|_| study.analysis.is_static()) {
         ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
     }
     if let Some(report) = st.current_convergence() {
@@ -1822,7 +2005,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
 fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
     let t = Tokens::get();
     let r = &hit.readout;
-    let modal = st.active_frame().modal;
+    let modal = st.active_frame().is_mode;
     let mut clear = false;
     ui.add_space(t.space_4);
     egui::Frame::new().fill(t.panel_header).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius_sm).inner_margin(t.space_6).show(ui, |ui| {
@@ -2048,8 +2231,70 @@ mod tests {
         assert!(frame(&mut st, &s).is_empty());
 
         // The new-study row with the Modal type chosen.
-        let mut st = State { open: true, draft_modal: true, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Modal, ..Default::default() };
         assert_eq!(st.draft_study_name, STATIC_STUDY_NAME);
         assert!(frame(&mut st, &s).is_empty());
+    }
+
+    #[test]
+    fn buckling_study_card_shows_setup_loads_results_table_and_animation_without_actions() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "bk", "name": BUCKLING_STUDY_NAME, "body": "Bar", "analysis": {"kind": "buckle"}})).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert_eq!(study.analysis, WireAnalysisType::Buckle { modes: 4, shift: None });
+        // A new buckling study waits for its supports and preload.
+        assert!(crate::study_readiness(&study, crate::solve_density(&s, &study)).is_err());
+        let mut st = State { open: true, selected_study_id: Some("bk".into()), ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty(), "setup only: drawing sends nothing");
+
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "bk", "analysis": {"kind": "buckle", "modes": 6, "shift": 1.5},
+                "constraints": [{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Press", "face_names": ["F1:+x"], "force_n": [-1000.0, 0.0, 0.0]}]}),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert!(crate::study_readiness(&study, None).is_ok(), "supports + a surface load: ready without a density");
+        assert!(frame(&mut st, &s).is_empty());
+        // The Mesh Study refuses a buckling study.
+        assert_eq!(crate::converge_selected(&mut st, &s), Err(fx_engine_fea::CONVERGE_BUCKLE_REFUSAL.to_owned()));
+
+        // Positive modes on screen: table, warning, animation; switching modes and playing send nothing.
+        let mut st = crate::tests_support::armed_buckling_state(&s, "bk", "Bar", &[0.8, 3.0], vec![-2.0]);
+        assert!(frame(&mut st, &s).is_empty());
+        st.set_active_mode(1);
+        st.set_anim_playing(true);
+        st.probe_mode = true;
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.active_frame(), crate::overlay::FrameSel::mode(1), "drawing keeps the chosen mode");
+
+        // Tension only: no positive mode, no frames; the card still draws without panicking.
+        let mut st = crate::tests_support::armed_buckling_state(&s, "bk", "Bar", &[], vec![-7.5, -20.0]);
+        st.probe_mode = true;
+        st.set_anim_playing(true);
+        assert!(frame(&mut st, &s).is_empty());
+        let mut st = crate::tests_support::armed_buckling_state(&s, "bk", "Bar", &[], Vec::new());
+        if let Some(b) = st.last_result.as_mut().and_then(|r| r.summary.buckling.as_mut()) {
+            b.conservative_warning.clear();
+        }
+        assert!(frame(&mut st, &s).is_empty());
+
+        // The new-study row with the Buckling type chosen, and its default name following the type.
+        let mut st = State { open: true, draft_kind: StudyKind::Buckling, ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(default_study_name(StudyKind::Buckling), BUCKLING_STUDY_NAME);
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+    }
+
+    #[test]
+    fn load_factor_colours_follow_the_margin() {
+        let t = Tokens::get();
+        assert_eq!(load_factor_color(0.5), t.error);
+        assert_eq!(load_factor_color(1.0), t.error);
+        assert_eq!(load_factor_color(f64::NAN), t.error);
+        assert_eq!(load_factor_color(1.5), t.warning);
+        assert_eq!(load_factor_color(2.0), t.form_success);
+        assert_eq!(load_factor_color(40.0), t.form_success);
     }
 }

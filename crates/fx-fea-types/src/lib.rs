@@ -98,7 +98,8 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Which analysis a study runs: linear static (the Phase 1–2 default) or modal (natural frequencies).
+/// Which analysis a study runs: linear static (the Phase 1–2 default), modal (natural
+/// frequencies) or linear buckling (load factors of the applied preload).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireAnalysisType {
@@ -117,6 +118,21 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_hz: Option<f64>,
     },
+    /// Linear (eigenvalue) buckling: load factors that scale the static preload to instability.
+    Buckle {
+        /// Number of buckling modes to extract.
+        #[serde(default = "default_buckle_modes")]
+        modes: u32,
+        /// Optional spectral shift: the eigen-solver looks for load factors near this value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shift: Option<f64>,
+    },
+}
+
+/// Default number of modes a linear buckling study extracts.
+#[must_use]
+pub fn default_buckle_modes() -> u32 {
+    4
 }
 
 /// Default number of modes a modal study extracts.
@@ -137,6 +153,39 @@ impl WireAnalysisType {
     pub fn is_modal(&self) -> bool {
         matches!(self, Self::Modal { .. })
     }
+
+    /// `true` for [`WireAnalysisType::Buckle`].
+    #[must_use]
+    pub fn is_buckle(&self) -> bool {
+        matches!(self, Self::Buckle { .. })
+    }
+}
+
+/// One extracted linear buckling mode (Phase 3B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBuckleModeInfo {
+    /// 1-based mode number in ascending load-factor order.
+    pub mode_number: usize,
+    /// Buckling load factor (λ): the multiple of the applied loads at which this mode buckles.
+    pub load_factor: f64,
+}
+
+/// Linear buckling results block of [`WireResultSummary`] (Phase 3B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBucklingSummary {
+    /// Positive-load-factor modes in ascending order; frame `k` of the surface field is `modes[k]`.
+    pub modes: Vec<WireBuckleModeInfo>,
+    /// Negative load factors found: the part would buckle if the loads were reversed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub negative_load_factors: Vec<f64>,
+    /// Spectral shift the solver used, when one was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<f64>,
+    /// How many extracted load factors lie below `shift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below_shift: Option<usize>,
+    /// Always-shown note that linear buckling over-predicts the real collapse load.
+    pub conservative_warning: String,
 }
 
 /// One extracted vibration mode (Phase 3A).
@@ -458,6 +507,9 @@ pub struct WireResultSummary {
     /// Modal results (Phase 3A); absent for static solves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<WireModalSummary>,
+    /// Linear buckling results (Phase 3B); absent for static and modal solves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling: Option<WireBucklingSummary>,
 }
 
 /// Volume-mesh quality statistics reported by `fea-worker`.
@@ -1382,6 +1434,7 @@ mod tests {
             stress_jump: None,
             volume_vtu_file: None,
             modal: None,
+            buckling: None,
         };
         let sum_json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
@@ -1707,6 +1760,97 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    fn sample_buckling_summary() -> WireBucklingSummary {
+        WireBucklingSummary {
+            modes: vec![WireBuckleModeInfo { mode_number: 1, load_factor: 3.25 }, WireBuckleModeInfo { mode_number: 2, load_factor: 12.5 }],
+            negative_load_factors: vec![-4.0],
+            shift: Some(1.0),
+            below_shift: Some(0),
+            conservative_warning: "Linear buckling over-predicts the collapse load".into(),
+        }
+    }
+
+    #[test]
+    fn buckle_analysis_defaults_and_roundtrips() {
+        let buckle = WireAnalysisType::Buckle { modes: 6, shift: Some(2.5) };
+        let text = serde_json::to_string(&buckle).unwrap();
+        assert_eq!(text, r#"{"kind":"buckle","modes":6,"shift":2.5}"#);
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), buckle);
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind":"buckle"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::Buckle { modes: default_buckle_modes(), shift: None });
+        assert_eq!(default_buckle_modes(), 4);
+        assert_eq!(serde_json::to_string(&bare).unwrap(), r#"{"kind":"buckle","modes":4}"#, "an unset shift is omitted");
+        assert!(bare.is_buckle() && !bare.is_modal() && !bare.is_static());
+        assert!(!WireAnalysisType::Static.is_buckle());
+
+        let mut study = sample_study();
+        study.analysis = buckle.clone();
+        let text = serde_json::to_string(&study).unwrap();
+        assert!(text.contains(r#""analysis":{"kind":"buckle","modes":6,"shift":2.5}"#), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), study);
+    }
+
+    #[test]
+    fn buckling_summary_roundtrips_omits_empty_extras_and_is_absent_for_static() {
+        let full = sample_buckling_summary();
+        let text = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<WireBucklingSummary>(&text).unwrap(), full);
+
+        let tension = WireBucklingSummary {
+            modes: Vec::new(),
+            negative_load_factors: Vec::new(),
+            shift: None,
+            below_shift: None,
+            conservative_warning: "w".into(),
+        };
+        let text = serde_json::to_string(&tension).unwrap();
+        assert_eq!(text, r#"{"modes":[],"conservative_warning":"w"}"#);
+        assert_eq!(serde_json::from_str::<WireBucklingSummary>(&text).unwrap(), tension);
+
+        // A static summary carries no `buckling` key; a buckling one round-trips through it.
+        let mut summary: WireResultSummary = serde_json::from_value(serde_json::json!({"protocol_version":2,"job_id":"j","study_id":"s",
+            "node_count":4,"element_count":1,"dof_count":12,"equation_count":12,"factor_entries":1,"mesh_volume_m3":1e-6,
+            "cad_volume_error_rel":null,"min_scaled_jacobian":0.5,"straightened_edges":0,"unsnapped_vertices":0,
+            "max_displacement_m":1e-6,"max_von_mises_pa":1.0,"min_safety_factor":null,"applied_force_n":[0.0,0.0,0.0],
+            "reaction_force_n":[0.0,0.0,0.0],"equilibrium_error_rel":0.0,"strain_energy_j":0.0,"mesh_elapsed_ms":1,
+            "solve_elapsed_ms":1,"warnings":[]}))
+        .unwrap();
+        assert!(summary.buckling.is_none());
+        assert!(!serde_json::to_string(&summary).unwrap().contains("buckling"));
+        summary.buckling = Some(full);
+        let text = serde_json::to_string(&summary).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), summary);
+    }
+
+    #[test]
+    fn buckle_parameters_invalidate_only_the_solve_hash() {
+        let fp = "p2:0.2.0:abc:def";
+        let base_study = sample_study();
+        let base = compute_staleness_keys("geo", &base_study, fp);
+        let with = |a: WireAnalysisType| {
+            let mut s = base_study.clone();
+            s.analysis = a;
+            compute_staleness_keys("geo", &s, fp)
+        };
+        let b4 = with(WireAnalysisType::Buckle { modes: 4, shift: None });
+        let b6 = with(WireAnalysisType::Buckle { modes: 6, shift: None });
+        let b4_shift = with(WireAnalysisType::Buckle { modes: 4, shift: Some(1.0) });
+        let m4 = with(WireAnalysisType::Modal { modes: 4, min_hz: None, max_hz: None });
+        for k in [&b4, &b6, &b4_shift] {
+            assert_eq!(k.mesh_hash, base.mesh_hash);
+            assert_eq!(k.stiffness_hash, base.stiffness_hash);
+            assert_ne!(k.solve_hash, base.solve_hash, "static vs buckling must not share a cache");
+            assert_ne!(k.solve_hash, m4.solve_hash, "modal vs buckling must not share a cache");
+        }
+        assert_ne!(b4.solve_hash, b6.solve_hash);
+        assert_ne!(b4.solve_hash, b4_shift.solve_hash);
+        // The buckling solve hash mixes the analysis exactly as the modal one does.
+        let mut study = base_study.clone();
+        study.analysis = WireAnalysisType::Buckle { modes: 4, shift: None };
+        let expected = hash_stage("solve", &base.stiffness_hash, &(PROTOCOL_VERSION, fp, &study.loads, &study.analysis));
+        assert_eq!(b4.solve_hash, expected);
     }
 
     #[test]

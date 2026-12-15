@@ -331,12 +331,16 @@ pub fn run_convergence_study(
     converge_prepared(&prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
 }
 
-/// The 3-level study tracks peak stress, which a modal study does not compute.
+/// The 3-level study tracks peak stress, which modal and linear buckling studies do not compute.
 fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
-    if study.analysis.is_modal() {
-        return Err(crate::invalid_input(crate::CONVERGE_MODAL_REFUSAL, Some(&study.name), "Run the modal study with Solve instead"));
+    match crate::converge_refusal(&study.analysis) {
+        None => Ok(()),
+        Some(refusal) => {
+            let hint =
+                if study.analysis.is_buckle() { "Run the buckling study with Solve instead" } else { "Run the modal study with Solve instead" };
+            Err(crate::invalid_input(refusal, Some(&study.name), hint))
+        }
     }
-    Ok(())
 }
 
 /// [`run_convergence_study`] on already prepared geometry.
@@ -518,6 +522,11 @@ mod tests {
         let err = run_convergence_study("{}", &modal, crate::default_exchange_tolerance(), None, None, None, None, None, None).unwrap_err();
         assert_eq!(err.message, crate::CONVERGE_MODAL_REFUSAL);
         assert!(refuse_modal(&study()).is_ok());
+        let mut buckle = study();
+        buckle.analysis = fx_fea_types::WireAnalysisType::Buckle { modes: 4, shift: None };
+        let err = refuse_modal(&buckle).unwrap_err();
+        assert!(err.message.contains(crate::CONVERGE_BUCKLE_REFUSAL), "{}", err.message);
+        assert!(err.wire_error.as_deref().and_then(|e| e.hint.as_deref()).is_some_and(|h| h.contains("buckling")));
     }
 
     #[test]

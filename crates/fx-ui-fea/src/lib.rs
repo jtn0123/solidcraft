@@ -4,8 +4,8 @@
 //! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the banded 3D
 //! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
 //! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
-//! singularity, and `.vtu` / HTML report exports of the results on screen. Modal results show one
-//! mode shape at a time, animated harmonically with a sine lookup table.
+//! singularity, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
+//! results show one mode shape at a time, animated harmonically with a sine lookup table.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,10 @@ pub mod pins;
 use std::path::PathBuf;
 
 use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob};
-use fx_fea_types::{ConvergenceReport, FeaStudy, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress};
+use fx_fea_types::{
+    ConvergenceReport, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress, default_buckle_modes,
+    default_modal_modes,
+};
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_viewport::AnalysisMode;
@@ -57,6 +60,59 @@ pub enum ResultStatus {
     },
 }
 
+/// The kind of analysis a study runs, as the panel's Study Type selector offers it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StudyKind {
+    /// Linear static stress.
+    #[default]
+    Static,
+    /// Natural frequencies and mode shapes.
+    Modal,
+    /// Linear buckling load factors and mode shapes.
+    Buckling,
+}
+
+impl StudyKind {
+    /// Every kind, in the selector's order.
+    pub const ALL: [StudyKind; 3] = [StudyKind::Static, StudyKind::Modal, StudyKind::Buckling];
+
+    /// The kind of `analysis`.
+    #[must_use]
+    pub const fn of(analysis: &WireAnalysisType) -> Self {
+        match analysis {
+            WireAnalysisType::Static => StudyKind::Static,
+            WireAnalysisType::Modal { .. } => StudyKind::Modal,
+            WireAnalysisType::Buckle { .. } => StudyKind::Buckling,
+        }
+    }
+
+    /// The selector index of this kind.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            StudyKind::Static => 0,
+            StudyKind::Modal => 1,
+            StudyKind::Buckling => 2,
+        }
+    }
+
+    /// The kind at selector index `idx` (out of range: static).
+    #[must_use]
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or_default()
+    }
+
+    /// A new study's analysis of this kind, with default settings.
+    #[must_use]
+    pub fn default_analysis(self) -> WireAnalysisType {
+        match self {
+            StudyKind::Static => WireAnalysisType::Static,
+            StudyKind::Modal => WireAnalysisType::Modal { modes: default_modal_modes(), min_hz: None, max_hz: None },
+            StudyKind::Buckling => WireAnalysisType::Buckle { modes: default_buckle_modes(), shift: None },
+        }
+    }
+}
+
 /// A copy of one setup item being edited in place in the panel; Save sends it back with
 /// `sim.study.update`, Cancel drops it.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,8 +137,8 @@ pub struct State {
     pub draft_study_name: String,
     pub draft_body: String,
     pub draft_material_idx: usize,
-    /// The new study's analysis kind: static (`false`) or modal (`true`).
-    pub draft_modal: bool,
+    /// The new study's analysis kind (Static | Modal | Buckling).
+    pub draft_kind: StudyKind,
     /// Kind chosen in the "Add support" builder (index into the panel's support kinds).
     pub draft_bc_kind: usize,
     /// Parameters of the support the builder adds next (names and faces are set on Add).
@@ -141,7 +197,7 @@ pub struct State {
     pub last_export_notice: Option<String>,
     /// `last_export_notice` reports a failure.
     pub export_notice_is_error: bool,
-    /// The mode shown of a modal result (frame index: mode `active_mode_idx + 1`).
+    /// The mode shown of a modal or buckling result (frame index: mode `active_mode_idx + 1`).
     pub active_mode_idx: usize,
     /// The mode shape is animating.
     pub anim_playing: bool,
@@ -151,7 +207,7 @@ pub struct State {
     pub anim_speed_hz: f32,
     /// `egui` time of the last animated frame (`None` while not animating).
     anim_last_time: Option<f64>,
-    /// The animation was reset: the next modal result shown takes its display defaults again.
+    /// The animation was reset: the next mode result shown takes its display defaults again.
     anim_was_reset: bool,
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
@@ -270,7 +326,7 @@ impl Default for State {
             draft_study_name: panel::STATIC_STUDY_NAME.to_owned(),
             draft_body: String::new(),
             draft_material_idx: 0,
-            draft_modal: false,
+            draft_kind: StudyKind::Static,
             draft_bc_kind: 0,
             draft_bc: panel::bc_template(0),
             draft_load_kind: 0,
@@ -397,34 +453,51 @@ impl State {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
-    /// The results on screen are a modal solve (mode shapes, natural frequencies).
+    /// The results on screen are mode shapes: a modal solve (natural frequencies) or a linear
+    /// buckling solve (load factors). Both share the mode table, switching and animation.
     #[must_use]
-    pub fn is_modal_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(|r| r.summary.modal.is_some())
+    pub fn is_mode_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_mode_solve)
     }
 
-    /// The frame drawn: the active mode of a modal result (clamped to its frames), else frame 0.
+    /// The results on screen are a linear buckling solve.
+    #[must_use]
+    pub fn is_buckling_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(|r| r.summary.buckling.is_some())
+    }
+
+    /// How many mode-shape frames the results on screen carry (0 for a tension-only buckling solve).
+    #[must_use]
+    pub fn mode_frame_count(&self) -> usize {
+        self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).map_or(0, |sf| sf.frames.len())
+    }
+
+    /// The frame drawn: the active mode of a mode result (clamped to its frames), else frame 0.
     #[must_use]
     pub fn active_frame(&self) -> FrameSel {
-        if !self.is_modal_result() {
+        if !self.is_mode_result() {
             return FrameSel::STATIC;
         }
         let frames = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).map_or(0, |sf| sf.frames.len());
         FrameSel::mode(self.active_mode_idx.min(frames.saturating_sub(1)))
     }
 
-    /// The deformation drawn now: a modal result swings `deform_scale` by `sin(2π phase)`.
+    /// The deformation drawn now: a mode result swings `deform_scale` by `sin(2π phase)`.
     #[must_use]
     pub fn display_deform_scale(&self) -> f32 {
-        if self.is_modal_result() { self.deform_scale * lut_sin(self.anim_phase) } else { self.deform_scale }
+        if self.is_mode_result() { self.deform_scale * lut_sin(self.anim_phase) } else { self.deform_scale }
     }
 
-    /// Show mode `idx` of the modal result on screen (rescaled to its own shape).
+    /// Show mode `idx` of the mode result on screen (rescaled to its own shape).
     pub fn set_active_mode(&mut self, idx: usize) {
-        if !self.is_modal_result() {
+        if !self.is_mode_result() {
             return;
         }
-        let frames = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).map_or(0, |sf| sf.frames.len());
+        let frames = self.mode_frame_count();
+        if frames == 0 {
+            // A buckling solve with no positive mode has no shape to show.
+            return;
+        }
         let idx = idx.min(frames.saturating_sub(1));
         if idx == self.active_mode_idx && self.cached_overlay.as_ref().is_some_and(|o| o.frame.idx == idx) {
             return;
@@ -446,7 +519,7 @@ impl State {
     /// Set the animation phase (wrapped into `[0, 1)`) and redraw: the phase slider, also paused.
     pub fn set_anim_phase(&mut self, phase: f32) {
         self.anim_phase = if phase.is_finite() { phase.rem_euclid(1.0) } else { 0.0 };
-        if self.is_modal_result() {
+        if self.is_mode_result() {
             self.rebuild_overlay();
         }
     }
@@ -460,20 +533,22 @@ impl State {
         self.anim_was_reset = true;
     }
 
-    /// Display defaults for `completed` about to become the results on screen. A modal result
-    /// shows mode 1 at its peak, paused, as its amplitude; with `fresh` (a new solve) this always
-    /// happens, else only when the study or the analysis kind changed or the animation was reset.
+    /// Display defaults for `completed` about to become the results on screen. A mode result
+    /// (modal or buckling) shows mode 1 at its peak, paused, as its amplitude; with `fresh` (a new
+    /// solve) this always happens, else only when the study or the analysis kind changed or the
+    /// animation was reset.
     fn adopt_display_defaults(&mut self, completed: &CompletedSolve, fresh: bool) {
         let same_study = self.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
-        let was_modal = self.is_modal_result();
+        let was_modal = self.is_mode_result();
+        let kind_changed = self.is_buckling_result() != completed.summary.buckling.is_some();
         let Some(sf) = completed.surface_field.as_ref() else {
             if !same_study {
                 self.deform_scale = 0.0;
             }
             return;
         };
-        if completed.summary.modal.is_some() {
-            if fresh || !same_study || !was_modal || self.anim_was_reset {
+        if is_mode_solve(completed) {
+            if fresh || !same_study || !was_modal || kind_changed || self.anim_was_reset {
                 self.quantity = ResultQuantity::DisplacementMagMm;
                 self.active_mode_idx = 0;
                 self.deform_scale = auto_deform_scale_for_frame(sf, 0);
@@ -584,7 +659,7 @@ impl State {
             return;
         };
         let prev_normals = self.cached_overlay.as_ref().map(|o| o.normals.as_slice());
-        let overlay = if self.is_modal_result() {
+        let overlay = if self.is_mode_result() {
             build_overlay_for_frame(res.body.clone(), sf, self.active_frame(), self.quantity, self.display_deform_scale(), prev_normals)
         } else {
             build_overlay(res.body.clone(), sf, self.quantity, self.deform_scale, prev_normals)
@@ -748,8 +823,8 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
-    if study.analysis.is_modal() {
-        return Err(fx_engine_fea::CONVERGE_MODAL_REFUSAL.to_owned());
+    if let Some(refusal) = fx_engine_fea::converge_refusal(&study.analysis) {
+        return Err(refusal.to_owned());
     }
     if study.constraints.is_empty() || study.loads.is_empty() {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
@@ -858,21 +933,47 @@ pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
 }
 
 /// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
-/// a positive density (`density_kg_m3`, the solved-with material's) but neither supports nor loads.
+/// a positive density (`density_kg_m3`, the solved-with material's) but neither supports nor loads;
+/// a linear buckling study needs a support and a load (its preload), plus a density only when a
+/// gravity or centrifugal load needs mass.
 ///
 /// # Errors
 /// What the study still lacks, in words for the panel.
 pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(), String> {
-    if study.analysis.is_modal() {
-        if !density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
-            return Err(format!("Modal study `{}` needs a material with a positive density", study.name));
+    let has_density = density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0);
+    match study.analysis {
+        WireAnalysisType::Modal { .. } => {
+            if !has_density {
+                return Err(format!("Modal study `{}` needs a material with a positive density", study.name));
+            }
+            return Ok(());
         }
-        return Ok(());
+        WireAnalysisType::Buckle { .. } => {
+            if study.constraints.is_empty() || study.loads.is_empty() {
+                return Err(format!("Buckling study `{}` needs at least one support and one load (the preload)", study.name));
+            }
+            if needs_mass(study) && !has_density {
+                return Err(format!("Buckling study `{}` has a gravity or centrifugal load: its material needs a positive density", study.name));
+            }
+            return Ok(());
+        }
+        WireAnalysisType::Static => {}
     }
     if study.constraints.is_empty() || study.loads.is_empty() {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
     Ok(())
+}
+
+/// Whether `study` has a load that needs the material's mass (gravity or centrifugal).
+#[must_use]
+pub fn needs_mass(study: &FeaStudy) -> bool {
+    study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }))
+}
+
+/// Whether `completed` holds mode shapes (a modal or a linear buckling solve).
+fn is_mode_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.modal.is_some() || completed.summary.buckling.is_some()
 }
 
 /// Cancel an active background FEA solve (Escape key hook).
@@ -896,10 +997,11 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
     st.refresh_glyphs(session);
 }
 
-/// Whether the mode-shape animation runs this frame: playing, overlay shown and valid, modal.
+/// Whether the mode-shape animation runs this frame: playing, overlay shown and valid, and a
+/// modal or buckling result with at least one mode shape.
 #[must_use]
 pub fn animation_active(st: &State) -> bool {
-    st.anim_playing && st.show_overlay && st.is_overlay_valid() && st.is_modal_result()
+    st.anim_playing && st.show_overlay && st.is_overlay_valid() && st.is_mode_result() && st.mode_frame_count() > 0
 }
 
 /// Advance the mode-shape animation by the frame's elapsed time and redraw. Asks for a repaint
@@ -1326,6 +1428,7 @@ pub(crate) mod tests_support {
                 stress_jump: None,
                 volume_vtu_file: None,
                 modal: None,
+                buckling: None,
             },
             surface_field: Some(sample_surface_field()),
         }
@@ -1374,6 +1477,38 @@ pub(crate) mod tests_support {
         done
     }
 
+    /// A buckling solve: positive load factors `factors` (one normalised frame each, labelled the
+    /// way the worker labels them) and reversed-load factors `negative`.
+    pub(crate) fn sample_completed_buckling(study_id: &str, body: &str, factors: &[f64], negative: Vec<f64>) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.max_von_mises_pa = 0.0;
+        done.summary.min_safety_factor = None;
+        done.summary.buckling = Some(fx_fea_types::WireBucklingSummary {
+            modes: factors.iter().enumerate().map(|(i, l)| fx_fea_types::WireBuckleModeInfo { mode_number: i + 1, load_factor: *l }).collect(),
+            negative_load_factors: negative,
+            shift: None,
+            below_shift: None,
+            conservative_warning: "Linear buckling is a conservative upper bound: imperfections lower the real load".into(),
+        });
+        let mut sf = sample_modal_field();
+        sf.frames.truncate(factors.len());
+        for (frame, l) in sf.frames.iter_mut().zip(factors) {
+            frame.label = format!("{} (λ = {l})", frame.label.replace("Mode", "Buckling Mode"));
+        }
+        done.surface_field = Some(sf);
+        done
+    }
+
+    /// [`armed_state`] showing a fresh buckling solve with load factors `factors`.
+    pub(crate) fn armed_buckling_state(session: &Session, study_id: &str, body: &str, factors: &[f64], negative: Vec<f64>) -> State {
+        let mut st = armed_state(session, study_id, body);
+        let done = sample_completed_buckling(study_id, body, factors, negative);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
     /// [`armed_state`] showing a fresh modal solve: mode 1, paused at its peak.
     pub(crate) fn armed_modal_state(session: &Session, study_id: &str, body: &str) -> State {
         let mut st = armed_state(session, study_id, body);
@@ -1407,7 +1542,7 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests_support::{armed_modal_state, armed_state, sample_modal_field, sample_surface_field};
+    use crate::tests_support::{armed_buckling_state, armed_modal_state, armed_state, sample_modal_field, sample_surface_field};
 
     /// Run one headless frame at time `t` that ticks the panel; whether it asked for a repaint.
     fn tick_at(st: &mut State, session: &Session, ctx: &egui::Context, t: f64) -> bool {
@@ -1465,7 +1600,7 @@ mod tests {
     fn a_modal_result_opens_paused_on_mode_one_and_switching_mode_changes_the_frame() {
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
         let mut st = armed_modal_state(&session, "study-1", "Bar");
-        assert!(st.is_modal_result() && st.is_overlay_valid());
+        assert!(st.is_mode_result() && st.is_overlay_valid());
         assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm);
         assert_eq!(st.active_frame(), FrameSel::mode(0));
         assert!(!st.anim_playing);
@@ -1545,6 +1680,130 @@ mod tests {
         assert!(!animation_active(&st));
         tick_at(&mut st, &session, &ctx, 61.1);
         assert_eq!(st.anim_phase, 0.0, "no animation frames after the edit");
+    }
+
+    #[test]
+    fn a_buckling_result_reuses_mode_switching_amplitude_and_labels() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_buckling_state(&session, "bk", "Bar", &[3.25, 12.5], vec![-4.0]);
+        assert!(st.is_mode_result() && st.is_buckling_result() && st.is_overlay_valid());
+        assert_eq!(st.mode_frame_count(), 2);
+        assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm);
+        assert_eq!(st.active_frame(), FrameSel::mode(0));
+        assert!(!st.anim_playing && st.anim_phase == PEAK_PHASE);
+        // Auto amplitude: 8% of the 100 mm part.
+        assert!((st.deform_scale - 0.008).abs() < 1e-6, "scale {}", st.deform_scale);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.quantity_label(), "Mode Amplitude");
+        assert_eq!(ov.unit(), "");
+        assert!((ov.positions_mm[1][0] - 108.0).abs() < 1e-3, "{:?}", ov.positions_mm[1]);
+        assert!(ov.max_sample.is_some() && ov.min_sample.is_some(), "MAX / MIN pins have samples");
+
+        st.set_active_mode(1);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::mode(1));
+        assert!((ov.positions_mm[1][1] - 8.0).abs() < 1e-3, "buckling mode 2 bends in Y: {:?}", ov.positions_mm[1]);
+        st.set_active_mode(7);
+        assert_eq!(st.active_frame(), FrameSel::mode(1), "clamped to the last mode");
+        st.set_anim_phase(0.75);
+        assert!((st.cached_overlay.as_ref().unwrap().positions_mm[1][1] + 8.0).abs() < 1e-3);
+
+        // The click probe reads the normalised mode shape.
+        let hit = pins::probe_vertex(&st, 1, None).unwrap();
+        assert!((hit.value - 1.0).abs() < 1e-5, "{}", hit.value);
+
+        // Switching kind (buckling -> modal on the same study) takes the display defaults again.
+        st.set_anim_playing(true);
+        let modal = tests_support::sample_completed_modal("bk", "Bar");
+        st.adopt_display_defaults(&modal, false);
+        assert!(!st.anim_playing && st.active_mode_idx == 0);
+    }
+
+    #[test]
+    fn a_tension_only_buckling_result_has_no_frames_and_never_panics_or_animates() {
+        let mut session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let ctx = egui::Context::default();
+        let mut st = armed_buckling_state(&session, "bk", "Bar", &[], vec![-7.5]);
+        assert!(st.is_mode_result() && st.is_buckling_result());
+        assert_eq!(st.mode_frame_count(), 0);
+        assert_eq!(st.active_frame(), FrameSel::mode(0));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(!ov.field_available, "no frame, no field");
+        assert!(ov.positions_mm.iter().zip(&[[0.0f32, 0.0, 0.0], [100.0, 0.0, 0.0]]).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3));
+        st.set_active_mode(3);
+        st.set_anim_phase(0.4);
+        assert!(pins::probe_vertex(&st, 1, None).is_none_or(|h| h.value.is_finite()));
+        // Playing is a no-op: no animation frames and no repaint once egui settles.
+        st.set_anim_playing(true);
+        assert!(!animation_active(&st));
+        tick_at(&mut st, &session, &ctx, 0.0);
+        tick_at(&mut st, &session, &ctx, 0.01);
+        assert!(!tick_at(&mut st, &session, &ctx, 0.5));
+        assert_eq!(st.anim_phase, 0.4);
+        session.doc_mut().name = "Edited".into();
+        tick_at(&mut st, &session, &ctx, 0.6);
+        assert!(!st.anim_playing);
+    }
+
+    #[test]
+    fn buckling_animation_repaints_only_while_playing() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let ctx = egui::Context::default();
+        let mut st = armed_buckling_state(&session, "bk", "Bar", &[2.5, 6.0], Vec::new());
+        tick_at(&mut st, &session, &ctx, 0.0);
+        tick_at(&mut st, &session, &ctx, 0.01);
+        let phase = st.anim_phase;
+        assert!(!tick_at(&mut st, &session, &ctx, 0.05), "paused: no repaint");
+        assert_eq!(st.anim_phase, phase);
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        assert!(tick_at(&mut st, &session, &ctx, 1.0));
+        assert!(tick_at(&mut st, &session, &ctx, 1.05));
+        assert!((st.anim_phase - (phase + 0.05 * DEFAULT_ANIM_SPEED_HZ)).rem_euclid(1.0).abs() < 1e-5, "phase {}", st.anim_phase);
+        let drawn = st.cached_overlay.as_ref().unwrap().deform_scale;
+        assert!((drawn - st.deform_scale * lut_sin(st.anim_phase)).abs() < 1e-7);
+        st.set_anim_playing(false);
+        tick_at(&mut st, &session, &ctx, 1.1);
+        let held = st.anim_phase;
+        assert!(!tick_at(&mut st, &session, &ctx, 1.2), "paused again: idle");
+        assert_eq!(st.anim_phase, held);
+    }
+
+    #[test]
+    fn buckling_readiness_needs_supports_loads_and_density_only_for_body_loads() {
+        let mut study = fx_fea_types::FeaStudy {
+            id: "b".into(),
+            name: "Column".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Buckle { modes: 4, shift: None },
+        };
+        assert!(study_readiness(&study, Some(7850.0)).is_err_and(|e| e.contains("support") && e.contains("load")));
+        study.constraints.push(WireConstraint::Fixed { name: "Base".into(), face_names: vec!["F1:-x".into()] });
+        assert!(study_readiness(&study, Some(7850.0)).is_err_and(|e| e.contains("load")), "a support alone is not enough");
+        study.loads.push(WireLoad::ForceOnFaces { name: "Press".into(), face_names: vec!["F1:+x".into()], force_n: [-1000.0, 0.0, 0.0] });
+        assert!(study_readiness(&study, None).is_ok(), "no density needed for a surface preload");
+        assert!(!needs_mass(&study));
+        study.loads.push(WireLoad::Gravity { name: "G".into(), acceleration_m_s2: [0.0, 0.0, -9.81] });
+        assert!(needs_mass(&study));
+        assert!(study_readiness(&study, None).is_err_and(|e| e.contains("density")));
+        assert!(study_readiness(&study, Some(f64::NAN)).is_err());
+        assert!(study_readiness(&study, Some(7850.0)).is_ok());
+        study.constraints.clear();
+        assert!(study_readiness(&study, Some(7850.0)).is_err());
+
+        // StudyKind maps every analysis both ways.
+        for kind in StudyKind::ALL {
+            assert_eq!(StudyKind::of(&kind.default_analysis()), kind);
+            assert_eq!(StudyKind::from_index(kind.index()), kind);
+        }
+        assert_eq!(StudyKind::from_index(99), StudyKind::Static);
+        assert_eq!(StudyKind::Buckling.default_analysis(), fx_fea_types::WireAnalysisType::Buckle { modes: 4, shift: None });
     }
 
     #[test]

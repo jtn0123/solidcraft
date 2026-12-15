@@ -1084,3 +1084,99 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase3b-buckling");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // Fixed-free Euler column: 200 x 10 x 10 mm steel bar clamped at x=0, compressed by 1000 N at x=200.
+    run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Column"}));
+
+    let (l, b, h, e, p_applied) = (0.2_f64, 0.01_f64, 0.01_f64, 200e9_f64, 1000.0_f64);
+    let i_min = b * h * h * h / 12.0;
+    let p_cr = std::f64::consts::PI * std::f64::consts::PI * e * i_min / (4.0 * l * l);
+    let expected_blf = p_cr / p_applied;
+
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "euler-column",
+            "name": "Euler Column Buckling",
+            "body": "Column",
+            "analysis": {"kind": "buckle", "modes": 4},
+            "material": {"name": "Steel", "young_pa": e, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 150000},
+            "constraints": [{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Compress", "face_names": ["F1:+x"], "force_n": [-p_applied, 0.0, 0.0]}]
+        }),
+    );
+
+    let res = run(&mut s, "sim.solve", json!({"study_id": "euler-column", "worker_bin": wb, "cache_dir": cd}));
+    let buckle = &res["summary"]["buckling"];
+    let modes = buckle["modes"].as_array().expect("buckling.modes");
+    assert_eq!(modes.len(), 4);
+    let blf1 = modes[0]["load_factor"].as_f64().unwrap();
+    let blf_err = ((blf1 - expected_blf) / expected_blf).abs();
+    eprintln!(
+        "Phase 3B Euler Column Buckling (SolidCraft -> fea-worker): BLF1={blf1:.4} (Euler {expected_blf:.4}, err={:.3}%)",
+        blf_err * 100.0
+    );
+    assert!(blf_err < 0.02, "Euler column BLF1 error > 2%: {:.2}%", blf_err * 100.0);
+    assert!(
+        buckle["conservative_warning"].as_str().is_some_and(|w| !w.is_empty()),
+        "buckling summary must carry conservative upper-bound warning"
+    );
+
+    // Multi-frame FXSF v2 surface field has 4 buckling mode frames.
+    let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("FXSF v2 buckling surface field");
+    assert_eq!(sf.frames.len(), 4);
+
+    // Static convergence cleanly refuses buckling studies.
+    assert!(s.execute("sim.converge", &json!({"study_id": "euler-column", "worker_bin": wb, "cache_dir": cd})).is_err());
+
+    // Buckling HTML report (conservative banner + SVG chart) & multi-mode VTU export.
+    let html_path = cache_dir.join("euler_buckling.html");
+    let rep = run(&mut s, "sim.report.html", json!({"study_id": "euler-column", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(rep["safety_factor_withheld"], false);
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("Linear Buckling") || html.contains("buckling"), "HTML report missing buckling section");
+    assert!(html.contains("upper bound") && html.contains("<svg"), "HTML report missing conservative warning or SVG chart");
+
+    let vtu_path = cache_dir.join("euler_buckling.vtu");
+    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "euler-column", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(vtu["volumetric"], false);
+    let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
+    assert!(vtu_xml.contains("Mode_1_Shape") && vtu_xml.contains("Mode_4_Shape"), "buckling VTU missing mode shape arrays");
+
+    // Tension-only column (+1000 N) returns 0 positive modes and negative BLF1 ~ -10.28.
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "euler-tension",
+            "name": "Euler Column Tension",
+            "body": "Column",
+            "analysis": {"kind": "buckle", "modes": 4},
+            "material": {"name": "Steel", "young_pa": e, "poisson": 0.3, "density_kg_m3": 7850.0},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 150000},
+            "constraints": [{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [p_applied, 0.0, 0.0]}]
+        }),
+    );
+    let tres = run(&mut s, "sim.solve", json!({"study_id": "euler-tension", "worker_bin": wb, "cache_dir": cd}));
+    let tb = &tres["summary"]["buckling"];
+    assert!(tb["modes"].as_array().unwrap().is_empty(), "tension column should have 0 positive buckling modes");
+    let neg0 = tb["negative_load_factors"][0].as_f64().unwrap();
+    let neg_err = ((neg0 + expected_blf) / expected_blf).abs();
+    eprintln!("Phase 3B Tension Column Reversal (SolidCraft -> fea-worker): neg_BLF1={neg0:.4} (expected -{expected_blf:.4}, err={:.3}%)", neg_err * 100.0);
+    assert!(neg_err < 0.02, "tension negative BLF1 error > 2%: {:.2}%", neg_err * 100.0);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

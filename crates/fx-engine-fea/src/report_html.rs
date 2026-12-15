@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireMaterial, WireMeshQuality, WireModalSummary,
-    WireModeInfo, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireMaterial,
+    WireMeshQuality, WireModalSummary, WireModeInfo, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -119,6 +119,8 @@ color:#1b4d20}.warn{background:#fff4e0;border:1px solid #c77700;color:#5c3800}ul
 code{font-size:12px;word-break:break-all}svg{background:#fff;border:1px solid #e4e7ec;border-radius:4px}\
 .badge{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600}.rigid{background:#eceff3;\
 color:#3b4456;border:1px solid #9aa3b5}.elastic{background:#e3eefb;color:#0d3c78;border:1px solid #1565c0}\
+.critical{background:#fde8e8;color:#7f1010;border:1px solid #c62828}.caution{background:#fff4e0;color:#5c3800;border:1px solid #c77700}\
+.margin{background:#e7f6ec;color:#1b4d20;border:1px solid #2e7d32}\
 img.shot{max-width:100%;border:1px solid #d5d9e0;border-radius:4px}footer{margin-top:32px;font-size:12px;color:#5b6475}";
 
 /// One support's or load's row: its kind, name and faces, then its other values.
@@ -250,6 +252,15 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let done = input.completed;
     let sum = &done.summary;
     let modal = sum.modal.as_ref();
+    let buckling = sum.buckling.as_ref();
+    let mode_result = modal.is_some() || buckling.is_some();
+    let analysis_label = if buckling.is_some() || study.analysis.is_buckle() {
+        "Linear buckling analysis"
+    } else if modal.is_some() || study.analysis.is_modal() {
+        "Modal (natural frequency) analysis"
+    } else {
+        "Linear static analysis"
+    };
     let mut out = String::with_capacity(32 * 1024);
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -259,13 +270,15 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let _ = writeln!(
         out,
         "<div class=\"sub\">{} of body <strong>{}</strong> · study <code>{}</code> · SolidCraft {}</div>",
-        if modal.is_some() || study.analysis.is_modal() { "Modal (natural frequency) analysis" } else { "Linear static analysis" },
+        analysis_label,
         html_escape(&done.body),
         html_escape(&study.id),
         html_escape(input.solidcraft_version)
     );
 
-    if let Some(modal) = modal {
+    if let Some(buckling) = buckling {
+        buckling_results(&mut out, study, sum, buckling);
+    } else if let Some(modal) = modal {
         modal_results(&mut out, study, sum, modal);
     } else {
         static_results(&mut out, input);
@@ -273,8 +286,8 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
 
     // Trust indicators.
     out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
-    if modal.is_some() {
-        // Stress-jump statistics measure stress error; a modal solve has no stress field.
+    if mode_result {
+        // Stress-jump statistics measure stress error; mode shapes carry no stress field.
     } else if let Some(jump) = &sum.stress_jump {
         out.push_str("<table>\n");
         row(&mut out, "Stress-jump error indicator (max, relative)", &format!("{:.1}%", jump.max_jump_rel * 100.0));
@@ -354,6 +367,9 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     if modal.is_some() {
         out.push_str("<p class=\"sub\">A modal analysis computes free vibration: loads do not affect natural frequencies.</p>\n");
     } else {
+        if buckling.is_some() {
+            out.push_str("<p class=\"sub\">The buckling preload: every load factor (λ) multiplies these loads.</p>\n");
+        }
         item_rows(&mut out, &to_values(study.loads.iter().filter_map(|l| serde_json::to_value(l).ok()).collect()));
     }
     if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
@@ -361,6 +377,12 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Modes requested", &modes.to_string());
         row(&mut out, "Lowest frequency of interest", &min_hz.map_or_else(|| "—".to_owned(), |f| format!("{} Hz", fmt_sig(f))));
         row(&mut out, "Highest frequency of interest", &max_hz.map_or_else(|| "—".to_owned(), |f| format!("{} Hz", fmt_sig(f))));
+        out.push_str("</table>\n");
+    }
+    if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
+        out.push_str("<h2>Buckling settings</h2>\n<table>\n");
+        row(&mut out, "Modes requested", &modes.to_string());
+        row(&mut out, "Load-factor shift", &shift.map_or_else(|| "—".to_owned(), fmt_sig));
         out.push_str("</table>\n");
     }
     out.push_str("<h2>Mesh settings</h2>\n<table>\n");
@@ -582,6 +604,158 @@ fn modal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireRes
     }
     out.push_str("</table>\n<p class=\"sub\">Natural frequency by mode:</p>\n");
     out.push_str(&mode_frequency_svg(&modal.modes));
+}
+
+/// The status badge class and label of one buckling load factor.
+fn load_factor_status(lambda: f64) -> (&'static str, &'static str) {
+    if !lambda.is_finite() || lambda <= 1.0 {
+        ("critical", "Buckles at or below load")
+    } else if lambda < 2.0 {
+        ("caution", "Low margin")
+    } else {
+        ("margin", "Margin")
+    }
+}
+
+/// The conservative-warning banner, BLF₁ headline, buckling-mode table and load-factor chart.
+fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, buckling: &WireBucklingSummary) {
+    let warning = if buckling.conservative_warning.trim().is_empty() {
+        "Linear buckling assumes perfect geometry and elastic material: real structures with imperfections usually buckle at a lower load."
+    } else {
+        buckling.conservative_warning.as_str()
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"banner warn\" id=\"buckling-conservative-warning\"><strong>Conservative upper bound — not a design load</strong> {}</div>",
+        html_escape(warning)
+    );
+    match buckling.modes.first() {
+        Some(first) if !first.load_factor.is_finite() || first.load_factor <= 1.0 => {
+            let _ = writeln!(
+                out,
+                "<div class=\"banner withheld\" id=\"blf-headline\"><strong>Critical buckling load factor BLF₁ = {}</strong>The part buckles at or \
+                 below the applied preload (λ ≤ 1). Reduce the loads or stiffen the part.</div>",
+                fmt_sig(first.load_factor)
+            );
+        }
+        Some(first) => {
+            let class = if first.load_factor < 2.0 { "warn" } else { "ok" };
+            let _ = writeln!(
+                out,
+                "<div class=\"banner {class}\" id=\"blf-headline\"><strong>Critical buckling load factor BLF₁ = {}</strong> The applied loads \
+                 would have to be multiplied by {} to reach the first (linear) buckling load.</div>",
+                fmt_sig(first.load_factor),
+                fmt_sig(first.load_factor)
+            );
+        }
+        None => {
+            out.push_str(
+                "<div class=\"banner ok\" id=\"blf-headline\"><strong>No positive buckling load factor was found</strong> The applied \
+                 loads do not buckle the part in the requested range (for example a part in pure tension).</div>\n",
+            );
+        }
+    }
+
+    out.push_str("<h2>Linear Buckling Results</h2>\n<table>\n");
+    row(out, "Positive buckling modes", &buckling.modes.len().to_string());
+    if let Some(shift) = buckling.shift {
+        row(out, "Load-factor shift", &fmt_sig(shift));
+    }
+    if let Some(below) = buckling.below_shift {
+        row(out, "Load factors below the shift", &below.to_string());
+    }
+    row(
+        out,
+        "Mesh",
+        &format!(
+            "{} nodes, {} elements ({}), {} DOFs",
+            sum.node_count,
+            sum.element_count,
+            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            sum.dof_count
+        ),
+    );
+    row(out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if !buckling.negative_load_factors.is_empty() {
+        let list: Vec<String> = buckling.negative_load_factors.iter().map(|l| fmt_sig(*l)).collect();
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"negative-load-factors\">Negative load factors ({}): the part would buckle if the loads were \
+             reversed, at the magnitude shown.</div>",
+            html_escape(&list.join(", "))
+        );
+    }
+
+    out.push_str("<h2>Buckling Modes</h2>\n");
+    if buckling.modes.is_empty() {
+        out.push_str("<p class=\"sub\">None.</p>\n");
+        return;
+    }
+    out.push_str("<table class=\"grid num\" id=\"buckling-mode-table\"><tr><th>Mode #</th><th>Load Factor (λ)</th><th>Status</th></tr>\n");
+    for m in &buckling.modes {
+        let (class, label) = load_factor_status(m.load_factor);
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td><span class=\"badge {class}\">{label}</span></td></tr>",
+            m.mode_number,
+            fmt_sig(m.load_factor)
+        );
+    }
+    out.push_str("</table>\n<p class=\"sub\">Buckling load factor by mode (the dashed line is λ = 1, the applied load):</p>\n");
+    out.push_str(&buckling_load_factor_svg(&buckling.modes));
+}
+
+/// Inline SVG bar chart of buckling load factors, with a dashed line at λ = 1.
+#[must_use]
+pub fn buckling_load_factor_svg(modes: &[WireBuckleModeInfo]) -> String {
+    let (w, h, left, right, top, base) = (480.0_f64, 190.0_f64, 56.0_f64, 16.0_f64, 18.0_f64, 150.0_f64);
+    let finite = |l: f64| if l.is_finite() { l.max(0.0) } else { 0.0 };
+    let peak = modes.iter().map(|m| finite(m.load_factor)).fold(1.0_f64, f64::max);
+    let n = modes.len().max(1) as f64;
+    let slot = (w - left - right) / n;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Buckling load factor by mode\" id=\"buckling-load-factor-chart\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, top + 4.0, fmt_sig(peak));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{base:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0);
+    let _ = writeln!(svg, "<text x=\"6\" y=\"{:.1}\" font-size=\"11\" transform=\"rotate(-90 6 {:.1})\">λ</text>", top + 60.0, top + 60.0);
+    for (i, m) in modes.iter().enumerate() {
+        let lambda = finite(m.load_factor);
+        let bar_h = (lambda / peak) * (base - top);
+        let x = left + slot * i as f64 + slot * 0.15;
+        let bw = slot * 0.7;
+        let fill = match load_factor_status(m.load_factor).0 {
+            "critical" => "#c62828",
+            "caution" => "#c77700",
+            _ => "#1565c0",
+        };
+        let _ = writeln!(svg, "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" fill=\"{fill}\"/>", base - bar_h);
+        let cx = x + bw / 2.0;
+        if modes.len() <= 24 {
+            let _ = writeln!(
+                svg,
+                "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"10\" text-anchor=\"middle\">{}</text>",
+                base - bar_h - 4.0,
+                fmt_sig(m.load_factor)
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\" fill=\"#3b4456\">{}</text>",
+            base + 16.0,
+            m.mode_number
+        );
+    }
+    let unit_y = base - (1.0 / peak) * (base - top);
+    let _ =
+        writeln!(svg, "<line x1=\"{left}\" y1=\"{unit_y:.1}\" x2=\"{}\" y2=\"{unit_y:.1}\" stroke=\"#c62828\" stroke-dasharray=\"4 3\"/>", w - right);
+    svg.push_str("</svg>\n");
+    svg
 }
 
 /// Inline SVG bar chart of mode frequencies (rigid-body modes in grey).
@@ -902,5 +1076,105 @@ mod tests {
         for banned in ["https://", "<script", "<link"] {
             assert!(!html.contains(banned));
         }
+    }
+
+    fn buckling_completed(load_factors: &[f64], negative: Vec<f64>) -> CompletedSolve {
+        let mut done = completed();
+        done.summary.stress_jump = None;
+        done.summary.buckling = Some(fx_fea_types::WireBucklingSummary {
+            modes: load_factors.iter().enumerate().map(|(i, l)| fx_fea_types::WireBuckleModeInfo { mode_number: i + 1, load_factor: *l }).collect(),
+            negative_load_factors: negative,
+            shift: None,
+            below_shift: None,
+            conservative_warning: "Linear buckling over-predicts the collapse load <imperfections>".into(),
+        });
+        done
+    }
+
+    fn buckle_study() -> FeaStudy {
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::Buckle { modes: 3, shift: Some(0.5) };
+        st
+    }
+
+    #[test]
+    fn buckling_report_shows_warning_blf_table_and_chart_instead_of_stress() {
+        let st = buckle_study();
+        let (done, info) = (buckling_completed(&[3.25, 12.5, 1.5], vec![-4.0]), info());
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Linear buckling analysis",
+            "id=\"buckling-conservative-warning\"",
+            "Conservative upper bound",
+            "Linear buckling over-predicts the collapse load &lt;imperfections&gt;",
+            "id=\"blf-headline\"",
+            "Critical buckling load factor BLF₁ = 3.25",
+            "Linear Buckling Results",
+            "Buckling Modes",
+            "id=\"buckling-mode-table\"",
+            "<th>Mode #</th><th>Load Factor (λ)</th><th>Status</th>",
+            "<td>12.5</td>",
+            "badge margin",
+            "badge caution",
+            "id=\"negative-load-factors\"",
+            "Negative load factors (-4)",
+            "id=\"buckling-load-factor-chart\"",
+            "stroke-dasharray",
+            "Buckling settings",
+            "Load-factor shift",
+            "The buckling preload",
+            "Pull",
+            // Kept: diagnostics, histogram, warnings and reproducibility.
+            "Scaled Jacobian (min / mean)",
+            "aria-label=\"Scaled Jacobian histogram\"",
+            "Thin wall &lt;2 elements&gt;",
+            "geo-hash-1",
+            "mesh-hash-2",
+            "stiff-hash-3",
+            "solve-hash-4",
+            "p2:0.3.0:abc:def",
+            "fea-worker version",
+        ] {
+            assert!(html.contains(needle), "buckling report lacks `{needle}`");
+        }
+        for absent in ["Peak von Mises", "Safety factor", "No mesh convergence study was run", "Stress-jump error indicator", "Modal Analysis"] {
+            assert!(!html.contains(absent), "buckling report shows `{absent}`");
+        }
+        assert_eq!(html.matches("<rect").count(), 5 + 3, "five Jacobian bins and one bar per buckling mode");
+        for banned in ["https://", "<script", "<link"] {
+            assert!(!html.contains(banned));
+        }
+    }
+
+    #[test]
+    fn buckling_report_flags_blf_at_or_below_one_and_handles_no_positive_modes() {
+        let st = buckle_study();
+        let info = info();
+        let critical = render_html_report(&input(&st, &buckling_completed(&[0.8, 2.4], Vec::new()), None, &info));
+        assert!(critical.contains("banner withheld\" id=\"blf-headline\""), "BLF₁ <= 1 is the critical banner");
+        assert!(critical.contains("buckles at or below the applied preload"));
+        assert!(critical.contains("badge critical"));
+        assert!(!critical.contains("id=\"negative-load-factors\""));
+        let exactly_one = render_html_report(&input(&st, &buckling_completed(&[1.0], Vec::new()), None, &info));
+        assert!(exactly_one.contains("buckles at or below the applied preload"));
+
+        // Pure tension: no positive mode, reversed-load factors noted, warning still shown.
+        let tension = render_html_report(&input(&st, &buckling_completed(&[], vec![-7.5, -20.0]), None, &info));
+        assert!(tension.contains("No positive buckling load factor was found"));
+        assert!(tension.contains("Negative load factors (-7.5, -20)"));
+        assert!(tension.contains("id=\"buckling-conservative-warning\""));
+        assert!(!tension.contains("id=\"buckling-mode-table\""));
+        assert!(!tension.contains("id=\"buckling-load-factor-chart\""));
+
+        // An empty worker warning still shows a conservative note; the chart survives hostile values.
+        let mut blank = buckling_completed(&[f64::NAN, f64::INFINITY, -1.0], Vec::new());
+        if let Some(b) = blank.summary.buckling.as_mut() {
+            b.conservative_warning = "  ".into();
+        }
+        let html = render_html_report(&input(&st, &blank, None, &info));
+        assert!(html.contains("real structures with imperfections usually buckle at a lower load"));
+        assert!(!html.contains("NaN\"") && !html.contains("inf\""));
+        let svg = buckling_load_factor_svg(&[]);
+        assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
     }
 }

@@ -79,7 +79,7 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
     let corners = incident_corners(&sf.tri_indices, v);
     let at = |q: ResultQuantity| value_at(sf, frame, q, &corners, hint);
     let von_mises_avg_mpa = at(ResultQuantity::VonMisesAvgMpa);
-    let k = ResultQuantity::DisplacementXMm.scale_for(frame.modal);
+    let k = ResultQuantity::DisplacementXMm.scale_for(frame.is_mode);
     let disp_mm = frame_displacements(sf, frame.idx).get(v as usize).map(|u| [u[0] * k, u[1] * k, u[2] * k]);
     let safety_factor = match (yield_pa, von_mises_avg_mpa) {
         (Some(y), Some(vm)) if y.is_finite() && y > 0.0 && vm > 0.0 => {
