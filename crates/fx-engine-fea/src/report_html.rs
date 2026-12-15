@@ -15,15 +15,18 @@
 //! span, steps, initial and final temperature range and an inline SVG minimum/maximum temperature
 //! against time chart) and shows no stress; a harmonic result adds a Harmonic Frequency Response
 //! Results section (sweep, damping, the resonance peak and an inline SVG amplitude against
-//! frequency curve) in place of the static stress results.
+//! frequency curve) in place of the static stress results. A fatigue post-process (Phase 5C)
+//! adds a Fatigue (S–N) Life Results section (load ratio, mean stress correction, shortest
+//! life, largest damage and smallest fatigue safety factor), and a thin-wall shell
+//! idealization is noted in the mesh settings.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireHarmonicPoint,
-    WireHarmonicSummary, WireIncrementPoint, WireMaterial, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WireThermalSummary,
-    WireTimeTempPoint, WireTransientThermalSummary, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireFatigueSummary,
+    WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
+    WireModeInfo, WireNonlinearSummary, WireThermalSummary, WireTimeTempPoint, WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -337,6 +340,9 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         if let Some(nl) = nonlinear {
             nonlinear_results(&mut out, nl);
         }
+        if let Some(fatigue) = sum.fatigue.as_ref() {
+            fatigue_results(&mut out, fatigue);
+        }
     }
     body_tables(&mut out, input);
 
@@ -496,6 +502,14 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     for local in &study.mesh.local_sizes {
         row(&mut out, &format!("Local size “{}”", local.name), &format!("{} on {}", mm(local.target_size_m), local.face_names.join(", ")));
     }
+    if let Some(shell) = &study.shell {
+        row(&mut out, "Thin-wall shell", &shell_label(shell));
+    }
+    for (index, body) in study.bodies.iter().enumerate() {
+        if let Some(shell) = &body.shell {
+            row(&mut out, &format!("Thin-wall shell (body {})", index + 1), &shell_label(shell));
+        }
+    }
     out.push_str("</table>\n");
 
     // Warnings.
@@ -556,6 +570,61 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
          relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
     });
     out
+}
+
+/// A thin-wall shell idealization: `Shell t = 2 mm`, with its offset and picked faces.
+fn shell_label(shell: &fx_fea_types::WireShellSection) -> String {
+    let mut text = format!("Shell t = {}", mm(shell.thickness_m));
+    if shell.offset != 0.0 {
+        let _ = write!(text, ", offset {} t", fmt_sig(shell.offset));
+    }
+    if !shell.face_names.is_empty() {
+        let _ = write!(text, " on {}", shell.face_names.join(", "));
+    }
+    text
+}
+
+/// The worker reports this many cycles or more as infinite life.
+pub const INFINITE_LIFE_CYCLES: f64 = 1e9;
+
+fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
+    match m {
+        WireMeanStressCorrection::None => "None",
+        WireMeanStressCorrection::Goodman => "Goodman",
+        WireMeanStressCorrection::Gerber => "Gerber",
+        WireMeanStressCorrection::Soderberg => "Soderberg",
+    }
+}
+
+/// Cycles to failure: `Infinite (≥10⁹)` at or past [`INFINITE_LIFE_CYCLES`].
+fn cycles_label(cycles: f64, infinite: bool) -> String {
+    if infinite || !cycles.is_finite() || cycles >= INFINITE_LIFE_CYCLES {
+        "Infinite (≥10⁹)".to_owned()
+    } else {
+        format!("{} cycles", fmt_sig(cycles))
+    }
+}
+
+fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
+    let (class, verdict) = if f.max_damage.is_finite() && f.max_damage > 1.0 {
+        ("warn", "Damage exceeds 1: the part is expected to fail before the design life")
+    } else {
+        ("ok", "The part reaches the design life")
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"banner {class}\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> {verdict} of {} cycles.</div>",
+        html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+        fmt_sig(f.design_cycles)
+    );
+    out.push_str("<h2>Fatigue (S–N) Life Results</h2>\n<table id=\"fatigue-results\">\n");
+    row(out, "Load ratio R", &fmt_sig(f.load_ratio));
+    row(out, "Mean stress correction", mean_stress_label(f.mean_stress));
+    row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
+    row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
+    row(out, "Max Damage D", &fmt_sig(f.max_damage));
+    row(out, "Min Fatigue SF", &fmt_sig(f.min_fatigue_sf));
+    out.push_str("</table>\n");
 }
 
 fn celsius(t: f64) -> String {
@@ -1386,6 +1455,8 @@ mod tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -1429,6 +1500,7 @@ mod tests {
                 "min_radius_ratio":0.3,"sliver_count":1,"inadmissible_count":0,"jacobian_bins":[0,2,40,200,358]}}))
         .unwrap();
         CompletedSolve {
+            volume_field: None,
             bodies: vec!["Body".into()],
             study_id: "bracket".into(),
             body: "Body".into(),
@@ -1547,8 +1619,8 @@ mod tests {
         let key = |path: u64| FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] };
         let mut st = study();
         st.bodies = vec![
-            FeaStudyBody { key: key(2), label: "Block".into(), use_cad_material: false, material: None, mesh: None },
-            FeaStudyBody { key: key(4), label: "Block (Part:2)".into(), use_cad_material: true, material: None, mesh: None },
+            FeaStudyBody { shell: None, key: key(2), label: "Block".into(), use_cad_material: false, material: None, mesh: None },
+            FeaStudyBody { shell: None, key: key(4), label: "Block (Part:2)".into(), use_cad_material: true, material: None, mesh: None },
         ];
         st.ties = vec![WireTie {
             name: "Glue <seam>".into(),
@@ -2262,5 +2334,53 @@ mod tests {
             assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
             assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
         }
+    }
+
+    #[test]
+    fn fatigue_and_shell_are_reported() {
+        use fx_fea_types::{WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
+        let info = info();
+        let mut st = study();
+        st.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let mut done = completed();
+        done.summary.fatigue = Some(WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: WireMeanStressCorrection::Gerber,
+            min_life_cycles: 2.5e5,
+            max_damage: 4.0,
+            min_fatigue_sf: 0.8,
+            design_cycles: 1e6,
+            infinite_life: false,
+        });
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Fatigue (S–N) Life Results",
+            "Load ratio R",
+            "<td>-1</td>",
+            "Gerber",
+            "Min Life Cycles",
+            "250000 cycles",
+            "Max Damage D",
+            "<td>4</td>",
+            "Min Fatigue SF",
+            "<td>0.8</td>",
+            "banner warn\" id=\"fatigue-summary",
+            "Shell t = 2 mm",
+        ] {
+            assert!(html.contains(needle), "report lacks `{needle}`");
+        }
+
+        // Infinite life, and no fatigue or shell at all.
+        if let Some(f) = done.summary.fatigue.as_mut() {
+            f.min_life_cycles = 1e12;
+            f.infinite_life = true;
+            f.max_damage = 0.0;
+        }
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("Infinite (≥10⁹)") && html.contains("banner ok\" id=\"fatigue-summary"));
+        done.summary.fatigue = None;
+        st.shell = None;
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(!html.contains("Fatigue (S–N)") && !html.contains("Shell t ="));
     }
 }

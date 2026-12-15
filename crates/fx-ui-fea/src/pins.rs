@@ -11,7 +11,7 @@ use crate::State;
 use solidcraft_viewport::ScalarPalette;
 
 use crate::overlay::{
-    FieldSample, FrameSel, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb, corner_value,
+    FieldSample, FrameSel, INFINITE_LOG_LIFE, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb, corner_value,
     frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
 };
 
@@ -41,6 +41,12 @@ pub struct ProbeReadout {
     pub plastic_strain_pct: Option<f32>,
     /// Contact pressure (MPa) of a nonlinear static result with contact pairs.
     pub contact_pressure_mpa: Option<f32>,
+    /// Fatigue life `log10(N)` of a fatigue (S–N) evaluation.
+    pub fatigue_log_life: Option<f32>,
+    /// Miner damage `design cycles / N` of a fatigue (S–N) evaluation.
+    pub fatigue_damage: Option<f32>,
+    /// Fatigue safety factor at the design life of a fatigue (S–N) evaluation.
+    pub fatigue_sf: Option<f32>,
 }
 
 /// A probed surface node.
@@ -113,6 +119,9 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
         heat_flux_w_m2: at(ResultQuantity::HeatFluxWm2),
         plastic_strain_pct: at(ResultQuantity::PlasticStrain),
         contact_pressure_mpa: at(ResultQuantity::ContactPressure),
+        fatigue_log_life: at(ResultQuantity::FatigueLogLife),
+        fatigue_damage: at(ResultQuantity::FatigueDamage),
+        fatigue_sf: at(ResultQuantity::FatigueSf),
     }
 }
 
@@ -216,6 +225,26 @@ pub fn fmt_heat_flux(v: f32) -> String {
     }
 }
 
+/// `10^(k / 10)` for `k` in `0..10`: the cycles of a life shown to a tenth of a decade.
+const DECI_DECADES: [f64; 10] = [1.0, 1.258_925, 1.584_893, 1.995_262, 2.511_886, 3.162_278, 3.981_072, 5.011_872, 6.309_573, 7.943_282];
+
+/// A fatigue life given as `log10(N)`, for pins and readouts, to a tenth of a decade:
+/// `10^6.0 (1.0e6 cyc)`, or `Infinite (≥10⁹)` from [`INFINITE_LOG_LIFE`] up. The cycles are
+/// those of the exponent shown (a life under one cycle reads as one).
+#[must_use]
+pub fn fmt_log_life(log_n: f32) -> String {
+    if !log_n.is_finite() {
+        "—".to_owned()
+    } else if log_n >= INFINITE_LOG_LIFE {
+        "Infinite (≥10⁹)".to_owned()
+    } else {
+        let tenths = (log_n.max(0.0) * 10.0).round() as u32;
+        let (whole, tenth) = (tenths / 10, tenths % 10);
+        let mantissa = DECI_DECADES.get(tenth as usize).copied().unwrap_or(1.0);
+        format!("10^{whole}.{tenth} ({mantissa:.1}e{whole} cyc)")
+    }
+}
+
 /// A value of `quantity` (display units) with its unit, for pins and readouts; `mode_shape`
 /// drops the size of a normalised mode shape.
 #[must_use]
@@ -223,6 +252,7 @@ pub fn fmt_quantity(quantity: ResultQuantity, mode_shape: bool, v: f32) -> Strin
     match quantity {
         ResultQuantity::TemperatureC => fmt_temperature(v),
         ResultQuantity::HeatFluxWm2 => fmt_heat_flux(v),
+        ResultQuantity::FatigueLogLife => fmt_log_life(v),
         _ if !v.is_finite() => "—".to_owned(),
         _ => format!("{} {}", fmt_value(v), quantity.unit_for(mode_shape)).trim_end().to_owned(),
     }
@@ -680,5 +710,20 @@ mod tests {
         let r = probe_vertex(&st, 1, None).unwrap().readout;
         assert!(r.von_mises_avg_mpa.is_some() && r.safety_factor.is_some() && r.disp_mm.is_some());
         assert_eq!((r.temperature_c, r.heat_flux_w_m2), (Some(90.0), Some(4e4)));
+    }
+
+    #[test]
+    fn fatigue_life_reads_as_a_power_of_ten_with_its_cycles() {
+        assert_eq!(fmt_log_life(6.0), "10^6.0 (1.0e6 cyc)");
+        assert_eq!(fmt_log_life(4.25), "10^4.3 (2.0e4 cyc)");
+        assert_eq!(fmt_log_life(5.04), "10^5.0 (1.0e5 cyc)");
+        assert_eq!(fmt_log_life(3.7), "10^3.7 (5.0e3 cyc)");
+        assert_eq!(fmt_log_life(-2.0), "10^0.0 (1.0e0 cyc)");
+        assert_eq!(fmt_log_life(8.99), "Infinite (≥10⁹)");
+        assert_eq!(fmt_log_life(9.0), "Infinite (≥10⁹)");
+        assert_eq!(fmt_log_life(f32::NAN), "—");
+        assert_eq!(fmt_quantity(ResultQuantity::FatigueLogLife, false, 6.0), "10^6.0 (1.0e6 cyc)");
+        assert_eq!(fmt_quantity(ResultQuantity::FatigueDamage, false, 0.5), "0.500");
+        assert_eq!(fmt_quantity(ResultQuantity::FatigueSf, false, 2.0), "2.00");
     }
 }

@@ -1,8 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireLimits, WireLoad,
-    WireMaterial, WireMeshSettings, WireResultSummary, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig,
+    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,14 @@ pub struct SimStudyCreateParams {
     /// Unilateral contact pairs between faces of different `bodies` (nonlinear static only).
     #[serde(default)]
     pub contacts: Option<Vec<WireContact>>,
+    /// High-cycle fatigue (S–N) evaluation of the stress result (static, thermal stress or
+    /// nonlinear static): `{ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?,
+    /// design_cycles?, mean_stress?}`.
+    #[serde(default)]
+    pub fatigue: Option<WireFatigueConfig>,
+    /// Thin-wall shell idealization of the single body: `{thickness_m, offset?, face_names?}`.
+    #[serde(default)]
+    pub shell: Option<WireShellSection>,
 }
 
 /// Result returned by `sim.study.create`.
@@ -165,6 +173,18 @@ pub struct SimStudyUpdateParams {
     /// Replace the unilateral contact pairs (nonlinear static only).
     #[serde(default)]
     pub contacts: Option<Vec<WireContact>>,
+    /// Turn on (or change) the fatigue (S–N) evaluation.
+    #[serde(default)]
+    pub fatigue: Option<WireFatigueConfig>,
+    /// `true` turns the fatigue evaluation off (not together with `fatigue`).
+    #[serde(default)]
+    pub clear_fatigue: Option<bool>,
+    /// Turn on (or change) the thin-wall shell idealization of the single body.
+    #[serde(default)]
+    pub shell: Option<WireShellSection>,
+    /// `true` turns the shell idealization off (not together with `shell`).
+    #[serde(default)]
+    pub clear_shell: Option<bool>,
 }
 
 /// Result returned by `sim.study.update`.

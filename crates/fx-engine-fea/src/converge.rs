@@ -507,6 +507,8 @@ mod tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),

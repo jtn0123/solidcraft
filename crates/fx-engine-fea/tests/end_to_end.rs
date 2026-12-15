@@ -1981,3 +1981,166 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase5c-fat-vol-shell");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // --- Gate 1 & 2: Static Fatigue (Basquin R=-1 & Goodman R=0) + FXVF v1 Volumetric Cut Field ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        // 100 x 10 x 10 mm uniaxial bar: A = 1e-4 m^2, F = 30,000 N -> sigma = 300 MPa (with nu=0 for clean uniform stress).
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+
+        let steel = json!({
+            "name": "Steel",
+            "young_pa": 200e9,
+            "poisson": 0.0,
+            "density_kg_m3": 7850.0,
+            "yield_pa": 350e6
+        });
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "bar-fatigue",
+                "name": "Bar Fatigue R=-1",
+                "body": "Bar",
+                "material": steel,
+                "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 40000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [30000.0, 0.0, 0.0]}],
+                "fatigue": {
+                    "load_ratio": -1.0,
+                    "ultimate_pa": 400e6,
+                    "endurance_pa": 200e6,
+                    "endurance_cycles": 1e6,
+                    "design_cycles": 1e6,
+                    "mean_stress": "goodman"
+                }
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "bar-fatigue", "worker_bin": wb, "cache_dir": cd}));
+        let fat = &res["summary"]["fatigue"];
+        let life = fat["min_life_cycles"].as_f64().unwrap();
+        let sf = fat["min_fatigue_sf"].as_f64().unwrap();
+        // Exact Shigley/Dowling Basquin through (10^3, 0.9*Su=360 MPa) and (10^6, Se=200 MPa):
+        // b = ln(200/360) / ln(1000) = -0.08509083513; at sigma_eq = 300 MPa:
+        // N = 1000 * (300/360)^(1/b) = 8522.15 cycles; SF = 200/300 = 0.6667.
+        let exact_life = 8522.15_f64;
+        let life_err = ((life - exact_life) / exact_life).abs();
+        let sf_err = ((sf - (2.0 / 3.0)) / (2.0 / 3.0)).abs();
+        eprintln!(
+            "Phase 5C Fatigue R=-1 (SolidCraft -> fea-worker): life={life:.3e} (exact {exact_life:.3e}, err={:.3}%), SF={sf:.4}",
+            life_err * 100.0
+        );
+        assert!(life_err < 0.01, "R=-1 Basquin life error > 1%: {:.3}%", life_err * 100.0);
+        assert!(sf_err < 0.01, "R=-1 fatigue SF error > 1%: {:.3}%", sf_err * 100.0);
+        assert_eq!(fat["infinite_life"], false);
+
+        // Verify FXSF v2 carries all 3 fatigue nodal scalars.
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("fatigue FXSF v2");
+        assert!(surf.field(0, fx_fea_types::FIELD_FATIGUE_LOG_LIFE).is_some(), "missing fatigue_log_life in FXSF");
+        assert!(surf.field(0, fx_fea_types::FIELD_FATIGUE_DAMAGE).is_some(), "missing fatigue_damage in FXSF");
+        assert!(surf.field(0, fx_fea_types::FIELD_FATIGUE_SF).is_some(), "missing fatigue_sf in FXSF");
+
+        // Verify FXVF v1 binary volume field decodes byte-for-byte from fea-worker!
+        let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("FXVF v1 volume_field.bin must decode cleanly");
+        assert!(!vol.positions_m.is_empty() && !vol.tet_corners.is_empty(), "volume field must contain tets");
+        assert_eq!(vol.positions_m.len(), vol.displacements_m.len());
+        let vol_vm = vol.field(fx_fea_types::FIELD_VON_MISES_AVG).expect("volume field must contain von_mises_avg");
+        assert_eq!(vol_vm.values.len(), vol.positions_m.len());
+        let mean_vm_mpa = vol_vm.values.iter().map(|&v| f64::from(v)).sum::<f64>() / vol_vm.values.len() as f64 * 1e-6;
+        eprintln!(
+            "Phase 5C FXVF v1 Volume Field (SolidCraft -> fea-worker): nodes={}, tets={}, mean_vm={mean_vm_mpa:.3} MPa",
+            vol.positions_m.len(),
+            vol.tet_corners.len()
+        );
+        assert!((mean_vm_mpa - 300.0).abs() < 1.0, "volume field stress should be ~300 MPa, got {mean_vm_mpa:.3} MPa");
+
+        // HTML report includes Fatigue section.
+        let html_path = cache_dir.join("bar_fatigue.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "bar-fatigue", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Fatigue") && html.contains("Goodman"), "HTML report missing Fatigue summary");
+
+        // Switch to pulsating R=0 (sigma_a = 150 MPa, sigma_m = 150 MPa, Goodman sigma_eq = 150/(1 - 150/400) = 240 MPa):
+        // N = 1000 * (240/360)^(1/b) = 1.17341e5 cycles.
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "bar-fatigue",
+                "fatigue": {
+                    "load_ratio": 0.0,
+                    "ultimate_pa": 400e6,
+                    "endurance_pa": 200e6,
+                    "endurance_cycles": 1e6,
+                    "design_cycles": 1e6,
+                    "mean_stress": "goodman"
+                }
+            }),
+        );
+        let res_r0 = run(&mut s, "sim.solve", json!({"study_id": "bar-fatigue", "worker_bin": wb, "cache_dir": cd}));
+        let life_r0 = res_r0["summary"]["fatigue"]["min_life_cycles"].as_f64().unwrap();
+        let exact_r0 = 1.17341e5_f64;
+        let err_r0 = ((life_r0 - exact_r0) / exact_r0).abs();
+        eprintln!("Phase 5C Fatigue R=0 Goodman (SolidCraft -> fea-worker): life={life_r0:.3e} (exact {exact_r0:.3e}, err={:.3}%)", err_r0 * 100.0);
+        assert!(err_r0 < 0.01, "R=0 Goodman life error > 1%: {:.3}%", err_r0 * 100.0);
+    }
+
+    // --- Gate 3: Thin-Wall Tri3 Shell Cantilever (100 x 20 x 1 mm plate, P = 1 N tip) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 1, "corner": [0, 0, 0], "body_name": "Plate"}));
+
+        let steel = json!({
+            "name": "Steel",
+            "young_pa": 200e9,
+            "poisson": 0.0,
+            "density_kg_m3": 7850.0,
+            "yield_pa": 250e6
+        });
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "plate-shell",
+                "name": "Thin-Wall Shell Cantilever",
+                "body": "Plate",
+                "material": steel,
+                "mesh": {"target_size_m": 0.005, "quadratic": false, "max_tets": 40000},
+                "shell": {"face_names": ["F1:+z"], "thickness_m": 0.001, "offset": 0.0},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "TipLoad", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, 1.0]}]
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "plate-shell", "worker_bin": wb, "cache_dir": cd}));
+        let summary = &res["summary"];
+        // Exact Euler-Bernoulli / plate strip (nu=0): I = b*t^3/12 = 1.6667e-12 m^4, delta = P*L^3/(3*E*I) = 1.000 mm, sigma = 6*P*L/(b*t^2) = 30.0 MPa.
+        let disp_mm = summary["max_displacement_m"].as_f64().unwrap() * 1e3;
+        let vm_mpa = summary["max_von_mises_pa"].as_f64().unwrap() * 1e-6;
+        let disp_err = ((disp_mm - 1.0) / 1.0).abs();
+        let vm_err = ((vm_mpa - 30.0) / 30.0).abs();
+        eprintln!(
+            "Phase 5C Thin-Wall Shell Cantilever (SolidCraft -> fea-worker): disp={disp_mm:.4} mm (exact 1.000 mm, err={:.2}%), vm={vm_mpa:.3} MPa (exact 30.0 MPa, err={:.2}%)",
+            disp_err * 100.0,
+            vm_err * 100.0
+        );
+        assert!(disp_err < 0.03, "shell tip deflection error > 3%: {:.2}%", disp_err * 100.0);
+        assert!(vm_err < 0.05, "shell peak stress error > 5%: {:.2}%", vm_err * 100.0);
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("shell FXSF v2");
+        assert!(!surf.positions_m.is_empty() && !surf.tri_indices.is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

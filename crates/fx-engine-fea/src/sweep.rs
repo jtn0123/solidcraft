@@ -519,6 +519,7 @@ mod tests {
             body_size_m: 0.1,
         };
         let completed = |summary: WireResultSummary, study: &FeaStudy| CompletedSolve {
+            volume_field: None,
             study_id: "bar".into(),
             body: "Bar".into(),
             bodies: vec!["Bar".into()],

@@ -15,8 +15,9 @@ use std::collections::hash_map::Entry;
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX,
-    FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField,
+    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF,
+    FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
+    FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField, WireVolumeField,
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{AnalysisMode, ScalarPalette};
@@ -28,6 +29,12 @@ pub const BAND_COUNT: u32 = 12;
 pub const ISOLINE_COUNT: u32 = 10;
 /// The safety-factor scale: failing at or below 1, safe from 3.
 pub const SF_RANGE: (f32, f32) = (1.0, 3.0);
+/// The fatigue life scale (`log10` cycles): failing at or below 10³, safe from 10⁶.
+pub const LOG_LIFE_RANGE: (f32, f32) = (3.0, 6.0);
+/// A `log10` life at or above this reads as infinite (the worker caps lives at 10⁹).
+pub const INFINITE_LOG_LIFE: f32 = 8.99;
+/// Miner damage past which a part fails before its design life (highlighted).
+pub const DAMAGE_LIMIT: f32 = 1.0;
 /// The safety factor above which Iso-Clip dims a region as safe.
 pub const SF_ISO_HIGH: f32 = 1.5;
 /// Largest safety factor plotted (a near-unstressed corner would otherwise read thousands).
@@ -65,6 +72,12 @@ pub enum ResultQuantity {
     PlasticStrain,
     /// Contact pressure (MPa), from a nonlinear static solve with contact pairs.
     ContactPressure,
+    /// Fatigue life `log10(N)` (cycles), from a fatigue (S–N) evaluation.
+    FatigueLogLife,
+    /// Miner damage `design cycles / N`, from a fatigue (S–N) evaluation.
+    FatigueDamage,
+    /// Fatigue safety factor at the design life, from a fatigue (S–N) evaluation.
+    FatigueSf,
 }
 
 impl ResultQuantity {
@@ -83,6 +96,9 @@ impl ResultQuantity {
         ResultQuantity::HeatFluxWm2,
         ResultQuantity::PlasticStrain,
         ResultQuantity::ContactPressure,
+        ResultQuantity::FatigueLogLife,
+        ResultQuantity::FatigueDamage,
+        ResultQuantity::FatigueSf,
     ];
 
     /// The frame-0 field name written by `fea-worker` (the safety factor derives from von Mises).
@@ -101,6 +117,9 @@ impl ResultQuantity {
             ResultQuantity::HeatFluxWm2 => FIELD_HEAT_FLUX_MAG,
             ResultQuantity::PlasticStrain => FIELD_PLASTIC_STRAIN,
             ResultQuantity::ContactPressure => FIELD_CONTACT_PRESSURE,
+            ResultQuantity::FatigueLogLife => FIELD_FATIGUE_LOG_LIFE,
+            ResultQuantity::FatigueDamage => FIELD_FATIGUE_DAMAGE,
+            ResultQuantity::FatigueSf => FIELD_FATIGUE_SF,
         }
     }
 
@@ -120,6 +139,9 @@ impl ResultQuantity {
             ResultQuantity::HeatFluxWm2 => "Heat Flux |q|",
             ResultQuantity::PlasticStrain => "Plastic Strain (PEEQ)",
             ResultQuantity::ContactPressure => "Contact Pressure",
+            ResultQuantity::FatigueLogLife => "Fatigue Life",
+            ResultQuantity::FatigueDamage => "Fatigue Damage",
+            ResultQuantity::FatigueSf => "Fatigue SF",
         }
     }
 
@@ -140,6 +162,9 @@ impl ResultQuantity {
             ResultQuantity::HeatFluxWm2 => "Heat Flux",
             ResultQuantity::PlasticStrain => "Plastic Strain",
             ResultQuantity::ContactPressure => "Contact Press.",
+            ResultQuantity::FatigueLogLife => "Fatigue Life",
+            ResultQuantity::FatigueDamage => "Damage",
+            ResultQuantity::FatigueSf => "Fatigue SF",
         }
     }
 
@@ -151,7 +176,8 @@ impl ResultQuantity {
             | ResultQuantity::PrincipalMaxMpa
             | ResultQuantity::PrincipalMinMpa
             | ResultQuantity::ContactPressure => "MPa",
-            ResultQuantity::SafetyFactor => "",
+            ResultQuantity::SafetyFactor | ResultQuantity::FatigueDamage | ResultQuantity::FatigueSf => "",
+            ResultQuantity::FatigueLogLife => "log10(N)",
             ResultQuantity::PlasticStrain => "%",
             ResultQuantity::TemperatureC => "°C",
             ResultQuantity::HeatFluxWm2 => "W/m²",
@@ -169,7 +195,12 @@ impl ResultQuantity {
             | ResultQuantity::PrincipalMaxMpa
             | ResultQuantity::PrincipalMinMpa
             | ResultQuantity::ContactPressure => 1e-6,
-            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::SafetyFactor => 1.0,
+            ResultQuantity::TemperatureC
+            | ResultQuantity::HeatFluxWm2
+            | ResultQuantity::SafetyFactor
+            | ResultQuantity::FatigueLogLife
+            | ResultQuantity::FatigueDamage
+            | ResultQuantity::FatigueSf => 1.0,
             ResultQuantity::PlasticStrain => 100.0,
             _ => 1e3,
         }
@@ -203,6 +234,26 @@ impl ResultQuantity {
         matches!(self, ResultQuantity::PlasticStrain | ResultQuantity::ContactPressure)
     }
 
+    /// A fatigue (S–N) quantity (life, damage, fatigue safety factor): offered only when the
+    /// result carries its field.
+    #[must_use]
+    pub const fn is_fatigue(self) -> bool {
+        matches!(self, ResultQuantity::FatigueLogLife | ResultQuantity::FatigueDamage | ResultQuantity::FatigueSf)
+    }
+
+    /// A quantity only some solves write (nonlinear or fatigue): offered, and drawn, only where
+    /// the result carries its field.
+    #[must_use]
+    pub const fn is_field_gated(self) -> bool {
+        self.is_nonlinear() || self.is_fatigue()
+    }
+
+    /// A quantity read on the safety-factor ramp (low is failing, high is safe).
+    #[must_use]
+    pub const fn uses_safety_ramp(self) -> bool {
+        matches!(self, ResultQuantity::SafetyFactor | ResultQuantity::FatigueLogLife | ResultQuantity::FatigueSf)
+    }
+
     /// A stress quantity (MPa).
     #[must_use]
     pub const fn is_stress(self) -> bool {
@@ -228,13 +279,15 @@ impl ResultQuantity {
             | ResultQuantity::DisplacementMagMm
             | ResultQuantity::ContactPressure => ScalarPalette::Turbo,
             // Yielded zones glow hot.
-            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::PlasticStrain => ScalarPalette::Inferno,
+            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::PlasticStrain | ResultQuantity::FatigueDamage => {
+                ScalarPalette::Inferno
+            }
             ResultQuantity::DisplacementXMm
             | ResultQuantity::DisplacementYMm
             | ResultQuantity::DisplacementZMm
             | ResultQuantity::PrincipalMaxMpa
             | ResultQuantity::PrincipalMinMpa => ScalarPalette::Coolwarm,
-            ResultQuantity::SafetyFactor => ScalarPalette::SafetyFactor,
+            ResultQuantity::SafetyFactor | ResultQuantity::FatigueLogLife | ResultQuantity::FatigueSf => ScalarPalette::SafetyFactor,
         }
     }
 
@@ -302,11 +355,12 @@ impl PaletteChoice {
         }
     }
 
-    /// The shader palette for `quantity`. The safety factor always uses its own ramp: its
-    /// highlight marks the low end (failing), which only that ramp means.
+    /// The shader palette for `quantity`. The safety factor, fatigue life and fatigue safety
+    /// factor always use the safety ramp: its highlight marks the low end (failing), which only
+    /// that ramp means.
     #[must_use]
     pub const fn resolve(self, quantity: ResultQuantity) -> ScalarPalette {
-        if matches!(quantity, ResultQuantity::SafetyFactor) {
+        if quantity.uses_safety_ramp() {
             return ScalarPalette::SafetyFactor;
         }
         match self {
@@ -1000,9 +1054,16 @@ pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: Sc
     let (fmin, fmax) =
         if overlay.field_min.is_finite() && overlay.field_max.is_finite() { (overlay.field_min, overlay.field_max) } else { (0.0, 1.0) };
     let sf = palette == ScalarPalette::SafetyFactor;
+    let log_life = overlay.quantity == ResultQuantity::FatigueLogLife;
     let auto = || {
-        if sf {
+        if sf && log_life {
+            (LOG_LIFE_RANGE.0, LOG_LIFE_RANGE.1, true, ScaleMode::Auto)
+        } else if sf {
             (SF_RANGE.0, SF_RANGE.1, true, ScaleMode::Auto)
+        } else if overlay.quantity == ResultQuantity::FatigueDamage {
+            // Damage past 1 fails before the design life: the scale stops there, the rest glows.
+            let high = fmax.min(DAMAGE_LIMIT);
+            (fmin.min(high), high, fmax > DAMAGE_LIMIT, ScaleMode::Auto)
         } else if palette == ScalarPalette::Coolwarm && fmin < 0.0 && fmax > 0.0 {
             // A signed field centred on 0: zero sits in the palette's neutral middle.
             let m = fmin.abs().max(fmax.abs());
@@ -1027,8 +1088,11 @@ pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: Sc
         _ => auto(),
     };
     if settings.iso_clip && !matches!(mode, ScaleMode::Custom { .. }) {
-        if sf {
+        if sf && !log_life {
             high = SF_ISO_HIGH.max(low);
+        } else if sf {
+            // Lives past the middle of the scale read as safe.
+            high = low + 0.5 * (high - low);
         } else {
             low += 0.5 * (high - low);
         }
@@ -1344,7 +1408,13 @@ fn section_parts(section: Option<&SectionPlane>, corners: [([f32; 3], [f32; 3]);
 }
 
 /// The kept part of segment `a → b` (with normals `na`, `nb`), or `None` when cut away.
-fn section_segment(section: Option<&SectionPlane>, a: [f32; 3], b: [f32; 3], na: [f32; 3], nb: [f32; 3]) -> Option<([f32; 3], [f32; 3], [[f32; 3]; 2])> {
+fn section_segment(
+    section: Option<&SectionPlane>,
+    a: [f32; 3],
+    b: [f32; 3],
+    na: [f32; 3],
+    nb: [f32; 3],
+) -> Option<([f32; 3], [f32; 3], [[f32; 3]; 2])> {
     let Some(plane) = section else { return Some((a, b, [na, nb])) };
     let (s0, s1) = plane.clip_segment(a, b)?;
     (s1 > s0).then(|| (lerp3(a, b, s0), lerp3(a, b, s1), [lerp3(na, nb, s0), lerp3(na, nb, s1)]))
@@ -1410,6 +1480,157 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
             {
                 sc.lifted_line(p0, p1, edge_col, 1.0, normals);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filled section caps (marching tetrahedra through the solid's volume field)
+// ---------------------------------------------------------------------------------------------
+
+/// The crossing of tet edge `a → b` (`a` past the plane by `da`, `b` by `db`, on opposite sides).
+fn edge_crossing(pa: [f32; 3], pb: [f32; 3], va: f32, vb: f32, da: f32, db: f32) -> ([f32; 3], f32) {
+    let s = crossing(da, db);
+    (lerp3(pa, pb, s), va + s * (vb - va))
+}
+
+/// Component `k` of `(b - a) × (c - a)`, by index (the plane's own axis of the triangle's normal).
+fn normal_component(a: [f32; 3], b: [f32; 3], c: [f32; 3], k: usize) -> f32 {
+    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    u[i] * v[j] - u[j] * v[i]
+}
+
+/// Push triangle `pts`/`vals` wound so it faces the cut-away side (normal `n`), unless degenerate.
+fn push_cap(out: &mut Vec<[ClipVertex; 3]>, plane: &SectionPlane, n: [f32; 3], pts: [[f32; 3]; 3], vals: [f32; 3]) {
+    let along = normal_component(pts[0], pts[1], pts[2], plane.axis);
+    if !(along.is_finite() && along != 0.0) {
+        return;
+    }
+    // Not flipped, the cut-away side is +axis: the triangle must face +axis (and -axis flipped).
+    let order = if (along > 0.0) != plane.flip { [0, 1, 2] } else { [0, 2, 1] };
+    out.push(order.map(|c| ClipVertex { p: pts[c], n, v: vals[c] }));
+}
+
+/// The filled cap where `plane` cuts the solid of tetrahedra `tets` (corner indices into
+/// `positions_mm` and the per-node `values`): marching tetrahedra, exact per tet. A tet with one
+/// corner on the far side of the others gives one triangle, one split two and two a quad (two
+/// triangles); every corner's position and value is interpolated linearly along the edge it lies
+/// on, and every triangle is flat with its normal toward the cut-away side. A corner on the plane
+/// counts as kept; tets with an index out of range or a non-finite corner are skipped.
+#[must_use]
+pub fn march_section(positions_mm: &[[f32; 3]], values: &[f32], tets: &[[u32; 4]], plane: &SectionPlane) -> Vec<[ClipVertex; 3]> {
+    let mut n = [0.0f32; 3];
+    if let Some(slot) = n.get_mut(plane.axis) {
+        *slot = if plane.flip { -1.0 } else { 1.0 };
+    }
+    let mut out = Vec::new();
+    for tet in tets {
+        let mut p = [[0.0f32; 3]; 4];
+        let mut v = [0.0f32; 4];
+        let mut d = [0.0f32; 4];
+        let mut ok = true;
+        for c in 0..4 {
+            match (positions_mm.get(tet[c] as usize), values.get(tet[c] as usize)) {
+                (Some(pc), Some(vc)) if pc.iter().all(|x| x.is_finite()) && vc.is_finite() => {
+                    p[c] = *pc;
+                    v[c] = *vc;
+                    d[c] = plane.past(*pc);
+                }
+                _ => ok = false,
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut above = [0usize; 4];
+        let mut below = [0usize; 4];
+        let (mut na, mut nb) = (0usize, 0usize);
+        for (c, dc) in d.iter().enumerate() {
+            if *dc > 0.0 {
+                above[na] = c;
+                na += 1;
+            } else {
+                below[nb] = c;
+                nb += 1;
+            }
+        }
+        let cross = |a: usize, b: usize| edge_crossing(p[a], p[b], v[a], v[b], d[a], d[b]);
+        match (na, nb) {
+            (1, 3) | (3, 1) => {
+                // The lone corner and the three edges leaving it.
+                let (lone, others) = if na == 1 { (above[0], [below[0], below[1], below[2]]) } else { (below[0], [above[0], above[1], above[2]]) };
+                let x = others.map(|o| cross(lone, o));
+                push_cap(&mut out, plane, n, x.map(|e| e.0), x.map(|e| e.1));
+            }
+            (2, 2) => {
+                let ([a, b], [c, e]) = ([above[0], above[1]], [below[0], below[1]]);
+                // In order round the quad: edges a-c, a-e, b-e, b-c.
+                let x = [cross(a, c), cross(a, e), cross(b, e), cross(b, c)];
+                push_cap(&mut out, plane, n, [x[0].0, x[1].0, x[2].0], [x[0].1, x[1].1, x[2].1]);
+                push_cap(&mut out, plane, n, [x[0].0, x[2].0, x[3].0], [x[0].1, x[2].1, x[3].1]);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The display-unit values of `quantity` at every node of `volume` (`None` when the volume field
+/// does not carry it). The safety factor reads `yield_mpa` against the interior von Mises stress.
+#[must_use]
+pub fn volume_values(volume: &WireVolumeField, quantity: ResultQuantity, yield_mpa: Option<f32>) -> Option<Vec<f32>> {
+    let nn = volume.positions_m.len();
+    let values: Vec<f32> = if quantity == ResultQuantity::SafetyFactor {
+        let y = yield_mpa.and_then(positive)?;
+        volume.field(FIELD_VON_MISES_AVG)?.values.iter().map(|v| safety_factor(y, *v)).collect()
+    } else if let Some(f) = volume.field(quantity.field_name()) {
+        f.values.iter().map(|v| v * quantity.scale()).collect()
+    } else if volume.displacements_m.len() == nn {
+        let qs = quantity.scale();
+        match quantity {
+            ResultQuantity::DisplacementMagMm => volume.displacements_m.iter().map(|u| magnitude3(*u) * qs).collect(),
+            ResultQuantity::DisplacementXMm => volume.displacements_m.iter().map(|u| u[0] * qs).collect(),
+            ResultQuantity::DisplacementYMm => volume.displacements_m.iter().map(|u| u[1] * qs).collect(),
+            ResultQuantity::DisplacementZMm => volume.displacements_m.iter().map(|u| u[2] * qs).collect(),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (values.len() == nn).then_some(values)
+}
+
+/// The filled section caps of `volume` cut by `plane`, with the deformation exaggerated by
+/// `deform_scale` as the surface overlay draws it (display millimetres).
+#[must_use]
+pub fn section_caps(
+    volume: &WireVolumeField,
+    quantity: ResultQuantity,
+    deform_scale: f32,
+    yield_mpa: Option<f32>,
+    plane: &SectionPlane,
+) -> Vec<[ClipVertex; 3]> {
+    let Some(values) = volume_values(volume, quantity, yield_mpa) else { return Vec::new() };
+    let scale = if deform_scale.is_finite() { deform_scale } else { 0.0 };
+    let positions_mm: Vec<[f32; 3]> = volume
+        .positions_m
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let u = volume.displacements_m.get(i).copied().unwrap_or([0.0; 3]);
+            [0, 1, 2].map(|k| (p[k] + scale * u[k]) * 1000.0)
+        })
+        .collect();
+    march_section(&positions_mm, &values, &volume.tet_corners, plane)
+}
+
+/// Push the filled section caps (valued triangles, shaded like the contour).
+pub fn draw_section_caps(caps: &[[ClipVertex; 3]], sc: &mut GpuScene) {
+    let base = sc.color(NEUTRAL_RGBA);
+    for tri in caps {
+        for c in tri {
+            sc.tri_value(c.p, c.n, base, c.v);
         }
     }
 }
@@ -1846,9 +2067,7 @@ mod tests {
         let cut = SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false };
         let plane = section_plane(&ov, cut).unwrap();
         assert_eq!(plane.cut, 5.0);
-        let xs = |bytes: &[u8]| -> Vec<f32> {
-            bytes.chunks_exact(tri_size).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect()
-        };
+        let xs = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(tri_size).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect() };
         let mut sc = GpuScene::default();
         draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: Some(plane) });
         // Square [0,10]² as two triangles: x <= 5 keeps one triangle of each, both cut.
@@ -1891,5 +2110,176 @@ mod tests {
         assert_eq!(normalize_value(5.0, 6.0, 5.0), 0.5);
         assert_eq!(normalize_value(f32::NAN, 0.0, 1.0), 0.5);
         assert_eq!(normalize_value(2.5, 0.0, 10.0), 0.25);
+    }
+
+    /// The unit tet cut at `z = 0.5`.
+    const Z_HALF: SectionPlane = SectionPlane { axis: 2, cut: 0.5, flip: false };
+
+    fn close3(a: [f32; 3], b: [f32; 3]) -> bool {
+        (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6)
+    }
+
+    /// Twice the signed area of `tri` projected on the plane's axis (positive: faces `+axis`).
+    fn facing(tri: &[ClipVertex; 3], axis: usize) -> f32 {
+        normal_component(tri[0].p, tri[1].p, tri[2].p, axis)
+    }
+
+    #[test]
+    fn marching_a_tet_with_one_corner_past_the_plane_gives_one_exact_triangle() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let values = [2.0, 4.0, 6.0, 10.0];
+        let caps = march_section(&positions, &values, &[[0, 1, 2, 3]], &Z_HALF);
+        assert_eq!(caps.len(), 1);
+        let tri = caps[0];
+        // Crossings on edges 3-0, 3-1 and 3-2 at their middles, values interpolated exactly.
+        let mut got: Vec<([f32; 3], f32)> = tri.iter().map(|c| (c.p, c.v)).collect();
+        got.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let want = [([0.0, 0.0, 0.5], 6.0), ([0.5, 0.0, 0.5], 7.0), ([0.0, 0.5, 0.5], 8.0)];
+        for ((p, v), (wp, wv)) in got.iter().zip(want) {
+            assert!(close3(*p, wp) && (v - wv).abs() < 1e-6, "{p:?} = {v} (want {wp:?} = {wv})");
+        }
+        assert!(tri.iter().all(|c| c.n == [0.0, 0.0, 1.0]), "the cap faces the cut-away side");
+        assert!(facing(&tri, 2) > 0.0, "wound to face +z");
+
+        // Three corners past the plane (the lone kept corner at the top) is one triangle too.
+        let low = SectionPlane { axis: 2, cut: 0.5, flip: true };
+        let caps = march_section(&positions, &values, &[[0, 1, 2, 3]], &low);
+        assert_eq!(caps.len(), 1);
+        assert!(caps[0].iter().all(|c| c.n == [0.0, 0.0, -1.0] && (c.p[2] - 0.5).abs() < 1e-6));
+        assert!(facing(&caps[0], 2) < 0.0, "a flipped cut faces -z");
+        // A corner-ordering that winds the other way still faces the cut-away side.
+        let caps = march_section(&positions, &values, &[[1, 0, 2, 3]], &Z_HALF);
+        assert!(caps.len() == 1 && facing(&caps[0], 2) > 0.0);
+    }
+
+    #[test]
+    fn marching_a_tet_split_two_and_two_gives_a_quad_of_two_triangles() {
+        // Corners 2 and 3 sit at z = 1, corners 0 and 1 at z = 0.
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]];
+        let values = [0.0, 2.0, 4.0, 8.0];
+        for order in [[0, 1, 2, 3], [2, 0, 3, 1], [3, 2, 1, 0]] {
+            let caps = march_section(&positions, &values, &[order], &Z_HALF);
+            assert_eq!(caps.len(), 2, "{order:?}");
+            let area: f32 = caps.iter().map(|t| 0.5 * facing(t, 2)).sum();
+            assert!((area - 0.25).abs() < 1e-6, "the quad is a 0.5 × 0.5 square: {area}");
+            for tri in &caps {
+                assert!(facing(tri, 2) > 0.0 && tri.iter().all(|c| c.n == [0.0, 0.0, 1.0] && (c.p[2] - 0.5).abs() < 1e-6));
+            }
+            // Every corner is a crossing of a kept and a cut-away corner, at its middle.
+            let mut corners: Vec<([f32; 3], f32)> = caps.iter().flatten().map(|c| (c.p, c.v)).collect();
+            corners.sort_by(|a, b| a.1.total_cmp(&b.1));
+            corners.dedup_by(|a, b| close3(a.0, b.0));
+            let want = [([0.0, 0.5, 0.5], 2.0), ([0.0, 0.0, 0.5], 4.0), ([0.5, 0.5, 0.5], 3.0), ([0.5, 0.0, 0.5], 5.0)];
+            assert_eq!(corners.len(), 4);
+            for (wp, wv) in want {
+                assert!(corners.iter().any(|(p, v)| close3(*p, wp) && (v - wv).abs() < 1e-6), "{order:?} lacks {wp:?} = {wv}");
+            }
+        }
+    }
+
+    #[test]
+    fn marching_skips_untouched_hostile_and_flat_tets() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.4], [0.0, 0.0, f32::NAN]];
+        let values = [1.0, 1.0, 1.0, 1.0, 1.0];
+        // Wholly kept, out of range, non-finite: nothing.
+        assert!(march_section(&positions, &values, &[[0, 1, 2, 3], [0, 1, 2, 9], [0, 1, 2, 4]], &Z_HALF).is_empty());
+        assert!(march_section(&positions, &[1.0], &[[0, 1, 2, 3]], &SectionPlane { axis: 2, cut: 0.1, flip: false }).is_empty());
+        // A plane through a face of the tet leaves no zero-area triangle.
+        let on_face = SectionPlane { axis: 2, cut: 0.0, flip: false };
+        assert!(march_section(&positions, &values, &[[0, 1, 2, 3]], &on_face).iter().all(|t| facing(t, 2) > 0.0));
+    }
+
+    fn unit_volume() -> WireVolumeField {
+        WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+            displacements_m: vec![[0.0; 3], [0.0; 3], [0.0; 3], [0.0, 0.0, 0.0001]],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![
+                fx_fea_types::WireVolumeScalar { name: FIELD_VON_MISES_AVG.into(), values: vec![100e6, 100e6, 100e6, 300e6] },
+                fx_fea_types::WireVolumeScalar { name: FIELD_FATIGUE_LOG_LIFE.into(), values: vec![9.0, 9.0, 9.0, 5.0] },
+            ],
+        }
+    }
+
+    #[test]
+    fn section_caps_read_the_volume_field_in_display_units() {
+        let volume = unit_volume();
+        let plane = SectionPlane { axis: 2, cut: 0.5, flip: false };
+        // Undeformed, in millimetres: von Mises in MPa at the middle of edges 3-k.
+        let caps = section_caps(&volume, ResultQuantity::VonMisesAvgMpa, 0.0, None, &plane);
+        assert_eq!(caps.len(), 1);
+        assert!(caps[0].iter().all(|c| (c.v - 200.0).abs() < 1e-3 && (c.p[2] - 0.5).abs() < 1e-5), "{caps:?}");
+        // Deformed ×5: corner 3 moves to z = 1.5 mm, the plane meets its edges at a third.
+        let caps = section_caps(&volume, ResultQuantity::FatigueLogLife, 5.0, None, &plane);
+        assert!(caps[0].iter().all(|c| (c.v - (9.0 - 4.0 / 3.0)).abs() < 1e-4), "{caps:?}");
+        // The safety factor reads the yield against the interior von Mises at each node (4 and
+        // 4/3), interpolated like the surface contour's corners.
+        let caps = section_caps(&volume, ResultQuantity::SafetyFactor, 0.0, Some(400.0), &plane);
+        assert!(caps[0].iter().all(|c| (c.v - 8.0 / 3.0).abs() < 1e-4), "{caps:?}");
+        assert!(section_caps(&volume, ResultQuantity::SafetyFactor, 0.0, None, &plane).is_empty(), "no yield, no safety factor");
+        // Displacements derive from the volume's own; a quantity it lacks draws no cap.
+        let caps = section_caps(&volume, ResultQuantity::DisplacementZMm, 0.0, None, &plane);
+        assert!(caps[0].iter().all(|c| (c.v - 0.05).abs() < 1e-5), "{caps:?}");
+        assert!(section_caps(&volume, ResultQuantity::TemperatureC, 0.0, None, &plane).is_empty());
+        assert!(
+            volume_values(
+                &WireVolumeField {
+                    fields: vec![fx_fea_types::WireVolumeScalar { name: FIELD_FATIGUE_SF.into(), values: vec![1.0] }],
+                    ..unit_volume()
+                },
+                ResultQuantity::FatigueSf,
+                None
+            )
+            .is_none(),
+            "a short field is refused"
+        );
+    }
+
+    #[test]
+    fn fatigue_quantities_have_their_labels_units_and_scales() {
+        type Q = ResultQuantity;
+        for q in [Q::FatigueLogLife, Q::FatigueDamage, Q::FatigueSf] {
+            assert!(Q::ALL.contains(&q) && q.is_fatigue() && q.is_field_gated() && !q.is_nonlinear() && q.is_structural());
+            assert_eq!(q.scale(), 1.0);
+        }
+        assert_eq!(
+            (Q::FatigueLogLife.label(), Q::FatigueLogLife.short_label(), Q::FatigueLogLife.unit()),
+            ("Fatigue Life", "Fatigue Life", "log10(N)")
+        );
+        assert_eq!((Q::FatigueDamage.label(), Q::FatigueDamage.short_label(), Q::FatigueDamage.unit()), ("Fatigue Damage", "Damage", ""));
+        assert_eq!((Q::FatigueSf.label(), Q::FatigueSf.unit()), ("Fatigue SF", ""));
+        assert_eq!(Q::FatigueLogLife.field_name(), FIELD_FATIGUE_LOG_LIFE);
+        assert_eq!(Q::FatigueDamage.field_name(), FIELD_FATIGUE_DAMAGE);
+        assert_eq!(Q::FatigueSf.field_name(), FIELD_FATIGUE_SF);
+        // Life and fatigue SF read on the safety ramp whatever the palette; damage glows hot.
+        for choice in PaletteChoice::ALL {
+            assert_eq!(choice.resolve(Q::FatigueLogLife), ScalarPalette::SafetyFactor);
+            assert_eq!(choice.resolve(Q::FatigueSf), ScalarPalette::SafetyFactor);
+        }
+        assert_eq!(PaletteChoice::Auto.resolve(Q::FatigueDamage), ScalarPalette::Inferno);
+
+        let mut field = corner_field();
+        let frame = field.frames.first_mut().unwrap();
+        frame.fields.push(node_field(FIELD_FATIGUE_LOG_LIFE, vec![4.0, 5.0, 7.0, 9.0]));
+        frame.fields.push(node_field(FIELD_FATIGUE_DAMAGE, vec![0.0, 0.5, 2.0, 0.1]));
+        frame.fields.push(node_field(FIELD_FATIGUE_SF, vec![0.8, 1.2, 2.0, 5.0]));
+        let settings = ScaleSettings::default();
+        let ov = build_overlay(vec!["B".into()], &field, Q::FatigueLogLife, 0.0, None);
+        assert!(ov.field_available);
+        let s = resolve_scale(&ov, PaletteChoice::Auto.resolve(Q::FatigueLogLife), settings, None);
+        assert_eq!((s.low, s.high, s.over_highlight), (3.0, 6.0, true), "lives under 10³ cycles glow");
+        let clipped = resolve_scale(&ov, ScalarPalette::SafetyFactor, ScaleSettings { iso_clip: true, ..settings }, None);
+        assert_eq!((clipped.low, clipped.high), (3.0, 4.5), "Iso-Clip dims lives past the middle of the scale");
+        let ov = build_overlay(vec!["B".into()], &field, Q::FatigueSf, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::SafetyFactor, settings, None);
+        assert_eq!((s.low, s.high, s.over_highlight), (SF_RANGE.0, SF_RANGE.1, true));
+        let ov = build_overlay(vec!["B".into()], &field, Q::FatigueDamage, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Inferno, settings, None);
+        assert_eq!((s.low, s.high, s.over_highlight), (0.0, DAMAGE_LIMIT, true), "damage past 1 glows");
+        field.frames.first_mut().unwrap().fields.retain(|f| f.name != FIELD_FATIGUE_DAMAGE);
+        field.frames.first_mut().unwrap().fields.push(node_field(FIELD_FATIGUE_DAMAGE, vec![0.0, 0.25, 0.5, 0.1]));
+        let ov = build_overlay(vec!["B".into()], &field, Q::FatigueDamage, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Inferno, settings, None);
+        assert_eq!((s.low, s.high, s.over_highlight), (0.0, 0.5, false), "below 1 the scale is the field's own");
     }
 }

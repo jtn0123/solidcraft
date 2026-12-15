@@ -6,10 +6,11 @@
 //! compiles for the browser build.
 
 use std::fmt;
+use std::sync::Arc;
 
 use fx_fea_types::{
     StalenessKeys, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion,
-    WireWorkerInfo,
+    WireVolumeField, WireWorkerInfo,
 };
 
 /// Environment variable overriding the `fea-worker` binary path.
@@ -44,6 +45,9 @@ pub struct CompletedSolve {
     pub inferred_face_warnings: Vec<String>,
     pub summary: WireResultSummary,
     pub surface_field: Option<WireSurfaceField>,
+    /// The solved volume mesh with nodal results (`volume_field.bin`, `FXVF` v1) for filled
+    /// section cuts; `None` for a worker or cache entry without one.
+    pub volume_field: Option<Arc<WireVolumeField>>,
 }
 
 /// Structured solve failure preserving `results/error.json` when emitted by `fea-worker`.
@@ -265,7 +269,7 @@ mod native {
 
     use fx_fea_types::{
         PROTOCOL_VERSION, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSuggestTiesResponse,
-        WireSurfaceField, WireWorkerInfo,
+        WireSurfaceField, WireVolumeField, WireWorkerInfo,
     };
 
     use super::{
@@ -439,9 +443,25 @@ mod native {
     /// File name of the volume mesh kept in a result's cache entry.
     pub const VOLUME_VTU_NAME: &str = "mesh.vtu";
 
+    /// File name of the volume result field (`FXVF` v1) kept in a result's cache entry.
+    pub const VOLUME_FIELD_NAME: &str = "volume_field.bin";
+
+    /// Read the cached volume result field for `solve_hash`, if one was kept and decodes cleanly
+    /// (an older cache entry without one, or a damaged file, is `None`).
+    pub fn read_cached_volume_field(cache_root: &Path, solve_hash: &str) -> Option<WireVolumeField> {
+        let bytes = std::fs::read(cache_root.join("results").join(solve_hash).join(VOLUME_FIELD_NAME)).ok()?;
+        WireVolumeField::from_bytes(&bytes).ok()
+    }
+
     /// Move the worker's volume mesh `results_dir/rel` into `<cache_root>/results/<solve_hash>/mesh.vtu`
     /// (copying when a rename crosses file systems). A name that leaves the results dir is ignored.
     fn keep_volume_vtu(cache_root: &Path, solve_hash: &str, results_dir: &Path, rel: &str) {
+        keep_result_file(cache_root, solve_hash, results_dir, rel, VOLUME_VTU_NAME);
+    }
+
+    /// Move the worker's result file `results_dir/rel` into `<cache_root>/results/<solve_hash>/<name>`
+    /// (copying when a rename crosses file systems). A name that leaves the results dir is ignored.
+    fn keep_result_file(cache_root: &Path, solve_hash: &str, results_dir: &Path, rel: &str, name: &str) {
         let rel_path = Path::new(rel);
         let plain = rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
         if !plain || rel.trim().is_empty() {
@@ -452,7 +472,7 @@ mod native {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
-        let dst = dir.join(VOLUME_VTU_NAME);
+        let dst = dir.join(name);
         if std::fs::rename(&src, &dst).is_err() {
             let _ = std::fs::copy(&src, &dst);
         }
@@ -690,6 +710,10 @@ mod native {
         if let Some(rel) = summary.volume_vtu_file.as_deref() {
             keep_volume_vtu(cache_root, solve_hash, &results_dir, rel);
         }
+        // So does the volume result field a filled section cut reads.
+        if let Some(rel) = summary.volume_field_file.as_deref() {
+            keep_result_file(cache_root, solve_hash, &results_dir, rel, VOLUME_FIELD_NAME);
+        }
 
         let _ = std::fs::remove_dir_all(&job_dir);
         Ok((summary, sf, sf_bytes))
@@ -876,6 +900,20 @@ pub fn load_cached_surface_field(solve_hash: &str, explicit_cache_dir: Option<&s
     {
         let cache_root = native::resolve_cache_dir(explicit_cache_dir).ok()?;
         native::read_cached_surface_field(&cache_root, solve_hash)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (solve_hash, explicit_cache_dir);
+        None
+    }
+}
+
+/// Load the cached volume result field (`FXVF` v1) for `solve_hash`, if present on disk and valid.
+pub fn load_cached_volume_field(solve_hash: &str, explicit_cache_dir: Option<&str>) -> Option<Arc<WireVolumeField>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cache_root = native::resolve_cache_dir(explicit_cache_dir).ok()?;
+        native::read_cached_volume_field(&cache_root, solve_hash).map(Arc::new)
     }
     #[cfg(target_arch = "wasm32")]
     {

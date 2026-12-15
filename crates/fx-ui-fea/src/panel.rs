@@ -10,6 +10,7 @@ use fx_fea_types::{
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
 use fx_fea_types::{SweepPoint, SweepReport};
+use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -1190,6 +1191,14 @@ fn show_study_editor(
     show_material_section(st, session, study, ui, actions);
     ui.add_space(t.space_4);
     show_mesh_section(st, study, &picks, ui, actions);
+    if offers_shell(study) {
+        ui.add_space(t.space_4);
+        show_shell_section(study, &picks, ui, actions);
+    }
+    if fx_engine_fea::supports_fatigue(&study.analysis) {
+        ui.add_space(t.space_4);
+        show_fatigue_section(study, ui, actions);
+    }
     if study.bodies.len() >= 2 {
         ui.add_space(t.space_4);
         show_ties_section(st, session, study, &picks, ui, actions);
@@ -1463,7 +1472,7 @@ fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, v
 
 /// A new study body for the live body `entry`.
 fn study_body_for(entry: &LiveBodyEntry, use_cad_material: bool) -> FeaStudyBody {
-    FeaStudyBody { key: entry.key.clone(), label: entry.world_name.clone(), use_cad_material, material: None, mesh: None }
+    FeaStudyBody { key: entry.key.clone(), label: entry.world_name.clone(), use_cad_material, material: None, mesh: None, shell: None }
 }
 
 /// `study` with the live body `entry` added. A single-body study first takes its own body as
@@ -1972,14 +1981,259 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
 }
 
 /// The `sim.study.update` params switching `study` to `kind` (its default settings). Contact
-/// pairs solve only in a nonlinear study, so leaving one drops them in the same update.
+/// pairs solve only in a nonlinear study, a fatigue (S–N) evaluation only after a stress solve
+/// and the panel's thin-wall shell only in a static or modal one, so leaving one drops them in
+/// the same update.
 #[must_use]
 pub fn kind_switch_params(study: &FeaStudy, kind: StudyKind) -> Value {
-    let mut params = json!({"id": study.id, "analysis": kind.default_analysis()});
+    let analysis = kind.default_analysis();
+    let mut params = json!({"id": study.id, "analysis": analysis});
     if kind != StudyKind::Nonlinear && !study.contacts.is_empty() {
         params["contacts"] = json!([]);
     }
+    if study.fatigue.is_some() && !fx_engine_fea::supports_fatigue(&analysis) {
+        params["clear_fatigue"] = json!(true);
+    }
+    if study.shell.is_some() && !matches!(kind, StudyKind::Static | StudyKind::Modal) {
+        params["clear_shell"] = json!(true);
+    }
     params
+}
+
+/// Whether the panel offers a thin-wall shell for `study`: a single-body static or modal study
+/// (or one that already has a shell, so it can be turned off).
+#[must_use]
+pub fn offers_shell(study: &FeaStudy) -> bool {
+    !study.is_multibody() && (study.analysis.is_static() || study.analysis.is_modal() || study.shell.is_some())
+}
+
+/// Shell thickness of a new thin-wall shell (m).
+pub const DEFAULT_SHELL_THICKNESS_M: f64 = 0.002;
+
+/// The thin-wall shell: a toggle, its thickness and the faces it covers (all of them, or the
+/// faces picked in the 3D view).
+fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    ui.push_id(("fx_fea_shell", &study.id), |ui| {
+        let mut on = study.shell.is_some();
+        if ui
+            .checkbox(&mut on, RichText::new("Thin-Wall Shell").strong().size(t.font_small).color(t.text_dim))
+            .backing_on_hover_text("Solve the walls as shell elements of one thickness instead of solid elements through them")
+            .changed()
+        {
+            let params = if on {
+                json!({"id": study.id, "shell": WireShellSection { face_names: Vec::new(), thickness_m: DEFAULT_SHELL_THICKNESS_M, offset: 0.0 }})
+            } else {
+                json!({"id": study.id, "clear_shell": true})
+            };
+            actions.push(("sim.study.update".to_owned(), params));
+        }
+        let Some(shell) = &study.shell else { return };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Thickness:").size(t.font_small).color(t.text_dim));
+            let mut mm = if shell.thickness_m.is_finite() { shell.thickness_m * 1e3 } else { DEFAULT_SHELL_THICKNESS_M * 1e3 };
+            let max_mm = fx_engine_fea::MAX_SHELL_THICKNESS_M * 1e3;
+            let resp = ui.add(egui::DragValue::new(&mut mm).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm"));
+            if edit_done(&resp) {
+                let next = WireShellSection { thickness_m: mm * 1e-3, ..shell.clone() };
+                if let Some(action) = shell_update(study, &next) {
+                    actions.push(action);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let faces = if shell.face_names.is_empty() { "all faces".to_owned() } else { shell.face_names.join(", ") };
+            ui.add(egui::Label::new(RichText::new(format!("Faces: {faces}")).size(t.font_small).color(t.text_dim)).wrap());
+            if ui
+                .add_enabled(!picks.is_empty(), egui::Button::new("Pick Faces"))
+                .backing_on_hover_text("Make the shell from the faces picked in the 3D view")
+                .clicked()
+            {
+                let next = WireShellSection { face_names: picks.names.clone(), ..shell.clone() };
+                if let Some(action) = shell_update(study, &next) {
+                    actions.push(action);
+                }
+            }
+            if !shell.face_names.is_empty() && ui.button("All Faces").backing_on_hover_text("Make the shell from every face").clicked() {
+                let next = WireShellSection { face_names: Vec::new(), ..shell.clone() };
+                if let Some(action) = shell_update(study, &next) {
+                    actions.push(action);
+                }
+            }
+        });
+    });
+}
+
+/// The `sim.study.update` setting `study`'s shell to `next`, when it changes it and the engine
+/// would accept it (thickness in `(0, 10]` m, offset in `[-0.5, 0.5]`).
+#[must_use]
+pub fn shell_update(study: &FeaStudy, next: &WireShellSection) -> Option<(String, Value)> {
+    let (lo, hi) = fx_engine_fea::SHELL_OFFSET_RANGE;
+    let valid = next.thickness_m.is_finite()
+        && next.thickness_m > 0.0
+        && next.thickness_m <= fx_engine_fea::MAX_SHELL_THICKNESS_M
+        && next.offset.is_finite()
+        && (lo..=hi).contains(&next.offset);
+    (valid && study.shell.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "shell": next})))
+}
+
+/// A new fatigue (S–N) evaluation for `material`: fully reversed, Goodman, with an ultimate
+/// strength of 1.4 × the yield (400 MPa without one) and an endurance limit of half of it.
+#[must_use]
+pub fn default_fatigue(material: &WireMaterial) -> WireFatigueConfig {
+    let ultimate_pa = material.yield_pa.filter(|y| y.is_finite() && *y > 0.0).map_or(400e6, |y| y * 1.4);
+    WireFatigueConfig {
+        load_ratio: fx_fea_types::default_load_ratio(),
+        ultimate_pa,
+        endurance_pa: 0.5 * ultimate_pa,
+        endurance_cycles: fx_fea_types::default_endurance_cycles(),
+        design_cycles: fx_fea_types::default_design_cycles(),
+        mean_stress: WireMeanStressCorrection::Goodman,
+    }
+}
+
+/// The load ratio choices: fully reversed (`R = -1`), zero-based (`R = 0`) or a custom ratio.
+const LOAD_RATIO_CHOICES: [&str; 3] = ["R = -1", "R = 0", "Custom"];
+/// The mean stress corrections, in the selector's order.
+const MEAN_STRESS_CHOICES: [(&str, WireMeanStressCorrection); 4] = [
+    ("Goodman", WireMeanStressCorrection::Goodman),
+    ("Gerber", WireMeanStressCorrection::Gerber),
+    ("Soderberg", WireMeanStressCorrection::Soderberg),
+    ("None", WireMeanStressCorrection::None),
+];
+
+/// The `sim.study.update` setting `study`'s fatigue evaluation to `next`, when it changes it and
+/// the engine would accept it.
+#[must_use]
+pub fn fatigue_update(study: &FeaStudy, next: &WireFatigueConfig) -> Option<(String, Value)> {
+    let (lo, hi) = fx_engine_fea::FATIGUE_LOAD_RATIO_RANGE;
+    let finite = [next.load_ratio, next.ultimate_pa, next.endurance_pa, next.endurance_cycles, next.design_cycles].iter().all(|v| v.is_finite());
+    let valid = finite
+        && (lo..=hi).contains(&next.load_ratio)
+        && next.ultimate_pa > 0.0
+        && next.endurance_pa > 0.0
+        && next.endurance_pa <= next.ultimate_pa
+        && next.endurance_cycles > fx_engine_fea::MIN_ENDURANCE_CYCLES
+        && next.design_cycles > 0.0
+        && fx_engine_fea::supports_fatigue(&study.analysis);
+    (valid && study.fatigue.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "fatigue": next})))
+}
+
+/// The fatigue (S–N) evaluation, folded: an enable toggle, the load ratio, the mean stress
+/// correction, the ultimate strength and endurance limit (MPa) and the design life (cycles).
+fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    egui::CollapsingHeader::new(RichText::new("Fatigue (S–N)").strong().size(t.font_small).color(t.text_dim))
+        .id_salt(("fx_fea_fatigue", &study.id))
+        .default_open(study.fatigue.is_some())
+        .show(ui, |ui| {
+            let mut on = study.fatigue.is_some();
+            if ui.checkbox(&mut on, "Enable").backing_on_hover_text("Estimate the cycles to failure under a repeated load").changed() {
+                let params = if on {
+                    json!({"id": study.id, "fatigue": default_fatigue(&study.material)})
+                } else {
+                    json!({"id": study.id, "clear_fatigue": true})
+                };
+                actions.push(("sim.study.update".to_owned(), params));
+            }
+            let Some(current) = &study.fatigue else { return };
+            let mut next = current.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Load ratio:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("R = minimum / maximum load over one cycle: -1 fully reversed, 0 on and off");
+                let mut idx = if next.load_ratio == -1.0 {
+                    0
+                } else if next.load_ratio == 0.0 {
+                    1
+                } else {
+                    2
+                };
+                let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
+                if solidcraft_ui_kit::segmented(ui, &mut idx, &LOAD_RATIO_CHOICES, segments) {
+                    next.load_ratio = match idx {
+                        0 => -1.0,
+                        1 => 0.0,
+                        _ => 0.5,
+                    };
+                }
+                if idx == 2 {
+                    let (lo, hi) = fx_engine_fea::FATIGUE_LOAD_RATIO_RANGE;
+                    let mut r = next.load_ratio;
+                    let resp = ui.add(egui::DragValue::new(&mut r).speed(0.01).range(lo..=hi).max_decimals(2));
+                    if edit_done(&resp) {
+                        next.load_ratio = r;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Mean stress:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("How a mean stress shortens the life at a given alternating stress");
+                let labels = MEAN_STRESS_CHOICES.map(|(label, _)| label);
+                let mut idx = MEAN_STRESS_CHOICES.iter().position(|(_, m)| *m == next.mean_stress).unwrap_or(0);
+                let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
+                if solidcraft_ui_kit::segmented(ui, &mut idx, &labels, segments)
+                    && let Some((_, m)) = MEAN_STRESS_CHOICES.get(idx)
+                {
+                    next.mean_stress = *m;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("S_ut:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Ultimate tensile strength");
+                let mut ult = next.ultimate_pa * 1e-6;
+                let resp = ui.add(egui::DragValue::new(&mut ult).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa"));
+                if edit_done(&resp) {
+                    next.ultimate_pa = ult * 1e6;
+                    next.endurance_pa = next.endurance_pa.min(next.ultimate_pa);
+                }
+                ui.label(RichText::new("S_e:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("Endurance limit: the alternating stress the part survives forever");
+                let mut se = next.endurance_pa * 1e-6;
+                let resp = ui.add(egui::DragValue::new(&mut se).speed(1.0).range(0.1..=next.ultimate_pa * 1e-6).max_decimals(1).suffix(" MPa"));
+                if edit_done(&resp) {
+                    next.endurance_pa = se * 1e6;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Design N:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Load cycles the part must survive");
+                let mut n = next.design_cycles;
+                let resp = ui.add(egui::DragValue::new(&mut n).speed(1000.0).range(1.0..=1e12).custom_formatter(|v, _| format!("{v:.2e}")));
+                if edit_done(&resp) {
+                    next.design_cycles = n;
+                }
+                ui.label(RichText::new("cycles").size(t.font_small).color(t.text_dim));
+            });
+            if let Some(action) = fatigue_update(study, &next) {
+                actions.push(action);
+            }
+        });
+}
+
+/// The fatigue results' text lines and whether each is a warning: the shortest life, the
+/// largest damage (past 1: fails before the design life) and the lowest fatigue safety factor.
+#[must_use]
+pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
+    let life = if f.infinite_life || !f.min_life_cycles.is_finite() || f.min_life_cycles >= 1e9 {
+        "Infinite (≥10⁹)".to_owned()
+    } else {
+        format!("{:.2e} cycles", f.min_life_cycles)
+    };
+    let damage_warn = !f.max_damage.is_finite() || f.max_damage > 1.0;
+    let sf_warn = !f.min_fatigue_sf.is_finite() || f.min_fatigue_sf < 1.0;
+    vec![
+        (format!("Min Life: {life}"), damage_warn),
+        (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn),
+        (format!("Min Fatigue SF: {}", fmt_value(f.min_fatigue_sf as f32)), sf_warn),
+    ]
+}
+
+/// The fatigue (S–N) results card.
+fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, value_color: Color32) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Fatigue (S–N)").strong().size(t.font_small).color(t.text));
+    for (text, warn) in fatigue_result_lines(f) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
 }
 
 /// The nonlinear static settings: large deformation, line search, the first load step (as a
@@ -2793,6 +3047,9 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         .color(t.text_dim),
     );
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
+    if let Some(f) = &sum.fatigue {
+        show_fatigue_results(ui, f, value_color);
+    }
     show_body_results(ui, sum, value_color);
 
     if is_up_to_date && let Some(sf) = &res.surface_field {
@@ -2964,9 +3221,9 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
             if frame.is_mode || st.is_harmonic_result() {
                 // Mode shapes and harmonic responses carry displacements only.
                 q.is_displacement()
-            } else if q.is_nonlinear() {
-                // Plastic strain and contact pressure: only when the solve wrote their field (in
-                // any increment; a frame without it disables the chip).
+            } else if q.is_field_gated() {
+                // Plastic strain, contact pressure and the fatigue fields: only when the solve
+                // wrote their field (in any increment; a frame without it disables the chip).
                 field.is_some_and(|sf| (0..sf.frames.len()).any(|k| quantity_available(sf, crate::overlay::FrameSel::increment(k), *q)))
             } else if thermal_only {
                 q.is_thermal()
@@ -4558,6 +4815,15 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
         if let Some(p) = r.contact_pressure_mpa {
             line(ui, "Contact pressure", fmt_quantity(ResultQuantity::ContactPressure, false, p));
         }
+        if let Some(life) = r.fatigue_log_life {
+            line(ui, "Fatigue life", fmt_quantity(ResultQuantity::FatigueLogLife, false, life));
+        }
+        if let Some(d) = r.fatigue_damage {
+            line(ui, "Fatigue damage", fmt_value(d));
+        }
+        if let Some(f) = r.fatigue_sf {
+            line(ui, "Fatigue SF", fmt_value(f));
+        }
         if thermal {
             thermal_line(ui);
         }
@@ -5688,5 +5954,134 @@ mod tests {
         st.sweep_report = Some(SweepReport { study_id: "other".into(), ..report });
         let (_, _, texts) = sweep_frame(&ctx, &mut st, &s, &study, Vec::new());
         assert!(!texts.iter().any(|(t, _)| t == "Apply"));
+    }
+
+    /// One headless frame of `body` alone, with its actions and painted texts.
+    fn body_frame(mut body: impl FnMut(&mut egui::Ui, &mut Vec<(String, Value)>)) -> (Vec<(String, Value)>, Vec<String>) {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            body(ui, &mut actions);
+        });
+        out.textures_delta.clear();
+        (actions, painted_texts(&out).into_iter().map(|(t, _)| t).collect())
+    }
+
+    #[test]
+    fn fatigue_and_shell_setup_send_only_what_the_engine_accepts() {
+        let mut s = bar_session();
+        let bc = vec![named_bc(0, "F1:-x")];
+        s.execute("sim.study.create", &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc})).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+
+        // The defaults follow the material and pass validation.
+        let fatigue = default_fatigue(&study.material);
+        assert_eq!((fatigue.load_ratio, fatigue.mean_stress, fatigue.design_cycles), (-1.0, WireMeanStressCorrection::Goodman, 1e6));
+        assert!(fatigue.endurance_pa > 0.0 && fatigue.endurance_pa <= fatigue.ultimate_pa);
+        let no_yield = WireMaterial { yield_pa: None, ..study.material.clone() };
+        assert_eq!(default_fatigue(&no_yield).ultimate_pa, 400e6);
+        let (cmd, params) = fatigue_update(&study, &fatigue).unwrap();
+        s.execute(&cmd, &params).unwrap();
+        let shell = WireShellSection { face_names: Vec::new(), thickness_m: DEFAULT_SHELL_THICKNESS_M, offset: 0.0 };
+        let (cmd, params) = shell_update(&study, &shell).unwrap();
+        s.execute(&cmd, &params).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert_eq!((study.fatigue.as_ref(), study.shell.as_ref()), (Some(&fatigue), Some(&shell)));
+
+        // An unchanged or refused value sends nothing.
+        assert!(fatigue_update(&study, &fatigue).is_none() && shell_update(&study, &shell).is_none());
+        for bad in [
+            WireFatigueConfig { load_ratio: 1.0, ..fatigue.clone() },
+            WireFatigueConfig { endurance_pa: fatigue.ultimate_pa * 2.0, ..fatigue.clone() },
+            WireFatigueConfig { ultimate_pa: f64::NAN, ..fatigue.clone() },
+            WireFatigueConfig { design_cycles: 0.0, ..fatigue.clone() },
+            WireFatigueConfig { endurance_cycles: 10.0, ..fatigue.clone() },
+        ] {
+            assert!(fatigue_update(&study, &bad).is_none(), "{bad:?}");
+        }
+        for bad in [0.0, -1.0, 11.0, f64::INFINITY] {
+            assert!(shell_update(&study, &WireShellSection { thickness_m: bad, ..shell.clone() }).is_none(), "{bad}");
+        }
+        assert!(shell_update(&study, &WireShellSection { offset: 0.7, ..shell.clone() }).is_none());
+        // A custom ratio and a picked face set are sent and accepted.
+        let (cmd, params) =
+            fatigue_update(&study, &WireFatigueConfig { load_ratio: 0.5, mean_stress: WireMeanStressCorrection::Gerber, ..fatigue.clone() }).unwrap();
+        s.execute(&cmd, &params).unwrap();
+        let (cmd, params) = shell_update(&study, &WireShellSection { face_names: vec!["F1:+z".into()], ..shell.clone() }).unwrap();
+        s.execute(&cmd, &params).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+
+        // Drawing the sections asks for nothing and shows every control.
+        let picks = Picks::default();
+        let (actions, texts) = body_frame(|ui, actions| {
+            show_shell_section(&study, &picks, ui, actions);
+            show_fatigue_section(&study, ui, actions);
+        });
+        assert!(actions.is_empty(), "{actions:?}");
+        for needle in [
+            "Thin-Wall Shell",
+            "Thickness:",
+            "Pick Faces",
+            "All Faces",
+            "Fatigue (S–N)",
+            "Enable",
+            "Load ratio:",
+            "Custom",
+            "Gerber",
+            "S_ut:",
+            "S_e:",
+            "Design N:",
+        ] {
+            assert!(texts.iter().any(|t| t.contains(needle)), "lacks `{needle}`: {texts:?}");
+        }
+        assert!(offers_shell(&study));
+
+        // Leaving a stress study drops the fatigue evaluation, and the shell outside static and
+        // modal studies, in the same accepted update.
+        let params = kind_switch_params(&study, StudyKind::Modal);
+        assert_eq!((params.get("clear_fatigue"), params.get("clear_shell")), (Some(&json!(true)), None));
+        let thermal = kind_switch_params(&study, StudyKind::Thermal);
+        assert_eq!((thermal.get("clear_fatigue"), thermal.get("clear_shell")), (Some(&json!(true)), Some(&json!(true))));
+        let nonlinear = kind_switch_params(&study, StudyKind::Nonlinear);
+        assert_eq!((nonlinear.get("clear_fatigue"), nonlinear.get("clear_shell")), (None, Some(&json!(true))));
+        s.execute("sim.study.update", &thermal).unwrap();
+        let switched = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert!(switched.fatigue.is_none() && switched.shell.is_none());
+        assert!(!offers_shell(&switched));
+        assert!(fatigue_update(&switched, &fatigue).is_none(), "a thermal study takes no fatigue evaluation");
+        assert!(kind_switch_params(&switched, StudyKind::Static).get("clear_fatigue").is_none());
+        // The whole card draws a stress study with both without asking for anything.
+        s.execute("sim.study.update", &json!({"id": "fat", "analysis": {"kind": "static"}, "fatigue": fatigue, "shell": shell})).unwrap();
+        let mut st = State { open: true, ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+    }
+
+    #[test]
+    fn fatigue_results_card_shows_life_damage_and_safety_factor() {
+        let mut f = WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: WireMeanStressCorrection::Goodman,
+            min_life_cycles: 2.5e5,
+            max_damage: 4.0,
+            min_fatigue_sf: 0.8,
+            design_cycles: 1e6,
+            infinite_life: false,
+        };
+        let lines = fatigue_result_lines(&f);
+        assert_eq!(
+            lines,
+            [("Min Life: 2.50e5 cycles".to_owned(), true), ("Max Damage: 4.00".to_owned(), true), ("Min Fatigue SF: 0.800".to_owned(), true)]
+        );
+        let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, Color32::WHITE));
+        assert!(actions.is_empty());
+        for needle in ["Fatigue (S–N)", "Min Life: 2.50e5 cycles", "Max Damage: 4.00", "Min Fatigue SF: 0.800"] {
+            assert!(texts.iter().any(|t| t == needle), "lacks `{needle}`: {texts:?}");
+        }
+        (f.min_life_cycles, f.max_damage, f.min_fatigue_sf, f.infinite_life) = (1e12, 0.0, 2.5, true);
+        let lines = fatigue_result_lines(&f);
+        assert_eq!(lines[0], ("Min Life: Infinite (≥10⁹)".to_owned(), false));
+        assert!(lines.iter().all(|(_, warn)| !warn), "{lines:?}");
     }
 }

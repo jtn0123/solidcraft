@@ -104,6 +104,12 @@ pub struct WireJob {
     /// (Phase 4A, nonlinear static only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<WireContact>,
+    /// High-cycle fatigue (S–N) post-processing of the stress result (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<WireFatigueConfig>,
+    /// Thin-wall shell idealization of the single body (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -808,6 +814,9 @@ pub struct WireBody {
     pub material: WireMaterial,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<WireMeshSettings>,
+    /// Thin-wall shell idealization of this body (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 /// Body-qualified face reference in a multi-body `WireJob` (or, in a stored [`FeaStudy`], an
@@ -841,6 +850,91 @@ pub struct WireContact {
     /// Multiplier on the automatic penalty stiffness (`None` = 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub penalty_scale: Option<f64>,
+}
+
+/// Mean-stress correction applied to the alternating stress of a fatigue (S–N) evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMeanStressCorrection {
+    /// No correction: the alternating stress alone.
+    None,
+    /// Goodman line (`σa/Se + σm/Sut = 1`).
+    #[default]
+    Goodman,
+    /// Gerber parabola (`σa/Se + (σm/Sut)² = 1`).
+    Gerber,
+    /// Soderberg line against the yield strength (`σa/Se + σm/Sy = 1`).
+    Soderberg,
+}
+
+/// Default load ratio `R = σmin / σmax` of a fatigue evaluation: fully reversed.
+#[must_use]
+pub fn default_load_ratio() -> f64 {
+    -1.0
+}
+
+/// Default cycle count at the endurance limit (the S–N knee).
+#[must_use]
+pub fn default_endurance_cycles() -> f64 {
+    1e6
+}
+
+/// Default design life (cycles) a fatigue evaluation checks against.
+#[must_use]
+pub fn default_design_cycles() -> f64 {
+    1e6
+}
+
+/// High-cycle fatigue (S–N) settings: the constant-amplitude load cycle scales the solved
+/// stress between `R · σ` and `σ` (Phase 5C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueConfig {
+    /// Load ratio `R = σmin / σmax` (`-1`: fully reversed, `0`: zero-based).
+    #[serde(default = "default_load_ratio")]
+    pub load_ratio: f64,
+    /// Ultimate tensile strength `Sut` (Pa).
+    pub ultimate_pa: f64,
+    /// Endurance limit `Se` (Pa) reached at `endurance_cycles`.
+    pub endurance_pa: f64,
+    /// Cycles at the endurance limit (the S–N knee).
+    #[serde(default = "default_endurance_cycles")]
+    pub endurance_cycles: f64,
+    /// Design life (cycles) the damage and fatigue safety factor refer to.
+    #[serde(default = "default_design_cycles")]
+    pub design_cycles: f64,
+    /// Mean-stress correction.
+    #[serde(default)]
+    pub mean_stress: WireMeanStressCorrection,
+}
+
+/// Fatigue (S–N) results of a solve with [`WireJob::fatigue`] (Phase 5C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueSummary {
+    pub load_ratio: f64,
+    pub mean_stress: WireMeanStressCorrection,
+    /// Shortest predicted life over the part (cycles).
+    pub min_life_cycles: f64,
+    /// Largest Miner damage `design_cycles / N` over the part.
+    pub max_damage: f64,
+    /// Lowest fatigue safety factor (at the design life) over the part.
+    pub min_fatigue_sf: f64,
+    pub design_cycles: f64,
+    /// Every point of the part reaches the endurance limit (infinite life).
+    pub infinite_life: bool,
+}
+
+/// Thin-wall shell idealization of a body (Phase 5C): its mid-surface (or the listed faces)
+/// solved as shell elements of `thickness_m`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireShellSection {
+    /// The faces that form the shell (empty: every face of the body).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_names: Vec<String>,
+    /// Shell thickness (m).
+    pub thickness_m: f64,
+    /// Mid-surface offset as a share of the thickness (`0`: centred, `±0.5`: on a skin).
+    #[serde(default)]
+    pub offset: f64,
 }
 
 /// Per-body result summary for multi-body assemblies (zero cross-body stress averaging).
@@ -1021,6 +1115,13 @@ pub struct WireResultSummary {
     /// Harmonic frequency response results (Phase 4C); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonic: Option<WireHarmonicSummary>,
+    /// Fatigue (S–N) results (Phase 5C); absent unless the job asked for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<WireFatigueSummary>,
+    /// Relative filename of the volume result field (`volume_field.bin`, `FXVF` v1) used for
+    /// filled section cuts (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_field_file: Option<String>,
 }
 
 /// Temperature range of the part at one stored time of a transient thermal solve (Phase 4C).
@@ -1271,6 +1372,14 @@ pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
 /// contact pressure (Pa).
 pub const FIELD_PLASTIC_STRAIN: &str = "plastic_strain";
 pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
+
+// Phase 5C fatigue (S–N) fields.
+/// `log10` of the predicted life in cycles (Node).
+pub const FIELD_FATIGUE_LOG_LIFE: &str = "fatigue_log_life";
+/// Miner damage `design_cycles / N` (Node).
+pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
+/// Fatigue safety factor at the design life (Node).
+pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 
 /// Where the values of a [`NamedScalarField`] live on the surface mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1670,6 +1779,141 @@ impl WireSurfaceField {
     }
 }
 
+/// Magic bytes of the volume result field (`volume_field.bin`).
+pub const VOLUME_FIELD_MAGIC: [u8; 4] = *b"FXVF";
+/// Binary layout version of [`WireVolumeField`].
+pub const VOLUME_FIELD_VERSION: u32 = 1;
+/// Most volume mesh nodes a [`WireVolumeField`] may carry.
+pub const MAX_VOLUME_NODES: usize = 500_000;
+/// Most tetrahedra a [`WireVolumeField`] may carry.
+pub const MAX_VOLUME_TETS: usize = 2_000_000;
+
+/// `FXVF` header: magic, version, node count, tetrahedron count, field count.
+const VOLUME_HEADER_BYTES: usize = 20;
+
+/// One nodal scalar over the volume mesh (SI units, as the surface field's of the same name).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireVolumeScalar {
+    pub name: String,
+    /// One value per volume node (`values.len() == positions_m.len()`).
+    pub values: Vec<f32>,
+}
+
+/// The solved volume mesh as linear tetrahedra (the Tet10 corner nodes) with nodal results, in
+/// SI units (`volume_field.bin`, `FXVF` v1, Phase 5C): what a filled section cut colours.
+///
+/// Layout (little-endian): `"FXVF"`, `u32` version, `u32` node count `nn`, `u32` tetrahedron
+/// count `nt`, `u32` field count `nf`; then `nn × [f32; 3]` positions, `nn × [f32; 3]`
+/// displacements, `nt × [u32; 4]` corners; then per field a `u32`-length-prefixed UTF-8 name, a
+/// `u32` value count (`== nn`) and `nn × f32` values. Nothing may follow.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WireVolumeField {
+    /// Undeformed node positions (m).
+    pub positions_m: Vec<[f32; 3]>,
+    /// Nodal displacements (m), one per node.
+    pub displacements_m: Vec<[f32; 3]>,
+    /// The four corner nodes of every tetrahedron.
+    pub tet_corners: Vec<[u32; 4]>,
+    pub fields: Vec<WireVolumeScalar>,
+}
+
+/// A shared reader message (`surface field …`) reworded for the volume field.
+fn volume_err(e: String) -> String {
+    e.replacen("surface field", "volume field", 1)
+}
+
+fn volume_count(what: &str, n: usize, max: usize) -> Result<u32, String> {
+    count_u32(what, n, max).map_err(volume_err)
+}
+
+impl WireVolumeField {
+    /// The nodal scalar called `name`, when present.
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&WireVolumeScalar> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Serialize to a deterministic little-endian `FXVF` v1 blob, refusing an inconsistent field.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let nn = self.positions_m.len();
+        let nn32 = volume_count("node", nn, MAX_VOLUME_NODES)?;
+        let nt32 = volume_count("tetrahedron", self.tet_corners.len(), MAX_VOLUME_TETS)?;
+        let nf32 = volume_count("field", self.fields.len(), MAX_SURFACE_FIELDS)?;
+        if self.displacements_m.len() != nn {
+            return Err(format!("volume field has {} displacements for {nn} nodes", self.displacements_m.len()));
+        }
+        if self.tet_corners.iter().flatten().any(|&i| i >= nn32) {
+            return Err("volume field tetrahedron index out of bounds".into());
+        }
+        let mut out = Vec::with_capacity(VOLUME_HEADER_BYTES + nn * 24 + self.tet_corners.len() * 16 + self.fields.len() * (nn * 4 + 32));
+        out.extend_from_slice(&VOLUME_FIELD_MAGIC);
+        put_u32(&mut out, VOLUME_FIELD_VERSION);
+        for n in [nn32, nt32, nf32] {
+            put_u32(&mut out, n);
+        }
+        for p in self.positions_m.iter().chain(&self.displacements_m) {
+            p.iter().for_each(|&c| put_f32(&mut out, c));
+        }
+        for t in &self.tet_corners {
+            t.iter().for_each(|&i| put_u32(&mut out, i));
+        }
+        for field in &self.fields {
+            put_str(&mut out, "field name", &field.name).map_err(volume_err)?;
+            if field.values.len() != nn {
+                return Err(format!("volume field '{}' has {} values for {nn} nodes", field.name, field.values.len()));
+            }
+            field.values.iter().for_each(|&v| put_f32(&mut out, v));
+        }
+        Ok(out)
+    }
+
+    /// Deserialize and validate an untrusted little-endian `FXVF` v1 blob: every count is capped,
+    /// every corner index is checked and no byte may be left over.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode(bytes).map_err(volume_err)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < VOLUME_HEADER_BYTES {
+            return Err("volume field too short".into());
+        }
+        let mut r = Reader { bytes, off: 0 };
+        if r.take(4, "magic")? != VOLUME_FIELD_MAGIC.as_slice() {
+            return Err("volume field has invalid FXVF magic".into());
+        }
+        let version = r.u32("version")?;
+        if version != VOLUME_FIELD_VERSION {
+            return Err(format!("volume field version {version} is unsupported (expected {VOLUME_FIELD_VERSION})"));
+        }
+        let nn = r.count("node count", MAX_VOLUME_NODES)?;
+        let nt = r.count("tetrahedron count", MAX_VOLUME_TETS)?;
+        let nf = r.count("field count", MAX_SURFACE_FIELDS)?;
+        let positions_m = r.vec3s(nn, "positions")?;
+        let displacements_m = r.vec3s(nn, "displacements")?;
+        r.ensure(nt, 16, "tetrahedra")?;
+        let mut tet_corners = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let t = [r.u32("tetrahedron")?, r.u32("tetrahedron")?, r.u32("tetrahedron")?, r.u32("tetrahedron")?];
+            if t.iter().any(|&i| i as usize >= nn) {
+                return Err("volume field tetrahedron index out of bounds".into());
+            }
+            tet_corners.push(t);
+        }
+        // Each field costs at least its 4-byte name length prefix.
+        r.ensure(nf, 4, "fields")?;
+        let mut fields = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            let name = r.string("field name")?;
+            let values = r.f32s(nn, "field values")?;
+            fields.push(WireVolumeScalar { name, values });
+        }
+        if r.remaining() != 0 {
+            return Err(format!("volume field has {} unread trailing bytes", r.remaining()));
+        }
+        Ok(Self { positions_m, displacements_m, tet_corners, fields })
+    }
+}
+
 /// 4-stage chained staleness keys: `geometry -> mesh -> stiffness -> solve`.
 ///
 /// - `geometry_hash`: content hash of body triangulation + persistent face names + analytic surfaces only.
@@ -1719,6 +1963,12 @@ pub struct FeaStudy {
     /// only); each [`WireFaceRef::body`] indexes [`FeaStudy::bodies`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<WireContact>,
+    /// High-cycle fatigue (S–N) evaluation of the stress result (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<WireFatigueConfig>,
+    /// Thin-wall shell idealization of the single body (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 impl FeaStudy {
@@ -1756,6 +2006,9 @@ pub struct FeaStudyBody {
     /// This body's mesh settings (`None`: the study's mesh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<WireMeshSettings>,
+    /// Thin-wall shell idealization of this body (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 /// Top-level payload stored under `document.metadata["com.jtn0123.fea"]`.
@@ -1794,7 +2047,11 @@ pub fn compute_staleness_keys_with_material(
     effective_material: &WireMaterial,
     solver_fingerprint: &str,
 ) -> StalenessKeys {
-    let mesh_hash = hash_stage("mesh", geometry_hash, &study.mesh);
+    // A shell idealization changes the mesh; without one the key is unchanged from Phase 4.
+    let mesh_hash = match &study.shell {
+        None => hash_stage("mesh", geometry_hash, &study.mesh),
+        Some(shell) => hash_stage("mesh", geometry_hash, &(&study.mesh, shell)),
+    };
     let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(effective_material, &study.constraints));
     let solve_hash = solve_stage_hash(&stiffness_hash, study, solver_fingerprint);
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
@@ -1820,15 +2077,24 @@ pub fn compute_multibody_staleness_keys(
     let keyed: Vec<(&FeaBodyKey, Option<&String>)> = study.bodies.iter().enumerate().map(|(i, b)| (&b.key, body_geometry_hashes.get(i))).collect();
     let geometry_hash = hash_stage("geometry-multi", "", &keyed);
     let body_meshes: Vec<Option<&WireMeshSettings>> = study.bodies.iter().map(|b| b.mesh.as_ref()).collect();
-    let mesh_hash = hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes));
+    let body_shells: Vec<Option<&WireShellSection>> = study.bodies.iter().map(|b| b.shell.as_ref()).collect();
+    let mesh_hash = if study.shell.is_none() && body_shells.iter().all(Option::is_none) {
+        hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes))
+    } else {
+        hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes, &study.shell, &body_shells))
+    };
     let stiffness_hash = hash_stage("stiffness-multi", &mesh_hash, &(effective_materials, &study.constraints, &study.ties));
     let solve_hash = solve_stage_hash(&stiffness_hash, study, solver_fingerprint);
     StalenessKeys { geometry_hash, mesh_hash, stiffness_hash, solve_hash }
 }
 
 /// The `solve` stage: loads (and the analysis kind for non-static studies). Contact pairs join
-/// the payload only when present, so studies without contacts keep their Phase 3 keys.
+/// the payload only when present, so studies without contacts keep their Phase 3 keys; a fatigue
+/// evaluation joins it only when present too (it changes the solve, never the mesh or stiffness).
 fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> String {
+    if let Some(fatigue) = &study.fatigue {
+        return hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis, &study.contacts, fatigue));
+    }
     if study.analysis.is_static() && study.contacts.is_empty() {
         hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
     } else if study.contacts.is_empty() {
@@ -1982,6 +2248,8 @@ mod tests {
 
     fn sample_study() -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -2211,6 +2479,8 @@ mod tests {
     #[test]
     fn wire_job_roundtrips_json() {
         let job = WireJob {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -2273,6 +2543,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireError>(&err_json).unwrap(), err);
 
         let summary = WireResultSummary {
+            fatigue: None,
+            volume_field_file: None,
             nonlinear: None,
             transient_thermal: None,
             harmonic: None,
@@ -2768,6 +3040,7 @@ mod tests {
         let mut study = sample_study();
         study.bodies = vec![
             FeaStudyBody {
+                shell: None,
                 key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![2] },
                 label: "Block".into(),
                 use_cad_material: false,
@@ -2775,6 +3048,7 @@ mod tests {
                 mesh: None,
             },
             FeaStudyBody {
+                shell: None,
                 key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![4] },
                 label: "Block (Part:2)".into(),
                 use_cad_material: true,
@@ -3143,6 +3417,8 @@ mod nonlinear_tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3177,6 +3453,7 @@ mod nonlinear_tests {
 
     fn two_bodies(mut s: FeaStudy) -> FeaStudy {
         let body = |path: u64, label: &str| FeaStudyBody {
+            shell: None,
             key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
             label: label.into(),
             use_cad_material: false,
@@ -3235,6 +3512,8 @@ mod nonlinear_tests {
 
         // Jobs carry the contacts too, and drop the key when there are none.
         let job = |contacts: Vec<WireContact>| WireJob {
+            fatigue: None,
+            shell: None,
             contacts,
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3352,6 +3631,8 @@ mod transient_harmonic_tests {
 
     fn study() -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3544,5 +3825,240 @@ mod transient_harmonic_tests {
         let k_lin = compute_staleness_keys("geo", &log, fp);
         log.analysis = WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 25, damping_ratio: 0.02, log_spacing: true };
         assert_ne!(compute_staleness_keys("geo", &log, fp).solve_hash, k_lin.solve_hash);
+    }
+}
+
+#[cfg(test)]
+mod phase5c_tests {
+    use super::*;
+
+    fn bare_study() -> FeaStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "body": "Body1",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "yield_pa": 250e6},
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F2"], "force_n": [1000.0, 0.0, 0.0]}]
+        }))
+        .unwrap()
+    }
+
+    fn fatigue() -> WireFatigueConfig {
+        WireFatigueConfig {
+            load_ratio: -1.0,
+            ultimate_pa: 400e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 1e6,
+            mean_stress: WireMeanStressCorrection::Goodman,
+        }
+    }
+
+    fn unit_tet_field() -> WireVolumeField {
+        WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+            displacements_m: vec![[0.0; 3], [1e-6, 0.0, 0.0], [0.0, 2e-6, 0.0], [0.0, 0.0, 3e-6], [1e-6; 3]],
+            tet_corners: vec![[0, 1, 2, 3], [1, 2, 3, 4]],
+            fields: vec![
+                WireVolumeScalar { name: FIELD_VON_MISES_AVG.into(), values: vec![1e6, 2e6, 3e6, 4e6, 5e6] },
+                WireVolumeScalar { name: FIELD_FATIGUE_LOG_LIFE.into(), values: vec![9.0, 7.5, 6.0, 5.0, 4.0] },
+            ],
+        }
+    }
+
+    #[test]
+    fn fatigue_config_defaults_and_roundtrips() {
+        let cfg: WireFatigueConfig = serde_json::from_str(r#"{"ultimate_pa": 4e8, "endurance_pa": 2e8}"#).unwrap();
+        assert_eq!(cfg, WireFatigueConfig { ultimate_pa: 4e8, endurance_pa: 2e8, ..fatigue() });
+        assert_eq!(cfg.mean_stress, WireMeanStressCorrection::Goodman);
+        for (m, text) in [
+            (WireMeanStressCorrection::None, "\"none\""),
+            (WireMeanStressCorrection::Goodman, "\"goodman\""),
+            (WireMeanStressCorrection::Gerber, "\"gerber\""),
+            (WireMeanStressCorrection::Soderberg, "\"soderberg\""),
+        ] {
+            assert_eq!(serde_json::to_string(&m).unwrap(), text);
+            assert_eq!(serde_json::from_str::<WireMeanStressCorrection>(text).unwrap(), m);
+        }
+        let mut gerber = fatigue();
+        gerber.mean_stress = WireMeanStressCorrection::Gerber;
+        gerber.load_ratio = 0.1;
+        let back: WireFatigueConfig = serde_json::from_str(&serde_json::to_string(&gerber).unwrap()).unwrap();
+        assert_eq!(back, gerber);
+        assert!(serde_json::from_str::<WireMeanStressCorrection>("\"walker\"").is_err());
+        assert!(serde_json::from_str::<WireFatigueConfig>(r#"{"ultimate_pa": 4e8}"#).is_err(), "Se is required");
+
+        let summary = WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: WireMeanStressCorrection::Soderberg,
+            min_life_cycles: 2.5e5,
+            max_damage: 4.0,
+            min_fatigue_sf: 0.8,
+            design_cycles: 1e6,
+            infinite_life: false,
+        };
+        let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert_eq!(back, summary);
+    }
+
+    #[test]
+    fn shell_section_roundtrips_and_omits_empty_faces() {
+        let shell: WireShellSection = serde_json::from_str(r#"{"thickness_m": 0.002}"#).unwrap();
+        assert_eq!(shell, WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        assert_eq!(serde_json::to_value(&shell).unwrap(), serde_json::json!({"thickness_m": 0.002, "offset": 0.0}));
+        let picked = WireShellSection { face_names: vec!["F1".into(), "F2".into()], thickness_m: 0.0015, offset: -0.5 };
+        let back: WireShellSection = serde_json::from_str(&serde_json::to_string(&picked).unwrap()).unwrap();
+        assert_eq!(back, picked);
+    }
+
+    #[test]
+    fn absent_fatigue_and_shell_keep_older_json_unchanged() {
+        let study = bare_study();
+        assert!(study.fatigue.is_none() && study.shell.is_none());
+        let text = serde_json::to_value(&study).unwrap();
+        assert!(text.get("fatigue").is_none() && text.get("shell").is_none());
+
+        let mut with = study.clone();
+        with.fatigue = Some(fatigue());
+        with.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let back: FeaStudy = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+
+        let body: FeaStudyBody = serde_json::from_value(serde_json::json!({"key": {"definition": "Plate"}})).unwrap();
+        assert!(body.shell.is_none());
+        assert!(serde_json::to_value(&body).unwrap().get("shell").is_none());
+
+        let summary: WireResultSummary = serde_json::from_value(serde_json::json!({
+            "protocol_version": 2, "job_id": "j", "study_id": "s", "node_count": 1, "element_count": 1, "dof_count": 3,
+            "equation_count": 3, "factor_entries": 9, "mesh_volume_m3": 1.0, "cad_volume_error_rel": null,
+            "min_scaled_jacobian": 1.0, "straightened_edges": 0, "unsnapped_vertices": 0, "max_displacement_m": 0.0,
+            "max_von_mises_pa": 0.0, "min_safety_factor": null, "applied_force_n": [0.0, 0.0, 0.0],
+            "reaction_force_n": [0.0, 0.0, 0.0], "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0,
+            "mesh_elapsed_ms": 0, "solve_elapsed_ms": 0, "warnings": []
+        }))
+        .unwrap();
+        assert!(summary.fatigue.is_none() && summary.volume_field_file.is_none());
+        let text = serde_json::to_value(&summary).unwrap();
+        assert!(text.get("fatigue").is_none() && text.get("volume_field_file").is_none());
+    }
+
+    #[test]
+    fn fatigue_rekeys_only_the_solve_and_shell_rekeys_the_mesh() {
+        let base = bare_study();
+        let keys = compute_staleness_keys("geo", &base, "fp");
+
+        let mut fat = base.clone();
+        fat.fatigue = Some(fatigue());
+        let fk = compute_staleness_keys("geo", &fat, "fp");
+        assert_eq!((&fk.geometry_hash, &fk.mesh_hash, &fk.stiffness_hash), (&keys.geometry_hash, &keys.mesh_hash, &keys.stiffness_hash));
+        assert_ne!(fk.solve_hash, keys.solve_hash, "fatigue settings re-solve");
+        let mut gerber = fat.clone();
+        if let Some(f) = gerber.fatigue.as_mut() {
+            f.mean_stress = WireMeanStressCorrection::Gerber;
+        }
+        assert_ne!(compute_staleness_keys("geo", &gerber, "fp").solve_hash, fk.solve_hash);
+
+        let mut shell = base.clone();
+        shell.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let sk = compute_staleness_keys("geo", &shell, "fp");
+        assert_eq!(sk.geometry_hash, keys.geometry_hash);
+        assert_ne!(sk.mesh_hash, keys.mesh_hash, "a shell remeshes");
+        assert_ne!(sk.stiffness_hash, keys.stiffness_hash);
+        assert_ne!(sk.solve_hash, keys.solve_hash);
+        let mut thicker = shell.clone();
+        if let Some(s) = thicker.shell.as_mut() {
+            s.thickness_m = 0.003;
+        }
+        assert_ne!(compute_staleness_keys("geo", &thicker, "fp").mesh_hash, sk.mesh_hash);
+
+        // Clearing both returns the exact Phase 4 keys.
+        let mut cleared = shell;
+        cleared.shell = None;
+        assert_eq!(compute_staleness_keys("geo", &cleared, "fp"), keys);
+
+        // Multi-body: a body's shell re-keys the mesh; none keeps the old multi-body keys.
+        let mut multi = base;
+        multi.bodies = vec![
+            serde_json::from_value(serde_json::json!({"key": {"definition": "A"}})).unwrap(),
+            serde_json::from_value(serde_json::json!({"key": {"definition": "B"}})).unwrap(),
+        ];
+        let hashes = vec!["ga".to_owned(), "gb".to_owned()];
+        let mats = vec![multi.material.clone(), multi.material.clone()];
+        let mk = compute_multibody_staleness_keys(&hashes, &mats, &multi, "fp");
+        let mut shelled = multi.clone();
+        shelled.bodies[1].shell = Some(WireShellSection { face_names: vec!["F1".into()], thickness_m: 0.001, offset: 0.5 });
+        let msk = compute_multibody_staleness_keys(&hashes, &mats, &shelled, "fp");
+        assert_eq!(msk.geometry_hash, mk.geometry_hash);
+        assert_ne!(msk.mesh_hash, mk.mesh_hash);
+        let mut mfat = multi.clone();
+        mfat.fatigue = Some(fatigue());
+        let mfk = compute_multibody_staleness_keys(&hashes, &mats, &mfat, "fp");
+        assert_eq!((&mfk.mesh_hash, &mfk.stiffness_hash), (&mk.mesh_hash, &mk.stiffness_hash));
+        assert_ne!(mfk.solve_hash, mk.solve_hash);
+    }
+
+    #[test]
+    fn volume_field_roundtrips_exactly() {
+        let vf = unit_tet_field();
+        let bytes = vf.to_bytes().unwrap();
+        assert_eq!(&bytes[0..4], b"FXVF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), VOLUME_FIELD_VERSION);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 2);
+        let name_len = FIELD_VON_MISES_AVG.len() + FIELD_FATIGUE_LOG_LIFE.len();
+        assert_eq!(bytes.len(), 20 + 5 * 24 + 2 * 16 + 2 * (4 + 5 * 4) + name_len);
+        let back = WireVolumeField::from_bytes(&bytes).unwrap();
+        assert_eq!(back, vf);
+        assert_eq!(back.to_bytes().unwrap(), bytes, "re-encoding must be byte-identical");
+        assert_eq!(back.field(FIELD_FATIGUE_LOG_LIFE).map(|f| f.values[2]), Some(6.0));
+        assert!(back.field("nope").is_none());
+        let empty = WireVolumeField::default();
+        assert_eq!(WireVolumeField::from_bytes(&empty.to_bytes().unwrap()).unwrap(), empty);
+    }
+
+    #[test]
+    fn volume_field_refuses_hostile_bytes() {
+        let bytes = unit_tet_field().to_bytes().unwrap();
+        // Every truncation is refused, never a panic.
+        for cut in 0..bytes.len() {
+            assert!(WireVolumeField::from_bytes(&bytes[..cut]).is_err(), "truncated at {cut}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(WireVolumeField::from_bytes(&trailing).unwrap_err().contains("trailing"));
+        let mut magic = bytes.clone();
+        magic[0..4].copy_from_slice(b"FXSF");
+        assert!(WireVolumeField::from_bytes(&magic).unwrap_err().contains("magic"));
+        let mut version = bytes.clone();
+        version[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(WireVolumeField::from_bytes(&version).unwrap_err().contains("expected 1"));
+        // A corner index past the nodes (first corner of the first tetrahedron).
+        let tet0 = 20 + 5 * 24;
+        let mut bad_index = bytes.clone();
+        bad_index[tet0..tet0 + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert!(WireVolumeField::from_bytes(&bad_index).unwrap_err().contains("out of bounds"));
+        // Counts past the caps are refused before any allocation.
+        for (at, n) in [(8, MAX_VOLUME_NODES + 1), (12, MAX_VOLUME_TETS + 1), (16, MAX_SURFACE_FIELDS + 1), (8, u32::MAX as usize)] {
+            let mut huge = bytes.clone();
+            huge[at..at + 4].copy_from_slice(&(n as u32).to_le_bytes());
+            let err = WireVolumeField::from_bytes(&huge).unwrap_err();
+            assert!(err.starts_with("volume field"), "{err}");
+        }
+        // A field with a bogus name length past the buffer is refused cleanly.
+        let field0 = tet0 + 2 * 16;
+        let mut bad_name = bytes.clone();
+        bad_name[field0..field0 + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(WireVolumeField::from_bytes(&bad_name).is_err());
+        // Encoding refuses what decoding would.
+        let mut vf = unit_tet_field();
+        vf.tet_corners.push([0, 1, 2, 9]);
+        assert!(vf.to_bytes().is_err());
+        let mut vf = unit_tet_field();
+        vf.displacements_m.pop();
+        assert!(vf.to_bytes().is_err());
+        let mut vf = unit_tet_field();
+        vf.fields[0].values.pop();
+        assert!(vf.to_bytes().is_err());
+        let vf = WireVolumeField { positions_m: vec![[0.0; 3]; MAX_VOLUME_NODES + 1], ..WireVolumeField::default() };
+        assert!(vf.to_bytes().is_err());
     }
 }

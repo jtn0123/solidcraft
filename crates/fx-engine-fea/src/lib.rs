@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
-    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef, WireJob,
-    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo,
-    compute_multibody_staleness_keys,
+    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef,
+    WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie,
+    WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -115,6 +115,17 @@ const CONTACT_PENALTY_SCALE_RANGE: (f64, f64) = (1e-4, 1e4);
 pub const MAX_NONLINEAR_INCREMENTS: u32 = 500;
 /// Message a contact pair on anything but a multi-body nonlinear static study returns.
 pub const CONTACTS_NEED_NONLINEAR: &str = "contact pairs need a multi-body Nonlinear Static study (`analysis.kind = nonlinear_static`)";
+
+/// Smallest and largest fatigue load ratio `R = σmin / σmax`.
+pub const FATIGUE_LOAD_RATIO_RANGE: (f64, f64) = (-2.0, 0.99);
+/// Fewest cycles the S–N knee (endurance limit) may sit at (exclusive).
+pub const MIN_ENDURANCE_CYCLES: f64 = 1e3;
+/// Message a fatigue evaluation on a study without a static stress result returns.
+pub const FATIGUE_NEEDS_STRESS: &str = "fatigue (S–N) needs a stress result: use a Static, Thermal Stress or Nonlinear Static study";
+/// Largest thin-wall shell thickness (m).
+pub const MAX_SHELL_THICKNESS_M: f64 = 10.0;
+/// Smallest and largest shell mid-surface offset (a share of the thickness).
+pub const SHELL_OFFSET_RANGE: (f64, f64) = (-0.5, 0.5);
 
 /// Message `sim.converge` returns for a pure thermal study.
 pub const CONVERGE_THERMAL_REFUSAL: &str = "mesh convergence checks static stress; run a Static or Thermal Stress study instead";
@@ -206,13 +217,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?}), bodies?, ties?, contacts? -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts?, fatigue?, clear_fatigue?, shell?, clear_shell? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -721,6 +732,69 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_study_bodies(cmd, &study.bodies)?;
     validate_ties(cmd, &study.ties, study.bodies.len())?;
     validate_contacts(cmd, &study.contacts, study.bodies.len(), &study.analysis)?;
+    if let Some(fatigue) = &study.fatigue {
+        validate_fatigue(cmd, fatigue, &study.analysis)?;
+    }
+    if let Some(shell) = &study.shell {
+        if study.is_multibody() {
+            return Err(bad(cmd, "`shell` idealizes a single-body study: set `bodies[i].shell` on a multi-body study"));
+        }
+        validate_shell(cmd, "shell", shell)?;
+    }
+    Ok(())
+}
+
+/// Whether `analysis` ends in a static stress result a fatigue (S–N) evaluation can read.
+#[must_use]
+pub fn supports_fatigue(analysis: &WireAnalysisType) -> bool {
+    analysis.is_static() || analysis.is_thermal_stress() || analysis.is_nonlinear()
+}
+
+/// A fatigue (S–N) evaluation: `R` in `[-2, 0.99]`, `0 < Se <= Sut`, the S–N knee past 10³
+/// cycles and a positive design life, all finite, on a study with a stress result.
+fn validate_fatigue(cmd: &str, fatigue: &WireFatigueConfig, analysis: &WireAnalysisType) -> Result<()> {
+    if !supports_fatigue(analysis) {
+        return Err(bad(cmd, FATIGUE_NEEDS_STRESS));
+    }
+    let (lo, hi) = FATIGUE_LOAD_RATIO_RANGE;
+    if !fatigue.load_ratio.is_finite() || !(lo..=hi).contains(&fatigue.load_ratio) {
+        return Err(bad(cmd, format!("`fatigue.load_ratio` must be finite and in [{lo}, {hi}]")));
+    }
+    if !fatigue.ultimate_pa.is_finite() || fatigue.ultimate_pa <= 0.0 {
+        return Err(bad(cmd, "`fatigue.ultimate_pa` must be a finite positive stress (Pa)"));
+    }
+    if !fatigue.endurance_pa.is_finite() || fatigue.endurance_pa <= 0.0 || fatigue.endurance_pa > fatigue.ultimate_pa {
+        return Err(bad(cmd, "`fatigue.endurance_pa` must be finite, positive and at most `fatigue.ultimate_pa`"));
+    }
+    if !fatigue.endurance_cycles.is_finite() || fatigue.endurance_cycles <= MIN_ENDURANCE_CYCLES {
+        return Err(bad(cmd, format!("`fatigue.endurance_cycles` must be finite and above {MIN_ENDURANCE_CYCLES}")));
+    }
+    if !fatigue.design_cycles.is_finite() || fatigue.design_cycles <= 0.0 {
+        return Err(bad(cmd, "`fatigue.design_cycles` must be finite and positive"));
+    }
+    Ok(())
+}
+
+/// A thin-wall shell section: thickness in `(0, 10]` m, offset in `[-0.5, 0.5]`, at most
+/// [`MAX_FACES_PER_ITEM`] distinct, non-empty face names (each must exist on its body: checked
+/// with the other face bindings when the study is solved).
+fn validate_shell(cmd: &str, field: &str, shell: &WireShellSection) -> Result<()> {
+    if !shell.thickness_m.is_finite() || shell.thickness_m <= 0.0 || shell.thickness_m > MAX_SHELL_THICKNESS_M {
+        return Err(bad(cmd, format!("`{field}.thickness_m` must be finite and in (0, {MAX_SHELL_THICKNESS_M}] m")));
+    }
+    let (lo, hi) = SHELL_OFFSET_RANGE;
+    if !shell.offset.is_finite() || !(lo..=hi).contains(&shell.offset) {
+        return Err(bad(cmd, format!("`{field}.offset` must be finite and in [{lo}, {hi}]")));
+    }
+    if shell.face_names.len() > MAX_FACES_PER_ITEM {
+        return Err(bad(cmd, format!("`{field}.face_names` may list at most {MAX_FACES_PER_ITEM} faces")));
+    }
+    for (i, name) in shell.face_names.iter().enumerate() {
+        validate_non_empty_text(cmd, &format!("{field}.face_names"), name)?;
+        if shell.face_names.iter().take(i).any(|other| other == name) {
+            return Err(bad(cmd, format!("`{field}.face_names` lists `{name}` twice")));
+        }
+    }
     Ok(())
 }
 
@@ -785,6 +859,9 @@ fn validate_study_bodies(cmd: &str, bodies: &[FeaStudyBody]) -> Result<()> {
                 return Err(bad(cmd, "`bodies.mesh.local_sizes` is not supported: refine faces with the study's `mesh.local_sizes` and `face_refs`"));
             }
             validate_mesh(cmd, mesh, 1)?;
+        }
+        if let Some(shell) = &body.shell {
+            validate_shell(cmd, "bodies.shell", shell)?;
         }
         if bodies.iter().take(i).any(|other| other.key == body.key) {
             return Err(bad(cmd, format!("body `{}` is listed twice", body.key.definition)));
@@ -916,6 +993,8 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CREATE_CMD, "`body` is required (or `bodies` for a multi-body study)"));
     }
     let study = FeaStudy {
+        fatigue: params.fatigue,
+        shell: params.shell,
         id,
         name: params.name.trim().to_owned(),
         body,
@@ -985,6 +1064,18 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(contacts) = params.contacts {
         updated.contacts = contacts;
+    }
+    match (params.fatigue, params.clear_fatigue.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(UPDATE_CMD, "give either `fatigue` or `clear_fatigue`, not both")),
+        (Some(fatigue), false) => updated.fatigue = Some(fatigue),
+        (None, true) => updated.fatigue = None,
+        (None, false) => {}
+    }
+    match (params.shell, params.clear_shell.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(UPDATE_CMD, "give either `shell` or `clear_shell`, not both")),
+        (Some(shell), false) => updated.shell = Some(shell),
+        (None, true) => updated.shell = None,
+        (None, false) => {}
     }
     validate_study(UPDATE_CMD, &updated)?;
 
@@ -1057,6 +1148,15 @@ fn study_face_bindings(study: &FeaStudy) -> Vec<(String, WireFaceRef)> {
     }
     for contact in &study.contacts {
         out.extend(contact.main.iter().chain(contact.secondary.iter()).map(|r| (contact.name.clone(), r.clone())));
+    }
+    // Shell faces: the study's own name the single body, each body's its own.
+    let shells = study
+        .shell
+        .iter()
+        .map(|s| (0u32, s))
+        .chain(study.bodies.iter().enumerate().filter_map(|(i, b)| Some((u32::try_from(i).ok()?, b.shell.as_ref()?))));
+    for (body, shell) in shells {
+        out.extend(shell.face_names.iter().map(|face| ("Thin-Wall Shell".to_owned(), WireFaceRef { body, face: face.clone() })));
     }
     out
 }
@@ -1151,6 +1251,8 @@ pub(crate) struct PreparedBody {
     pub(crate) label: String,
     /// The body's mesh override (multi-body studies only).
     pub(crate) mesh: Option<WireMeshSettings>,
+    /// The body's thin-wall shell idealization (multi-body studies only).
+    pub(crate) shell: Option<WireShellSection>,
 }
 
 impl PreparedBody {
@@ -1160,6 +1262,7 @@ impl PreparedBody {
 
     fn wire_body(&self) -> WireBody {
         WireBody {
+            shell: self.shell.clone(),
             id: self.adapted.body_name.clone(),
             geometry: self.adapted.geometry.clone(),
             material: self.material.clone(),
@@ -1216,18 +1319,18 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
             Err(e) => return Err(BodyLoadFailure::Error(format!("exchange adaptation failed: {e}"))),
         };
         let cad = cad_material::snapshot_cad_material(&snapshot, &adapted);
-        let (material, material_from_cad, label, mesh) = match study.bodies.get(index) {
+        let (material, material_from_cad, label, mesh, shell) = match study.bodies.get(index) {
             Some(body) => {
                 let (m, from_cad) = body_solved_material(study, body, cad);
-                (m, from_cad, assembly::study_body_label(study, index), body.mesh.clone())
+                (m, from_cad, assembly::study_body_label(study, index), body.mesh.clone(), body.shell.clone())
             }
             None => {
                 let (m, from_cad) = solved_material(study, cad);
-                (m, from_cad, name.clone(), None)
+                (m, from_cad, name.clone(), None, None)
             }
         };
         let size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == name).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
-        bodies.push(PreparedBody { adapted, material, material_from_cad, size_m, label, mesh });
+        bodies.push(PreparedBody { adapted, material, material_from_cad, size_m, label, mesh, shell });
     }
     Ok(bodies)
 }
@@ -1267,7 +1370,9 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     let staleness = bodies_staleness(&bodies, study, &fingerprint);
     if let Some((summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
         let names: Vec<String> = bodies.into_iter().map(|b| b.adapted.body_name).collect();
+        let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
+            volume_field,
             study_id: study.id.clone(),
             body: names.first().cloned().unwrap_or_else(|| study.body.clone()),
             bodies: names,
@@ -1496,6 +1601,8 @@ pub(crate) fn solve_prepared(
 ) -> std::result::Result<CompletedSolve, SolveFailure> {
     let staleness = prepared.staleness(study);
     let job = WireJob {
+        fatigue: study.fatigue.clone(),
+        shell: if study.is_multibody() { None } else { study.shell.clone() },
         contacts: study.contacts.clone(),
         protocol_version: PROTOCOL_VERSION,
         job_id: staleness.solve_hash.clone(),
@@ -1514,7 +1621,9 @@ pub(crate) fn solve_prepared(
 
     let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
 
+    let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
     Ok(CompletedSolve {
+        volume_field,
         study_id: study.id.clone(),
         body: prepared.primary.adapted.body_name.clone(),
         bodies: prepared.body_names(),
@@ -3136,5 +3245,122 @@ mod tests {
         s.execute("material.create", &json!({"name": "PlainCard", "density_g_cm3": 1.5, "physical_card": plain})).unwrap();
         s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "PlainCard"})).unwrap();
         assert_eq!(cad_material::cad_material_for_body(&s, "Bar").unwrap().specific_heat_j_kg_k, None);
+    }
+
+    #[test]
+    fn fatigue_and_shell_create_update_clear_and_refuse_hostile_input() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        let fatigue = json!({"ultimate_pa": 400e6, "endurance_pa": 200e6});
+        let created = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc, "fatigue": fatigue,
+                        "shell": {"thickness_m": 0.002}}),
+            )
+            .unwrap();
+        assert_eq!(created["study"]["fatigue"]["load_ratio"], -1.0, "R defaults to fully reversed");
+        assert_eq!(created["study"]["fatigue"]["mean_stress"], "goodman");
+        assert_eq!(created["study"]["fatigue"]["design_cycles"], 1e6);
+        assert_eq!(created["study"]["shell"]["thickness_m"], 0.002);
+        let study = studies(&s).into_iter().next().unwrap();
+        assert_eq!(study.fatigue.as_ref().map(|f| f.ultimate_pa), Some(400e6));
+        assert_eq!(study.shell.as_ref().map(|sh| sh.offset), Some(0.0));
+
+        // Hostile values are refused without changing the study.
+        let nan = f64::NAN;
+        for (field, bad_value) in [
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "load_ratio": 1.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "load_ratio": -2.5})),
+            ("fatigue", json!({"ultimate_pa": -1.0, "endurance_pa": 200e6})),
+            ("fatigue", json!({"ultimate_pa": 0.0, "endurance_pa": 0.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 500e6})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 0.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "endurance_cycles": 1000.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "design_cycles": 0.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "design_cycles": -5.0})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "mean_stress": "walker"})),
+            ("fatigue", json!({"ultimate_pa": nan, "endurance_pa": 200e6})),
+            ("shell", json!({"thickness_m": 0.0})),
+            ("shell", json!({"thickness_m": -0.001})),
+            ("shell", json!({"thickness_m": 11.0})),
+            ("shell", json!({"thickness_m": 0.002, "offset": 0.6})),
+            ("shell", json!({"thickness_m": 0.002, "face_names": [" "]})),
+            ("shell", json!({"thickness_m": 0.002, "face_names": ["F1:+x", "F1:+x"]})),
+            ("shell", json!({"thickness_m": 0.002, "face_names": vec!["F1:+x"; MAX_FACES_PER_ITEM + 1]})),
+        ] {
+            let res = s.execute("sim.study.update", &json!({"id": "fat", field: bad_value}));
+            assert!(res.is_err(), "{field} = {bad_value} must be refused");
+        }
+        let both = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue, "clear_fatigue": true}));
+        assert!(both.unwrap_err().to_string().contains("not both"));
+        let both = s.execute("sim.study.update", &json!({"id": "fat", "shell": {"thickness_m": 0.001}, "clear_shell": true}));
+        assert!(both.unwrap_err().to_string().contains("not both"));
+        assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+
+        // Fatigue needs a stress result: a modal study refuses it until it is cleared.
+        let err = s.execute("sim.study.update", &json!({"id": "fat", "analysis": {"kind": "modal", "modes": 4}})).unwrap_err().to_string();
+        assert!(err.contains("fatigue"), "{err}");
+        s.execute("sim.study.update", &json!({"id": "fat", "analysis": {"kind": "modal", "modes": 4}, "clear_fatigue": true})).unwrap();
+        assert!(studies(&s)[0].fatigue.is_none());
+        let err = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap_err().to_string();
+        assert!(err.contains(FATIGUE_NEEDS_STRESS), "{err}");
+        assert!(supports_fatigue(&WireAnalysisType::Static) && !supports_fatigue(&WireAnalysisType::Thermal));
+
+        // Update, then clear the shell; the shell's faces bind like any other face.
+        s.execute("sim.study.update", &json!({"id": "fat", "analysis": {"kind": "static"}, "fatigue": fatigue})).unwrap();
+        s.execute("sim.study.update", &json!({"id": "fat", "shell": {"thickness_m": 0.003, "offset": -0.5, "face_names": ["F1:+z"]}})).unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        assert_eq!(study.shell.as_ref().map(|sh| (sh.thickness_m, sh.offset)), Some((0.003, -0.5)));
+        let doc_json = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        let keys = match check_study_status(&doc_json, &study, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("a valid shell study is stale (never solved): {}", check_label(&other)),
+        };
+        let mut broken = study.clone();
+        if let Some(shell) = broken.shell.as_mut() {
+            shell.face_names = vec!["F1:nowhere".into()];
+        }
+        match check_study_status(&doc_json, &broken, tol, Some(NO_WORKER), None) {
+            CheckOutcome::BrokenBc { missing_faces } => assert_eq!(missing_faces.len(), 1, "{missing_faces:?}"),
+            other => panic!("a shell bound to a missing face is a broken binding: {}", check_label(&other)),
+        }
+        // Fatigue re-keys only the solve, the shell the mesh onwards.
+        let mut no_fatigue = study.clone();
+        no_fatigue.fatigue = None;
+        let rekey = |st: &FeaStudy| match check_study_status(&doc_json, st, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("stale expected: {}", check_label(&other)),
+        };
+        let nf = rekey(&no_fatigue);
+        assert_eq!((nf.mesh_hash.as_str(), nf.stiffness_hash.as_str()), (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str()));
+        assert_ne!(nf.solve_hash, keys.solve_hash);
+        let mut no_shell = study.clone();
+        no_shell.shell = None;
+        let ns = rekey(&no_shell);
+        assert_eq!(ns.geometry_hash, keys.geometry_hash);
+        assert_ne!(ns.mesh_hash, keys.mesh_hash);
+
+        s.execute("sim.study.update", &json!({"id": "fat", "clear_shell": true, "clear_fatigue": true})).unwrap();
+        let cleared = studies(&s).into_iter().next().unwrap();
+        assert!(cleared.shell.is_none() && cleared.fatigue.is_none());
+    }
+
+    #[test]
+    fn multibody_studies_take_shells_per_body_only() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        let fixed = json!([{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F3:-y"}]}]);
+        let bodies = json!([{"key": k1, "label": "Block", "shell": {"thickness_m": 0.001}}, {"key": k2, "label": "Block (Part:2)"}]);
+        s.execute("sim.study.create", &json!({"id": "pair", "name": "Pair", "bodies": bodies, "constraints": fixed})).unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        assert_eq!(study.bodies[0].shell.as_ref().map(|sh| sh.thickness_m), Some(0.001));
+        assert!(study.bodies[1].shell.is_none());
+        let err = s.execute("sim.study.update", &json!({"id": "pair", "shell": {"thickness_m": 0.001}})).unwrap_err().to_string();
+        assert!(err.contains("bodies[i].shell"), "{err}");
+        let bad = json!([{"key": k1, "label": "Block", "shell": {"thickness_m": f64::INFINITY}}, {"key": k2}]);
+        assert!(s.execute("sim.study.update", &json!({"id": "pair", "bodies": bad})).is_err());
+        assert_eq!(studies(&s)[0], study);
     }
 }

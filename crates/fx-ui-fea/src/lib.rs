@@ -865,12 +865,26 @@ impl State {
         self.rebuild_overlay();
     }
 
-    /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear quantity
-    /// the shown increment frame does not carry (the temperature for a heat flux a transient
-    /// frame does not carry).
+    /// The solid's volume field when the frame on screen is the state it holds (a static result,
+    /// or the final frame of a nonlinear or transient one) and the overlay plots a field: the
+    /// section plane then fills its cut with caps. Mode shapes and harmonic responses have none.
+    #[must_use]
+    pub fn section_cap_field(&self) -> Option<&fx_fea_types::WireVolumeField> {
+        let res = self.last_result.as_ref()?;
+        let volume = res.volume_field.as_deref()?;
+        if self.is_mode_result() || self.is_harmonic_result() || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available) {
+            return None;
+        }
+        let final_frame = !self.is_frame_series_result() || self.active_increment_idx() + 1 >= self.increment_frame_count();
+        final_frame.then_some(volume)
+    }
+
+    /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear or
+    /// fatigue quantity the shown frame does not carry (the temperature for a heat flux a
+    /// transient frame does not carry).
     #[must_use]
     pub fn drawn_quantity(&self) -> ResultQuantity {
-        let fallback = if self.quantity.is_nonlinear() {
+        let fallback = if self.quantity.is_field_gated() {
             ResultQuantity::VonMisesAvgMpa
         } else if self.quantity.is_thermal() && self.is_transient_result() {
             // A transient solve writes the heat flux on its final time only.
@@ -1121,7 +1135,7 @@ impl State {
         if is_nonlinear_solve(completed) {
             // A nonlinear result opens on its final converged increment, paused.
             let quantity_gone = self.quantity.is_thermal()
-                || (self.quantity.is_nonlinear()
+                || (self.quantity.is_field_gated()
                     && !overlay::quantity_available(sf, FrameSel::increment(sf.frames.len().saturating_sub(1)), self.quantity));
             if fresh || !same_study || !was_nonlinear || self.anim_was_reset {
                 self.active_increment = None;
@@ -1161,7 +1175,8 @@ impl State {
             }
         } else {
             let thermal_gone = self.quantity.is_thermal() && completed.summary.thermal.is_none();
-            let nonlinear_gone = self.quantity.is_nonlinear();
+            let nonlinear_gone =
+                self.quantity.is_nonlinear() || (self.quantity.is_fatigue() && !overlay::quantity_available(sf, FrameSel::STATIC, self.quantity));
             if nonlinear_gone {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.scale_mode = ScaleMode::Auto;
@@ -1560,6 +1575,7 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
     let surface_field = fx_engine_fea::worker::load_cached_surface_field(&staleness.solve_hash, None);
+    let volume_field = summary.volume_field_file.as_ref().and_then(|_| fx_engine_fea::worker::load_cached_volume_field(&staleness.solve_hash, None));
 
     st.cancel_job();
     st.check_job = None;
@@ -1580,7 +1596,7 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| vec![body.clone()]);
-    let completed = CompletedSolve { study_id, body, bodies, cached, staleness, inferred_face_warnings, summary, surface_field };
+    let completed = CompletedSolve { study_id, body, bodies, cached, staleness, inferred_face_warnings, summary, surface_field, volume_field };
     // A command reply is a fresh result: reset the view as a new solve does.
     st.last_result = None;
     st.adopt_display_defaults(&completed, true);
@@ -2439,6 +2455,11 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
         let ghost = st.show_ghost && st.deform_scale.abs() > 1e-6 && !st.is_thermal_only_result();
         let section = section_plane(overlay, st.section);
         draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_mesh_edges, show_ghost: ghost, section });
+        if let (Some(plane), Some(volume)) = (section.as_ref(), st.section_cap_field()) {
+            let yield_mpa = st.body_yields.fallback_mpa.or_else(|| st.body_yields.min_mpa());
+            let caps = overlay::section_caps(volume, overlay.quantity, overlay.deform_scale, yield_mpa, plane);
+            overlay::draw_section_caps(&caps, sc);
+        }
         if st.show_vectors
             && let Some(field) = st.last_result.as_ref().and_then(|r| r.surface_field.as_ref())
         {
@@ -2529,6 +2550,7 @@ pub(crate) mod tests_support {
 
     pub(crate) fn sample_completed_solve(study_id: &str, body: &str) -> CompletedSolve {
         CompletedSolve {
+            volume_field: None,
             study_id: study_id.to_owned(),
             body: body.to_owned(),
             bodies: vec![body.to_owned()],
@@ -2536,6 +2558,8 @@ pub(crate) mod tests_support {
             staleness: StalenessKeys::default(),
             inferred_face_warnings: Vec::new(),
             summary: WireResultSummary {
+                fatigue: None,
+                volume_field_file: None,
                 nonlinear: None,
                 transient_thermal: None,
                 harmonic: None,
@@ -2595,7 +2619,7 @@ pub(crate) mod tests_support {
     }
 
     pub(crate) fn sample_completed_modal(study_id: &str, body: &str) -> CompletedSolve {
-        let mut done = sample_completed_solve(study_id, body);
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
         let mode = |n: usize, hz: f64, ratio: [f64; 3]| fx_fea_types::WireModeInfo {
             mode_number: n,
             frequency_hz: hz,
@@ -2624,7 +2648,7 @@ pub(crate) mod tests_support {
     /// A buckling solve: positive load factors `factors` (one normalised frame each, labelled the
     /// way the worker labels them) and reversed-load factors `negative`.
     pub(crate) fn sample_completed_buckling(study_id: &str, body: &str, factors: &[f64], negative: Vec<f64>) -> CompletedSolve {
-        let mut done = sample_completed_solve(study_id, body);
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
         done.summary.max_von_mises_pa = 0.0;
         done.summary.min_safety_factor = None;
         done.summary.buckling = Some(fx_fea_types::WireBucklingSummary {
@@ -2687,7 +2711,7 @@ pub(crate) mod tests_support {
 
     /// A thermal (`stress` false) or thermal stress solve of the sample bar.
     pub(crate) fn sample_completed_thermal(study_id: &str, body: &str, stress: bool) -> CompletedSolve {
-        let mut done = sample_completed_solve(study_id, body);
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
         done.summary.thermal = Some(fx_fea_types::WireThermalSummary {
             min_temperature_c: 20.0,
             max_temperature_c: 90.0,
@@ -2797,7 +2821,7 @@ pub(crate) mod tests_support {
     }
 
     pub(crate) fn sample_completed_nonlinear(study_id: &str, body: &str) -> CompletedSolve {
-        let mut done = sample_completed_solve(study_id, body);
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
         done.summary.nonlinear = Some(sample_nonlinear_summary());
         done.summary.max_displacement_m = 1e-3;
         done.summary.max_von_mises_pa = 240e6;
@@ -2903,7 +2927,7 @@ pub(crate) mod tests_support {
     }
 
     pub(crate) fn sample_completed_harmonic(study_id: &str, body: &str) -> CompletedSolve {
-        let mut done = sample_completed_solve(study_id, body);
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
         done.summary.harmonic = Some(sample_harmonic_summary());
         done.summary.max_von_mises_pa = 0.0;
         done.summary.surface_max_von_mises_pa = 0.0;
@@ -3161,6 +3185,8 @@ mod tests {
     #[test]
     fn buckling_readiness_needs_supports_loads_and_density_only_for_body_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3217,6 +3243,8 @@ mod tests {
     #[test]
     fn modal_readiness_needs_density_but_no_supports_or_loads() {
         let mut study = fx_fea_types::FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3537,6 +3565,8 @@ mod tests {
         let mut s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
         // Attach a minimal study into s1's metadata so doc_revision change starts a check job.
         let study = fx_fea_types::FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3739,8 +3769,8 @@ mod tests {
         assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
         assert!(st.deform_scale > 0.0);
         st.body_yields = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
-        // Every quantity but the nonlinear ones (plastic strain, contact pressure: not in this result).
-        let linear: Vec<ResultQuantity> = ResultQuantity::ALL.iter().copied().filter(|q| !q.is_nonlinear()).collect();
+        // Every quantity but the nonlinear and fatigue ones (not in this result).
+        let linear: Vec<ResultQuantity> = ResultQuantity::ALL.iter().copied().filter(|q| !q.is_field_gated()).collect();
         assert_eq!(panel::offered_quantities(&st), linear);
         for &q in &linear {
             st.quantity = q;
@@ -3765,6 +3795,8 @@ mod tests {
     #[test]
     fn thermal_studies_are_ready_with_a_heat_sink_and_thermal_stress_needs_a_support() {
         let mut study = FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -3838,6 +3870,8 @@ mod tests {
         assert_eq!(StudyKind::Nonlinear.default_analysis(), WireAnalysisType::nonlinear_default());
         assert!(!StudyKind::Nonlinear.uses_thermal());
         let mut study = FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -4016,6 +4050,8 @@ mod tests {
 
     fn study_of(analysis: WireAnalysisType) -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -4212,5 +4248,76 @@ mod tests {
         st.last_result = Some(done);
         assert_eq!((st.quantity, st.active_increment, st.harmonic_vibrate), (ResultQuantity::VonMisesAvgMpa, None, false));
         assert_eq!(st.active_frame(), FrameSel::STATIC);
+    }
+
+    /// The sample static result with fatigue fields on its surface and a one-tet volume field.
+    fn fatigue_solve(study_id: &str, body: &str) -> CompletedSolve {
+        use fx_fea_types::{FieldLocation, NamedScalarField, WireVolumeField, WireVolumeScalar};
+        let mut done = crate::tests_support::sample_completed_solve(study_id, body);
+        if let Some(frame) = done.surface_field.as_mut().and_then(|sf| sf.frames.first_mut()) {
+            let values = vec![9.0, 5.5, 9.0, 6.0];
+            frame.fields.push(NamedScalarField {
+                name: fx_fea_types::FIELD_FATIGUE_LOG_LIFE.into(),
+                unit: "".into(),
+                location: FieldLocation::Node,
+                min_val: 5.5,
+                max_val: 9.0,
+                values,
+            });
+        }
+        done.volume_field = Some(std::sync::Arc::new(WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+            displacements_m: vec![[0.0; 3]; 4],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![
+                WireVolumeScalar { name: fx_fea_types::FIELD_VON_MISES_AVG.into(), values: vec![8e6, 12e6, 9e6, 10e6] },
+                WireVolumeScalar { name: fx_fea_types::FIELD_FATIGUE_LOG_LIFE.into(), values: vec![9.0, 5.5, 9.0, 6.0] },
+            ],
+        }));
+        done
+    }
+
+    #[test]
+    fn fatigue_fields_offer_their_chips_and_the_volume_field_fills_the_section() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()), "no fatigue field, no fatigue chip");
+        assert!(st.section_cap_field().is_none(), "no volume field, no cap");
+
+        st.last_result = Some(fatigue_solve("study-1", "Bar"));
+        st.rebuild_overlay();
+        let offered = panel::offered_quantities(&st);
+        assert!(offered.contains(&ResultQuantity::FatigueLogLife));
+        assert!(!offered.contains(&ResultQuantity::FatigueDamage), "only the fields the result carries");
+        st.set_quantity(ResultQuantity::FatigueLogLife);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::FatigueLogLife);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(ov.field_available && ov.quantity == ResultQuantity::FatigueLogLife);
+        assert_eq!((ov.field_min, ov.field_max), (5.5, 9.0));
+        st.quantity = ResultQuantity::FatigueDamage;
+        assert_eq!(st.drawn_quantity(), ResultQuantity::VonMisesAvgMpa, "a missing fatigue field draws von Mises");
+        st.set_quantity(ResultQuantity::FatigueLogLife);
+
+        // Without a cut there is no cap; a cut across the tet fills it on top of the clipped skin.
+        assert!(st.section_cap_field().is_some());
+        let tri = solidcraft_viewport_gpu::view::TRI_SIZE;
+        st.set_section(SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false });
+        let mut with_caps = GpuScene::default();
+        draw(&st, &mut with_caps);
+        let mut without = GpuScene::default();
+        st.last_result.as_mut().unwrap().volume_field = None;
+        assert!(st.section_cap_field().is_none());
+        draw(&st, &mut without);
+        assert_eq!(with_caps.tris.len() / tri, without.tris.len() / tri + 3, "one cap triangle for the one cut tet");
+
+        // A mode-shape result never fills its cut with the static volume field.
+        let mut modal = crate::tests_support::sample_completed_modal("study-1", "Bar");
+        modal.volume_field = fatigue_solve("study-1", "Bar").volume_field;
+        st.adopt_display_defaults(&modal, false);
+        st.last_result = Some(modal);
+        st.rebuild_overlay();
+        assert!(st.section_cap_field().is_none());
+        assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()));
     }
 }

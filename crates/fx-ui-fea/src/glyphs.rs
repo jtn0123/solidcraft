@@ -1345,6 +1345,8 @@ mod tests {
 
     fn study(constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> FeaStudy {
         FeaStudy {
+            fatigue: None,
+            shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
             ties: Vec::new(),
@@ -1381,6 +1383,7 @@ mod tests {
         let a = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
         let b = BodyMesh { positions: &pos_b, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
         let body = |path: u64| FeaStudyBody {
+            shell: None,
             key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
             label: format!("Block {path}"),
             use_cad_material: false,
@@ -1442,6 +1445,7 @@ mod tests {
         let a = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
         let b = BodyMesh { positions: &pos_b, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
         let body = |path: u64| FeaStudyBody {
+            shell: None,
             key: FeaBodyKey { definition: "Block".into(), occurrence_path: vec![path] },
             label: format!("Block {path}"),
             use_cad_material: false,
