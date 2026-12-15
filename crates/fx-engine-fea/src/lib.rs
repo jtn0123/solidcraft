@@ -14,6 +14,9 @@ pub mod report_html;
 pub mod schema;
 pub mod worker;
 
+/// The specific heat bounds the engine accepts, for the panel's editor.
+pub use fx_fea_exchange::{MAX_SPECIFIC_HEAT_J_KG_K, usable_specific_heat};
+
 use std::collections::BTreeMap;
 
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
@@ -127,6 +130,26 @@ const MAX_HEAT_GENERATION_W_M3: f64 = 1e15;
 pub const THERMAL_NEEDS_SINK: &str =
     "a steady thermal study needs at least one Temperature condition or Convection load: otherwise the temperature level is undetermined";
 
+/// Message `sim.converge` returns for a transient thermal study.
+pub const CONVERGE_TRANSIENT_REFUSAL: &str =
+    "mesh convergence checks static stress; a transient thermal study computes temperatures over time (check its mesh with a Static study)";
+/// Message `sim.converge` returns for a harmonic (frequency response) study.
+pub const CONVERGE_HARMONIC_REFUSAL: &str =
+    "3-level stress convergence applies to static studies; a harmonic study computes a frequency response (check its mesh with a Static study)";
+/// Longest time span a transient thermal study may simulate (s).
+pub const MAX_TRANSIENT_END_TIME_S: f64 = 1e9;
+/// Most time steps a transient thermal study may take.
+pub const MAX_TRANSIENT_STEPS: f64 = 1000.0;
+/// Smallest and largest θ of the transient thermal time integration.
+pub const THETA_RANGE: (f64, f64) = (0.5, 1.0);
+/// Highest frequency a harmonic sweep may name (Hz).
+pub const MAX_HARMONIC_HZ: f64 = 1e8;
+/// Most frequencies a harmonic sweep may take.
+pub const MAX_HARMONIC_POINTS: u32 = 200;
+/// Message a harmonic solve returns when the study has no mechanical load.
+pub const HARMONIC_NEEDS_LOADS: &str =
+    "a harmonic study needs at least one mechanical load: the frequency response is the response to the applied loads";
+
 /// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
 /// thermal-stress study ends in a static stress solve, so it converges like a static one.
 #[must_use]
@@ -137,6 +160,8 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::Buckle { .. } => Some(CONVERGE_BUCKLE_REFUSAL),
         WireAnalysisType::Thermal => Some(CONVERGE_THERMAL_REFUSAL),
         WireAnalysisType::NonlinearStatic { .. } => Some(CONVERGE_NONLINEAR_REFUSAL),
+        WireAnalysisType::TransientThermal { .. } => Some(CONVERGE_TRANSIENT_REFUSAL),
+        WireAnalysisType::Harmonic { .. } => Some(CONVERGE_HARMONIC_REFUSAL),
     }
 }
 
@@ -179,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?}), bodies?, ties?, contacts? -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?}), bodies?, ties?, contacts? -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
@@ -319,6 +344,11 @@ fn validate_material(cmd: &str, mat: &WireMaterial) -> Result<()> {
         if mat.yield_pa.is_none() {
             return Err(bad(cmd, "`material.hardening_modulus_pa` needs `material.yield_pa` (plasticity starts at the yield strength)"));
         }
+    }
+    if let Some(cp) = mat.specific_heat_j_kg_k
+        && (!cp.is_finite() || cp <= 0.0 || cp > fx_fea_exchange::MAX_SPECIFIC_HEAT_J_KG_K)
+    {
+        return Err(bad(cmd, "`material.specific_heat_j_kg_k` must be finite and in (0, 1e6] J/(kg*K)"));
     }
     Ok(())
 }
@@ -567,6 +597,12 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::NonlinearStatic { initial_increment, max_increments, .. } => {
             return validate_nonlinear(cmd, *initial_increment, *max_increments);
         }
+        WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
+            return validate_transient(cmd, *end_time_s, *dt_s, *initial_temp_c, *theta);
+        }
+        WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, .. } => {
+            return validate_harmonic(cmd, *start_hz, *stop_hz, *points, *damping_ratio);
+        }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
     if !(1..=MAX_MODAL_MODES).contains(modes) {
@@ -612,6 +648,52 @@ fn validate_nonlinear(cmd: &str, initial_increment: f64, max_increments: u32) ->
     }
     if !(1..=MAX_NONLINEAR_INCREMENTS).contains(&max_increments) {
         return Err(bad(cmd, format!("`analysis.max_increments` must be in 1..={MAX_NONLINEAR_INCREMENTS}")));
+    }
+    Ok(())
+}
+
+/// Transient thermal settings: an end time in `(0, 1e9]` s, a time step in `(0, end_time]` with
+/// at most [`MAX_TRANSIENT_STEPS`] steps, a valid initial temperature and θ in `[0.5, 1]`.
+fn validate_transient(cmd: &str, end_time_s: f64, dt_s: f64, initial_temp_c: f64, theta: f64) -> Result<()> {
+    if !end_time_s.is_finite() || end_time_s <= 0.0 || end_time_s > MAX_TRANSIENT_END_TIME_S {
+        return Err(bad(cmd, "`analysis.end_time_s` must be finite and in (0, 1e9] s"));
+    }
+    if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > end_time_s {
+        return Err(bad(cmd, "`analysis.dt_s` must be finite and in (0, `analysis.end_time_s`] s"));
+    }
+    if end_time_s / dt_s > MAX_TRANSIENT_STEPS {
+        return Err(bad(cmd, format!("`analysis.end_time_s / analysis.dt_s` must be at most {MAX_TRANSIENT_STEPS} time steps")));
+    }
+    if !valid_temperature_c(initial_temp_c) {
+        return Err(bad(cmd, "`analysis.initial_temp_c` must be finite and in [-273.15, 10000] degC"));
+    }
+    if !theta.is_finite() || !(THETA_RANGE.0..=THETA_RANGE.1).contains(&theta) {
+        return Err(bad(cmd, "`analysis.theta` must be finite and in [0.5, 1] (0.5 Crank-Nicolson, 1 backward Euler)"));
+    }
+    Ok(())
+}
+
+/// Harmonic sweep settings: `0 < start_hz <= stop_hz <= 1e8`, `1..=`[`MAX_HARMONIC_POINTS`]
+/// points (exactly one for a single frequency, at least two for a range) and a damping ratio in
+/// `[0, 1]`. Loads may still be empty here; [`check_analysis_ready`] refuses an unloaded solve.
+fn validate_harmonic(cmd: &str, start_hz: f64, stop_hz: f64, points: u32, damping_ratio: f64) -> Result<()> {
+    if !start_hz.is_finite() || start_hz <= 0.0 || start_hz > MAX_HARMONIC_HZ {
+        return Err(bad(cmd, "`analysis.start_hz` must be finite and in (0, 1e8] Hz"));
+    }
+    if !stop_hz.is_finite() || stop_hz < start_hz || stop_hz > MAX_HARMONIC_HZ {
+        return Err(bad(cmd, "`analysis.stop_hz` must be finite and in [`analysis.start_hz`, 1e8] Hz"));
+    }
+    if !(1..=MAX_HARMONIC_POINTS).contains(&points) {
+        return Err(bad(cmd, format!("`analysis.points` must be in 1..={MAX_HARMONIC_POINTS}")));
+    }
+    if start_hz == stop_hz && points != 1 {
+        return Err(bad(cmd, "`analysis.points` must be 1 when `analysis.start_hz` equals `analysis.stop_hz`"));
+    }
+    if start_hz < stop_hz && points < 2 {
+        return Err(bad(cmd, "`analysis.points` must be at least 2 for a frequency range"));
+    }
+    if !damping_ratio.is_finite() || !(0.0..=1.0).contains(&damping_ratio) {
+        return Err(bad(cmd, "`analysis.damping_ratio` must be finite and in [0, 1]"));
     }
     Ok(())
 }
@@ -1293,8 +1375,26 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 /// modes); a linear buckling study needs at least one load (its preload) and a density only when
 /// a gravity or centrifugal load needs mass; a thermal or thermal-stress study needs a positive
 /// conductivity (and an expansion coefficient for thermal stress) and a temperature or convection
-/// condition; a static study keeps the worker's own checks.
+/// condition; a transient thermal study needs a positive conductivity, density and specific heat
+/// but no heat sink (an insulated part heating up is a valid transient); a harmonic study needs a
+/// density and at least one mechanical load; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if study.analysis.is_transient_thermal() {
+        return check_transient_ready(study, material);
+    }
+    if study.analysis.is_harmonic() {
+        if !study.loads.iter().any(|l| !l.is_thermal()) {
+            return Err(invalid_input(HARMONIC_NEEDS_LOADS, Some(&study.name), "Add a force, pressure or other load to the study, then solve again"));
+        }
+        if !material.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(invalid_input(
+                format!("a harmonic study needs a positive mass density, and material `{}` has none", material.name),
+                Some(&study.name),
+                "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+            ));
+        }
+        return Ok(());
+    }
     if study.analysis.uses_thermal() {
         return check_thermal_ready(study, material);
     }
@@ -1348,6 +1448,25 @@ fn check_thermal_ready(study: &FeaStudy, material: &WireMaterial) -> std::result
             THERMAL_NEEDS_SINK,
             Some(&study.name),
             "Add a Temperature condition or a Convection load to the study, then solve again",
+        ));
+    }
+    Ok(())
+}
+
+/// Transient thermal preconditions: a positive conductivity, mass density and specific heat (the
+/// heat capacity `rho * c_p` stores heat between time steps). No sink is needed.
+fn check_transient_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    let positive = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
+    let missing = [
+        (positive(material.conductivity_w_m_k), "thermal conductivity", "thermal conductivity (W/(m*K))"),
+        (positive(material.density_kg_m3), "mass density", "`material.density_kg_m3` (kg/m^3)"),
+        (positive(material.specific_heat_j_kg_k), "specific heat", "specific heat (J/(kg*K))"),
+    ];
+    if let Some((_, what, field)) = missing.iter().find(|(ok, ..)| !ok) {
+        return Err(invalid_input(
+            format!("a transient thermal study needs a positive {what}, and material `{}` has none", material.name),
+            Some(&study.name),
+            &format!("Set the material's {field} on the study or assign a CAD material that has one"),
         ));
     }
     Ok(())
@@ -2241,6 +2360,7 @@ mod tests {
         let mut soft = study.clone();
         soft.bodies[0].material = Some(WireMaterial {
             hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
             name: "Soft".into(),
             young_pa: 1e9,
             poisson: 0.3,
@@ -2742,5 +2862,270 @@ mod tests {
         // Switching to a linear kind drops the contacts in the same update.
         s.execute("sim.study.update", &json!({"id": "pair", "analysis": {"kind": "static"}, "contacts": []})).unwrap();
         assert!(studies(&s)[0].contacts.is_empty());
+    }
+
+    // ----- Phase 4C: transient thermal and harmonic frequency response -----
+
+    #[test]
+    fn transient_and_harmonic_studies_store_defaults_and_switch() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(HOT_BC).unwrap();
+        let created = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "tr", "name": "Warm-up", "body": "Bar", "constraints": bc,
+                    "analysis": {"kind": "transient_thermal", "end_time_s": 120.0, "dt_s": 2.0}}),
+            )
+            .unwrap();
+        assert_eq!(created["study"]["analysis"]["kind"], json!("transient_thermal"));
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::TransientThermal { end_time_s: 120.0, dt_s: 2.0, initial_temp_c: 20.0, theta: 1.0 });
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "tr", "analysis": {"kind": "transient_thermal", "end_time_s": 10.0, "dt_s": 0.01, "initial_temp_c": -273.15, "theta": 0.5}}),
+        )
+        .unwrap();
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: 0.01, initial_temp_c: -273.15, theta: 0.5 });
+        s.execute("sim.study.update", &json!({"id": "tr", "analysis": {"kind": "harmonic", "start_hz": 10.0, "stop_hz": 2000.0}})).unwrap();
+        assert_eq!(
+            studies(&s)[0].analysis,
+            WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 2000.0, points: 25, damping_ratio: 0.02, log_spacing: false }
+        );
+        // A single frequency takes exactly one point; the boundaries are accepted.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "tr", "analysis": {"kind": "harmonic", "start_hz": 1e8, "stop_hz": 1e8, "points": 1, "damping_ratio": 1.0, "log_spacing": true}}),
+        )
+        .unwrap();
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "tr", "analysis": {"kind": "harmonic", "start_hz": 1.0, "stop_hz": 2.0, "points": 200, "damping_ratio": 0.0}}),
+        )
+        .unwrap();
+        let material = json!({"name": "Alloy", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "specific_heat_j_kg_k": 896.0});
+        s.execute("sim.study.update", &json!({"id": "tr", "material": material})).unwrap();
+        assert_eq!(studies(&s)[0].material.specific_heat_j_kg_k, Some(896.0));
+        s.execute("sim.study.update", &json!({"id": "tr", "analysis": {"kind": "static"}})).unwrap();
+        assert!(studies(&s)[0].analysis.is_static());
+    }
+
+    #[test]
+    fn transient_harmonic_and_specific_heat_settings_refuse_hostile_input() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        s.execute("sim.study.create", &json!({"id": "h", "name": "H", "body": "Bar", "constraints": bc})).unwrap();
+        let before = studies(&s);
+        let tr = |extra: Value| {
+            let mut a = json!({"kind": "transient_thermal", "end_time_s": 100.0, "dt_s": 1.0});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let hm = |extra: Value| {
+            let mut a = json!({"kind": "harmonic", "start_hz": 10.0, "stop_hz": 100.0});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let hostile = [
+            tr(json!({"end_time_s": 0.0})),
+            tr(json!({"end_time_s": -5.0})),
+            tr(json!({"end_time_s": 2e9, "dt_s": 1e7})),
+            tr(json!({"end_time_s": "long"})),
+            tr(json!({"dt_s": 0.0})),
+            tr(json!({"dt_s": -1.0})),
+            tr(json!({"dt_s": 200.0})),
+            tr(json!({"dt_s": 0.01})),
+            tr(json!({"initial_temp_c": -274.0})),
+            tr(json!({"initial_temp_c": 2e4})),
+            tr(json!({"theta": 0.4})),
+            tr(json!({"theta": 1.5})),
+            tr(json!({"theta": 0.0})),
+            json!({"analysis": {"kind": "transient_thermal", "dt_s": 1.0}}),
+            json!({"analysis": {"kind": "transient_thermal", "end_time_s": 1.0}}),
+            hm(json!({"start_hz": 0.0})),
+            hm(json!({"start_hz": -10.0})),
+            hm(json!({"start_hz": 2e8, "stop_hz": 3e8})),
+            hm(json!({"stop_hz": 5.0})),
+            hm(json!({"stop_hz": 2e8})),
+            hm(json!({"points": 0})),
+            hm(json!({"points": 201})),
+            hm(json!({"points": 1})),
+            hm(json!({"points": -3})),
+            hm(json!({"stop_hz": 10.0, "points": 5})),
+            hm(json!({"damping_ratio": -0.01})),
+            hm(json!({"damping_ratio": 1.5})),
+            hm(json!({"log_spacing": "yes"})),
+            json!({"analysis": {"kind": "harmonic", "start_hz": 10.0}}),
+            json!({"material": {"name": "M", "young_pa": 200e9, "poisson": 0.3, "specific_heat_j_kg_k": 0.0}}),
+            json!({"material": {"name": "M", "young_pa": 200e9, "poisson": 0.3, "specific_heat_j_kg_k": -400.0}}),
+            json!({"material": {"name": "M", "young_pa": 200e9, "poisson": 0.3, "specific_heat_j_kg_k": 2e6}}),
+            json!({"material": {"name": "M", "young_pa": 200e9, "poisson": 0.3, "specific_heat_j_kg_k": "warm"}}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("h");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+            let mut create = patch.clone();
+            create["name"] = json!("X");
+            create["body"] = json!("Bar");
+            assert!(s.execute("sim.study.create", &create).is_err(), "created with hostile {patch}");
+        }
+        // NaN and infinities never parse as JSON numbers; check the validators directly.
+        let nan_cases: [fn(&mut FeaStudy); 9] = [
+            |st| st.material.specific_heat_j_kg_k = Some(f64::NAN),
+            |st| st.material.specific_heat_j_kg_k = Some(f64::INFINITY),
+            |st| st.analysis = WireAnalysisType::TransientThermal { end_time_s: f64::NAN, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 },
+            |st| st.analysis = WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: f64::NAN, initial_temp_c: 20.0, theta: 1.0 },
+            |st| st.analysis = WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: 1.0, initial_temp_c: f64::NAN, theta: 1.0 },
+            |st| st.analysis = WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: 1.0, initial_temp_c: 20.0, theta: f64::NAN },
+            |st| st.analysis = WireAnalysisType::Harmonic { start_hz: f64::NAN, stop_hz: 10.0, points: 2, damping_ratio: 0.02, log_spacing: false },
+            |st| {
+                st.analysis = WireAnalysisType::Harmonic { start_hz: 1.0, stop_hz: f64::INFINITY, points: 2, damping_ratio: 0.02, log_spacing: false }
+            },
+            |st| st.analysis = WireAnalysisType::Harmonic { start_hz: 1.0, stop_hz: 10.0, points: 2, damping_ratio: f64::NAN, log_spacing: true },
+        ];
+        for (i, case) in nan_cases.iter().enumerate() {
+            let mut st = before[0].clone();
+            case(&mut st);
+            assert!(validate_study("t", &st).is_err(), "case {i}");
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+        // Exactly 1000 steps is allowed.
+        s.execute("sim.study.update", &json!({"id": "h", "analysis": {"kind": "transient_thermal", "end_time_s": 1000.0, "dt_s": 1.0}})).unwrap();
+    }
+
+    #[test]
+    fn transient_solves_need_conductivity_density_and_specific_heat_but_no_sink() {
+        let mut s = bar_session();
+        let bare = json!({"name": "Plain", "young_pa": 200e9, "poisson": 0.3});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "tr", "name": "TR", "body": "Bar", "material": bare,
+                "analysis": {"kind": "transient_thermal", "end_time_s": 60.0, "dt_s": 1.0},
+                "loads": [{"kind": "heat_generation", "name": "Coil", "power_w_m3": 1e5}]}),
+        )
+        .unwrap();
+        let st = studies(&s).into_iter().next().unwrap();
+        let mut m = st.material.clone();
+        for (field, set) in [
+            ("conductivity", (|m: &mut WireMaterial| m.conductivity_w_m_k = Some(50.0)) as fn(&mut WireMaterial)),
+            ("mass density", |m: &mut WireMaterial| m.density_kg_m3 = Some(7850.0)),
+            ("specific heat", |m: &mut WireMaterial| m.specific_heat_j_kg_k = Some(490.0)),
+        ] {
+            let fail = check_analysis_ready(&st, &m).unwrap_err();
+            assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+            assert!(fail.message.contains(field), "{field}: {}", fail.message);
+            set(&mut m);
+        }
+        // Insulated heat generation: no Temperature condition or Convection load needed.
+        assert!(st.constraints.is_empty() && !st.loads.iter().any(|l| matches!(l, WireLoad::Convection { .. })));
+        assert!(check_analysis_ready(&st, &m).is_ok());
+        let err = s.execute("sim.solve", &json!({"study_id": "tr", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("conductivity"), "refused before the worker: {err}");
+        // A zero or non-finite specific heat is no specific heat.
+        m.specific_heat_j_kg_k = Some(0.0);
+        assert!(check_analysis_ready(&st, &m).is_err());
+        // The steady thermal study keeps its heat-sink rule with the same material.
+        let mut steady = st.clone();
+        steady.analysis = WireAnalysisType::Thermal;
+        assert_eq!(check_analysis_ready(&steady, &m).unwrap_err().message, THERMAL_NEEDS_SINK);
+    }
+
+    #[test]
+    fn harmonic_solves_need_a_mechanical_load_and_density() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        let light = json!({"name": "Light", "young_pa": 200e9, "poisson": 0.3});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "hm", "name": "HM", "body": "Bar", "material": light, "constraints": bc,
+                "analysis": {"kind": "harmonic", "start_hz": 10.0, "stop_hz": 500.0},
+                "loads": [{"kind": "heat_flux", "name": "Q", "face_names": ["F1:+x"], "flux_w_m2": 100.0}]}),
+        )
+        .unwrap();
+        let mut st = studies(&s).into_iter().next().unwrap();
+        let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert_eq!(fail.message, HARMONIC_NEEDS_LOADS, "a thermal load is not a mechanical load");
+        let err = s.execute("sim.solve", &json!({"study_id": "hm", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("mechanical load"), "refused before the worker: {err}");
+        st.loads.push(WireLoad::ForceOnFaces {
+            name: "Shake".into(),
+            face_names: vec!["F1:+x".into()],
+            face_refs: Vec::new(),
+            force_n: [0.0, 0.0, -10.0],
+        });
+        let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert!(fail.message.contains("mass density"), "{}", fail.message);
+        st.material.density_kg_m3 = Some(7850.0);
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+    }
+
+    #[test]
+    fn convergence_refuses_transient_and_harmonic_studies() {
+        let transient = WireAnalysisType::TransientThermal { end_time_s: 60.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 };
+        let harmonic = WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 25, damping_ratio: 0.02, log_spacing: false };
+        assert_eq!(converge_refusal(&transient), Some(CONVERGE_TRANSIENT_REFUSAL));
+        assert_eq!(converge_refusal(&harmonic), Some(CONVERGE_HARMONIC_REFUSAL));
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "hm", "name": "HM", "body": "Bar", "constraints": bc, "analysis": {"kind": "harmonic", "start_hz": 10.0, "stop_hz": 500.0}}),
+        )
+        .unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "hm", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("frequency response"), "{err}");
+        s.execute("sim.study.update", &json!({"id": "hm", "analysis": {"kind": "transient_thermal", "end_time_s": 60.0, "dt_s": 1.0}})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "hm", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("transient thermal"), "{err}");
+    }
+
+    #[test]
+    fn cad_materials_carry_specific_heat() {
+        let mut s = bar_session();
+        assert_eq!(cad_material::fallback_material().specific_heat_j_kg_k, Some(490.0));
+        let expected = [
+            ("Steel", 490.0),
+            ("Stainless Steel", 500.0),
+            ("Aluminum", 896.0),
+            ("Copper", 385.0),
+            ("Brass", 380.0),
+            ("Titanium", 522.0),
+            ("Cast Iron", 460.0),
+            ("Glass", 840.0),
+            ("ABS Plastic", 1400.0),
+            ("Nylon", 1700.0),
+            ("PLA", 1800.0),
+            ("Polycarbonate", 1200.0),
+        ];
+        for (name, cp) in expected {
+            let m = cad_material::builtin_elastic_material(name, Some(1000.0)).unwrap();
+            assert_eq!(m.specific_heat_j_kg_k, Some(cp), "{name}");
+            assert!(validate_material("t", &m).is_ok(), "{name}");
+        }
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let al = cad_material::cad_material_for_body(&s, "Bar").unwrap();
+        assert_eq!(al.specific_heat_j_kg_k, Some(896.0));
+
+        // A design material's card supplies its own specific heat; a hostile one is dropped.
+        let card = |cp: f64| {
+            json!({"schema_version":1,"designation":"Synthetic","family":"other",
+            "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+            "properties":[
+                {"source_id":"test","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}},
+                {"source_id":"test","data":{"kind":"specific_heat","j_kg_k":cp}}
+            ]})
+        };
+        s.execute("material.create", &json!({"name": "Fixture", "density_g_cm3": 1.5, "physical_card": card(1234.0)})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Fixture"})).unwrap();
+        assert_eq!(cad_material::cad_material_for_body(&s, "Bar").unwrap().specific_heat_j_kg_k, Some(1234.0));
+        let plain = json!({"schema_version":1,"designation":"Plain","family":"other",
+            "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+            "properties":[{"source_id":"test","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}}]});
+        s.execute("material.create", &json!({"name": "PlainCard", "density_g_cm3": 1.5, "physical_card": plain})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "PlainCard"})).unwrap();
+        assert_eq!(cad_material::cad_material_for_body(&s, "Bar").unwrap().specific_heat_j_kg_k, None);
     }
 }

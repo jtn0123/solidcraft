@@ -164,6 +164,55 @@ pub enum WireAnalysisType {
         #[serde(default)]
         line_search: bool,
     },
+    /// Transient heat conduction from a uniform initial temperature, stepped with the
+    /// generalised-trapezoidal θ-method (Phase 4C).
+    TransientThermal {
+        /// End of the simulated time span in seconds.
+        end_time_s: f64,
+        /// Fixed time step in seconds.
+        dt_s: f64,
+        /// Uniform initial temperature in degrees Celsius.
+        #[serde(default = "default_reference_temp_c")]
+        initial_temp_c: f64,
+        /// Time-integration parameter: `0.5` Crank–Nicolson, `1.0` backward Euler.
+        #[serde(default = "default_theta")]
+        theta: f64,
+    },
+    /// Steady-state harmonic (frequency response) of the applied loads, by mode superposition
+    /// with modal damping (Phase 4C).
+    Harmonic {
+        /// First frequency of the sweep in hertz.
+        start_hz: f64,
+        /// Last frequency of the sweep in hertz.
+        stop_hz: f64,
+        /// Number of frequencies in the sweep.
+        #[serde(default = "default_harmonic_points")]
+        points: u32,
+        /// Modal damping ratio ζ applied to every mode.
+        #[serde(default = "default_damping_ratio")]
+        damping_ratio: f64,
+        /// Space the sweep frequencies logarithmically instead of linearly.
+        #[serde(default)]
+        log_spacing: bool,
+    },
+}
+
+/// Default θ of a transient thermal study (backward Euler, unconditionally stable).
+#[must_use]
+pub fn default_theta() -> f64 {
+    1.0
+}
+
+/// Default number of frequencies a harmonic study sweeps.
+#[must_use]
+pub fn default_harmonic_points() -> u32 {
+    25
+}
+
+/// Default modal damping ratio ζ of a harmonic study.
+#[must_use]
+pub fn default_damping_ratio() -> f64 {
+    0.02
 }
 
 /// Default first load increment of a nonlinear static study (fraction of the full load).
@@ -227,10 +276,23 @@ impl WireAnalysisType {
         matches!(self, Self::ThermalStress { .. })
     }
 
-    /// `true` when the study solves a temperature field (thermal or thermal stress).
+    /// `true` for [`WireAnalysisType::TransientThermal`] (Phase 4C).
+    #[must_use]
+    pub fn is_transient_thermal(&self) -> bool {
+        matches!(self, Self::TransientThermal { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::Harmonic`] (Phase 4C).
+    #[must_use]
+    pub fn is_harmonic(&self) -> bool {
+        matches!(self, Self::Harmonic { .. })
+    }
+
+    /// `true` when the study solves a temperature field (steady or transient thermal, or
+    /// thermal stress).
     #[must_use]
     pub fn uses_thermal(&self) -> bool {
-        self.is_thermal() || self.is_thermal_stress()
+        self.is_thermal() || self.is_thermal_stress() || self.is_transient_thermal()
     }
 
     /// `true` for [`WireAnalysisType::NonlinearStatic`] (Phase 4A).
@@ -250,10 +312,11 @@ impl WireAnalysisType {
         }
     }
 
-    /// `true` when the study solves displacements and stresses (every kind but pure thermal).
+    /// `true` when the study solves displacements and stresses (every kind but steady and
+    /// transient pure thermal; harmonic included).
     #[must_use]
     pub fn uses_structural(&self) -> bool {
-        !self.is_thermal() || self.is_nonlinear()
+        !(self.is_thermal() || self.is_transient_thermal())
     }
 }
 
@@ -387,6 +450,9 @@ pub struct WireMaterial {
     /// `0.0` = perfectly plastic). Only nonlinear static studies use it; needs `yield_pa`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardening_modulus_pa: Option<f64>,
+    /// Specific heat capacity `c_p` in J/(kg·K) (Phase 4C). Transient thermal studies need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specific_heat_j_kg_k: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -949,6 +1015,58 @@ pub struct WireResultSummary {
     /// Nonlinear static results (Phase 4A); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear: Option<WireNonlinearSummary>,
+    /// Transient thermal results (Phase 4C); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_thermal: Option<WireTransientThermalSummary>,
+    /// Harmonic frequency response results (Phase 4C); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonic: Option<WireHarmonicSummary>,
+}
+
+/// Temperature range of the part at one stored time of a transient thermal solve (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTimeTempPoint {
+    pub time_s: f64,
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+}
+
+/// Transient thermal results block of [`WireResultSummary`] (Phase 4C). The surface frames are
+/// the stored times (thinned evenly to at most [`MAX_SURFACE_FRAMES`], each labelled `t = …`);
+/// the last frame is the final time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTransientThermalSummary {
+    pub end_time_s: f64,
+    pub dt_s: f64,
+    pub initial_temp_c: f64,
+    pub step_count: usize,
+    /// Temperature range over the whole time span.
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+    pub history: Vec<WireTimeTempPoint>,
+}
+
+/// Response at one frequency of a harmonic sweep (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireHarmonicPoint {
+    pub frequency_hz: f64,
+    /// Largest displacement amplitude over the part in metres.
+    pub max_amplitude_m: f64,
+    /// Phase of that largest amplitude relative to the load, in degrees.
+    pub phase_deg: f64,
+}
+
+/// Harmonic frequency response results block of [`WireResultSummary`] (Phase 4C). Surface frame
+/// `k` is the amplitude at `sweep[k]` (labelled `f = …`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireHarmonicSummary {
+    pub start_hz: f64,
+    pub stop_hz: f64,
+    pub damping_ratio: f64,
+    /// Frequency of the largest amplitude in the sweep (the resonance peak).
+    pub peak_frequency_hz: f64,
+    pub peak_amplitude_m: f64,
+    pub sweep: Vec<WireHarmonicPoint>,
 }
 
 /// One converged load increment of a nonlinear static solve (Phase 4A).
@@ -1013,6 +1131,25 @@ pub struct WireThermalSummary {
     /// Stress-free reference temperature of a thermal-stress solve (°C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_temp_c: Option<f64>,
+}
+
+impl WireHarmonicSummary {
+    /// Index into [`WireHarmonicSummary::sweep`] (and so the surface frame) of the resonance
+    /// peak: the sweep point nearest [`WireHarmonicSummary::peak_frequency_hz`], or the largest
+    /// amplitude when the peak frequency is not finite. `None` for an empty sweep.
+    #[must_use]
+    pub fn peak_index(&self) -> Option<usize> {
+        let finite = |v: f64| if v.is_finite() { v } else { f64::NEG_INFINITY };
+        if self.peak_frequency_hz.is_finite() {
+            let gap = |p: &WireHarmonicPoint| {
+                let d = (p.frequency_hz - self.peak_frequency_hz).abs();
+                if d.is_finite() { d } else { f64::INFINITY }
+            };
+            self.sweep.iter().enumerate().min_by(|(_, a), (_, b)| gap(a).total_cmp(&gap(b))).map(|(i, _)| i)
+        } else {
+            self.sweep.iter().enumerate().max_by(|(_, a), (_, b)| finite(a.max_amplitude_m).total_cmp(&finite(b.max_amplitude_m))).map(|(i, _)| i)
+        }
+    }
 }
 
 /// Volume-mesh quality statistics reported by `fea-worker`.
@@ -1739,6 +1876,7 @@ mod tests {
             body: "Body1".into(),
             material: WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2022,6 +2160,8 @@ mod tests {
 
         let summary = WireResultSummary {
             nonlinear: None,
+            transient_thermal: None,
+            harmonic: None,
             body_summaries: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
             job_id: "hash-1".into(),
@@ -2897,6 +3037,7 @@ mod nonlinear_tests {
             body: "Body1".into(),
             material: WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -3088,5 +3229,206 @@ mod nonlinear_tests {
         assert_ne!(compute_multibody_staleness_keys(&hashes, &mats, &touching, fp).solve_hash, k1.solve_hash);
         let single = compute_staleness_keys("geo", &touching, fp);
         assert_ne!(single.solve_hash, compute_staleness_keys("geo", &mb, fp).solve_hash);
+    }
+}
+
+#[cfg(test)]
+mod transient_harmonic_tests {
+    use super::*;
+
+    fn study() -> FeaStudy {
+        FeaStudy {
+            contacts: Vec::new(),
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: "tr".into(),
+            name: "Heat sink".into(),
+            body: "Body1".into(),
+            material: WireMaterial {
+                name: "Aluminum".into(),
+                young_pa: 69e9,
+                poisson: 0.33,
+                density_kg_m3: Some(2700.0),
+                yield_pa: Some(275e6),
+                conductivity_w_m_k: Some(167.0),
+                thermal_expansion_1_k: Some(23.6e-6),
+                reference_temp_c: None,
+                hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
+            },
+            mesh: WireMeshSettings::default(),
+            constraints: vec![WireConstraint::Fixed { face_refs: Vec::new(), name: "Clamp".into(), face_names: vec!["F1".into()] }],
+            loads: vec![WireLoad::ForceOnFaces {
+                face_refs: Vec::new(),
+                name: "Shake".into(),
+                face_names: vec!["F2".into()],
+                force_n: [0.0, 0.0, -10.0],
+            }],
+            limits: WireLimits::default(),
+            use_cad_material: false,
+            analysis: WireAnalysisType::Static,
+        }
+    }
+
+    fn transient() -> WireAnalysisType {
+        WireAnalysisType::TransientThermal { end_time_s: 60.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 }
+    }
+
+    fn harmonic() -> WireAnalysisType {
+        WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 25, damping_ratio: 0.02, log_spacing: false }
+    }
+
+    #[test]
+    fn transient_and_harmonic_defaults_flags_and_roundtrips() {
+        let t: WireAnalysisType = serde_json::from_str(r#"{"kind":"transient_thermal","end_time_s":60.0,"dt_s":1.0}"#).unwrap();
+        assert_eq!(t, transient());
+        assert!(t.is_transient_thermal() && t.uses_thermal() && !t.uses_structural());
+        assert!(!t.is_thermal() && !t.is_static() && !t.is_harmonic() && !t.is_nonlinear());
+        let h: WireAnalysisType = serde_json::from_str(r#"{"kind":"harmonic","start_hz":10.0,"stop_hz":500.0}"#).unwrap();
+        assert_eq!(h, harmonic());
+        assert!(h.is_harmonic() && h.uses_structural() && !h.uses_thermal() && !h.is_modal() && !h.is_transient_thermal());
+        assert_eq!((default_theta(), default_harmonic_points(), default_damping_ratio()), (1.0, 25, 0.02));
+
+        let custom_t = WireAnalysisType::TransientThermal { end_time_s: 3600.0, dt_s: 10.0, initial_temp_c: -5.0, theta: 0.5 };
+        let text = serde_json::to_string(&custom_t).unwrap();
+        assert!(text.contains(r#""kind":"transient_thermal""#) && text.contains(r#""theta":0.5"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), custom_t);
+        let custom_h = WireAnalysisType::Harmonic { start_hz: 1.0, stop_hz: 1e4, points: 80, damping_ratio: 0.05, log_spacing: true };
+        let text = serde_json::to_string(&custom_h).unwrap();
+        assert!(text.contains(r#""kind":"harmonic""#) && text.contains(r#""log_spacing":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), custom_h);
+
+        // The older kinds keep their flags.
+        assert!(WireAnalysisType::Thermal.uses_thermal() && !WireAnalysisType::Thermal.uses_structural());
+        assert!(WireAnalysisType::nonlinear_default().uses_structural() && WireAnalysisType::Static.uses_structural());
+        assert!(WireAnalysisType::ThermalStress { reference_temp_c: 20.0 }.uses_structural());
+        // Missing required settings are refused rather than guessed.
+        assert!(serde_json::from_str::<WireAnalysisType>(r#"{"kind":"transient_thermal","dt_s":1.0}"#).is_err());
+        assert!(serde_json::from_str::<WireAnalysisType>(r#"{"kind":"harmonic","start_hz":10.0}"#).is_err());
+    }
+
+    #[test]
+    fn specific_heat_stays_off_the_wire_when_unset_and_roundtrips_when_set() {
+        let plain = serde_json::to_string(&study().material).unwrap();
+        assert!(!plain.contains("specific_heat"), "{plain}");
+        let mut s = study();
+        s.material.specific_heat_j_kg_k = Some(896.0);
+        s.analysis = transient();
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""specific_heat_j_kg_k":896.0"#) && text.contains("transient_thermal"), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), s);
+        let m: WireMaterial = serde_json::from_str(r#"{"name":"M","young_pa":1e9,"poisson":0.3}"#).unwrap();
+        assert_eq!(m.specific_heat_j_kg_k, None);
+    }
+
+    fn sample_transient_summary() -> WireTransientThermalSummary {
+        let point = |t: f64| WireTimeTempPoint { time_s: t, min_temperature_c: 20.0, max_temperature_c: 20.0 + t };
+        WireTransientThermalSummary {
+            end_time_s: 60.0,
+            dt_s: 1.0,
+            initial_temp_c: 20.0,
+            step_count: 60,
+            min_temperature_c: 20.0,
+            max_temperature_c: 80.0,
+            history: vec![point(0.0), point(30.0), point(60.0)],
+        }
+    }
+
+    fn sample_harmonic_summary() -> WireHarmonicSummary {
+        let point = |f: f64, a: f64, p: f64| WireHarmonicPoint { frequency_hz: f, max_amplitude_m: a, phase_deg: p };
+        WireHarmonicSummary {
+            start_hz: 10.0,
+            stop_hz: 500.0,
+            damping_ratio: 0.02,
+            peak_frequency_hz: 255.0,
+            peak_amplitude_m: 4e-4,
+            sweep: vec![point(10.0, 1e-5, 0.0), point(255.0, 4e-4, -90.0), point(500.0, 2e-6, -178.0)],
+        }
+    }
+
+    #[test]
+    fn transient_and_harmonic_summaries_roundtrip_and_stay_off_older_summaries() {
+        let tr = sample_transient_summary();
+        let text = serde_json::to_string(&tr).unwrap();
+        assert!(text.contains(r#""step_count":60"#) && text.contains(r#""history":[{"time_s":0.0"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireTransientThermalSummary>(&text).unwrap(), tr);
+        let h = sample_harmonic_summary();
+        let text = serde_json::to_string(&h).unwrap();
+        assert!(text.contains(r#""peak_frequency_hz":255.0"#) && text.contains(r#""phase_deg":-90.0"#), "{text}");
+        assert_eq!(serde_json::from_str::<WireHarmonicSummary>(&text).unwrap(), h);
+
+        let base: WireResultSummary = serde_json::from_value(serde_json::json!({"protocol_version":2,"job_id":"j","study_id":"s",
+            "node_count":4,"element_count":1,"dof_count":12,"equation_count":12,"factor_entries":1,"mesh_volume_m3":1e-6,
+            "cad_volume_error_rel":null,"min_scaled_jacobian":0.5,"straightened_edges":0,"unsnapped_vertices":0,
+            "max_displacement_m":1e-6,"max_von_mises_pa":1.0,"min_safety_factor":null,"applied_force_n":[0.0,0.0,0.0],
+            "reaction_force_n":[0.0,0.0,0.0],"equilibrium_error_rel":0.0,"strain_energy_j":0.0,"mesh_elapsed_ms":1,
+            "solve_elapsed_ms":1,"warnings":[]}))
+        .unwrap();
+        assert!(base.transient_thermal.is_none() && base.harmonic.is_none());
+        let text = serde_json::to_string(&base).unwrap();
+        assert!(!text.contains("transient_thermal") && !text.contains("harmonic"), "{text}");
+        let full = WireResultSummary { transient_thermal: Some(tr), harmonic: Some(h), ..base };
+        let text = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), full);
+    }
+
+    #[test]
+    fn harmonic_peak_index_finds_the_resonance_frame() {
+        let h = sample_harmonic_summary();
+        assert_eq!(h.peak_index(), Some(1));
+        let off_grid = WireHarmonicSummary { peak_frequency_hz: 480.0, ..h.clone() };
+        assert_eq!(off_grid.peak_index(), Some(2), "nearest sweep point");
+        let nan = WireHarmonicSummary { peak_frequency_hz: f64::NAN, ..h.clone() };
+        assert_eq!(nan.peak_index(), Some(1), "largest amplitude");
+        let mut hostile = h.clone();
+        hostile.sweep[0].frequency_hz = f64::NAN;
+        hostile.sweep[2].max_amplitude_m = f64::INFINITY;
+        assert_eq!(hostile.peak_index(), Some(1));
+        assert_eq!(WireHarmonicSummary { sweep: Vec::new(), ..h }.peak_index(), None);
+    }
+
+    #[test]
+    fn specific_heat_and_transient_harmonic_settings_rekey_only_what_they_change() {
+        let fp = "p2:fp";
+        let base = study();
+        let keys = compute_staleness_keys("geo", &base, fp);
+        // Exactly the Phase 2 hashes without the Phase 4C settings.
+        let mesh = hash_stage("mesh", "geo", &base.mesh);
+        let stiffness = hash_stage("stiffness", &mesh, &(&base.material, &base.constraints));
+        let solve = hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &base.loads));
+        assert_eq!(
+            (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str(), keys.solve_hash.as_str()),
+            (mesh.as_str(), stiffness.as_str(), solve.as_str())
+        );
+
+        // Specific heat: stiffness and solve, never the mesh.
+        let mut cp = base.clone();
+        cp.material.specific_heat_j_kg_k = Some(896.0);
+        let k_cp = compute_staleness_keys("geo", &cp, fp);
+        assert_eq!(k_cp.mesh_hash, keys.mesh_hash);
+        assert_ne!(k_cp.stiffness_hash, keys.stiffness_hash);
+        assert_ne!(k_cp.solve_hash, keys.solve_hash);
+
+        // Transient thermal and harmonic analyses and their settings: solve only.
+        for (analysis, tweaked) in [
+            (transient(), WireAnalysisType::TransientThermal { end_time_s: 60.0, dt_s: 0.5, initial_temp_c: 20.0, theta: 1.0 }),
+            (harmonic(), WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 25, damping_ratio: 0.05, log_spacing: false }),
+        ] {
+            let mut a = base.clone();
+            a.analysis = analysis;
+            let k_a = compute_staleness_keys("geo", &a, fp);
+            assert_eq!((k_a.mesh_hash.as_str(), k_a.stiffness_hash.as_str()), (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str()));
+            assert_ne!(k_a.solve_hash, keys.solve_hash);
+            let mut b = a.clone();
+            b.analysis = tweaked;
+            let k_b = compute_staleness_keys("geo", &b, fp);
+            assert_eq!(k_b.stiffness_hash, k_a.stiffness_hash);
+            assert_ne!(k_b.solve_hash, k_a.solve_hash);
+        }
+        let mut log = base.clone();
+        log.analysis = harmonic();
+        let k_lin = compute_staleness_keys("geo", &log, fp);
+        log.analysis = WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 25, damping_ratio: 0.02, log_spacing: true };
+        assert_ne!(compute_staleness_keys("geo", &log, fp).solve_hash, k_lin.solve_hash);
     }
 }

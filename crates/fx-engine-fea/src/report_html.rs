@@ -11,14 +11,19 @@
 //! result (Phase 4A) adds a Nonlinear Static Results section: convergence, the load reached, the
 //! largest plastic strain, an inline SVG load-factor against maximum-displacement curve and the
 //! contact pairs' table, with the nonlinear settings, hardening modulus and contact pairs in the
-//! setup.
+//! setup. A transient thermal result (Phase 4C) adds a Transient Thermal Results section (time
+//! span, steps, initial and final temperature range and an inline SVG minimum/maximum temperature
+//! against time chart) and shows no stress; a harmonic result adds a Harmonic Frequency Response
+//! Results section (sweep, damping, the resonance peak and an inline SVG amplitude against
+//! frequency curve) in place of the static stress results.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireIncrementPoint,
-    WireMaterial, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WireThermalSummary, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireHarmonicPoint,
+    WireHarmonicSummary, WireIncrementPoint, WireMaterial, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WireThermalSummary,
+    WireTimeTempPoint, WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -263,10 +268,20 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let modal = sum.modal.as_ref();
     let buckling = sum.buckling.as_ref();
     let thermal = sum.thermal.as_ref();
-    // A pure thermal result carries no stress field (no stress, displacement or safety factor).
-    let pure_thermal = study.analysis.is_thermal();
-    let mode_result = modal.is_some() || buckling.is_some();
-    let analysis_label = if buckling.is_some() || study.analysis.is_buckle() {
+    let transient = sum.transient_thermal.as_ref();
+    let harmonic = sum.harmonic.as_ref();
+    let is_transient = transient.is_some() || study.analysis.is_transient_thermal();
+    let is_harmonic = harmonic.is_some() || study.analysis.is_harmonic();
+    // A pure thermal result (steady or transient) carries no stress field (no stress,
+    // displacement or safety factor).
+    let pure_thermal = study.analysis.is_thermal() || is_transient;
+    // Mode shapes, temperatures and harmonic amplitudes carry no static stress field to check.
+    let mode_result = modal.is_some() || buckling.is_some() || is_harmonic;
+    let analysis_label = if is_transient {
+        "Transient thermal analysis"
+    } else if is_harmonic {
+        "Harmonic frequency response analysis"
+    } else if buckling.is_some() || study.analysis.is_buckle() {
         "Linear buckling analysis"
     } else if modal.is_some() || study.analysis.is_modal() {
         "Modal (natural frequency) analysis"
@@ -295,7 +310,18 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         html_escape(input.solidcraft_version)
     );
 
-    if let Some(buckling) = buckling {
+    if is_transient {
+        match transient {
+            Some(tr) => transient_results(&mut out, study, sum, tr),
+            None => out.push_str("<h2>Transient Thermal Results</h2>\n<p class=\"sub\">The worker reported no transient thermal results.</p>\n"),
+        }
+    } else if is_harmonic {
+        match harmonic {
+            Some(h) => harmonic_results(&mut out, sum, h),
+            None => out
+                .push_str("<h2>Harmonic Frequency Response Results</h2>\n<p class=\"sub\">The worker reported no frequency response results.</p>\n"),
+        }
+    } else if let Some(buckling) = buckling {
         buckling_results(&mut out, study, sum, buckling);
     } else if let Some(modal) = modal {
         modal_results(&mut out, study, sum, modal);
@@ -398,6 +424,9 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Thermal conductivity", &m.conductivity_w_m_k.map_or_else(|| "—".to_owned(), |k| format!("{} W/(m·K)", fmt_sig(k))));
         row(&mut out, "Thermal expansion", &m.thermal_expansion_1_k.map_or_else(|| "—".to_owned(), |a| format!("{} µm/(m·K)", fmt_sig(a * 1e6))));
     }
+    if study.analysis.is_transient_thermal() || m.specific_heat_j_kg_k.is_some() {
+        row(&mut out, "Specific heat", &m.specific_heat_j_kg_k.map_or_else(|| "—".to_owned(), |c| format!("{} J/(kg·K)", fmt_sig(c))));
+    }
     if let Some(t) = m.reference_temp_c {
         row(&mut out, "Material reference temperature", &celsius(t));
     }
@@ -413,9 +442,17 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
             row(&mut out, "Stress-free reference temperature", &celsius(*reference_temp_c));
             out.push_str("</table>\n");
         }
+        if let WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } = &study.analysis {
+            out.push_str("<h2>Transient settings</h2>\n<table id=\"transient-settings\">\n");
+            row(&mut out, "End time", &seconds(*end_time_s));
+            row(&mut out, "Time step", &seconds(*dt_s));
+            row(&mut out, "Initial temperature", &celsius(*initial_temp_c));
+            row(&mut out, "Time integration θ", &theta_label(*theta));
+            out.push_str("</table>\n");
+        }
     }
     if !pure_thermal {
-        mechanical_setup(&mut out, study, modal.is_some(), buckling.is_some());
+        mechanical_setup(&mut out, study, modal.is_some() && !is_harmonic, buckling.is_some() && !is_harmonic);
     }
     if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
         out.push_str("<h2>Modal settings</h2>\n<table>\n");
@@ -434,6 +471,14 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     }
     if !study.contacts.is_empty() {
         contact_setup(&mut out, study);
+    }
+    if let WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } = &study.analysis {
+        out.push_str("<h2>Harmonic settings</h2>\n<table id=\"harmonic-settings\">\n");
+        row(&mut out, "Frequency range", &format!("{} – {} Hz", fmt_sig(*start_hz), fmt_sig(*stop_hz)));
+        row(&mut out, "Frequencies", &points.to_string());
+        row(&mut out, "Spacing", if *log_spacing { "Logarithmic" } else { "Linear" });
+        row(&mut out, "Damping ratio ζ", &pct(*damping_ratio));
+        out.push_str("</table>\n");
     }
     if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
         out.push_str("<h2>Buckling settings</h2>\n<table>\n");
@@ -494,7 +539,13 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     row(&mut out, "Solve hash", &done.staleness.solve_hash);
     row(&mut out, "Result source", if done.cached { "Cache" } else { "Fresh solve" });
     out.push_str("</table>\n");
-    out.push_str(if pure_thermal {
+    out.push_str(if is_transient {
+        "<footer>Generated by SolidCraft FEA. Transient conduction with constant material properties and fixed time steps \
+         (θ-method): check the assumptions and the time step before relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
+    } else if is_harmonic {
+        "<footer>Generated by SolidCraft FEA. Linear steady-state harmonic response with constant modal damping: check the \
+         assumptions and the damping ratio before relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
+    } else if pure_thermal {
         "<footer>Generated by SolidCraft FEA. Steady-state conduction with constant material properties: check the assumptions \
          before relying on these numbers.</footer>\n</main>\n</body>\n</html>\n"
     } else if nonlinear.is_some() {
@@ -509,6 +560,197 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
 
 fn celsius(t: f64) -> String {
     format!("{} °C", fmt_sig(t))
+}
+
+fn seconds(t: f64) -> String {
+    format!("{} s", fmt_sig(t))
+}
+
+fn hz(f: f64) -> String {
+    format!("{} Hz", fmt_sig(f))
+}
+
+/// θ with the name of its classic scheme.
+fn theta_label(theta: f64) -> String {
+    if (theta - 0.5).abs() < 1e-12 {
+        "0.5 (Crank–Nicolson)".to_owned()
+    } else if (theta - 1.0).abs() < 1e-12 {
+        "1 (backward Euler)".to_owned()
+    } else {
+        fmt_sig(theta)
+    }
+}
+
+/// The Transient Thermal Results section: the time span, steps, the initial and final
+/// temperature range and the minimum/maximum temperature against time chart.
+fn transient_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, tr: &WireTransientThermalSummary) {
+    let first = tr.history.first();
+    let last = tr.history.last();
+    let range = |p: Option<&WireTimeTempPoint>| {
+        p.map_or_else(|| "—".to_owned(), |p| format!("{} to {}", celsius(p.min_temperature_c), celsius(p.max_temperature_c)))
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"banner ok\" id=\"transient-summary\"><strong>Temperature {} to {}</strong> over {} in {} time steps.</div>",
+        celsius(tr.min_temperature_c),
+        celsius(tr.max_temperature_c),
+        seconds(tr.end_time_s),
+        tr.step_count
+    );
+    out.push_str("<h2>Transient Thermal Results</h2>\n<table id=\"transient-results\">\n");
+    row(out, "End time", &seconds(tr.end_time_s));
+    row(out, "Time step", &seconds(tr.dt_s));
+    row(out, "Time steps", &tr.step_count.to_string());
+    row(out, "Initial temperature", &celsius(tr.initial_temp_c));
+    row(out, "Temperature range at the start", &range(first));
+    row(out, "Temperature range at the end", &range(last));
+    row(out, "Lowest temperature (all times)", &celsius(tr.min_temperature_c));
+    row(out, "Highest temperature (all times)", &celsius(tr.max_temperature_c));
+    if let Some(th) = &sum.thermal {
+        row(out, "Maximum heat flux (final time)", &heat_flux(th.max_heat_flux_w_m2));
+    }
+    row(
+        out,
+        "Mesh",
+        &format!(
+            "{} nodes, {} elements ({}), {} DOFs",
+            sum.node_count,
+            sum.element_count,
+            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            sum.dof_count
+        ),
+    );
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if !tr.history.is_empty() {
+        out.push_str("<p class=\"sub\">Lowest and highest temperature in the part against time:</p>\n");
+        out.push_str(&temperature_time_svg(&tr.history));
+    }
+}
+
+/// Inline SVG chart of the lowest (blue) and highest (red) temperature in °C (up) against time
+/// in seconds (across).
+#[must_use]
+pub fn temperature_time_svg(history: &[WireTimeTempPoint]) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let t_max = history.iter().map(|p| finite(p.time_s).max(0.0)).fold(0.0, f64::max);
+    let temps = history.iter().flat_map(|p| [finite(p.min_temperature_c), finite(p.max_temperature_c)]);
+    let (lo, hi) = temps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 1.0) };
+    let (lo, hi) = if hi - lo > 1e-9 { (lo, hi) } else { (lo - 0.5, hi + 0.5) };
+    let t_span = if t_max > 0.0 { t_max } else { 1.0 };
+    let x_at = |t: f64| left + finite(t).clamp(0.0, t_span) / t_span * (w - left - right);
+    let y_at = |c: f64| base - (finite(c) - lo) / (hi - lo) * (base - top);
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Minimum and maximum temperature against time\" id=\"temperature-time\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} °C</text>", left - 4.0, top + 4.0, fmt_sig(hi));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} °C</text>", left - 4.0, base, fmt_sig(lo));
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} s (time)</text>",
+        w - right,
+        base + 16.0,
+        fmt_sig(t_max)
+    );
+    for (series, colour, label) in [(true, "#c62828", "max"), (false, "#1565c0", "min")] {
+        let pts: Vec<String> = history
+            .iter()
+            .map(|p| format!("{:.1},{:.1}", x_at(p.time_s), y_at(if series { p.max_temperature_c } else { p.min_temperature_c })))
+            .collect();
+        let _ = writeln!(svg, "<polyline class=\"t-{label}\" points=\"{}\" fill=\"none\" stroke=\"{colour}\" stroke-width=\"2\"/>", pts.join(" "));
+    }
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#c62828\">max</text>", left + 6.0, top + 10.0);
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#1565c0\">min</text>", left + 36.0, top + 10.0);
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// The Harmonic Frequency Response Results section: the sweep, the damping ratio, the resonance
+/// peak and the amplitude against frequency curve.
+fn harmonic_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, h: &WireHarmonicSummary) {
+    let _ = writeln!(
+        out,
+        "<div class=\"banner ok\" id=\"harmonic-summary\"><strong>Resonance peak at {}</strong> with an amplitude of {} \
+         (damping ζ = {}).</div>",
+        hz(h.peak_frequency_hz),
+        mm(h.peak_amplitude_m),
+        pct(h.damping_ratio)
+    );
+    out.push_str("<h2>Harmonic Frequency Response Results</h2>\n<table id=\"harmonic-results\">\n");
+    row(out, "Sweep", &format!("{} – {} ({} frequencies)", hz(h.start_hz), hz(h.stop_hz), h.sweep.len()));
+    row(out, "Damping ratio ζ", &pct(h.damping_ratio));
+    row(out, "Peak resonance frequency", &hz(h.peak_frequency_hz));
+    row(out, "Peak amplitude", &mm(h.peak_amplitude_m));
+    if let Some(p) = h.sweep.iter().find(|p| (p.frequency_hz - h.peak_frequency_hz).abs() <= 1e-9 * h.peak_frequency_hz.abs().max(1.0)) {
+        row(out, "Phase at the peak", &format!("{}°", fmt_sig(p.phase_deg)));
+    }
+    if sum.max_von_mises_pa.is_finite() && sum.max_von_mises_pa > 0.0 {
+        row(out, "Peak von Mises stress amplitude", &mpa(sum.max_von_mises_pa));
+    }
+    row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if !h.sweep.is_empty() {
+        out.push_str("<p class=\"sub\">Largest displacement amplitude against the excitation frequency:</p>\n");
+        out.push_str(&frf_amplitude_svg(&h.sweep, h.peak_frequency_hz));
+    }
+}
+
+/// Inline SVG chart of the largest displacement amplitude in mm (up) against the excitation
+/// frequency in Hz (across), with the resonance peak marked.
+#[must_use]
+pub fn frf_amplitude_svg(sweep: &[WireHarmonicPoint], peak_frequency_hz: f64) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
+    let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let f_lo = sweep.iter().map(|p| finite(p.frequency_hz)).fold(f64::INFINITY, f64::min);
+    let f_hi = sweep.iter().map(|p| finite(p.frequency_hz)).fold(0.0, f64::max);
+    let f_lo = if f_lo.is_finite() { f_lo } else { 0.0 };
+    let f_span = if f_hi - f_lo > 0.0 { f_hi - f_lo } else { 1.0 };
+    let a_max = sweep.iter().map(|p| finite(p.max_amplitude_m) * 1e3).fold(0.0, f64::max);
+    let a_span = if a_max > 0.0 { a_max } else { 1.0 };
+    let x_at = |f: f64| left + (finite(f) - f_lo).clamp(0.0, f_span) / f_span * (w - left - right);
+    let y_at = |a_mm: f64| base - finite(a_mm) / a_span * (base - top);
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Displacement amplitude against frequency\" id=\"frf-amplitude\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} mm</text>", left - 4.0, top + 4.0, fmt_sig(a_max));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0, base);
+    let _ = writeln!(svg, "<text x=\"{left:.1}\" y=\"{:.1}\" font-size=\"11\">{} Hz</text>", base + 16.0, fmt_sig(f_lo));
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} Hz (frequency)</text>",
+        w - right,
+        base + 16.0,
+        fmt_sig(f_hi)
+    );
+    let pts: Vec<String> = sweep.iter().map(|p| format!("{:.1},{:.1}", x_at(p.frequency_hz), y_at(p.max_amplitude_m * 1e3))).collect();
+    let _ = writeln!(svg, "<polyline points=\"{}\" fill=\"none\" stroke=\"#1565c0\" stroke-width=\"2\"/>", pts.join(" "));
+    let peak = sweep
+        .iter()
+        .filter(|p| p.max_amplitude_m.is_finite())
+        .min_by(|a, b| (a.frequency_hz - peak_frequency_hz).abs().total_cmp(&(b.frequency_hz - peak_frequency_hz).abs()));
+    if let Some(p) = peak {
+        let (x, y) = (x_at(p.frequency_hz), y_at(p.max_amplitude_m * 1e3));
+        let _ = writeln!(svg, "<line x1=\"{x:.1}\" y1=\"{top}\" x2=\"{x:.1}\" y2=\"{base}\" stroke=\"#c62828\" stroke-dasharray=\"4 3\"/>");
+        let _ = writeln!(svg, "<circle class=\"peak\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"#c62828\"/>");
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#c62828\">{} Hz</text>",
+            (x + 6.0).min(w - right - 40.0),
+            top + 10.0,
+            fmt_sig(p.frequency_hz)
+        );
+    }
+    svg.push_str("</svg>\n");
+    svg
 }
 
 /// The Contact Pairs table of the setup: name, both sides, friction and penalty scale.
@@ -1152,6 +1394,7 @@ mod tests {
             body: "Body".into(),
             material: WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -1328,6 +1571,7 @@ mod tests {
         done.summary.body_summaries = vec![body("Block", 120e6, Some(2.08)), body("Block (Part:2)", 80e6, None)];
         let aluminium = WireMaterial {
             hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
             name: "Aluminium".into(),
             young_pa: 70e9,
             poisson: 0.33,
@@ -1864,6 +2108,157 @@ mod tests {
             .collect::<Vec<_>>();
         for history in [hostile, Vec::new()] {
             let svg = load_displacement_svg(&history);
+            assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+            assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
+        }
+    }
+
+    fn transient_summary() -> fx_fea_types::WireTransientThermalSummary {
+        let point = |t: f64, lo: f64, hi: f64| fx_fea_types::WireTimeTempPoint { time_s: t, min_temperature_c: lo, max_temperature_c: hi };
+        fx_fea_types::WireTransientThermalSummary {
+            end_time_s: 120.0,
+            dt_s: 2.0,
+            initial_temp_c: 20.0,
+            step_count: 60,
+            min_temperature_c: 20.0,
+            max_temperature_c: 95.5,
+            history: vec![point(0.0, 20.0, 20.0), point(60.0, 21.0, 70.0), point(120.0, 24.0, 95.5)],
+        }
+    }
+
+    #[test]
+    fn transient_thermal_report_shows_time_history_chart_without_stress() {
+        let mut st = study();
+        st.analysis = WireAnalysisType::TransientThermal { end_time_s: 120.0, dt_s: 2.0, initial_temp_c: 20.0, theta: 0.5 };
+        st.loads.clear();
+        st.constraints.clear();
+        thermal_items(&mut st);
+        st.material.specific_heat_j_kg_k = Some(490.0);
+        let mut done = completed();
+        done.summary.transient_thermal = Some(transient_summary());
+        done.summary.stress_jump = None;
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Transient thermal analysis",
+            "<h2>Transient Thermal Results</h2>",
+            "id=\"transient-results\"",
+            "id=\"transient-summary\"",
+            "Temperature 20 °C to 95.5 °C",
+            "over 120 s in 60 time steps",
+            "Temperature range at the start",
+            "20 °C to 20 °C",
+            "Temperature range at the end",
+            "24 °C to 95.5 °C",
+            "id=\"temperature-time\"",
+            "class=\"t-max\"",
+            "class=\"t-min\"",
+            "120 s (time)",
+            "<h2>Transient settings</h2>",
+            "0.5 (Crank–Nicolson)",
+            "Specific heat",
+            "490 J/(kg·K)",
+            "<h2>Thermal Boundary Conditions</h2>",
+            "Transient conduction",
+        ] {
+            assert!(html.contains(needle), "transient report lacks `{needle}`");
+        }
+        for absent in ["Peak von Mises", "Safety factor", "No mesh convergence study was run", "Stress-jump error indicator", "<h2>Supports</h2>"] {
+            assert!(!html.contains(absent), "transient report shows static `{absent}`");
+        }
+        let mut bare = completed();
+        bare.summary.transient_thermal = None;
+        let html = render_html_report(&input(&st, &bare, None, &info));
+        assert!(html.contains("The worker reported no transient thermal results") && !html.contains("Peak von Mises"));
+    }
+
+    #[test]
+    fn temperature_time_chart_survives_hostile_and_flat_histories() {
+        let p = |t: f64, lo: f64, hi: f64| fx_fea_types::WireTimeTempPoint { time_s: t, min_temperature_c: lo, max_temperature_c: hi };
+        for history in [
+            Vec::new(),
+            vec![p(0.0, 20.0, 20.0)],
+            vec![p(f64::NAN, f64::INFINITY, f64::NEG_INFINITY), p(-5.0, 1e300, -1e300)],
+            vec![p(0.0, 20.0, 20.0), p(10.0, 20.0, 20.0)],
+        ] {
+            let svg = temperature_time_svg(&history);
+            assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+            assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
+        }
+    }
+
+    fn harmonic_summary() -> fx_fea_types::WireHarmonicSummary {
+        let point = |f: f64, a: f64, ph: f64| fx_fea_types::WireHarmonicPoint { frequency_hz: f, max_amplitude_m: a, phase_deg: ph };
+        fx_fea_types::WireHarmonicSummary {
+            start_hz: 10.0,
+            stop_hz: 500.0,
+            damping_ratio: 0.02,
+            peak_frequency_hz: 250.0,
+            peak_amplitude_m: 4e-4,
+            sweep: vec![point(10.0, 1e-5, -1.0), point(250.0, 4e-4, -90.0), point(500.0, 2e-6, -178.0)],
+        }
+    }
+
+    #[test]
+    fn harmonic_report_shows_frf_chart_and_resonance_peak_instead_of_static_stress() {
+        let mut st = study();
+        st.analysis = WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 500.0, points: 3, damping_ratio: 0.02, log_spacing: true };
+        let mut done = completed();
+        done.summary.harmonic = Some(harmonic_summary());
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Harmonic frequency response analysis",
+            "<h2>Harmonic Frequency Response Results</h2>",
+            "id=\"harmonic-summary\"",
+            "Resonance peak at 250 Hz",
+            "0.4 mm",
+            "Peak resonance frequency",
+            "Phase at the peak",
+            "-90°",
+            "Damping ratio ζ",
+            "2.0%",
+            "id=\"frf-amplitude\"",
+            "<polyline",
+            "class=\"peak\"",
+            "500 Hz (frequency)",
+            "<h2>Harmonic settings</h2>",
+            "Logarithmic",
+            "<h2>Supports</h2>",
+            "<h2>Loads</h2>",
+            "Linear steady-state harmonic response",
+        ] {
+            assert!(html.contains(needle), "harmonic report lacks `{needle}`");
+        }
+        for absent in ["No mesh convergence study was run", "Stress-jump error indicator", "loads do not affect natural frequencies"] {
+            assert!(!html.contains(absent), "harmonic report shows `{absent}`");
+        }
+        // A worker that also sends its modal basis still reports as harmonic, with its loads.
+        done.summary.modal = Some(fx_fea_types::WireModalSummary {
+            total_mass_kg: 1.0,
+            total_mass_axis_kg: [1.0; 3],
+            center_of_mass_m: [0.0; 3],
+            modes: Vec::new(),
+            cumulative_mass_ratio: [0.0; 3],
+            rigid_body_mode_count: 0,
+        });
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("Resonance peak at 250 Hz") && !html.contains("loads do not affect natural frequencies"));
+        let mut bare = completed();
+        bare.summary.harmonic = None;
+        assert!(render_html_report(&input(&st, &bare, None, &info)).contains("The worker reported no frequency response results"));
+    }
+
+    #[test]
+    fn frf_chart_marks_the_peak_and_survives_hostile_sweeps() {
+        let svg = frf_amplitude_svg(&harmonic_summary().sweep, 250.0);
+        assert_eq!(svg.matches("class=\"peak\"").count(), 1);
+        assert!(svg.contains(">250 Hz<"), "{svg}");
+        let p = |f: f64, a: f64| fx_fea_types::WireHarmonicPoint { frequency_hz: f, max_amplitude_m: a, phase_deg: f64::NAN };
+        for (sweep, peak) in
+            [(Vec::new(), 0.0), (vec![p(100.0, 1e-3)], 100.0), (vec![p(f64::NAN, f64::INFINITY), p(-5.0, -1.0), p(1e300, f64::NAN)], f64::NAN)]
+        {
+            let svg = frf_amplitude_svg(&sweep, peak);
             assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
             assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
         }

@@ -16,6 +16,10 @@
 //! A nonlinear static result (Phase 4A) writes its final state (the last frame: every converged
 //! load increment's frame before it is history, not a mode) with the equivalent plastic strain as
 //! `PlasticStrain_PEEQ` and the contact pressure as `ContactPressure_Pa`.
+//!
+//! A transient thermal result (Phase 4C) writes its final time (the last frame) with
+//! `Temperature_C` and `HeatFlux_W_m2`; a harmonic result writes the frame of its resonance peak
+//! (displacement amplitude). Neither takes its frames for mode shapes.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,7 +27,7 @@ use std::path::{Path, PathBuf};
 use cad_values::Vec3;
 use fx_fea_types::{
     FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN,
-    FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField,
+    FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireResultSummary, WireSurfaceField,
 };
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
@@ -173,7 +177,84 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
 /// # Errors
 /// The field's arrays disagree in length.
 pub fn surface_vtu_string_with(field: &WireSurfaceField, nonlinear: bool) -> Result<String, String> {
-    let shown = if nonlinear { field.frames.len().saturating_sub(1) } else { 0 };
+    let frame = if nonlinear { VtuFrame::Single(field.frames.len().saturating_sub(1)) } else { VtuFrame::Modes };
+    surface_vtu_string_frame(field, frame)
+}
+
+/// Which frame(s) of a surface field a `.vtu` export writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtuFrame {
+    /// The first frame, plus every frame of a multi-frame (modal or buckling) field as a mode
+    /// shape: the static, modal and buckling export.
+    Modes,
+    /// This one frame only (a nonlinear final state, a transient final time or a harmonic peak).
+    Single(usize),
+}
+
+/// The frame a result's surface `.vtu` export writes: a nonlinear static or transient thermal
+/// result's last frame, a harmonic result's resonance peak frame, else the static / mode-shape
+/// export ([`VtuFrame::Modes`]).
+#[must_use]
+pub fn export_frame(summary: &WireResultSummary, field: &WireSurfaceField) -> VtuFrame {
+    let last = field.frames.len().saturating_sub(1);
+    if let Some(h) = &summary.harmonic {
+        return VtuFrame::Single(harmonic_peak_frame(h, field).unwrap_or(0).min(last));
+    }
+    if summary.nonlinear.is_some() || summary.transient_thermal.is_some() {
+        return VtuFrame::Single(last);
+    }
+    VtuFrame::Modes
+}
+
+/// The time (s) or frequency (Hz) a transient or harmonic frame's label names: `t = 12.00 s`
+/// gives 12, `204.0 Hz` gives 204 (`None`: no finite number).
+#[must_use]
+pub fn frame_label_value(label: &str) -> Option<f64> {
+    let value = label.split_once('=').map_or(label, |(_, v)| v);
+    value.split_whitespace().next()?.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// The frame whose label value ([`frame_label_value`]) is nearest `target` (frames without one
+/// are skipped; `None`: no frame has one, or `target` is not finite).
+#[must_use]
+pub fn nearest_labelled_frame(field: &WireSurfaceField, target: f64) -> Option<usize> {
+    if !target.is_finite() {
+        return None;
+    }
+    field
+        .frames
+        .iter()
+        .enumerate()
+        .filter_map(|(k, f)| frame_label_value(&f.label).map(|v| (k, (v - target).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, _)| k)
+}
+
+/// The surface frame of a harmonic result's resonance peak. The worker thins the sweep to at
+/// most 32 frames (always keeping the peak), so the frame is matched by the frequency in its
+/// label; frames without one fall back to the largest deflection.
+#[must_use]
+pub fn harmonic_peak_frame(summary: &fx_fea_types::WireHarmonicSummary, field: &WireSurfaceField) -> Option<usize> {
+    let peak_hz = if summary.peak_frequency_hz.is_finite() {
+        summary.peak_frequency_hz
+    } else {
+        summary.peak_index().and_then(|i| summary.sweep.get(i)).map_or(f64::NAN, |p| p.frequency_hz)
+    };
+    nearest_labelled_frame(field, peak_hz).or_else(|| {
+        let size = |m: f32| if m.is_finite() { m } else { f32::NEG_INFINITY };
+        field.frames.iter().enumerate().max_by(|a, b| size(a.1.max_displacement_m).total_cmp(&size(b.1.max_displacement_m))).map(|(k, _)| k)
+    })
+}
+
+/// [`surface_vtu_string`] writing the frame(s) `which` names.
+///
+/// # Errors
+/// The field's arrays disagree in length.
+pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Result<String, String> {
+    let (shown, write_modes) = match which {
+        VtuFrame::Modes => (0, true),
+        VtuFrame::Single(idx) => (idx, false),
+    };
     let nv = field.positions_m.len();
     let nt = field.tri_indices.len();
     if field.tri_face.len() != nt {
@@ -235,7 +316,7 @@ pub fn surface_vtu_string_with(field: &WireSurfaceField, nonlinear: bool) -> Res
         close_array(&mut out);
     }
     let mut used = Vec::new();
-    for (idx, frame) in field.frames.iter().enumerate().filter(|_| !nonlinear) {
+    for (idx, frame) in field.frames.iter().enumerate().filter(|_| write_modes) {
         if let Some(mode) = frame_mode_number(field, idx) {
             write_mode_arrays(&mut out, frame, mode, nv, &mut used);
         }
@@ -311,6 +392,15 @@ pub fn write_surface_vtu_with(field: &WireSurfaceField, nonlinear: bool, path: &
     write_file(path, text.as_bytes())
 }
 
+/// Write the frame(s) `which` names of `field` to `path` (see [`surface_vtu_string_frame`]).
+///
+/// # Errors
+/// The field's arrays disagree in length, or the file could not be written.
+pub fn write_surface_vtu_frame(field: &WireSurfaceField, which: VtuFrame, path: &Path) -> Result<usize, String> {
+    let text = surface_vtu_string_frame(field, which)?;
+    write_file(path, text.as_bytes())
+}
+
 /// What an export wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtuExport {
@@ -361,7 +451,8 @@ pub fn export_study_vtu(
     }
     let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
-    let bytes = write_surface_vtu_with(field, done.summary.nonlinear.is_some(), &path).map_err(SolveFailure::plain)?;
+    let text = surface_vtu_string_frame(field, export_frame(&done.summary, field)).map_err(SolveFailure::plain)?;
+    let bytes = write_file(&path, text.as_bytes()).map_err(SolveFailure::plain)?;
     Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash })
 }
 
@@ -667,6 +758,124 @@ mod tests {
         let path = dir.join("nl.vtu");
         let n = write_surface_vtu_with(&sf, true, &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transient thermal result: one frame per stored time (`t = …`), the last the final time.
+    fn transient_field() -> WireSurfaceField {
+        let node = |name: &str, unit: &str, values: Vec<f32>| NamedScalarField {
+            name: name.into(),
+            unit: unit.into(),
+            location: FieldLocation::Node,
+            min_val: values.iter().copied().fold(f32::INFINITY, f32::min),
+            max_val: values.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            values,
+        };
+        let mut sf = field();
+        let frame = |t: f32| SurfaceFrame {
+            label: format!("t = {t} s"),
+            displacements_m: vec![[0.0; 3]; 4],
+            max_displacement_m: 0.0,
+            fields: vec![
+                node(FIELD_TEMPERATURE, "°C", vec![20.0, 20.0 + t, 20.0 + 2.0 * t, 20.0]),
+                node(FIELD_HEAT_FLUX_MAG, "W/m²", vec![0.0, 10.0 * t, 5.0 * t, 0.0]),
+            ],
+        };
+        sf.frames = vec![frame(0.0), frame(30.0), frame(60.0)];
+        sf
+    }
+
+    /// A harmonic result: one amplitude frame per sweep frequency (`f = …`).
+    fn harmonic_field() -> WireSurfaceField {
+        let mut sf = field();
+        let frame = |f: f32, a: f32| SurfaceFrame {
+            label: format!("{f:.1} Hz"),
+            displacements_m: vec![[0.0; 3], [0.0, 0.0, a], [0.0; 3], [0.0, 0.0, a * 0.5]],
+            max_displacement_m: a,
+            fields: Vec::new(),
+        };
+        sf.frames = vec![frame(10.0, 1e-5), frame(250.0, 4e-4), frame(500.0, 2e-6)];
+        sf
+    }
+
+    fn summary_json() -> fx_fea_types::WireResultSummary {
+        serde_json::from_value(serde_json::json!({"protocol_version":2,"job_id":"j","study_id":"s","node_count":4,"element_count":1,
+            "dof_count":12,"equation_count":12,"factor_entries":1,"mesh_volume_m3":1e-6,"cad_volume_error_rel":null,
+            "min_scaled_jacobian":0.5,"straightened_edges":0,"unsnapped_vertices":0,"max_displacement_m":1e-6,
+            "max_von_mises_pa":1.0,"min_safety_factor":null,"applied_force_n":[0.0,0.0,0.0],"reaction_force_n":[0.0,0.0,0.0],
+            "equilibrium_error_rel":0.0,"strain_energy_j":0.0,"mesh_elapsed_ms":1,"solve_elapsed_ms":1,"warnings":[]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn transient_vtu_writes_the_final_time_with_temperature_and_heat_flux() {
+        let sf = transient_field();
+        let mut sum = summary_json();
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Modes, "a plain result keeps the static / mode export");
+        sum.transient_thermal = Some(fx_fea_types::WireTransientThermalSummary {
+            end_time_s: 60.0,
+            dt_s: 1.0,
+            initial_temp_c: 20.0,
+            step_count: 60,
+            min_temperature_c: 20.0,
+            max_temperature_c: 140.0,
+            history: Vec::new(),
+        });
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(2));
+        let xml = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
+        assert!(xml.contains("Scalars=\"Temperature_C\""), "{xml}");
+        assert_eq!(array(&xml, VTU_TEMPERATURE), ["20", "80", "140", "20"], "the final time is written");
+        assert_eq!(array(&xml, VTU_HEAT_FLUX), ["0", "600", "300", "0"]);
+        assert!(!xml.contains("Mode_"), "time frames are not mode shapes");
+        // An empty transient field still writes a well-formed file.
+        let mut empty = sf;
+        empty.frames.clear();
+        let xml = surface_vtu_string_frame(&empty, export_frame(&sum, &empty)).unwrap();
+        assert!(xml.trim_end().ends_with("</VTKFile>"));
+    }
+
+    #[test]
+    fn harmonic_vtu_writes_the_resonance_peak_frame() {
+        let sf = harmonic_field();
+        let mut sum = summary_json();
+        let point = |f: f64, a: f64| fx_fea_types::WireHarmonicPoint { frequency_hz: f, max_amplitude_m: a, phase_deg: -90.0 };
+        let mut h = fx_fea_types::WireHarmonicSummary {
+            start_hz: 10.0,
+            stop_hz: 500.0,
+            damping_ratio: 0.02,
+            peak_frequency_hz: 250.0,
+            peak_amplitude_m: 4e-4,
+            // The worker thins the sweep's frames: sweep point 3 is surface frame 1.
+            sweep: vec![point(10.0, 1e-5), point(100.0, 3e-5), point(200.0, 9e-5), point(250.0, 4e-4), point(500.0, 2e-6)],
+        };
+        sum.harmonic = Some(h.clone());
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(1), "matched by the frequency in the frame label");
+        assert_eq!(frame_label_value("204.0 Hz"), Some(204.0));
+        assert_eq!(frame_label_value("t = 12.00 s"), Some(12.0));
+        assert_eq!(frame_label_value("t = NaN s"), None);
+        assert_eq!(frame_label_value(""), None);
+        // Unlabelled frames fall back to the largest deflection; a non-finite peak to the sweep's.
+        let mut unlabelled = sf.clone();
+        for f in &mut unlabelled.frames {
+            f.label.clear();
+        }
+        assert_eq!(harmonic_peak_frame(&h, &unlabelled), Some(1));
+        let mut nan_peak = h.clone();
+        nan_peak.peak_frequency_hz = f64::NAN;
+        assert_eq!(harmonic_peak_frame(&nan_peak, &sf), Some(1));
+        let xml = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
+        assert_eq!(array(&xml, "Displacement")[3..6], ["0", "0", "0.0004"], "the peak frame's amplitude");
+        assert!(!xml.contains("Mode_"), "frequency frames are not mode shapes");
+        // A peak past the last frame is clamped, never out of bounds.
+        h.sweep.push(point(600.0, 9e-4));
+        h.peak_frequency_hz = 600.0;
+        sum.harmonic = Some(h);
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(2));
+        assert!(surface_vtu_string_frame(&sf, VtuFrame::Single(99)).unwrap().trim_end().ends_with("</VTKFile>"));
+        let dir = std::env::temp_dir().join(format!("fx-vtu-harmonic-{}", std::process::id()));
+        let path = dir.join("h.vtu");
+        let text = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
+        assert_eq!(write_file(&path, text.as_bytes()).unwrap(), text.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

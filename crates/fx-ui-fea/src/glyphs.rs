@@ -1353,6 +1353,7 @@ mod tests {
             body: "Body1".into(),
             material: WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,

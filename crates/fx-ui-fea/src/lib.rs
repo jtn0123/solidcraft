@@ -27,7 +27,8 @@ use std::path::PathBuf;
 use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
 use fx_fea_types::{
     ConvergenceReport, FeaBodyKey, FeaStudy, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress,
-    WireTieSuggestion, default_buckle_modes, default_modal_modes, default_reference_temp_c,
+    WireTieSuggestion, default_buckle_modes, default_damping_ratio, default_harmonic_points, default_modal_modes, default_reference_temp_c,
+    default_theta,
 };
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
@@ -86,12 +87,24 @@ pub enum StudyKind {
     ThermalStress,
     /// Incremental nonlinear static: large deformation, plasticity and contact.
     Nonlinear,
+    /// Transient heat conduction: temperatures over time from a uniform start.
+    TransientThermal,
+    /// Steady-state vibration amplitude over a frequency sweep (frequency response).
+    Harmonic,
 }
 
 impl StudyKind {
     /// Every kind, in the selector's order.
-    pub const ALL: &'static [StudyKind] =
-        &[StudyKind::Static, StudyKind::Modal, StudyKind::Buckling, StudyKind::Thermal, StudyKind::ThermalStress, StudyKind::Nonlinear];
+    pub const ALL: &'static [StudyKind] = &[
+        StudyKind::Static,
+        StudyKind::Modal,
+        StudyKind::Buckling,
+        StudyKind::Thermal,
+        StudyKind::ThermalStress,
+        StudyKind::Nonlinear,
+        StudyKind::TransientThermal,
+        StudyKind::Harmonic,
+    ];
 
     /// The kind of `analysis`.
     #[must_use]
@@ -103,6 +116,8 @@ impl StudyKind {
             WireAnalysisType::Thermal => StudyKind::Thermal,
             WireAnalysisType::ThermalStress { .. } => StudyKind::ThermalStress,
             WireAnalysisType::NonlinearStatic { .. } => StudyKind::Nonlinear,
+            WireAnalysisType::TransientThermal { .. } => StudyKind::TransientThermal,
+            WireAnalysisType::Harmonic { .. } => StudyKind::Harmonic,
         }
     }
 
@@ -116,6 +131,8 @@ impl StudyKind {
             StudyKind::Thermal => 3,
             StudyKind::ThermalStress => 4,
             StudyKind::Nonlinear => 5,
+            StudyKind::TransientThermal => 6,
+            StudyKind::Harmonic => 7,
         }
     }
 
@@ -135,15 +152,37 @@ impl StudyKind {
             StudyKind::Thermal => WireAnalysisType::Thermal,
             StudyKind::ThermalStress => WireAnalysisType::ThermalStress { reference_temp_c: default_reference_temp_c() },
             StudyKind::Nonlinear => WireAnalysisType::nonlinear_default(),
+            StudyKind::TransientThermal => WireAnalysisType::TransientThermal {
+                end_time_s: DEFAULT_TRANSIENT_END_TIME_S,
+                dt_s: DEFAULT_TRANSIENT_DT_S,
+                initial_temp_c: default_reference_temp_c(),
+                theta: default_theta(),
+            },
+            StudyKind::Harmonic => WireAnalysisType::Harmonic {
+                start_hz: DEFAULT_HARMONIC_START_HZ,
+                stop_hz: DEFAULT_HARMONIC_STOP_HZ,
+                points: default_harmonic_points(),
+                damping_ratio: default_damping_ratio(),
+                log_spacing: false,
+            },
         }
     }
 
-    /// The kind solves temperatures (thermal or thermal stress).
+    /// The kind solves temperatures (thermal, thermal stress or transient thermal).
     #[must_use]
     pub const fn uses_thermal(self) -> bool {
-        matches!(self, StudyKind::Thermal | StudyKind::ThermalStress)
+        matches!(self, StudyKind::Thermal | StudyKind::ThermalStress | StudyKind::TransientThermal)
     }
 }
+
+/// A new transient thermal study's simulated time span (10 minutes).
+pub const DEFAULT_TRANSIENT_END_TIME_S: f64 = 600.0;
+/// A new transient thermal study's time step (60 steps over the default span).
+pub const DEFAULT_TRANSIENT_DT_S: f64 = 10.0;
+/// A new harmonic study's first frequency.
+pub const DEFAULT_HARMONIC_START_HZ: f64 = 10.0;
+/// A new harmonic study's last frequency.
+pub const DEFAULT_HARMONIC_STOP_HZ: f64 = 1000.0;
 
 /// A copy of one setup item being edited in place in the panel; Save sends it back with
 /// `sim.study.update`, Cancel drops it.
@@ -262,6 +301,9 @@ pub struct State {
     pub active_increment: Option<usize>,
     /// Fraction of an increment step accumulated while the increment playback runs.
     increment_clock: f32,
+    /// A harmonic result's Play swings the shown frequency's response shape (`sin(2π phase)`)
+    /// instead of stepping through the sweep's frequencies.
+    pub harmonic_vibrate: bool,
     /// The animation was reset: the next mode result shown takes its display defaults again.
     anim_was_reset: bool,
     job: Option<FeaSolveJob>,
@@ -464,6 +506,7 @@ impl Default for State {
             anim_was_reset: false,
             active_increment: None,
             increment_clock: 0.0,
+            harmonic_vibrate: false,
             job: None,
             check_job: None,
             converge_job: None,
@@ -584,24 +627,57 @@ impl State {
         self.last_result.as_ref().is_some_and(is_nonlinear_solve)
     }
 
-    /// How many converged-increment frames a nonlinear result on screen carries (0 otherwise).
+    /// The results on screen are a transient thermal solve (one frame per saved time).
+    #[must_use]
+    pub fn is_transient_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_transient_solve)
+    }
+
+    /// The results on screen are a harmonic frequency response solve (one frame per saved
+    /// frequency of the sweep).
+    #[must_use]
+    pub fn is_harmonic_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_harmonic_solve)
+    }
+
+    /// The results on screen are a series of physical frames the scrubber steps through: a
+    /// nonlinear solve's increments, a transient solve's times or a harmonic solve's frequencies.
+    #[must_use]
+    pub fn is_frame_series_result(&self) -> bool {
+        self.is_nonlinear_result() || self.is_transient_result() || self.is_harmonic_result()
+    }
+
+    /// How many frames a frame-series result on screen carries (0 otherwise): converged
+    /// increments, saved times or swept frequencies.
     #[must_use]
     pub fn increment_frame_count(&self) -> usize {
-        if !self.is_nonlinear_result() {
+        if !self.is_frame_series_result() {
             return 0;
         }
         self.mode_frame_count()
     }
 
-    /// The increment frame shown of a nonlinear result: the chosen one (clamped), else the final
-    /// converged increment.
+    /// The frame a frame-series result opens on: a harmonic solve's resonance peak, else the
+    /// last frame (the final increment or the end time).
+    #[must_use]
+    pub fn default_increment_idx(&self) -> usize {
+        let last = self.increment_frame_count().saturating_sub(1);
+        let Some(res) = self.last_result.as_ref() else { return last };
+        match (&res.summary.harmonic, &res.surface_field) {
+            (Some(h), Some(sf)) => fx_engine_fea::export_vtu::harmonic_peak_frame(h, sf).map_or(last, |k| k.min(last)),
+            _ => last,
+        }
+    }
+
+    /// The frame shown of a frame-series result: the chosen one (clamped), else the default
+    /// ([`Self::default_increment_idx`]).
     #[must_use]
     pub fn active_increment_idx(&self) -> usize {
         let last = self.increment_frame_count().saturating_sub(1);
-        self.active_increment.map_or(last, |i| i.min(last))
+        self.active_increment.map_or_else(|| self.default_increment_idx(), |i| i.min(last))
     }
 
-    /// Show increment frame `idx` of the nonlinear result on screen (the final one stays the
+    /// Show frame `idx` of the frame-series result on screen (the default frame stays the
     /// default: picking it stores `None`). A plastic strain or contact pressure view that frame
     /// lacks (the worker writes plastic strain on the final state only) keeps its chip but
     /// draws no zero band: it shows the von Mises stress until the final frame is back.
@@ -610,9 +686,8 @@ impl State {
         if frames == 0 {
             return;
         }
-        let last = frames - 1;
-        let idx = idx.min(last);
-        let next = if idx == last { None } else { Some(idx) };
+        let idx = idx.min(frames - 1);
+        let next = if idx == self.default_increment_idx() { None } else { Some(idx) };
         if next == self.active_increment && self.cached_overlay.as_ref().is_some_and(|o| o.frame.idx == idx) {
             return;
         }
@@ -621,16 +696,22 @@ impl State {
     }
 
     /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear quantity
-    /// the shown increment frame does not carry.
+    /// the shown increment frame does not carry (the temperature for a heat flux a transient
+    /// frame does not carry).
     #[must_use]
     pub fn drawn_quantity(&self) -> ResultQuantity {
-        if !self.quantity.is_nonlinear() {
+        let fallback = if self.quantity.is_nonlinear() {
+            ResultQuantity::VonMisesAvgMpa
+        } else if self.quantity.is_thermal() && self.is_transient_result() {
+            // A transient solve writes the heat flux on its final time only.
+            ResultQuantity::TemperatureC
+        } else {
             return self.quantity;
-        }
+        };
         let frame = self.active_frame();
         let present =
             self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).is_some_and(|sf| overlay::quantity_available(sf, frame, self.quantity));
-        if present { self.quantity } else { ResultQuantity::VonMisesAvgMpa }
+        if present { self.quantity } else { fallback }
     }
 
     /// The history point the shown increment frame of a nonlinear result stands for.
@@ -650,7 +731,7 @@ impl State {
     /// The frame drawn: the active mode of a mode result (clamped to its frames), else frame 0.
     #[must_use]
     pub fn active_frame(&self) -> FrameSel {
-        if self.is_nonlinear_result() {
+        if self.is_frame_series_result() {
             return FrameSel::increment(self.active_increment_idx());
         }
         if !self.is_mode_result() {
@@ -660,11 +741,12 @@ impl State {
         FrameSel::mode(self.active_mode_idx.min(frames.saturating_sub(1)))
     }
 
-    /// The deformation drawn now: a mode result swings `deform_scale` by `sin(2π phase)`, a static
-    /// or thermal stress result ramps it by [`load_ramp`]; a pure thermal result has none.
+    /// The deformation drawn now: a mode result (or a vibrating harmonic one) swings
+    /// `deform_scale` by `sin(2π phase)`, a static or thermal stress result ramps it by
+    /// [`load_ramp`]; a pure thermal result has none.
     #[must_use]
     pub fn display_deform_scale(&self) -> f32 {
-        if self.is_mode_result() {
+        if self.is_mode_result() || (self.harmonic_vibrate && self.is_harmonic_result()) {
             self.deform_scale * lut_sin(self.anim_phase)
         } else if self.is_load_ramp_result() {
             self.deform_scale * load_ramp(self.anim_phase)
@@ -674,17 +756,20 @@ impl State {
     }
 
     /// The results on screen ramp their load when animated: a static or thermal stress solve (a
-    /// nonlinear solve steps through its real converged increments instead).
+    /// frame-series solve steps through its real frames instead).
     #[must_use]
     pub fn is_load_ramp_result(&self) -> bool {
-        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result() && !self.is_nonlinear_result()
+        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result() && !self.is_frame_series_result()
     }
 
-    /// The animation applies to the results on screen (mode shapes, a load ramp, or a nonlinear
-    /// solve's increments).
+    /// The animation applies to the results on screen (mode shapes, a load ramp, a frame
+    /// series, or a harmonic response shape vibrating).
     #[must_use]
     pub fn is_animatable_result(&self) -> bool {
-        (self.is_mode_result() && self.mode_frame_count() > 0) || self.is_load_ramp_result() || self.increment_frame_count() > 1
+        (self.is_mode_result() && self.mode_frame_count() > 0)
+            || self.is_load_ramp_result()
+            || self.increment_frame_count() > 1
+            || (self.harmonic_vibrate && self.is_harmonic_result() && self.mode_frame_count() > 0)
     }
 
     /// The automatic deformation scale of the results on screen's current frame.
@@ -696,6 +781,10 @@ impl State {
         if self.is_nonlinear_result() {
             // One scale for every increment (the final, largest one), so the shape grows as it loads.
             return overlay::auto_deform_scale_physical(sf, self.increment_frame_count().saturating_sub(1));
+        }
+        if self.is_harmonic_result() {
+            // One scale for every frequency (the resonance peak's), so the response grows towards it.
+            return overlay::auto_deform_scale_physical(sf, self.default_increment_idx());
         }
         auto_deform_scale(sf)
     }
@@ -762,7 +851,22 @@ impl State {
     /// Set the animation phase (wrapped into `[0, 1)`) and redraw: the phase slider, also paused.
     pub fn set_anim_phase(&mut self, phase: f32) {
         self.anim_phase = if phase.is_finite() { phase.rem_euclid(1.0) } else { 0.0 };
-        if self.is_mode_result() || self.is_load_ramp_result() {
+        if self.is_mode_result() || self.is_load_ramp_result() || (self.harmonic_vibrate && self.is_harmonic_result()) {
+            self.rebuild_overlay();
+        }
+    }
+
+    /// Switch a harmonic result's Play between swinging the shown frequency's response shape
+    /// (`vibrate`, starting at its peak deflection) and stepping through the sweep.
+    pub fn set_harmonic_vibrate(&mut self, vibrate: bool) {
+        if self.harmonic_vibrate == vibrate {
+            return;
+        }
+        self.harmonic_vibrate = vibrate;
+        self.anim_phase = PEAK_PHASE;
+        self.increment_clock = 0.0;
+        self.anim_last_time = None;
+        if self.is_harmonic_result() {
             self.rebuild_overlay();
         }
     }
@@ -774,6 +878,7 @@ impl State {
         self.active_mode_idx = 0;
         self.active_increment = None;
         self.increment_clock = 0.0;
+        self.harmonic_vibrate = false;
         self.anim_phase = if self.is_mode_result() { 0.0 } else { STATIC_REST_PHASE };
         self.anim_last_time = None;
         self.anim_was_reset = true;
@@ -795,6 +900,54 @@ impl State {
             return;
         };
         let was_nonlinear = self.is_nonlinear_result();
+        let (was_transient, was_harmonic) = (self.is_transient_result(), self.is_harmonic_result());
+        let was_series = was_nonlinear || was_transient || was_harmonic;
+        if is_transient_solve(completed) {
+            // A transient result opens on its end time, paused, coloured by temperature (the
+            // part does not move).
+            if fresh || !same_study || !was_transient || self.anim_was_reset {
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.harmonic_vibrate = false;
+                self.anim_phase = STATIC_REST_PHASE;
+            }
+            if !was_transient || !self.quantity.is_thermal() {
+                self.quantity = ResultQuantity::TemperatureC;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            self.deform_scale = 0.0;
+            return;
+        }
+        if is_harmonic_solve(completed) {
+            // A harmonic result opens on its resonance peak, paused, showing the response
+            // amplitude over the undeformed ghost.
+            if fresh || !same_study || !was_harmonic || self.anim_was_reset {
+                let peak = completed
+                    .summary
+                    .harmonic
+                    .as_ref()
+                    .and_then(|h| fx_engine_fea::export_vtu::harmonic_peak_frame(h, sf))
+                    .unwrap_or(0)
+                    .min(sf.frames.len().saturating_sub(1));
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.harmonic_vibrate = false;
+                self.anim_phase = PEAK_PHASE;
+                self.deform_scale = overlay::auto_deform_scale_physical(sf, peak);
+                self.show_ghost = true;
+            }
+            if !was_harmonic || !self.quantity.is_displacement() {
+                self.quantity = ResultQuantity::DisplacementMagMm;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            return;
+        }
         if is_nonlinear_solve(completed) {
             // A nonlinear result opens on its final converged increment, paused.
             let quantity_gone = self.quantity.is_thermal()
@@ -833,7 +986,7 @@ impl State {
                 self.scale_mode = ScaleMode::Auto;
             }
             self.deform_scale = 0.0;
-            if !same_study || was_modal {
+            if !same_study || was_modal || was_series {
                 self.reset_animation();
             }
         } else {
@@ -843,9 +996,9 @@ impl State {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.scale_mode = ScaleMode::Auto;
             }
-            if !same_study || was_modal || was_thermal_only || was_nonlinear {
+            if !same_study || was_modal || was_thermal_only || was_series {
                 self.deform_scale = auto_deform_scale(sf);
-                if was_modal || was_thermal_only {
+                if was_modal || was_thermal_only || was_harmonic {
                     self.quantity = ResultQuantity::VonMisesAvgMpa;
                     self.scale_mode = ScaleMode::Auto;
                 }
@@ -1280,7 +1433,8 @@ pub fn export_vtu_selected(st: &mut State) -> Result<PathBuf, String> {
         let res = current_result(st)?;
         let field = res.surface_field.as_ref().ok_or_else(|| "These results carry no surface field to export".to_owned())?;
         let path = fx_engine_fea::export_vtu::default_export_path(None, &res.study_id, "vtu")?;
-        fx_engine_fea::export_vtu::write_surface_vtu(field, &path)?;
+        let frame = fx_engine_fea::export_vtu::export_frame(&res.summary, field);
+        fx_engine_fea::export_vtu::write_surface_vtu_frame(field, frame, &path)?;
         Ok(path)
     })();
     note_export(st, &outcome);
@@ -1410,6 +1564,30 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::TransientThermal { .. } => {
+            // Heat storage sets the temperature level, so no heat sink is needed; but with no
+            // thermal condition at all nothing heats or cools the part.
+            if !study.constraints.iter().any(|c| c.is_thermal()) && !study.loads.iter().any(|l| l.is_thermal()) {
+                return Err(format!(
+                    "Transient thermal study `{}` needs a temperature, heat or convection condition (nothing heats or cools the part)",
+                    study.name
+                ));
+            }
+            if !has_density {
+                return Err(format!("Transient thermal study `{}` needs a material with a positive density (it stores heat)", study.name));
+            }
+            return Ok(());
+        }
+        WireAnalysisType::Harmonic { .. } => {
+            // Inertia holds a free part at every frequency above zero: supports are optional.
+            if !study.loads.iter().any(|l| !l.is_thermal()) {
+                return Err(format!("Harmonic study `{}` needs at least one mechanical load (the force that drives the vibration)", study.name));
+            }
+            if !has_density {
+                return Err(format!("Harmonic study `{}` needs a material with a positive density", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
     if !has_structural_setup(study) {
@@ -1437,8 +1615,12 @@ pub fn has_heat_sink(study: &FeaStudy) -> bool {
 }
 
 /// Whether `completed` is a pure thermal solve: thermal results with no stress (a thermal stress
-/// solve carries its stress-free reference temperature and a von Mises field).
+/// solve carries its stress-free reference temperature and a von Mises field). A transient
+/// thermal solve is one.
 fn is_thermal_only_solve(completed: &CompletedSolve) -> bool {
+    if is_transient_solve(completed) {
+        return true;
+    }
     let Some(thermal) = completed.summary.thermal.as_ref() else { return false };
     if thermal.reference_temp_c.is_some() {
         return false;
@@ -1449,9 +1631,20 @@ fn is_thermal_only_solve(completed: &CompletedSolve) -> bool {
     }
 }
 
-/// Whether `completed` holds mode shapes (a modal or a linear buckling solve).
+/// Whether `completed` holds mode shapes (a modal or a linear buckling solve; a harmonic solve's
+/// frames are forced responses, not mode shapes).
 fn is_mode_solve(completed: &CompletedSolve) -> bool {
-    completed.summary.modal.is_some() || completed.summary.buckling.is_some()
+    !is_harmonic_solve(completed) && (completed.summary.modal.is_some() || completed.summary.buckling.is_some())
+}
+
+/// Whether `completed` is a transient thermal solve (its frames are saved times).
+fn is_transient_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.transient_thermal.is_some()
+}
+
+/// Whether `completed` is a harmonic frequency response solve (its frames are swept frequencies).
+fn is_harmonic_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.harmonic.is_some()
 }
 
 /// Whether `completed` is a nonlinear static solve (its frames are converged load increments).
@@ -1526,7 +1719,8 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
 pub fn animation_active(st: &State) -> bool {
     let animatable = (st.is_mode_result() && st.mode_frame_count() > 0)
         || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9)
-        || st.increment_frame_count() > 1;
+        || (st.harmonic_vibrate && st.is_harmonic_result() && st.mode_frame_count() > 0 && st.deform_scale.abs() > 1e-9)
+        || (!(st.harmonic_vibrate && st.is_harmonic_result()) && st.increment_frame_count() > 1);
     st.anim_playing && st.show_overlay && st.is_overlay_valid() && animatable
 }
 
@@ -1542,7 +1736,7 @@ fn tick_animation(st: &mut State, ctx: &egui::Context) {
     st.anim_last_time = Some(now);
     let speed = if st.anim_speed_hz.is_finite() { st.anim_speed_hz.clamp(0.0, MAX_ANIM_SPEED_HZ) } else { DEFAULT_ANIM_SPEED_HZ };
     ctx.request_repaint();
-    if st.is_nonlinear_result() {
+    if st.is_frame_series_result() && !(st.harmonic_vibrate && st.is_harmonic_result()) {
         step_increments(st, dt as f32 * speed * INCREMENT_STEPS_PER_CYCLE);
         return;
     }
@@ -1550,8 +1744,8 @@ fn tick_animation(st: &mut State, ctx: &egui::Context) {
     st.rebuild_overlay();
 }
 
-/// Advance a nonlinear result's increment playback by `steps` increments (fractions accumulate),
-/// wrapping from the final converged increment back to the first. Only whole steps redraw.
+/// Advance a frame-series result's playback by `steps` frames (fractions accumulate), wrapping
+/// from the last frame back to the first. Only whole steps redraw.
 fn step_increments(st: &mut State, steps: f32) {
     let frames = st.increment_frame_count();
     if frames < 2 || !steps.is_finite() || steps <= 0.0 {
@@ -2010,6 +2204,8 @@ pub(crate) mod tests_support {
             inferred_face_warnings: Vec::new(),
             summary: WireResultSummary {
                 nonlinear: None,
+                transient_thermal: None,
+                harmonic: None,
                 body_summaries: Vec::new(),
                 protocol_version: fx_fea_types::PROTOCOL_VERSION,
                 job_id: "job-1".into(),
@@ -2285,6 +2481,114 @@ pub(crate) mod tests_support {
         st.rebuild_overlay();
         st
     }
+
+    fn node_field(name: &str, unit: &str, values: Vec<f32>) -> NamedScalarField {
+        let min_val = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_val = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        NamedScalarField { name: name.into(), unit: unit.into(), location: FieldLocation::Node, min_val, max_val, values }
+    }
+
+    /// A transient thermal field of the sample bar: seven solved times (0 … 60 s) thinned to
+    /// three frames labelled the way the worker labels them (`t = 0.00 s`, `t = 30.00 s`,
+    /// `t = 60.00 s`), warming from 20 °C; only the final frame has the heat flux.
+    pub(crate) fn sample_transient_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |time: f32, hot: f32, last: bool| {
+            let mut fields = vec![node_field(fx_fea_types::FIELD_TEMPERATURE, "degC", vec![20.0, hot, 20.0 + (hot - 20.0) * 0.5, hot * 0.9])];
+            if last {
+                fields.push(node_field(fx_fea_types::FIELD_HEAT_FLUX_MAG, "W/m^2", vec![0.0, 3e4, 1e4, 2e4]));
+            }
+            SurfaceFrame { label: format!("t = {time:.2} s"), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }
+        };
+        sf.frames = vec![frame(0.0, 20.0, false), frame(30.0, 60.0, false), frame(60.0, 90.0, true)];
+        sf
+    }
+
+    pub(crate) fn sample_transient_summary() -> fx_fea_types::WireTransientThermalSummary {
+        let point = |k: u32| {
+            let time = 10.0 * f64::from(k);
+            fx_fea_types::WireTimeTempPoint { time_s: time, min_temperature_c: 20.0, max_temperature_c: 20.0 + time * (70.0 / 60.0) }
+        };
+        fx_fea_types::WireTransientThermalSummary {
+            end_time_s: 60.0,
+            dt_s: 10.0,
+            initial_temp_c: 20.0,
+            step_count: 6,
+            min_temperature_c: 20.0,
+            max_temperature_c: 90.0,
+            history: (0..=6).map(point).collect(),
+        }
+    }
+
+    pub(crate) fn sample_completed_transient(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_thermal(study_id, body, false);
+        done.summary.transient_thermal = Some(sample_transient_summary());
+        done.surface_field = Some(sample_transient_field());
+        done
+    }
+
+    pub(crate) fn armed_transient_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_transient(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A harmonic field of the sample bar: five swept frequencies thinned to four frames
+    /// (`10.0 Hz`, `100.0 Hz`, the peak `250.0 Hz`, `500.0 Hz`), the bar's tip swinging along X.
+    pub(crate) fn sample_harmonic_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |hz: f32, amp: f32| SurfaceFrame {
+            label: format!("{hz:.1} Hz"),
+            displacements_m: vec![[0.0; 3], [amp, 0.0, 0.0], [0.0; 3], [amp * 0.8, 0.0, 0.0]],
+            max_displacement_m: amp,
+            fields: vec![node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![0.0, amp, 0.0, amp * 0.8])],
+        };
+        sf.frames = vec![frame(10.0, 1e-5), frame(100.0, 3e-5), frame(250.0, 4e-4), frame(500.0, 2e-6)];
+        sf
+    }
+
+    pub(crate) fn sample_harmonic_summary() -> fx_fea_types::WireHarmonicSummary {
+        let point = |hz: f64, amp: f64, phase: f64| fx_fea_types::WireHarmonicPoint { frequency_hz: hz, max_amplitude_m: amp, phase_deg: phase };
+        fx_fea_types::WireHarmonicSummary {
+            start_hz: 10.0,
+            stop_hz: 500.0,
+            damping_ratio: 0.02,
+            peak_frequency_hz: 250.0,
+            peak_amplitude_m: 4e-4,
+            sweep: vec![
+                point(10.0, 1e-5, 0.0),
+                point(100.0, 3e-5, -2.0),
+                point(200.0, 9e-5, -10.0),
+                point(250.0, 4e-4, -90.0),
+                point(500.0, 2e-6, -178.0),
+            ],
+        }
+    }
+
+    pub(crate) fn sample_completed_harmonic(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.harmonic = Some(sample_harmonic_summary());
+        done.summary.max_von_mises_pa = 0.0;
+        done.summary.surface_max_von_mises_pa = 0.0;
+        done.summary.min_safety_factor = None;
+        done.summary.max_displacement_m = 4e-4;
+        done.surface_field = Some(sample_harmonic_field());
+        done
+    }
+
+    pub(crate) fn armed_harmonic_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_harmonic(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
 }
 
 #[cfg(test)]
@@ -2532,6 +2836,7 @@ mod tests {
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2587,6 +2892,7 @@ mod tests {
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -2813,6 +3119,7 @@ mod tests {
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -3040,6 +3347,7 @@ mod tests {
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -3096,7 +3404,7 @@ mod tests {
 
     #[test]
     fn study_kinds_include_nonlinear_and_its_readiness_needs_supports_and_loads() {
-        assert_eq!(StudyKind::ALL.len(), 6);
+        assert_eq!(StudyKind::ALL.len(), 8);
         for (i, &k) in StudyKind::ALL.iter().enumerate() {
             assert_eq!((k.index(), StudyKind::from_index(i)), (i, k));
             assert_eq!(StudyKind::of(&k.default_analysis()), k);
@@ -3112,6 +3420,7 @@ mod tests {
             body: "Bar".into(),
             material: fx_fea_types::WireMaterial {
                 hardening_modulus_pa: Some(1e9),
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
@@ -3275,5 +3584,207 @@ mod tests {
         }
         assert_eq!(st.increment_frame_count(), 1);
         assert!(!animation_active(&st) && !st.is_animatable_result());
+    }
+
+    // ----- Phase 4C: transient thermal and harmonic results -----
+
+    fn study_of(analysis: WireAnalysisType) -> FeaStudy {
+        FeaStudy {
+            contacts: Vec::new(),
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: "s".into(),
+            name: "Plate".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
+                specific_heat_j_kg_k: Some(896.0),
+                name: "Aluminum".into(),
+                young_pa: 69e9,
+                poisson: 0.33,
+                density_kg_m3: Some(2700.0),
+                yield_pa: None,
+                conductivity_w_m_k: Some(167.0),
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis,
+        }
+    }
+
+    #[test]
+    fn study_kinds_include_transient_and_harmonic_with_their_readiness() {
+        assert_eq!(StudyKind::TransientThermal.index(), 6);
+        assert_eq!(StudyKind::Harmonic.index(), 7);
+        assert_eq!(
+            StudyKind::TransientThermal.default_analysis(),
+            WireAnalysisType::TransientThermal { end_time_s: 600.0, dt_s: 10.0, initial_temp_c: 20.0, theta: 1.0 }
+        );
+        assert_eq!(
+            StudyKind::Harmonic.default_analysis(),
+            WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 1000.0, points: 25, damping_ratio: 0.02, log_spacing: false }
+        );
+        assert!(StudyKind::TransientThermal.uses_thermal() && !StudyKind::Harmonic.uses_thermal());
+        assert!(!StudyKind::TransientThermal.default_analysis().uses_structural() && StudyKind::Harmonic.default_analysis().uses_structural());
+
+        // Transient: a thermal condition (no sink needed: heat generation alone warms the part), then a density.
+        let mut study = study_of(StudyKind::TransientThermal.default_analysis());
+        let err = study_readiness(&study, Some(2700.0)).unwrap_err();
+        assert!(err.contains("nothing heats or cools"), "{err}");
+        study.loads = vec![WireLoad::HeatGeneration { name: "Coil".into(), body: None, power_w_m3: 1e6 }];
+        assert!(!has_heat_sink(&study));
+        assert!(study_readiness(&study, Some(2700.0)).is_ok(), "an insulated part with heat generation warms up");
+        assert!(study_readiness(&study, None).unwrap_err().contains("density"));
+        assert!(study_readiness(&study, Some(f64::NAN)).is_err());
+
+        // Harmonic: a mechanical load (supports optional), then a density.
+        let mut study = study_of(StudyKind::Harmonic.default_analysis());
+        study.loads = vec![WireLoad::HeatGeneration { name: "Coil".into(), body: None, power_w_m3: 1e6 }];
+        assert!(study_readiness(&study, Some(2700.0)).unwrap_err().contains("mechanical load"), "a thermal load does not drive a vibration");
+        study.loads =
+            vec![WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Shaker".into(), face_names: vec!["F2".into()], force_n: [0.0, 0.0, 5.0] }];
+        assert!(study_readiness(&study, Some(2700.0)).is_ok(), "a free part is fine: inertia holds it");
+        assert!(study_readiness(&study, None).unwrap_err().contains("density"));
+    }
+
+    #[test]
+    fn a_transient_result_opens_paused_on_its_end_time_coloured_by_temperature() {
+        use crate::tests_support::{armed_transient_state, sample_completed_transient};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_transient_state(&session, "tr", "Bar");
+        assert!(st.is_transient_result() && st.is_thermal_only_result() && st.is_frame_series_result());
+        assert!(!st.is_mode_result() && !st.is_harmonic_result() && !st.is_load_ramp_result() && st.is_animatable_result());
+        assert_eq!((st.quantity, st.deform_scale, st.anim_playing), (ResultQuantity::TemperatureC, 0.0, false));
+        assert_eq!(st.palette(), ScalarPalette::Inferno);
+        assert_eq!((st.active_increment, st.increment_frame_count(), st.active_increment_idx()), (None, 3, 2));
+        assert_eq!(st.active_frame(), FrameSel::increment(2));
+        assert_eq!(st.display_deform_scale(), 0.0);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::increment(2));
+        assert!((ov.field_max - 90.0).abs() < 1e-4, "the end time: {}", ov.field_max);
+        assert!(panel::offered_quantities(&st).iter().all(|q| q.is_thermal()));
+
+        // Scrub to t = 30 s: its own, cooler temperatures.
+        st.set_active_increment(1);
+        assert_eq!(st.active_increment, Some(1));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!((ov.field_max - 60.0).abs() < 1e-4, "t = 30 s: {}", ov.field_max);
+        assert_eq!(panel::frame_value(st.last_result.as_ref().unwrap().surface_field.as_ref().unwrap(), 1), Some(30.0));
+        // The heat flux is written at the end time only: earlier frames draw the temperature.
+        st.set_quantity(ResultQuantity::HeatFluxWm2);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::TemperatureC);
+        st.set_active_increment(2);
+        assert_eq!((st.active_increment, st.drawn_quantity()), (None, ResultQuantity::HeatFluxWm2));
+
+        // Playback steps the saved times and loops.
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 0);
+        let ctx = egui::Context::default();
+        let mut moved = false;
+        for i in 0..12 {
+            tick_at(&mut st, &session, &ctx, f64::from(i) * 0.25);
+            moved |= st.active_increment_idx() != 0;
+        }
+        assert!(moved, "playback advances the time");
+
+        // A re-solve keeps the chosen time; a fresh solve opens on the end time.
+        st.set_anim_playing(false);
+        st.set_active_increment(1);
+        st.adopt_display_defaults(&sample_completed_transient("tr", "Bar"), false);
+        assert_eq!(st.active_increment, Some(1));
+        st.adopt_display_defaults(&sample_completed_transient("tr", "Bar"), true);
+        assert_eq!(st.active_increment, None);
+
+        // Moving on to a static result drops the time frame and the thermal view.
+        st.set_active_increment(0);
+        let done = crate::tests_support::sample_completed_solve("tr", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!((st.quantity, st.active_increment), (ResultQuantity::VonMisesAvgMpa, None));
+        assert_eq!(st.active_frame(), FrameSel::STATIC);
+        assert!(st.deform_scale > 0.0);
+    }
+
+    #[test]
+    fn a_harmonic_result_opens_on_its_resonance_peak_and_vibrates_on_request() {
+        use crate::tests_support::{armed_harmonic_state, sample_completed_harmonic, sample_harmonic_field};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_harmonic_state(&session, "h", "Bar");
+        assert!(st.is_harmonic_result() && st.is_frame_series_result() && st.is_animatable_result());
+        assert!(!st.is_mode_result() && !st.is_thermal_only_result() && !st.is_load_ramp_result() && !st.is_nonlinear_result());
+        assert_eq!((st.quantity, st.show_ghost, st.anim_playing, st.harmonic_vibrate), (ResultQuantity::DisplacementMagMm, true, false, false));
+        // The thinned sweep's peak (250 Hz) is frame 2 of 4, not the last frame.
+        assert_eq!((st.active_increment, st.increment_frame_count(), st.default_increment_idx(), st.active_increment_idx()), (None, 4, 2, 2));
+        assert_eq!(st.active_frame(), FrameSel::increment(2));
+        let sf = sample_harmonic_field();
+        let auto = overlay::auto_deform_scale_physical(&sf, 2);
+        assert!(auto > 0.0 && (st.deform_scale - auto).abs() < 1e-6, "{} vs {auto}", st.deform_scale);
+        assert!((st.auto_deform_scale_now() - auto).abs() < 1e-6, "one scale for every frequency");
+        assert!(panel::offered_quantities(&st).iter().all(|q| q.is_displacement()));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::increment(2));
+        assert!((ov.field_max - 0.4).abs() < 1e-4, "peak amplitude in mm: {}", ov.field_max);
+
+        // Scrubbing: off-peak frames are stored, the peak is the default again.
+        st.set_active_increment(3);
+        assert_eq!(st.active_increment, Some(3));
+        st.set_active_increment(99);
+        assert_eq!(st.active_increment, Some(3), "past the end clamps to the last frame");
+        st.set_active_increment(2);
+        assert_eq!(st.active_increment, None);
+
+        // Without Vibrate the shape is drawn as solved whatever the phase; with it, it swings.
+        st.set_anim_phase(0.75);
+        assert_eq!(st.display_deform_scale(), st.deform_scale);
+        st.set_harmonic_vibrate(true);
+        assert_eq!(st.anim_phase, PEAK_PHASE);
+        assert!((st.display_deform_scale() - st.deform_scale).abs() < 1e-7);
+        st.set_anim_phase(0.75);
+        assert!((st.display_deform_scale() + st.deform_scale).abs() < 1e-7, "{}", st.display_deform_scale());
+
+        // Play with Vibrate swings the shape and keeps the frequency.
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        let ctx = egui::Context::default();
+        let phase = st.anim_phase;
+        tick_at(&mut st, &session, &ctx, 0.0);
+        tick_at(&mut st, &session, &ctx, 0.05);
+        assert!((st.anim_phase - phase).abs() > 1e-6);
+        assert_eq!(st.active_increment_idx(), 2);
+        // Play without it steps the swept frequencies.
+        st.set_harmonic_vibrate(false);
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 3);
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 0, "wraps to the first frequency");
+        // Vibrate needs a deformation to show.
+        st.set_harmonic_vibrate(true);
+        st.deform_scale = 0.0;
+        assert!(!animation_active(&st));
+
+        // A fresh solve opens on the peak again, paused, not vibrating.
+        st.adopt_display_defaults(&sample_completed_harmonic("h", "Bar"), true);
+        assert_eq!((st.active_increment, st.harmonic_vibrate, st.anim_playing), (None, false, false));
+        assert!((st.deform_scale - auto).abs() < 1e-6);
+        // The VTU export writes the peak frame.
+        let res = st.last_result.as_ref().unwrap();
+        assert_eq!(
+            fx_engine_fea::export_vtu::export_frame(&res.summary, res.surface_field.as_ref().unwrap()),
+            fx_engine_fea::export_vtu::VtuFrame::Single(2)
+        );
+
+        // Moving on to a static result: von Mises, the static frame, a static deformation.
+        let done = crate::tests_support::sample_completed_solve("h", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!((st.quantity, st.active_increment, st.harmonic_vibrate), (ResultQuantity::VonMisesAvgMpa, None, false));
+        assert_eq!(st.active_frame(), FrameSel::STATIC);
     }
 }

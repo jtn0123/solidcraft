@@ -9,6 +9,7 @@ use fx_fea_types::{
     WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary,
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
+use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
@@ -84,6 +85,7 @@ fn preset_material(idx: usize) -> WireMaterial {
     let p = MATERIAL_PRESETS.get(idx).unwrap_or(&MATERIAL_PRESETS[0]);
     WireMaterial {
         hardening_modulus_pa: None,
+        specific_heat_j_kg_k: None,
         name: p.label.to_owned(),
         young_pa: p.young_pa,
         poisson: p.poisson,
@@ -297,6 +299,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::Thermal => "Create a steady thermal study on the body, using its CAD material",
             StudyKind::ThermalStress => "Create a thermal stress study (heat, then the stress of the expansion), using its CAD material",
             StudyKind::Nonlinear => "Create a nonlinear static study (large deformation, plasticity, contact) on the body, using its CAD material",
+            StudyKind::TransientThermal => "Create a transient thermal study (temperatures over time) on the body, using its CAD material",
+            StudyKind::Harmonic => "Create a harmonic study (vibration amplitude over a frequency sweep) on the body, using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -353,7 +357,7 @@ fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear"];
+const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
@@ -361,6 +365,8 @@ pub const BUCKLING_STUDY_NAME: &str = "Buckling Study";
 pub const THERMAL_STUDY_NAME: &str = "Thermal Study";
 pub const THERMAL_STRESS_STUDY_NAME: &str = "Thermal Stress Study";
 pub const NONLINEAR_STUDY_NAME: &str = "Nonlinear Study";
+pub const TRANSIENT_THERMAL_STUDY_NAME: &str = "Transient Thermal Study";
+pub const HARMONIC_STUDY_NAME: &str = "Harmonic Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -372,6 +378,8 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::Thermal => THERMAL_STUDY_NAME,
         StudyKind::ThermalStress => THERMAL_STRESS_STUDY_NAME,
         StudyKind::Nonlinear => NONLINEAR_STUDY_NAME,
+        StudyKind::TransientThermal => TRANSIENT_THERMAL_STUDY_NAME,
+        StudyKind::Harmonic => HARMONIC_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -888,7 +896,8 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         let colour = if info.material.is_some() { t.text } else { t.warning };
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(colour)).wrap());
         if study.analysis.uses_thermal() {
-            show_thermal_material(ui, info.material.as_ref().unwrap_or(&study.material), study.analysis.is_thermal_stress());
+            let m = info.material.as_ref().unwrap_or(&study.material);
+            show_thermal_material(ui, m, study.analysis.is_thermal_stress(), study.analysis.is_transient_thermal());
         }
         if study.analysis.is_nonlinear() {
             hint(ui, "Plasticity: untick Use CAD material to set a hardening modulus (the CAD material solves elastic).");
@@ -965,26 +974,41 @@ fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(Strin
     }
 }
 
-/// `k` in W/(m·K) and `α` in µm/(m·K) (µ/K) for display; `—` when unset.
-fn thermal_material_text(m: &WireMaterial) -> String {
+/// `k` in W/(m·K) and `α` in µm/(m·K) (µ/K) for display, plus the specific heat `c` in
+/// J/(kg·K) with `with_specific_heat` (a transient study); `—` when unset.
+#[must_use]
+pub fn thermal_material_text(m: &WireMaterial, with_specific_heat: bool) -> String {
     let k = m.conductivity_w_m_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
     let a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| fmt_num(v * 1e6));
-    format!("k = {k} W/(m·K), α = {a} µ/K")
+    if with_specific_heat {
+        let c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
+        format!("k = {k} W/(m·K), α = {a} µ/K, c = {c} J/(kg·K)")
+    } else {
+        format!("k = {k} W/(m·K), α = {a} µ/K")
+    }
+}
+
+/// Whether the material has a usable specific heat (what a transient thermal study needs).
+fn has_specific_heat(m: &WireMaterial) -> bool {
+    m.specific_heat_j_kg_k.is_some_and(|c| c.is_finite() && c > 0.0)
 }
 
 /// The CAD material's thermal properties (read only), with a warning for what the study lacks.
-fn show_thermal_material(ui: &mut egui::Ui, m: &WireMaterial, needs_expansion: bool) {
+fn show_thermal_material(ui: &mut egui::Ui, m: &WireMaterial, needs_expansion: bool, transient: bool) {
     let t = Tokens::get();
-    let missing =
-        !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) || (needs_expansion && !m.thermal_expansion_1_k.is_some_and(f64::is_finite));
+    let missing = !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0)
+        || (needs_expansion && !m.thermal_expansion_1_k.is_some_and(f64::is_finite))
+        || (transient && !has_specific_heat(m));
     let colour = if missing { t.warning } else { t.text };
-    ui.label(RichText::new(thermal_material_text(m)).size(t.font_small).color(colour));
+    ui.label(RichText::new(thermal_material_text(m, transient)).size(t.font_small).color(colour));
 }
 
-/// The override material's thermal conductivity and expansion, editable.
+/// The override material's thermal conductivity and expansion (and, for a transient study, its
+/// specific heat), editable.
 fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let m = &study.material;
+    let transient = study.analysis.is_transient_thermal();
     let mut next = m.clone();
     let mut changed = false;
     ui.push_id(("fx_fea_thermal_material", &study.id), |ui| {
@@ -1004,12 +1028,28 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                 changed = true;
             }
         });
+        if transient {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("c_p:").size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text("Specific heat capacity: the heat stored per kilogram per kelvin");
+                let mut c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+                let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
+                let resp = ui.add(egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)"));
+                if edit_done(&resp) && c.is_finite() && Some(c) != m.specific_heat_j_kg_k {
+                    next.specific_heat_j_kg_k = fx_engine_fea::usable_specific_heat(c);
+                    changed = true;
+                }
+            });
+        }
     });
     if changed {
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "material": next})));
     }
     if !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
         ui.label(RichText::new("Set a thermal conductivity to solve heat flow.").size(t.font_small).color(t.warning));
+    }
+    if transient && !has_specific_heat(m) {
+        ui.label(RichText::new("Set a specific heat to solve heat flow over time.").size(t.font_small).color(t.warning));
     }
 }
 
@@ -1863,6 +1903,14 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         show_buckle_settings(study, *modes, *shift, ui, actions);
         return;
     }
+    if study.analysis.is_transient_thermal() {
+        show_transient_settings(study, ui, actions);
+        return;
+    }
+    if study.analysis.is_harmonic() {
+        show_harmonic_settings(session, study, ui, actions);
+        return;
+    }
     if study.analysis.uses_thermal() {
         show_thermal_settings(study, ui, actions);
         return;
@@ -1985,6 +2033,178 @@ fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
     }
     if !crate::has_heat_sink(study) {
         ui.label(RichText::new("Needs a fixed temperature or convection (somewhere for heat to go).").size(t.font_small).color(t.warning));
+    }
+}
+
+/// Shortest time span the panel lets a transient thermal study simulate (s).
+pub const MIN_TRANSIENT_END_TIME_S: f64 = 1e-3;
+/// Lowest first frequency the panel lets a harmonic sweep start at (Hz).
+pub const MIN_HARMONIC_HZ: f64 = 1e-3;
+
+/// The nearest transient thermal settings the engine accepts: the span in
+/// `[MIN_TRANSIENT_END_TIME_S, MAX_TRANSIENT_END_TIME_S]`, the step in `[span / 1000, span]`, the
+/// start temperature in `[-273.15, 10 000]` °C and θ in `[0.5, 1]` (a non-finite value takes the
+/// new-study default).
+#[must_use]
+pub fn fit_transient(end_time_s: f64, dt_s: f64, initial_temp_c: f64, theta: f64) -> WireAnalysisType {
+    let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let end = or(end_time_s, crate::DEFAULT_TRANSIENT_END_TIME_S).clamp(MIN_TRANSIENT_END_TIME_S, fx_engine_fea::MAX_TRANSIENT_END_TIME_S);
+    // The shortest step, nudged up until the step count rounds to at most the limit.
+    let mut min_dt = end / fx_engine_fea::MAX_TRANSIENT_STEPS;
+    for _ in 0..4 {
+        if end / min_dt <= fx_engine_fea::MAX_TRANSIENT_STEPS {
+            break;
+        }
+        min_dt = min_dt.next_up();
+    }
+    let dt = or(dt_s, crate::DEFAULT_TRANSIENT_DT_S).clamp(min_dt.min(end), end);
+    let (lo, hi) = fx_engine_fea::THETA_RANGE;
+    WireAnalysisType::TransientThermal {
+        end_time_s: end,
+        dt_s: dt,
+        initial_temp_c: or(initial_temp_c, default_reference_temp_c()).clamp(-273.15, 10_000.0),
+        theta: or(theta, fx_fea_types::default_theta()).clamp(lo, hi),
+    }
+}
+
+/// The nearest harmonic sweep the engine accepts: the start in `[MIN_HARMONIC_HZ, 1e8]` Hz, the
+/// stop in `[start, 1e8]`, one point for a single frequency else `2..=200`, and ζ in `[0, 1]` (a
+/// non-finite value takes the new-study default).
+#[must_use]
+pub fn fit_harmonic(start_hz: f64, stop_hz: f64, points: u32, damping_ratio: f64, log_spacing: bool) -> WireAnalysisType {
+    let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let top = fx_engine_fea::MAX_HARMONIC_HZ;
+    let start = or(start_hz, crate::DEFAULT_HARMONIC_START_HZ).clamp(MIN_HARMONIC_HZ, top);
+    let stop = or(stop_hz, crate::DEFAULT_HARMONIC_STOP_HZ).clamp(start, top);
+    let points = if stop > start { points.clamp(2, fx_engine_fea::MAX_HARMONIC_POINTS) } else { 1 };
+    WireAnalysisType::Harmonic {
+        start_hz: start,
+        stop_hz: stop,
+        points,
+        damping_ratio: or(damping_ratio, fx_fea_types::default_damping_ratio()).clamp(0.0, 1.0),
+        log_spacing,
+    }
+}
+
+/// A labelled number field (`End:` `600 s`) in the settings rows; returns the new value once an
+/// edit is finished and it differs.
+fn settings_value(
+    ui: &mut egui::Ui,
+    label: &str,
+    tip: &str,
+    value: f64,
+    speed: f64,
+    range: std::ops::RangeInclusive<f64>,
+    suffix: &str,
+) -> Option<f64> {
+    let t = Tokens::get();
+    ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+    let mut v = if value.is_finite() { value } else { *range.start() };
+    let resp = ui.add(egui::DragValue::new(&mut v).speed(speed).range(range).max_decimals(4).suffix(suffix));
+    (edit_done(&resp) && v.is_finite() && v != value).then_some(v)
+}
+
+/// The transient thermal settings: the time span, the step, the uniform start temperature and
+/// θ, then what the study still lacks.
+fn show_transient_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } = study.analysis else {
+        return;
+    };
+    let mut next = (end_time_s, dt_s, initial_temp_c, theta);
+    ui.push_id(("fx_fea_transient", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let top = fx_engine_fea::MAX_TRANSIENT_END_TIME_S;
+            if let Some(v) = settings_value(ui, "End:", "Simulated time span", end_time_s, 1.0, MIN_TRANSIENT_END_TIME_S..=top, " s") {
+                next.0 = v;
+            }
+            if let Some(v) = settings_value(ui, "dt:", "Fixed time step (at most 1000 steps over the span)", dt_s, 0.1, 1e-9..=top, " s") {
+                next.1 = v;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Uniform temperature of the whole part at t = 0";
+            if let Some(v) = settings_value(ui, "T₀:", tip, initial_temp_c, 0.5, -273.15..=10_000.0, " °C") {
+                next.2 = v;
+            }
+            let (lo, hi) = fx_engine_fea::THETA_RANGE;
+            let tip = "Time integration: 0.5 Crank–Nicolson (more accurate), 1.0 backward Euler (never oscillates)";
+            if let Some(v) = settings_value(ui, "θ:", tip, theta, 0.01, lo..=hi, "") {
+                next.3 = v;
+            }
+        });
+    });
+    if next != (end_time_s, dt_s, initial_temp_c, theta) {
+        let analysis = fit_transient(next.0, next.1, next.2, next.3);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    hint(ui, &transient_steps_text(end_time_s, dt_s));
+    if !has_thermal_condition(study) {
+        let t = Tokens::get();
+        ui.label(
+            RichText::new("Needs a temperature, heat or convection condition (nothing heats or cools the part).").size(t.font_small).color(t.warning),
+        );
+    }
+}
+
+/// `60 time steps` for a transient span and step (rounded up, as the worker steps).
+#[must_use]
+pub fn transient_steps_text(end_time_s: f64, dt_s: f64) -> String {
+    let steps = end_time_s / dt_s;
+    if !steps.is_finite() || steps <= 0.0 {
+        return "—".to_owned();
+    }
+    let n = (steps - 1e-9).ceil().max(1.0);
+    if n == 1.0 { "1 time step".to_owned() } else { format!("{n:.0} time steps") }
+}
+
+/// The harmonic sweep settings: start and stop frequency, the number of frequencies, the damping
+/// ratio and the spacing, then what the study still lacks.
+fn show_harmonic_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } = study.analysis else {
+        return;
+    };
+    let mut next = (start_hz, stop_hz, points, damping_ratio, log_spacing);
+    ui.push_id(("fx_fea_harmonic", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let top = fx_engine_fea::MAX_HARMONIC_HZ;
+            if let Some(v) = settings_value(ui, "Start:", "First frequency of the sweep", start_hz, 1.0, MIN_HARMONIC_HZ..=top, " Hz") {
+                next.0 = v;
+            }
+            if let Some(v) = settings_value(ui, "Stop:", "Last frequency of the sweep", stop_hz, 1.0, MIN_HARMONIC_HZ..=top, " Hz") {
+                next.1 = v;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Points:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Frequencies solved over the sweep");
+            let mut n = points;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_HARMONIC_POINTS));
+            if edit_done(&resp) && n != points {
+                next.2 = n;
+            }
+            let tip = "Damping ratio ζ of every mode (0.02 = 2%, typical for metal parts)";
+            if let Some(v) = settings_value(ui, "Damping ζ:", tip, damping_ratio, 0.001, 0.0..=1.0, "") {
+                next.3 = v;
+            }
+            ui.checkbox(&mut next.4, "Log").backing_on_hover_text("Space the frequencies evenly on a logarithmic scale");
+        });
+    });
+    if next != (start_hz, stop_hz, points, damping_ratio, log_spacing) {
+        let analysis = fit_harmonic(next.0, next.1, next.2, next.3, next.4);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    if !study.loads.iter().any(|l| !l.is_thermal()) {
+        ui.label(RichText::new("Needs a mechanical load: it drives the vibration at every frequency.").size(t.font_small).color(t.warning));
+    }
+    if study.constraints.iter().all(|c| c.is_thermal()) {
+        hint(ui, "No supports: the free part vibrates about its centre of mass.");
+    }
+    if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
+        ui.label(RichText::new("The material has no density: set one to compute the inertia.").size(t.font_small).color(t.warning));
     }
 }
 
@@ -2307,6 +2527,8 @@ fn show_solve_bar(
                 StudyKind::Nonlinear => {
                     "Mesh and solve nonlinear static FEA in load increments (large deformation, plasticity, contact) in fea-worker"
                 }
+                StudyKind::TransientThermal => "Mesh and solve heat conduction over time (temperatures at each time step) in fea-worker",
+                StudyKind::Harmonic => "Mesh and solve the steady vibration amplitude at each frequency of the sweep in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -2320,12 +2542,21 @@ fn show_solve_bar(
                         StudyKind::Static | StudyKind::Buckling | StudyKind::Nonlinear => "Add >=1 support & >=1 load",
                         StudyKind::Thermal | StudyKind::ThermalStress if !crate::has_heat_sink(study) => "Add a Temperature or Convection",
                         StudyKind::Thermal | StudyKind::ThermalStress => "Add >=1 support",
+                        StudyKind::TransientThermal if !has_thermal_condition(study) => "Add a temperature, heat or convection",
+                        StudyKind::TransientThermal => "Needs a material density",
+                        StudyKind::Harmonic if !study.loads.iter().any(|l| !l.is_thermal()) => "Add >=1 load",
+                        StudyKind::Harmonic => "Needs a material density",
                     };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
             });
         }
     }
+}
+
+/// Whether `study` has any thermal condition or load (what a transient thermal study needs).
+fn has_thermal_condition(study: &FeaStudy) -> bool {
+    study.constraints.iter().any(|c| c.is_thermal()) || study.loads.iter().any(|l| l.is_thermal())
 }
 
 fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&WireError>) {
@@ -2446,6 +2677,23 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 
     let sum = &res.summary;
+    let scrub_field = if is_up_to_date { res.surface_field.as_ref() } else { None };
+    if let Some(h) = &sum.harmonic {
+        show_harmonic_results(st, ui, h, value_color, scrub_field);
+        ui.label(
+            RichText::new(format!(
+                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
+                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+            ))
+            .size(t.font_small)
+            .color(t.text_dim),
+        );
+        show_body_results(ui, sum, value_color);
+        if let Some(sf) = scrub_field {
+            show_harmonic_view(st, ui, sf, rebuild_overlay_needed);
+        }
+        return;
+    }
     if sum.modal.is_some() || sum.buckling.is_some() {
         if let Some(buckling) = &sum.buckling {
             show_buckling_results(st, ui, buckling, value_color);
@@ -2466,6 +2714,9 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         return;
     }
     let thermal_only = st.is_thermal_only_result();
+    if let Some(tr) = &sum.transient_thermal {
+        show_transient_results(st, ui, tr, value_color, scrub_field);
+    }
     if let Some(thermal) = &sum.thermal {
         show_thermal_results(ui, thermal, value_color);
     }
@@ -2660,12 +2911,50 @@ fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurf
     }
 }
 
+/// The 3D view controls of a harmonic result: view toggles, the displacement chips, the
+/// deformation scale (Auto: the resonance peak at the model's automatic scale, one scale for
+/// every frequency), the legend and the probe readout.
+fn show_harmonic_view(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, rebuild_overlay_needed: &mut bool) {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    show_view_toggles(st, ui);
+    if st.show_overlay && !sf.frames.is_empty() {
+        show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Deform:").size(t.font_small).color(t.text_dim));
+            if ui.small_button("Auto").backing_on_hover_text("The resonance peak's amplitude at the automatic scale").clicked() {
+                st.deform_scale = st.auto_deform_scale_now();
+                *rebuild_overlay_needed = true;
+            }
+            if ui.small_button("0x").clicked() {
+                st.deform_scale = 0.0;
+                *rebuild_overlay_needed = true;
+            }
+        });
+        let max_slider = st.deform_scale.max(500.0);
+        let mut scale_f64 = f64::from(st.deform_scale);
+        let slider_opts = Slider { format: format_scale, ..Default::default() };
+        if solidcraft_ui_kit::slider(ui, &mut scale_f64, 0.0..=f64::from(max_slider), slider_opts).changed() {
+            st.deform_scale = scale_f64 as f32;
+            *rebuild_overlay_needed = true;
+        }
+        if let Some(overlay) = st.cached_overlay.clone() {
+            show_legend(st, ui, &overlay);
+        }
+    }
+    if let Some(hit) = st.probe.clone() {
+        show_probe_readout(st, ui, &hit);
+    } else if st.probe_mode && !sf.frames.is_empty() {
+        ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
+    }
+}
+
 /// The automatic mode-shape amplitude, as a percentage of the model's size.
 const AUTO_MODE_PCT: f32 = 8.0;
 
 /// The quantities the field chips offer for the results on screen: the displacement ones of a
-/// mode, the thermal ones of a pure thermal solve, all of a thermal stress solve, else the
-/// structural ones.
+/// mode or a harmonic response, the thermal ones of a pure (steady or transient) thermal solve,
+/// all of a thermal stress solve, else the structural ones.
 #[must_use]
 pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
     let frame = st.active_frame();
@@ -2675,7 +2964,8 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
         .iter()
         .copied()
         .filter(|q| {
-            if frame.is_mode {
+            if frame.is_mode || st.is_harmonic_result() {
+                // Mode shapes and harmonic responses carry displacements only.
                 q.is_displacement()
             } else if q.is_nonlinear() {
                 // Plastic strain and contact pressure: only when the solve wrote their field (in
@@ -3098,6 +3388,317 @@ fn format_increment(v: f64) -> String {
     format!("{:.0}", v.round())
 }
 
+/// What a frame series' frames stand for: saved times of a transient thermal solve, or swept
+/// frequencies of a harmonic solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepKind {
+    /// Frames labelled `t = … s`.
+    Time,
+    /// Frames labelled `… Hz`.
+    Frequency,
+}
+
+/// The time (s) or frequency (Hz) frame `idx` of `sf` stands for, read from its label.
+#[must_use]
+pub fn frame_value(sf: &WireSurfaceField, idx: usize) -> Option<f64> {
+    sf.frames.get(idx).and_then(|f| fx_engine_fea::export_vtu::frame_label_value(&f.label))
+}
+
+/// The sweep scrubber's label: `Frame 3/32  t = 120 s` or `Frame 3/32  f = 250 Hz`.
+#[must_use]
+pub fn sweep_label(kind: SweepKind, idx: usize, frames: usize, value: Option<f64>) -> String {
+    let v = value.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
+    match kind {
+        SweepKind::Time => format!("Frame {}/{frames}  t = {v} s", idx + 1),
+        SweepKind::Frequency => format!("Frame {}/{frames}  f = {v} Hz", idx + 1),
+    }
+}
+
+/// The transient results card's lines: the simulated span and step count, the start
+/// temperature, and the temperature range over the whole span.
+#[must_use]
+pub fn transient_result_lines(tr: &WireTransientThermalSummary) -> Vec<String> {
+    let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+    vec![
+        format!("Time: 0 … {} s, {} steps (dt {} s)", num(tr.end_time_s), tr.step_count, num(tr.dt_s)),
+        format!("Start: {}", fmt_temperature(tr.initial_temp_c as f32)),
+        format!("Temperature (all times): {} … {}", fmt_temperature(tr.min_temperature_c as f32), fmt_temperature(tr.max_temperature_c as f32)),
+    ]
+}
+
+/// The transient thermal results card: its lines, the temperature–time chart (with the shown
+/// frame's time) and (when `scrub`) the time scrubber.
+fn show_transient_results(st: &mut State, ui: &mut egui::Ui, tr: &WireTransientThermalSummary, value_color: Color32, sf: Option<&WireSurfaceField>) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Transient Thermal").strong().size(t.font_small).color(t.text));
+    for line in transient_result_lines(tr) {
+        ui.label(RichText::new(line).size(t.font_small).color(value_color));
+    }
+    let cursor = sf.and_then(|sf| frame_value(sf, st.active_increment_idx()));
+    if !tr.history.is_empty() {
+        draw_temperature_chart(ui, &tr.history, cursor);
+    }
+    if let Some(sf) = sf {
+        show_sweep_bar(st, ui, sf, SweepKind::Time);
+    }
+    ui.label(RichText::new("At the end time:").size(t.font_small).color(t.text_dim));
+}
+
+/// The harmonic results card's lines and whether each is a warning: the sweep, the resonance
+/// peak and its phase.
+#[must_use]
+pub fn harmonic_result_lines(h: &WireHarmonicSummary) -> Vec<(String, bool)> {
+    let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+    let zeta = if h.damping_ratio.is_finite() { format!("{:.1}%", h.damping_ratio * 100.0) } else { "—".to_owned() };
+    let mut lines = vec![(format!("Sweep: {} … {} Hz, {} points, ζ = {zeta}", num(h.start_hz), num(h.stop_hz), h.sweep.len()), false)];
+    lines.push((format!("Peak: {} mm at {} Hz", num(h.peak_amplitude_m * 1e3), num(h.peak_frequency_hz)), false));
+    if let Some(p) = h.peak_index().and_then(|i| h.sweep.get(i)) {
+        lines.push((format!("Phase at peak: {}°", num(p.phase_deg)), false));
+    }
+    let edge = h.peak_index().is_some_and(|i| h.sweep.len() > 2 && (i == 0 || i + 1 == h.sweep.len()));
+    if edge {
+        lines.push(("The peak is at the end of the sweep: a resonance may lie outside it".to_owned(), true));
+    }
+    lines
+}
+
+/// The harmonic results card: its lines, the frequency response chart (with the shown frame's
+/// frequency) and (when `sf`) the frequency scrubber.
+fn show_harmonic_results(st: &mut State, ui: &mut egui::Ui, h: &WireHarmonicSummary, value_color: Color32, sf: Option<&WireSurfaceField>) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Harmonic Response").strong().size(t.font_small).color(t.text));
+    for (text, warn) in harmonic_result_lines(h) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    let active_hz = sf.and_then(|sf| frame_value(sf, st.active_increment_idx()));
+    if !h.sweep.is_empty() {
+        draw_frf_chart(ui, h, active_hz);
+    }
+    if let Some(sf) = sf {
+        show_sweep_bar(st, ui, sf, SweepKind::Frequency);
+    }
+}
+
+/// The scrubber of a transient or harmonic result: Play / Pause, speed chips, (harmonic) the
+/// Vibrate toggle, the frame's time or frequency, and a slider over the frames.
+fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind: SweepKind) {
+    let t = Tokens::get();
+    let frames = st.increment_frame_count();
+    if frames == 0 {
+        return;
+    }
+    let idx = st.active_increment_idx();
+    let vibrate = kind == SweepKind::Frequency && st.harmonic_vibrate;
+    ui.horizontal_wrapped(|ui| {
+        if frames > 1 || vibrate {
+            let tip = match (kind, vibrate) {
+                (SweepKind::Time, _) => "Step through the saved times",
+                (SweepKind::Frequency, false) => "Step through the swept frequencies",
+                (SweepKind::Frequency, true) => "Swing the response shape at this frequency",
+            };
+            let (label, tip) = if st.anim_playing { ("Pause", "Hold the frame shown") } else { ("Play", tip) };
+            if ui.button(label).backing_on_hover_text(tip).clicked() {
+                st.set_anim_playing(!st.anim_playing);
+                ui.ctx().request_repaint();
+            }
+            for (text, k) in SPEED_CHOICES {
+                let speed = crate::DEFAULT_ANIM_SPEED_HZ * k;
+                let on = (st.anim_speed_hz - speed).abs() < 1e-4;
+                if ui.selectable_label(on, RichText::new(text).size(t.font_small)).backing_on_hover_text("Playback speed").clicked() {
+                    st.anim_speed_hz = speed;
+                }
+            }
+        }
+        if kind == SweepKind::Frequency {
+            let mut on = st.harmonic_vibrate;
+            if ui
+                .checkbox(&mut on, "Vibrate")
+                .backing_on_hover_text("Play swings the response shape at the shown frequency instead of stepping through the sweep")
+                .changed()
+            {
+                st.set_harmonic_vibrate(on);
+            }
+        }
+    });
+    ui.label(RichText::new(sweep_label(kind, idx, frames, frame_value(sf, idx))).size(t.font_small).color(t.text_dim));
+    if frames < 2 {
+        return;
+    }
+    let mut step = (idx + 1) as f64;
+    let slider_opts = Slider { format: format_increment, ..Default::default() };
+    ui.horizontal(|ui| {
+        let label = if kind == SweepKind::Time { "Time:" } else { "Frequency:" };
+        ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
+        if solidcraft_ui_kit::slider(ui, &mut step, 1.0..=frames as f64, slider_opts).changed() && step.is_finite() {
+            if !vibrate {
+                st.set_anim_playing(false);
+            }
+            st.set_active_increment((step.round().max(1.0) as usize).saturating_sub(1));
+        }
+    });
+}
+
+/// The finite `(lo, hi)` range of `values`, widened to a span of one when flat or empty.
+fn chart_range(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (lo, hi) = values.filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, 1.0);
+    }
+    if hi - lo > 0.0 { (lo, hi) } else { (lo - 0.5, hi + 0.5) }
+}
+
+/// The temperature–time chart's two lines inside `rect`: the largest and the smallest
+/// temperature at each solved time (X = time, Y = temperature, rising upwards). Points with a
+/// non-finite value are left out.
+#[must_use]
+pub fn temperature_chart_points(history: &[WireTimeTempPoint], rect: Rect) -> (Vec<egui::Pos2>, Vec<egui::Pos2>) {
+    let (t0, t1) = chart_range(history.iter().map(|p| p.time_s));
+    let (lo, hi) = chart_range(history.iter().flat_map(|p| [p.min_temperature_c, p.max_temperature_c]));
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let at = |time: f64, temp: f64| {
+        let fx = ((time - t0) / (t1 - t0)) as f32;
+        let fy = ((temp - lo) / (hi - lo)) as f32;
+        pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+    };
+    let line = |pick: fn(&WireTimeTempPoint) -> f64| {
+        history.iter().filter(|p| p.time_s.is_finite() && pick(p).is_finite()).map(|p| at(p.time_s, pick(p))).collect::<Vec<_>>()
+    };
+    (line(|p| p.max_temperature_c), line(|p| p.min_temperature_c))
+}
+
+/// The horizontal position of `time_s` on the temperature chart inside `rect` (`None`: not
+/// finite); clamped to the plot.
+#[must_use]
+pub fn time_cursor_left(history: &[WireTimeTempPoint], rect: Rect, time_s: f64) -> Option<f32> {
+    if !time_s.is_finite() {
+        return None;
+    }
+    let (t0, t1) = chart_range(history.iter().map(|p| p.time_s));
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let f = ((time_s - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+    Some(plot.left() + f * plot.width())
+}
+
+/// The inline temperature–time chart (theme colours only): axes, the largest temperature (warning
+/// colour) and the smallest (accent) over time, and a vertical cursor at the shown frame's time.
+fn draw_temperature_chart(ui: &mut egui::Ui, history: &[WireTimeTempPoint], cursor_time_s: Option<f64>) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(LOAD_CURVE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    if let Some(left) = cursor_time_s.and_then(|time| time_cursor_left(history, rect, time)) {
+        painter.line_segment([pos2(left, plot.top()), pos2(left, plot.bottom())], Stroke::new(1.0, t.text_dim));
+    }
+    let (max_line, min_line) = temperature_chart_points(history, rect);
+    painter.add(egui::Shape::line(max_line, Stroke::new(1.5, t.warning)));
+    painter.add(egui::Shape::line(min_line, Stroke::new(1.5, t.accent)));
+    let small = egui::FontId::proportional(t.font_small);
+    let (lo, hi) = chart_range(history.iter().flat_map(|p| [p.min_temperature_c, p.max_temperature_c]));
+    let (_, end) = chart_range(history.iter().map(|p| p.time_s));
+    painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, fmt_temperature(hi as f32), small.clone(), t.text_dim);
+    painter.text(plot.left_bottom(), egui::Align2::LEFT_TOP, fmt_temperature(lo as f32), small.clone(), t.text_dim);
+    painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("{} s", fmt_num(end)), small, t.text_dim);
+    resp.backing_on_hover_text("Largest (warm colour) and smallest (accent) temperature against time; the line marks the frame shown");
+}
+
+/// The frequency response chart's points inside `rect`: one per swept frequency (X =
+/// frequency, Y = largest amplitude from zero, rising upwards). Points with a non-finite value
+/// are left out.
+#[must_use]
+pub fn frf_chart_points(sweep: &[WireHarmonicPoint], rect: Rect) -> Vec<egui::Pos2> {
+    let (f0, f1) = chart_range(sweep.iter().map(|p| p.frequency_hz));
+    let top = sweep.iter().map(|p| p.max_amplitude_m).filter(|a| a.is_finite()).fold(0.0, f64::max);
+    let top = if top > 0.0 { top } else { 1.0 };
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    sweep
+        .iter()
+        .filter(|p| p.frequency_hz.is_finite() && p.max_amplitude_m.is_finite())
+        .map(|p| {
+            let fx = ((p.frequency_hz - f0) / (f1 - f0)) as f32;
+            let fy = (p.max_amplitude_m.max(0.0) / top) as f32;
+            pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+        })
+        .collect()
+}
+
+/// The horizontal position of `frequency_hz` on the frequency response chart inside `rect`
+/// (`None`: not finite); clamped to the plot.
+#[must_use]
+pub fn frequency_left(sweep: &[WireHarmonicPoint], rect: Rect, frequency_hz: f64) -> Option<f32> {
+    if !frequency_hz.is_finite() {
+        return None;
+    }
+    let (f0, f1) = chart_range(sweep.iter().map(|p| p.frequency_hz));
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let f = ((frequency_hz - f0) / (f1 - f0)).clamp(0.0, 1.0) as f32;
+    Some(plot.left() + f * plot.width())
+}
+
+/// The sweep point nearest `frequency_hz` (`None`: no finite point, or the frequency is not
+/// finite).
+#[must_use]
+pub fn nearest_sweep_point(sweep: &[WireHarmonicPoint], frequency_hz: f64) -> Option<usize> {
+    if !frequency_hz.is_finite() {
+        return None;
+    }
+    sweep
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.frequency_hz.is_finite() && p.max_amplitude_m.is_finite())
+        .min_by(|a, b| (a.1.frequency_hz - frequency_hz).abs().total_cmp(&(b.1.frequency_hz - frequency_hz).abs()))
+        .map(|(k, _)| k)
+}
+
+/// The chart position of sweep point `idx` (its place among the finite points [`frf_chart_points`] draws).
+fn frf_point_at(sweep: &[WireHarmonicPoint], points: &[egui::Pos2], idx: usize) -> Option<egui::Pos2> {
+    let finite = |p: &WireHarmonicPoint| p.frequency_hz.is_finite() && p.max_amplitude_m.is_finite();
+    if !sweep.get(idx).is_some_and(finite) {
+        return None;
+    }
+    let k = sweep.iter().take(idx).filter(|p| finite(p)).count();
+    points.get(k).copied()
+}
+
+/// The inline frequency response chart (theme colours only): axes, the amplitude curve with a
+/// dot per frequency, the resonance peak marked (warning colour) and the shown frequency's dot.
+fn draw_frf_chart(ui: &mut egui::Ui, h: &WireHarmonicSummary, active_hz: Option<f64>) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(LOAD_CURVE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    let points = frf_chart_points(&h.sweep, rect);
+    if let Some(left) = h.peak_index().and_then(|i| h.sweep.get(i)).and_then(|p| frequency_left(&h.sweep, rect, p.frequency_hz)) {
+        painter.line_segment([pos2(left, plot.top()), pos2(left, plot.bottom())], Stroke::new(1.0, t.warning));
+    }
+    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, t.accent)));
+    for p in &points {
+        painter.circle_filled(*p, 1.8, t.accent);
+    }
+    if let Some(peak) = h.peak_index().and_then(|i| frf_point_at(&h.sweep, &points, i)) {
+        painter.circle_stroke(peak, 4.5, Stroke::new(1.5, t.warning));
+    }
+    if let Some(p) = active_hz.and_then(|hz| nearest_sweep_point(&h.sweep, hz)).and_then(|i| frf_point_at(&h.sweep, &points, i)) {
+        painter.circle_filled(p, 3.5, t.accent);
+        painter.circle_stroke(p, 3.5, Stroke::new(1.0, t.text));
+    }
+    let small = egui::FontId::proportional(t.font_small);
+    let top_mm = h.sweep.iter().map(|p| p.max_amplitude_m).filter(|a| a.is_finite()).fold(0.0, f64::max) * 1e3;
+    let (_, f1) = chart_range(h.sweep.iter().map(|p| p.frequency_hz));
+    painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, format!("{} mm", fmt_num(top_mm)), small.clone(), t.text_dim);
+    painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("{} Hz", fmt_num(f1)), small, t.text_dim);
+    resp.backing_on_hover_text("Largest amplitude against frequency, one dot per swept frequency; the ring marks the resonance peak");
+}
+
 /// A small rounded label in theme colours.
 fn draw_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     let t = Tokens::get();
@@ -3249,8 +3850,9 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.separator();
     ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
     if let Some(res) = current {
-        // A mode shape and a pure thermal solve have no stress, so no stress-jump estimate.
-        if res.summary.modal.is_none() && res.summary.buckling.is_none() && !st.is_thermal_only_result() {
+        // A mode shape, a harmonic response and a pure thermal solve have no stress, so no
+        // stress-jump estimate.
+        if res.summary.modal.is_none() && res.summary.buckling.is_none() && res.summary.harmonic.is_none() && !st.is_thermal_only_result() {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
         }
         show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
@@ -3472,6 +4074,14 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
                 line(ui, "ux / uy / uz (norm)", format!("{} / {} / {}", fmt_value(d[0]), fmt_value(d[1]), fmt_value(d[2])));
             }
             line(ui, "Amplitude", opt(r.disp_mag_mm, ""));
+            return;
+        }
+        if st.is_harmonic_result() {
+            // A harmonic frame carries the response amplitudes only (no stress).
+            if let Some(d) = r.disp_mm {
+                line(ui, "|ux| / |uy| / |uz|", format!("{} / {} / {} mm", fmt_value(d[0]), fmt_value(d[1]), fmt_value(d[2])));
+            }
+            line(ui, "Amplitude |u|", opt(r.disp_mag_mm, "mm"));
             return;
         }
         line(ui, "von Mises (avg)", opt(r.von_mises_avg_mpa, "MPa"));
@@ -4235,5 +4845,189 @@ mod tests {
 
         assert_eq!(increment_label(2, 3, 1.0), "Increment 3/3  λ = 1.000");
         assert_eq!(increment_label(0, 3, f64::NAN), "Increment 1/3  λ = —");
+    }
+
+    // ----- Phase 4C: transient thermal and harmonic -----
+
+    #[test]
+    fn transient_and_harmonic_settings_fit_what_the_engine_accepts() {
+        let transient =
+            |end: f64, dt: f64, t0: f64, theta: f64| WireAnalysisType::TransientThermal { end_time_s: end, dt_s: dt, initial_temp_c: t0, theta };
+        assert_eq!(fit_transient(600.0, 10.0, 20.0, 1.0), transient(600.0, 10.0, 20.0, 1.0));
+        let WireAnalysisType::TransientThermal { dt_s, .. } = fit_transient(10.0, 1e-6, 20.0, 1.0) else { panic!("transient") };
+        assert!((dt_s - 0.01).abs() < 1e-15 && 10.0 / dt_s <= 1000.0, "at most 1000 steps: {dt_s}");
+        assert_eq!(fit_transient(10.0, 50.0, 20.0, 1.0), transient(10.0, 10.0, 20.0, 1.0), "the step fits in the span");
+        let fitted = fit_transient(0.0, 0.0, -500.0, 0.2);
+        let WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } = fitted else { panic!("transient") };
+        assert_eq!((end_time_s, initial_temp_c, theta), (MIN_TRANSIENT_END_TIME_S, -273.15, 0.5));
+        assert!((dt_s - 1e-6).abs() < 1e-18 && end_time_s / dt_s <= 1000.0, "{dt_s}");
+        // Every span keeps its shortest step within the limit despite rounding.
+        for end in [1e-3, 0.3, 7.0, 10.0, 123.456, 600.0, 1e9] {
+            let WireAnalysisType::TransientThermal { end_time_s, dt_s, .. } = fit_transient(end, 0.0, 20.0, 1.0) else { panic!("transient") };
+            assert!(end_time_s / dt_s <= 1000.0, "{end_time_s} / {dt_s}");
+        }
+        assert_eq!(fit_transient(1e12, 1e12, 1e9, 3.0), transient(1e9, 1e9, 10_000.0, 1.0));
+        assert_eq!(fit_transient(f64::NAN, f64::INFINITY, f64::NAN, f64::NAN), StudyKind::TransientThermal.default_analysis());
+
+        let harmonic =
+            |a: f64, b: f64, n: u32, z: f64| WireAnalysisType::Harmonic { start_hz: a, stop_hz: b, points: n, damping_ratio: z, log_spacing: true };
+        assert_eq!(fit_harmonic(10.0, 1000.0, 25, 0.02, true), harmonic(10.0, 1000.0, 25, 0.02));
+        assert_eq!(fit_harmonic(100.0, 50.0, 25, 0.02, true), harmonic(100.0, 100.0, 1, 0.02), "one frequency, one point");
+        assert_eq!(fit_harmonic(10.0, 20.0, 1, 0.02, true), harmonic(10.0, 20.0, 2, 0.02), "a span needs two points");
+        assert_eq!(fit_harmonic(10.0, 20.0, 500, 3.0, true), harmonic(10.0, 20.0, 200, 1.0));
+        assert_eq!(fit_harmonic(0.0, 1e12, 25, -1.0, true), harmonic(MIN_HARMONIC_HZ, 1e8, 25, 0.0));
+        let defaults = fit_harmonic(f64::NAN, f64::NAN, 25, f64::NAN, false);
+        assert_eq!(defaults, StudyKind::Harmonic.default_analysis());
+
+        // Every fitted setting passes the engine's validation.
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "tr", "name": "T", "body": "Bar", "analysis": {"kind": "transient_thermal", "end_time_s": 60.0, "dt_s": 1.0}}),
+        )
+        .unwrap();
+        for a in [fit_transient(10.0, 1e-6, 20.0, 1.0), fit_transient(0.0, 0.0, -500.0, 0.2), fit_transient(1e12, 1e12, 1e9, 3.0)] {
+            s.execute("sim.study.update", &json!({"id": "tr", "analysis": a})).unwrap();
+        }
+        for a in [fit_harmonic(100.0, 50.0, 25, 0.02, true), fit_harmonic(10.0, 20.0, 1, 0.02, false), fit_harmonic(0.0, 1e12, 500, 3.0, true)] {
+            s.execute("sim.study.update", &json!({"id": "tr", "analysis": a})).unwrap();
+        }
+
+        assert_eq!(transient_steps_text(600.0, 10.0), "60 time steps");
+        assert_eq!(transient_steps_text(60.0, 7.0), "9 time steps");
+        assert_eq!(transient_steps_text(1.0, 1.0), "1 time step");
+        assert_eq!(transient_steps_text(f64::NAN, 1.0), "—");
+        assert_eq!(transient_steps_text(1.0, 0.0), "—");
+    }
+
+    #[test]
+    fn specific_heat_shows_only_for_a_transient_study() {
+        let steel = WireMaterial {
+            conductivity_w_m_k: Some(50.0),
+            thermal_expansion_1_k: Some(12e-6),
+            specific_heat_j_kg_k: Some(490.0),
+            ..preset_material(0)
+        };
+        assert_eq!(thermal_material_text(&steel, false), "k = 50 W/(m·K), α = 12 µ/K");
+        assert_eq!(thermal_material_text(&steel, true), "k = 50 W/(m·K), α = 12 µ/K, c = 490 J/(kg·K)");
+        let bare = WireMaterial { specific_heat_j_kg_k: Some(f64::NAN), ..steel.clone() };
+        assert!(thermal_material_text(&bare, true).ends_with("c = — J/(kg·K)"));
+        assert!(has_specific_heat(&steel) && !has_specific_heat(&bare));
+        assert!(!has_specific_heat(&WireMaterial { specific_heat_j_kg_k: Some(0.0), ..steel }));
+    }
+
+    #[test]
+    fn transient_and_harmonic_result_lines_charts_and_scrubber_labels() {
+        let close = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 1e-3;
+        let tr = crate::tests_support::sample_transient_summary();
+        assert_eq!(
+            transient_result_lines(&tr),
+            ["Time: 0 … 60 s, 6 steps (dt 10 s)", "Start: 20.0 °C", "Temperature (all times): 20.0 °C … 90.0 °C"]
+        );
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), LOAD_CURVE_SIZE);
+        let (max_line, min_line) = temperature_chart_points(&tr.history, rect);
+        assert_eq!((max_line.len(), min_line.len()), (7, 7));
+        // Plot: (14, 14) to (226, 96); 20 °C at the bottom, 90 °C at the top.
+        assert!(close(max_line[0], pos2(14.0, 96.0)) && close(max_line[6], pos2(226.0, 14.0)));
+        assert!(close(max_line[3], pos2(120.0, 55.0)), "{:?}", max_line[3]);
+        assert!(min_line.iter().zip(&max_line).skip(1).all(|(lo, hi)| (*lo - *hi).length() > 1.0));
+        assert!(close(min_line[6], pos2(226.0, 96.0)));
+        assert_eq!(time_cursor_left(&tr.history, rect, 30.0), Some(120.0));
+        assert_eq!(time_cursor_left(&tr.history, rect, 1e9), Some(226.0));
+        assert_eq!(time_cursor_left(&tr.history, rect, f64::NAN), None);
+        // Hostile history: non-finite points are left out, a flat or empty one draws mid-plot.
+        let bad = |v: f64| WireTimeTempPoint { time_s: v, min_temperature_c: v, max_temperature_c: v };
+        let (hi, lo) = temperature_chart_points(&[bad(f64::NAN), bad(f64::INFINITY), bad(5.0)], rect);
+        assert_eq!((hi.len(), lo.len()), (1, 1));
+        assert!(close(hi[0], pos2(120.0, 55.0)), "{:?}", hi[0]);
+        assert_eq!(temperature_chart_points(&[], rect), (Vec::new(), Vec::new()));
+
+        let h = crate::tests_support::sample_harmonic_summary();
+        let lines = harmonic_result_lines(&h);
+        assert_eq!(lines[0], ("Sweep: 10 … 500 Hz, 5 points, ζ = 2.0%".to_owned(), false));
+        assert_eq!(lines[1], ("Peak: 0.4 mm at 250 Hz".to_owned(), false));
+        assert_eq!(lines[2], ("Phase at peak: -90°".to_owned(), false));
+        assert_eq!(lines.len(), 3);
+        let edge = WireHarmonicSummary { peak_frequency_hz: 500.0, ..h.clone() };
+        assert!(harmonic_result_lines(&edge).last().is_some_and(|(text, warn)| *warn && text.contains("outside")));
+        let hostile = WireHarmonicSummary { peak_frequency_hz: f64::NAN, peak_amplitude_m: f64::INFINITY, damping_ratio: f64::NAN, ..h.clone() };
+        assert!(harmonic_result_lines(&hostile)[0].0.ends_with("ζ = —"));
+        assert_eq!(harmonic_result_lines(&hostile)[1].0, "Peak: — mm at — Hz");
+
+        let points = frf_chart_points(&h.sweep, rect);
+        assert_eq!(points.len(), 5);
+        assert!(close(points[3], pos2(14.0 + 240.0 / 490.0 * 212.0, 14.0)), "the peak at the top: {:?}", points[3]);
+        assert!(close(points[4], pos2(226.0, 96.0 - 2e-6 / 4e-4 * 82.0)));
+        assert_eq!(frequency_left(&h.sweep, rect, 10.0), Some(14.0));
+        assert_eq!(frequency_left(&h.sweep, rect, f64::NEG_INFINITY), None);
+        assert_eq!(nearest_sweep_point(&h.sweep, 240.0), Some(3));
+        assert_eq!(nearest_sweep_point(&h.sweep, f64::NAN), None);
+        let mut gappy = h.sweep.clone();
+        gappy[1].max_amplitude_m = f64::NAN;
+        let points = frf_chart_points(&gappy, rect);
+        assert_eq!(points.len(), 4);
+        assert_eq!(frf_point_at(&gappy, &points, 1), None, "a non-finite point has no dot");
+        assert_eq!(frf_point_at(&gappy, &points, 3), points.get(2).copied(), "later dots shift past the gap");
+        assert_eq!(nearest_sweep_point(&gappy, 100.0), Some(0), "the gap is skipped: 10 Hz is nearer than 200 Hz");
+        assert!(frf_chart_points(&[], rect).is_empty());
+
+        assert_eq!(sweep_label(SweepKind::Time, 1, 3, Some(30.0)), "Frame 2/3  t = 30 s");
+        assert_eq!(sweep_label(SweepKind::Frequency, 2, 4, Some(250.0)), "Frame 3/4  f = 250 Hz");
+        assert_eq!(sweep_label(SweepKind::Frequency, 0, 4, None), "Frame 1/4  f = — Hz");
+        assert_eq!(sweep_label(SweepKind::Time, 0, 1, Some(f64::NAN)), "Frame 1/1  t = — s");
+    }
+
+    #[test]
+    fn transient_and_harmonic_study_cards_render_settings_and_results_without_actions() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "tr", "name": TRANSIENT_THERMAL_STUDY_NAME, "body": "Bar", "analysis": StudyKind::TransientThermal.default_analysis(),
+                "loads": [{"kind": "heat_generation", "name": "Coil", "power_w_m3": 1e6}]}),
+        )
+        .unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "h", "name": HARMONIC_STUDY_NAME, "body": "Bar", "analysis": StudyKind::Harmonic.default_analysis(),
+                "loads": [{"kind": "force_on_faces", "name": "Shaker", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, 5.0]}]}),
+        )
+        .unwrap();
+        for (id, kind) in [("tr", StudyKind::TransientThermal), ("h", StudyKind::Harmonic)] {
+            let study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|x| x.id == id).unwrap();
+            assert_eq!(StudyKind::of(&study.analysis), kind);
+            // The setup draws (CAD material, then the editable override with c_p) without acting.
+            let mut st = State { open: true, selected_study_id: Some(id.into()), ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+            s.execute("sim.study.update", &json!({"id": id, "use_cad_material": false})).unwrap();
+            assert!(frame(&mut st, &s).is_empty());
+        }
+
+        // Results: the cards, charts and scrubbers; scrubbing, playing and vibrating send nothing.
+        let mut st = crate::tests_support::armed_transient_state(&s, "tr", "Bar");
+        assert!(frame(&mut st, &s).is_empty());
+        st.set_active_increment(1);
+        st.set_anim_playing(true);
+        st.probe_mode = true;
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.active_increment, Some(1), "drawing keeps the chosen time");
+        let mut st = crate::tests_support::armed_harmonic_state(&s, "h", "Bar");
+        assert!(frame(&mut st, &s).is_empty());
+        st.set_harmonic_vibrate(true);
+        st.set_anim_playing(true);
+        st.set_active_increment(0);
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.active_increment, Some(0), "drawing keeps the chosen frequency");
+
+        // The new-study row with each new kind chosen.
+        for kind in [StudyKind::TransientThermal, StudyKind::Harmonic] {
+            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+        }
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+        assert_eq!(STUDY_TYPES.get(StudyKind::TransientThermal.index()), Some(&"Trans.Th"));
+        assert_eq!(STUDY_TYPES.get(StudyKind::Harmonic.index()), Some(&"Harmonic"));
+        assert_eq!(default_study_name(StudyKind::TransientThermal), TRANSIENT_THERMAL_STUDY_NAME);
+        assert_eq!(default_study_name(StudyKind::Harmonic), HARMONIC_STUDY_NAME);
     }
 }

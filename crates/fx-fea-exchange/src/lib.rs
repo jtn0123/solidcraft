@@ -174,6 +174,14 @@ fn convert_surface(surface: &Surface) -> Result<Option<WireAnalyticSurface>, Exc
 pub const MAX_CONDUCTIVITY_W_M_K: f64 = 1e6;
 /// Largest magnitude a coefficient of thermal expansion may carry (1/K).
 pub const MAX_THERMAL_EXPANSION_1_K: f64 = 1e-2;
+/// Largest specific heat capacity a material may carry (J/(kg·K)).
+pub const MAX_SPECIFIC_HEAT_J_KG_K: f64 = 1e6;
+
+/// A card's specific heat capacity, when finite and in `(0, 1e6]` J/(kg·K).
+#[must_use]
+pub fn usable_specific_heat(j_kg_k: f64) -> Option<f64> {
+    (j_kg_k.is_finite() && j_kg_k > 0.0 && j_kg_k <= MAX_SPECIFIC_HEAT_J_KG_K).then_some(j_kg_k)
+}
 
 /// The isotropic (axis-averaged) thermal conductivity of a card's three axis values, when every
 /// value is finite and the average lies in `(0, 1e6]` W/(m·K).
@@ -195,7 +203,7 @@ fn axis_average(v: &[f64; 3]) -> Option<f64> {
 
 /// Extract an isotropic [`WireMaterial`] from a `solidcraft-exchange` [`Material`] card if it
 /// specifies valid Young's modulus and Poisson's ratio (thermal conductivity and expansion are
-/// picked up, axis-averaged, when the card has them).
+/// picked up, axis-averaged, and the specific heat as is, when the card has them).
 #[must_use]
 pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
     let mut young_pa: Option<f64> = None;
@@ -204,6 +212,7 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
     let mut yield_pa: Option<f64> = None;
     let mut conductivity_w_m_k: Option<f64> = None;
     let mut thermal_expansion_1_k: Option<f64> = None;
+    let mut specific_heat_j_kg_k: Option<f64> = None;
 
     for prop in &mat.properties {
         match &prop.property {
@@ -229,6 +238,9 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
             Property::ThermalExpansion { per_k, .. } if thermal_expansion_1_k.is_none() => {
                 thermal_expansion_1_k = isotropic_expansion(per_k);
             }
+            Property::SpecificHeat { j_kg_k } if specific_heat_j_kg_k.is_none() => {
+                specific_heat_j_kg_k = usable_specific_heat(*j_kg_k);
+            }
             _ => {}
         }
     }
@@ -243,6 +255,7 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
         conductivity_w_m_k,
         thermal_expansion_1_k,
         reference_temp_c: None,
+        specific_heat_j_kg_k,
     })
 }
 
@@ -440,23 +453,30 @@ mod tests {
             elastic.clone(),
             Property::ThermalConductivity { w_m_k: [160.0, 170.0, 171.0], axes },
             Property::ThermalExpansion { per_k: [23e-6; 3], axes },
+            Property::SpecificHeat { j_kg_k: 896.0 },
         ]))
         .unwrap();
+        assert_eq!(m.specific_heat_j_kg_k, Some(896.0));
         assert!((m.conductivity_w_m_k.unwrap() - 167.0).abs() < 1e-9, "axis average");
         assert!((m.thermal_expansion_1_k.unwrap() - 23e-6).abs() < 1e-18);
         assert_eq!(m.reference_temp_c, None);
 
         let plain = extract_isotropic_material(&card(vec![elastic.clone()])).unwrap();
-        assert_eq!((plain.conductivity_w_m_k, plain.thermal_expansion_1_k), (None, None));
+        assert_eq!((plain.conductivity_w_m_k, plain.thermal_expansion_1_k, plain.specific_heat_j_kg_k), (None, None, None));
 
         // Hostile values are dropped, not passed to the solver.
         let hostile = extract_isotropic_material(&card(vec![
             elastic,
             Property::ThermalConductivity { w_m_k: [f64::NAN, 1.0, 1.0], axes },
             Property::ThermalExpansion { per_k: [1.0, 1.0, 1.0], axes },
+            Property::SpecificHeat { j_kg_k: f64::NAN },
         ]))
         .unwrap();
-        assert_eq!((hostile.conductivity_w_m_k, hostile.thermal_expansion_1_k), (None, None));
+        assert_eq!((hostile.conductivity_w_m_k, hostile.thermal_expansion_1_k, hostile.specific_heat_j_kg_k), (None, None, None));
+        for bad in [0.0, -1.0, 2e6, f64::INFINITY] {
+            assert_eq!(usable_specific_heat(bad), None, "{bad}");
+        }
+        assert_eq!(usable_specific_heat(1e6), Some(1e6));
         assert_eq!(isotropic_conductivity(&[-1.0, -1.0, -1.0]), None);
         assert_eq!(isotropic_conductivity(&[2e6, 2e6, 2e6]), None);
         assert_eq!(isotropic_expansion(&[-5e-6, -5e-6, -5e-6]), Some(-5e-6));

@@ -331,8 +331,8 @@ pub fn run_convergence_study(
     converge_prepared(&prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
 }
 
-/// The 3-level study tracks peak stress, which modal, linear buckling and pure thermal studies do
-/// not compute.
+/// The 3-level study tracks peak linear static stress, which modal, linear buckling, pure thermal
+/// (steady or transient), nonlinear and harmonic studies do not compute.
 fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
     match crate::converge_refusal(&study.analysis) {
         None => Ok(()),
@@ -341,6 +341,12 @@ fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
                 "Run the buckling study with Solve instead"
             } else if study.analysis.is_thermal() {
                 "Run the thermal study with Solve instead, or switch it to Thermal Stress to check stress convergence"
+            } else if study.analysis.is_transient_thermal() {
+                "Run the transient thermal study with Solve instead"
+            } else if study.analysis.is_harmonic() {
+                "Run the harmonic study with Solve instead"
+            } else if study.analysis.is_nonlinear() {
+                "Run the nonlinear study with Solve instead"
             } else {
                 "Run the modal study with Solve instead"
             };
@@ -509,6 +515,7 @@ mod tests {
             body: "Bar".into(),
             material: WireMaterial {
                 hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
                 name: "Steel".into(),
                 young_pa: 200e9,
                 poisson: 0.3,
