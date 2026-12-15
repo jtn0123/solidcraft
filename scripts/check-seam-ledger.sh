@@ -40,6 +40,7 @@ ALLOWED_EXACT=(
   ".github/workflows/fx-fea.yml"
   "scripts/check-seam-ledger.sh"
   "scripts/run-fea-dev.sh"
+  "scripts/bundle-fea-macos.sh"
 )
 
 ALLOWED_PREFIXES=(

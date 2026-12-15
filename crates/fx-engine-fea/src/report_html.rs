@@ -1,0 +1,676 @@
+//! Self-contained HTML engineering report for one solved study, written in plain Rust.
+//!
+//! One file with no external links: inline CSS, inline SVG charts (the scaled-Jacobian histogram
+//! and the convergence trend) and an optional base64 PNG screenshot. It carries everything needed
+//! to reproduce the numbers: SolidCraft and worker versions, the worker fingerprint and all four
+//! staleness hashes, the material and where it came from, every support and load, the results
+//! with their trust indicators, the convergence table and every warning. When a convergence study
+//! found a probable singularity the safety factor is withheld, prominently.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use fx_fea_types::{ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireMaterial, WireMeshQuality, WireWorkerInfo};
+use serde_json::Value;
+
+use crate::worker::CompletedSolve;
+
+/// Largest screenshot embedded (bytes).
+pub const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The eight bytes every PNG starts with.
+pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Everything one report shows.
+#[derive(Debug, Clone, Copy)]
+pub struct HtmlReportInput<'a> {
+    /// SolidCraft's version (`CARGO_PKG_VERSION` of the app).
+    pub solidcraft_version: &'a str,
+    /// The worker's identity, when it could be asked.
+    pub worker_info: Option<&'a WireWorkerInfo>,
+    pub study: &'a FeaStudy,
+    /// The material the study solved with.
+    pub material: &'a WireMaterial,
+    /// `material` is the body's CAD material (else the study's own override).
+    pub material_from_cad: bool,
+    pub completed: &'a CompletedSolve,
+    pub convergence: Option<&'a ConvergenceReport>,
+    /// A PNG screenshot to embed (refused unless it starts with [`PNG_MAGIC`]).
+    pub screenshot_png: Option<&'a [u8]>,
+}
+
+/// Escape text for HTML element content and quoted attributes.
+#[must_use]
+pub fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if c.is_control() && c != '\n' && c != '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Standard base64 (RFC 4648, padded).
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sym = |i: u32| ALPHABET.get((i & 63) as usize).map_or('A', |b| char::from(*b));
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(sym(n >> 18));
+        out.push(sym(n >> 12));
+        out.push(if chunk.len() > 1 { sym(n >> 6) } else { '=' });
+        out.push(if chunk.len() > 2 { sym(n) } else { '=' });
+    }
+    out
+}
+
+fn fmt_sig(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_owned();
+    }
+    let a = v.abs();
+    if a != 0.0 && !(1e-3..1e6).contains(&a) {
+        return format!("{v:.4e}");
+    }
+    let fixed = format!("{v:.4}");
+    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
+}
+
+fn mpa(pa: f64) -> String {
+    format!("{} MPa", fmt_sig(pa * 1e-6))
+}
+
+fn mm(m: f64) -> String {
+    format!("{} mm", fmt_sig(m * 1e3))
+}
+
+fn vec3(v: [f64; 3], unit: &str) -> String {
+    format!("({}, {}, {}) {unit}", fmt_sig(v[0]), fmt_sig(v[1]), fmt_sig(v[2]))
+}
+
+fn row(out: &mut String, label: &str, value: &str) {
+    let _ = writeln!(out, "<tr><th>{}</th><td>{}</td></tr>", html_escape(label), html_escape(value));
+}
+
+const STYLE: &str = "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:0;background:#f6f7f9;color:#1d2330}\
+main{max-width:960px;margin:0 auto;padding:24px}h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 8px;\
+border-bottom:1px solid #d5d9e0;padding-bottom:4px}.sub{color:#5b6475;font-size:13px}table{border-collapse:collapse;width:100%;\
+font-size:13px;background:#fff}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e7ec;vertical-align:top}\
+th{width:38%;color:#3b4456;font-weight:600}table.grid th{width:auto;background:#eef0f4}.num{font-variant-numeric:tabular-nums}\
+.banner{margin:16px 0;padding:14px 16px;border-radius:6px;font-size:14px}.withheld{background:#fde8e8;border:2px solid #c62828;\
+color:#7f1010}.withheld strong{font-size:17px;display:block;margin-bottom:4px}.ok{background:#e7f6ec;border:1px solid #2e7d32;\
+color:#1b4d20}.warn{background:#fff4e0;border:1px solid #c77700;color:#5c3800}ul{font-size:13px;margin:4px 0;padding-left:20px}\
+code{font-size:12px;word-break:break-all}svg{background:#fff;border:1px solid #e4e7ec;border-radius:4px}\
+img.shot{max-width:100%;border:1px solid #d5d9e0;border-radius:4px}footer{margin-top:32px;font-size:12px;color:#5b6475}";
+
+/// One support's or load's row: its kind, name and faces, then its other values.
+fn item_rows(out: &mut String, items: &[Value]) {
+    if items.is_empty() {
+        out.push_str("<p class=\"sub\">None.</p>\n");
+        return;
+    }
+    out.push_str("<table class=\"grid\"><tr><th>Kind</th><th>Name</th><th>Faces</th><th>Values (SI)</th></tr>\n");
+    for item in items {
+        let get = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let faces = item
+            .get("face_names")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_else(|| "(whole body)".to_owned());
+        let values = item
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "kind" | "name" | "face_names"))
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            html_escape(&get("kind").replace('_', " ")),
+            html_escape(&get("name")),
+            html_escape(&faces),
+            html_escape(&values)
+        );
+    }
+    out.push_str("</table>\n");
+}
+
+/// Inline SVG bar chart of the five scaled-Jacobian bins.
+#[must_use]
+pub fn jacobian_histogram_svg(quality: &WireMeshQuality) -> String {
+    const LABELS: [&str; 5] = ["<0.2", "0.2–0.4", "0.4–0.6", "0.6–0.8", "≥0.8"];
+    const FILLS: [&str; 5] = ["#c62828", "#ef6c00", "#f9a825", "#7cb342", "#2e7d32"];
+    let (w, h, pad, base) = (420.0_f64, 170.0_f64, 30.0_f64, 140.0_f64);
+    let peak = quality.jacobian_bins.iter().copied().max().unwrap_or(0).max(1) as f64;
+    let slot = (w - 2.0 * pad) / 5.0;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Scaled Jacobian histogram\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{pad}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - pad);
+    for (i, count) in quality.jacobian_bins.iter().enumerate() {
+        let bar_h = (*count as f64 / peak) * (base - 20.0);
+        let x = pad + slot * i as f64 + slot * 0.15;
+        let bw = slot * 0.7;
+        let fill = FILLS.get(i).copied().unwrap_or("#7cb342");
+        let label = LABELS.get(i).copied().unwrap_or("");
+        let _ = writeln!(svg, "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" fill=\"{fill}\"/>", base - bar_h);
+        let cx = x + bw / 2.0;
+        let _ = writeln!(svg, "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\">{count}</text>", base - bar_h - 4.0);
+        let _ = writeln!(svg, "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\" fill=\"#3b4456\">{label}</text>", base + 16.0);
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Inline SVG line chart of the tracked stress over the convergence levels.
+#[must_use]
+pub fn convergence_chart_svg(report: &ConvergenceReport) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 190.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 150.0_f64);
+    let values: Vec<f64> = report.levels.iter().map(|l| l.tracked_von_mises_pa * 1e-6).collect();
+    let finite = values.iter().copied().filter(|v| v.is_finite());
+    let hi = finite.clone().fold(f64::NEG_INFINITY, f64::max);
+    let lo = finite.fold(f64::INFINITY, f64::min);
+    let (lo, hi) = if hi.is_finite() && lo.is_finite() { (lo.min(0.0), hi.max(lo + 1e-9)) } else { (0.0, 1.0) };
+    let n = values.len().max(2) as f64;
+    let step = (w - left - right) / (n - 1.0);
+    let x_at = |i: usize| left + step * i as f64;
+    let y_at = |v: f64| if v.is_finite() { base - (v - lo) / (hi - lo) * (base - top) } else { base };
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Tracked stress against mesh level\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, top + 4.0, fmt_sig(hi));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, base, fmt_sig(lo));
+    let _ = writeln!(svg, "<text x=\"6\" y=\"{:.1}\" font-size=\"11\" transform=\"rotate(-90 6 {:.1})\">MPa</text>", top + 60.0, top + 60.0);
+    let stroke = match report.verdict {
+        ConvergenceVerdict::Converged => "#2e7d32",
+        ConvergenceVerdict::Refining => "#c77700",
+        ConvergenceVerdict::ProbablySingular => "#c62828",
+    };
+    let points: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", x_at(i), y_at(*v))).collect();
+    let _ = writeln!(svg, "<polyline points=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"2\"/>", points.join(" "));
+    for (i, (v, level)) in values.iter().zip(&report.levels).enumerate() {
+        let (x, y) = (x_at(i), y_at(*v));
+        let _ = writeln!(svg, "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"{stroke}\"/>");
+        let _ = writeln!(svg, "<text x=\"{x:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\">{}</text>", y - 8.0, fmt_sig(*v));
+        let _ = writeln!(
+            svg,
+            "<text x=\"{x:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\" fill=\"#3b4456\">{}</text>",
+            base + 16.0,
+            html_escape(&level.label)
+        );
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+fn verdict_label(v: ConvergenceVerdict) -> &'static str {
+    match v {
+        ConvergenceVerdict::Converged => "Converged",
+        ConvergenceVerdict::Refining => "Still refining",
+        ConvergenceVerdict::ProbablySingular => "Probable stress singularity",
+    }
+}
+
+/// Whether the report withholds the safety factor.
+#[must_use]
+pub fn safety_factor_withheld(input: &HtmlReportInput<'_>) -> bool {
+    input.convergence.is_some_and(|c| c.safety_factor_withheld)
+}
+
+/// The report as one self-contained HTML document.
+#[must_use]
+pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
+    let study = input.study;
+    let done = input.completed;
+    let sum = &done.summary;
+    let withheld = safety_factor_withheld(input);
+    let mut out = String::with_capacity(32 * 1024);
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    let _ = writeln!(out, "<title>{} — SolidCraft FEA report</title>", html_escape(&study.name));
+    let _ = writeln!(out, "<style>{STYLE}</style>\n</head>\n<body>\n<main>");
+    let _ = writeln!(out, "<h1>{}</h1>", html_escape(&study.name));
+    let _ = writeln!(
+        out,
+        "<div class=\"sub\">Linear static analysis of body <strong>{}</strong> · study <code>{}</code> · SolidCraft {}</div>",
+        html_escape(&done.body),
+        html_escape(&study.id),
+        html_escape(input.solidcraft_version)
+    );
+
+    // Verdict banner.
+    match input.convergence {
+        Some(c) if c.safety_factor_withheld => {
+            let _ = writeln!(
+                out,
+                "<div class=\"banner withheld\" id=\"sf-withheld\"><strong>Safety factor WITHHELD — probable stress singularity</strong>{}</div>",
+                html_escape(&c.explanation)
+            );
+        }
+        Some(c) => {
+            let class = if c.verdict == ConvergenceVerdict::Converged { "ok" } else { "warn" };
+            let _ = writeln!(
+                out,
+                "<div class=\"banner {class}\"><strong>Mesh study: {}</strong> {}</div>",
+                verdict_label(c.verdict),
+                html_escape(&c.explanation)
+            );
+        }
+        None => {
+            out.push_str(
+                "<div class=\"banner warn\">No mesh convergence study was run: these stresses are from a single mesh and are \
+                 unverified. Run the mesh study (Coarse / Medium / Fine) before trusting a peak stress.</div>\n",
+            );
+        }
+    }
+
+    // Results.
+    out.push_str("<h2>Results</h2>\n<table>\n");
+    row(&mut out, "Peak von Mises (nodal averaged)", &mpa(sum.max_von_mises_pa));
+    if sum.surface_max_von_mises_pa > 0.0 {
+        row(&mut out, "Peak von Mises on the surface (nodal averaged)", &mpa(sum.surface_max_von_mises_pa));
+    }
+    let unavg = crate::converge::max_unaveraged_von_mises_pa(sum, done.surface_field.as_ref());
+    row(&mut out, "Peak von Mises (unaveraged, element)", &mpa(unavg));
+    row(&mut out, "Maximum displacement", &mm(sum.max_displacement_m));
+    let sf_text = if withheld {
+        "WITHHELD — probable stress singularity".to_owned()
+    } else if let Some(sf) = input.convergence.and_then(|c| c.safety_factor) {
+        format!("{} (yield / converged-study Fine stress)", fmt_sig(sf))
+    } else if let Some(sf) = sum.min_safety_factor {
+        format!("{} (yield / peak stress, single mesh)", fmt_sig(sf))
+    } else {
+        "— (no yield strength)".to_owned()
+    };
+    row(&mut out, "Safety factor", &sf_text);
+    row(&mut out, "Applied force", &vec3(sum.applied_force_n, "N"));
+    row(&mut out, "Reaction force", &vec3(sum.reaction_force_n, "N"));
+    row(&mut out, "Equilibrium error (relative)", &format!("{:.3e}", sum.equilibrium_error_rel));
+    row(&mut out, "Strain energy", &format!("{} J", fmt_sig(sum.strain_energy_j)));
+    row(
+        &mut out,
+        "Mesh",
+        &format!(
+            "{} nodes, {} elements ({}), {} DOFs, {} equations",
+            sum.node_count,
+            sum.element_count,
+            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            sum.dof_count,
+            sum.equation_count
+        ),
+    );
+    row(&mut out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
+    if let Some(err) = sum.cad_volume_error_rel {
+        row(&mut out, "Volume error against CAD (relative)", &format!("{err:.3e}"));
+    }
+    row(&mut out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+
+    // Trust indicators.
+    out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
+    if let Some(jump) = &sum.stress_jump {
+        out.push_str("<table>\n");
+        row(&mut out, "Stress-jump error indicator (max, relative)", &format!("{:.1}%", jump.max_jump_rel * 100.0));
+        row(&mut out, "Stress-jump error indicator (RMS, relative)", &format!("{:.1}%", jump.rms_jump_rel * 100.0));
+        row(&mut out, "Largest stress jump", &mpa(jump.max_jump_pa));
+        row(&mut out, "Largest jump at", &vec3([jump.max_jump_pos_m[0] * 1e3, jump.max_jump_pos_m[1] * 1e3, jump.max_jump_pos_m[2] * 1e3], "mm"));
+        if !jump.max_jump_faces.is_empty() {
+            row(&mut out, "Largest jump next to faces", &jump.max_jump_faces.join(", "));
+        }
+        out.push_str("</table>\n");
+    } else {
+        out.push_str("<p class=\"sub\">The worker reported no stress-jump statistics.</p>\n");
+    }
+    if let Some(q) = &sum.mesh_quality {
+        out.push_str("<table>\n");
+        row(&mut out, "Scaled Jacobian (min / mean)", &format!("{:.3} / {:.3}", q.min_scaled_jacobian, q.mean_scaled_jacobian));
+        row(&mut out, "Dihedral angles (min / max)", &format!("{:.1}° / {:.1}°", q.min_dihedral_deg, q.max_dihedral_deg));
+        row(&mut out, "Radius ratio (min)", &format!("{:.3}", q.min_radius_ratio));
+        row(&mut out, "Slivers / inadmissible elements", &format!("{} / {}", q.sliver_count, q.inadmissible_count));
+        out.push_str("</table>\n<p class=\"sub\">Elements per scaled-Jacobian bin:</p>\n");
+        out.push_str(&jacobian_histogram_svg(q));
+    } else {
+        let _ = writeln!(out, "<p class=\"sub\">Minimum scaled Jacobian {:.3}.</p>", sum.min_scaled_jacobian);
+    }
+
+    // Convergence.
+    if let Some(c) = input.convergence {
+        out.push_str("<h2>Mesh convergence study</h2>\n");
+        let _ = writeln!(
+            out,
+            "<p class=\"sub\">Tracked: {} · verdict <strong>{}</strong> · displacement change {:.2}% · stress change {:.2}% (Medium → Fine)</p>",
+            html_escape(c.tracked_target.as_deref().unwrap_or("global peak von Mises")),
+            verdict_label(c.verdict),
+            c.disp_change_rel * 100.0,
+            c.stress_change_rel * 100.0
+        );
+        out.push_str(
+            "<table class=\"grid num\"><tr><th>Level</th><th>Element size</th><th>Elements</th><th>Nodes</th><th>DOFs</th>\
+             <th>Max displacement</th><th>Tracked von Mises</th><th>Peak (avg)</th><th>Peak (unavg)</th><th>Stress jump</th>\
+             <th>Min SJ</th><th>Time</th></tr>\n",
+        );
+        for l in &c.levels {
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{:.3}</td><td>{} ms</td></tr>",
+                html_escape(&l.label),
+                mm(l.target_size_m),
+                l.element_count,
+                l.node_count,
+                l.dof_count,
+                mm(l.max_displacement_m),
+                mpa(l.tracked_von_mises_pa),
+                mpa(l.global_max_von_mises_pa),
+                mpa(l.max_unaveraged_von_mises_pa),
+                l.stress_jump_rel * 100.0,
+                l.min_scaled_jacobian,
+                l.elapsed_ms
+            );
+        }
+        out.push_str("</table>\n");
+        out.push_str(&convergence_chart_svg(c));
+    }
+
+    // Setup.
+    out.push_str("<h2>Material</h2>\n<table>\n");
+    let m = input.material;
+    row(&mut out, "Name", &m.name);
+    row(&mut out, "Source", if input.material_from_cad { "CAD body material" } else { "Study override" });
+    row(&mut out, "Young's modulus", &format!("{} GPa", fmt_sig(m.young_pa * 1e-9)));
+    row(&mut out, "Poisson's ratio", &fmt_sig(m.poisson));
+    row(&mut out, "Density", &m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d))));
+    row(&mut out, "Yield strength", &m.yield_pa.map_or_else(|| "—".to_owned(), mpa));
+    out.push_str("</table>\n<h2>Supports</h2>\n");
+    let to_values = |v: Vec<Value>| v;
+    item_rows(&mut out, &to_values(study.constraints.iter().filter_map(|c| serde_json::to_value(c).ok()).collect()));
+    out.push_str("<h2>Loads</h2>\n");
+    item_rows(&mut out, &to_values(study.loads.iter().filter_map(|l| serde_json::to_value(l).ok()).collect()));
+    out.push_str("<h2>Mesh settings</h2>\n<table>\n");
+    row(&mut out, "Target element size", &study.mesh.target_size_m.map_or_else(|| "Automatic".to_owned(), mm));
+    row(&mut out, "Element order", if study.mesh.quadratic { "Quadratic (Tet10)" } else { "Linear (Tet4)" });
+    row(&mut out, "Element cap", &study.mesh.max_tets.to_string());
+    if let Some(layers) = study.mesh.layers_through_thickness {
+        row(&mut out, "Layers through thickness", &fmt_sig(layers));
+    }
+    for local in &study.mesh.local_sizes {
+        row(&mut out, &format!("Local size “{}”", local.name), &format!("{} on {}", mm(local.target_size_m), local.face_names.join(", ")));
+    }
+    out.push_str("</table>\n");
+
+    // Warnings.
+    let mut warnings: Vec<&String> = Vec::new();
+    for w in done.inferred_face_warnings.iter().chain(sum.warnings.iter()) {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    }
+    let _ = writeln!(out, "<h2>Warnings ({})</h2>", warnings.len());
+    if warnings.is_empty() {
+        out.push_str("<p class=\"sub\">None.</p>\n");
+    } else {
+        out.push_str("<ul>\n");
+        for w in warnings {
+            let _ = writeln!(out, "<li>{}</li>", html_escape(w));
+        }
+        out.push_str("</ul>\n");
+    }
+
+    // Screenshot.
+    if let Some(png) = input.screenshot_png.filter(|b| b.starts_with(&PNG_MAGIC) && b.len() <= MAX_SCREENSHOT_BYTES) {
+        out.push_str("<h2>View</h2>\n");
+        let _ = writeln!(out, "<img class=\"shot\" alt=\"Result view\" src=\"data:image/png;base64,{}\">", base64_encode(png));
+    }
+
+    // Reproducibility.
+    out.push_str("<h2>Reproducibility</h2>\n<table>\n");
+    row(&mut out, "SolidCraft version", input.solidcraft_version);
+    row(&mut out, "Wire protocol", &PROTOCOL_VERSION.to_string());
+    if let Some(info) = input.worker_info {
+        row(&mut out, "fea-worker version", &info.worker_version);
+        row(&mut out, "fea-worker git revision", &info.worker_git_rev);
+        row(&mut out, "fieldcraft revision", &info.fieldcraft_rev);
+    }
+    row(&mut out, "Worker fingerprint", if sum.worker_fingerprint.is_empty() { "—" } else { &sum.worker_fingerprint });
+    row(&mut out, "Job id", &sum.job_id);
+    row(&mut out, "Geometry hash", &done.staleness.geometry_hash);
+    row(&mut out, "Mesh hash", &done.staleness.mesh_hash);
+    row(&mut out, "Stiffness hash", &done.staleness.stiffness_hash);
+    row(&mut out, "Solve hash", &done.staleness.solve_hash);
+    row(&mut out, "Result source", if done.cached { "Cache" } else { "Fresh solve" });
+    out.push_str("</table>\n");
+    out.push_str(
+        "<footer>Generated by SolidCraft FEA. Linear elastic, small-displacement analysis: check the assumptions before \
+         relying on these numbers.</footer>\n</main>\n</body>\n</html>\n",
+    );
+    out
+}
+
+/// Render the report and write it to `path` (folders made as needed); returns the bytes written.
+///
+/// # Errors
+/// The file could not be written.
+pub fn write_html_report(input: &HtmlReportInput<'_>, path: &Path) -> Result<usize, String> {
+    let html = render_html_report(input);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create folder `{}`: {e}", parent.display()))?;
+    }
+    std::fs::write(path, html.as_bytes()).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+    Ok(html.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fx_fea_types::{
+        ConvergenceLevel, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMeshSettings, WireResultSummary, WireStressJumpStats,
+    };
+
+    fn study() -> FeaStudy {
+        FeaStudy {
+            id: "bracket".into(),
+            name: "Bracket <load> & \"test\"".into(),
+            body: "Body".into(),
+            material: WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: Some(7850.0), yield_pa: Some(250e6) },
+            mesh: WireMeshSettings::default(),
+            constraints: vec![WireConstraint::Fixed { name: "Clamp<script>".into(), face_names: vec!["F1:-x".into()] }],
+            loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F1:+x".into()], force_n: [1000.0, 0.0, 0.0] }],
+            limits: WireLimits::default(),
+            use_cad_material: true,
+        }
+    }
+
+    fn completed() -> CompletedSolve {
+        let summary: WireResultSummary = serde_json::from_value(serde_json::json!({"protocol_version":2,"job_id":"solve-hash-4",
+            "study_id":"bracket","node_count":1200,"element_count":600,"dof_count":3600,"equation_count":3500,"factor_entries":9,
+            "mesh_volume_m3":1e-5,"cad_volume_error_rel":1e-6,"min_scaled_jacobian":0.42,"straightened_edges":0,"unsnapped_vertices":0,
+            "max_displacement_m":5e-6,"max_von_mises_pa":120e6,"min_safety_factor":2.08,"applied_force_n":[1000.0,0.0,0.0],
+            "reaction_force_n":[-1000.0,0.0,0.0],"equilibrium_error_rel":1e-12,"strain_energy_j":0.0025,"mesh_elapsed_ms":40,
+            "solve_elapsed_ms":15,"warnings":["Thin wall <2 elements>"],"worker_fingerprint":"p2:0.3.0:abc:def",
+            "mesh_quality":{"min_scaled_jacobian":0.42,"mean_scaled_jacobian":0.83,"min_dihedral_deg":11.0,"max_dihedral_deg":158.0,
+                "min_radius_ratio":0.3,"sliver_count":1,"inadmissible_count":0,"jacobian_bins":[0,2,40,200,358]}}))
+        .unwrap();
+        CompletedSolve {
+            study_id: "bracket".into(),
+            body: "Body".into(),
+            cached: true,
+            staleness: StalenessKeys {
+                geometry_hash: "geo-hash-1".into(),
+                mesh_hash: "mesh-hash-2".into(),
+                stiffness_hash: "stiff-hash-3".into(),
+                solve_hash: "solve-hash-4".into(),
+            },
+            inferred_face_warnings: vec!["Pull: bound to inferred face".into()],
+            summary: WireResultSummary {
+                stress_jump: Some(WireStressJumpStats {
+                    max_jump_pa: 30e6,
+                    max_jump_rel: 0.25,
+                    rms_jump_rel: 0.04,
+                    max_jump_pos_m: [0.0, 0.01, 0.0],
+                    max_jump_faces: vec!["F1:+y".into()],
+                    max_unaveraged_von_mises_pa: 150e6,
+                }),
+                ..summary
+            },
+            surface_field: None,
+        }
+    }
+
+    fn report(verdict: ConvergenceVerdict, withheld: bool) -> ConvergenceReport {
+        let level = |label: &str, s: f64| ConvergenceLevel {
+            label: label.into(),
+            target_size_m: 0.002,
+            element_count: 100,
+            node_count: 200,
+            dof_count: 600,
+            max_displacement_m: 5e-6,
+            tracked_von_mises_pa: s,
+            global_max_von_mises_pa: s,
+            max_unaveraged_von_mises_pa: s,
+            stress_jump_rel: 0.2,
+            min_scaled_jacobian: 0.4,
+            solve_hash: label.into(),
+            elapsed_ms: 10,
+        };
+        ConvergenceReport {
+            study_id: "bracket".into(),
+            body: "Body".into(),
+            tracked_target: Some("face F1:<corner>".into()),
+            levels: vec![level("Coarse", 100e6), level("Medium", 140e6), level("Fine", 182e6)],
+            disp_change_rel: 0.002,
+            stress_change_rel: 0.23,
+            verdict,
+            safety_factor_withheld: withheld,
+            safety_factor: (!withheld).then_some(1.37),
+            explanation: "Sharp re-entrant corner <here>".into(),
+        }
+    }
+
+    fn input<'a>(st: &'a FeaStudy, done: &'a CompletedSolve, conv: Option<&'a ConvergenceReport>, info: &'a WireWorkerInfo) -> HtmlReportInput<'a> {
+        HtmlReportInput {
+            solidcraft_version: "9.9.9",
+            worker_info: Some(info),
+            study: st,
+            material: &st.material,
+            material_from_cad: true,
+            completed: done,
+            convergence: conv,
+            screenshot_png: None,
+        }
+    }
+
+    fn info() -> WireWorkerInfo {
+        WireWorkerInfo { protocol_version: 2, worker_version: "0.3.0".into(), worker_git_rev: "abc".into(), fieldcraft_rev: "def".into() }
+    }
+
+    #[test]
+    fn report_carries_full_reproducibility_metadata_and_no_external_links() {
+        let (st, done, info) = (study(), completed(), info());
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.starts_with("<!DOCTYPE html>") && html.trim_end().ends_with("</html>"));
+        for needle in [
+            "9.9.9",
+            "0.3.0",
+            "p2:0.3.0:abc:def",
+            "geo-hash-1",
+            "mesh-hash-2",
+            "stiff-hash-3",
+            "solve-hash-4",
+            "CAD body material",
+            "Steel",
+            "Peak von Mises (nodal averaged)",
+            "120 MPa",
+            "Peak von Mises (unaveraged, element)",
+            "150 MPa",
+            "Reaction force",
+            "Stress-jump error indicator",
+            "25.0%",
+            "F1:+y",
+            "Scaled Jacobian (min / mean)",
+            "<svg",
+            "No mesh convergence study was run",
+            "2.08",
+        ] {
+            assert!(html.contains(needle), "report lacks `{needle}`");
+        }
+        for banned in ["http://", "https://", "<script", "<link", "src=\"//"] {
+            let hits = html.matches(banned).count();
+            let allowed = if banned == "http://" { html.matches("http://www.w3.org/2000/svg").count() } else { 0 };
+            assert_eq!(hits, allowed, "the report must be self-contained: found `{banned}`");
+        }
+        assert!(!html.contains("WITHHELD"));
+    }
+
+    #[test]
+    fn report_escapes_every_user_string() {
+        let (st, done, info) = (study(), completed(), info());
+        let conv = report(ConvergenceVerdict::Refining, false);
+        let html = render_html_report(&input(&st, &done, Some(&conv), &info));
+        assert!(html.contains("Bracket &lt;load&gt; &amp; &quot;test&quot;"));
+        assert!(html.contains("Clamp&lt;script&gt;"));
+        assert!(html.contains("Thin wall &lt;2 elements&gt;"));
+        assert!(html.contains("face F1:&lt;corner&gt;"));
+        assert!(!html.contains("<script>") && !html.contains("<load>") && !html.contains("<corner>"));
+        assert_eq!(html_escape("a&<>\"'\u{7}b"), "a&amp;&lt;&gt;&quot;&#39; b");
+        assert!(html.contains("1.37"), "a refining study keeps its safety factor");
+    }
+
+    #[test]
+    fn a_probable_singularity_withholds_the_safety_factor_prominently() {
+        let (st, done, info) = (study(), completed(), info());
+        let conv = report(ConvergenceVerdict::ProbablySingular, true);
+        let inp = input(&st, &done, Some(&conv), &info);
+        assert!(safety_factor_withheld(&inp));
+        let html = render_html_report(&inp);
+        assert!(html.contains("id=\"sf-withheld\""));
+        assert!(html.contains("WITHHELD — probable stress singularity"));
+        assert!(!html.contains("2.08"), "the single-mesh safety factor must not leak through");
+        assert!(html.contains("Mesh convergence study") && html.contains("<polyline"));
+        assert_eq!(html.matches("<tr><td>Coarse</td>").count() + html.matches("<tr><td>Medium</td>").count(), 2);
+    }
+
+    #[test]
+    fn screenshots_embed_only_real_pngs_and_base64_is_standard() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        let (st, done, info) = (study(), completed(), info());
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend_from_slice(b"rest");
+        let mut inp = input(&st, &done, None, &info);
+        inp.screenshot_png = Some(&png);
+        assert!(render_html_report(&inp).contains(&format!("data:image/png;base64,{}", base64_encode(&png))));
+        let fake = b"<svg onload=alert(1)>".to_vec();
+        inp.screenshot_png = Some(&fake);
+        assert!(!render_html_report(&inp).contains("data:image"));
+
+        let dir = std::env::temp_dir().join(format!("fx-fea-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("r.html");
+        let n = write_html_report(&inp, &path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

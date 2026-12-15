@@ -111,11 +111,33 @@ pub enum CheckOutcome {
     Error(String),
 }
 
+/// One mesh level of a multi-solve run (a convergence study): progress reads are labelled with
+/// it and their fractions mapped into the whole run.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq)]
+struct ProgressLevel {
+    label: String,
+    index: usize,
+    count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProgressLevel {
+    fn apply(&self, mut progress: WireProgress) -> WireProgress {
+        let count = self.count.max(1) as f32;
+        let inner = progress.fraction.filter(|f| f.is_finite()).map_or(0.0, |f| f.clamp(0.0, 1.0));
+        progress.fraction = Some(((self.index as f32 + inner) / count).clamp(0.0, 1.0));
+        progress.message = if progress.message.trim().is_empty() { self.label.clone() } else { format!("{}: {}", self.label, progress.message) };
+        progress
+    }
+}
+
 /// Thread-safe latest-stage progress slot shared between the runner thread and [`FeaSolveJob`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct ProgressSlot {
     inner: std::sync::Arc<std::sync::Mutex<Option<WireProgress>>>,
+    level: std::sync::Arc<std::sync::Mutex<Option<ProgressLevel>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,8 +147,21 @@ impl ProgressSlot {
     }
 
     pub fn set(&self, progress: WireProgress) {
+        let level = self.level.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let progress = match level {
+            Some(level) => level.apply(progress),
+            None => progress,
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(progress);
+    }
+
+    /// Label every later progress report with mesh level `index` of `count` (`Coarse (1/3)`), and
+    /// map its fraction into the whole run; `None` clears the level.
+    pub fn set_level(&self, level: Option<(&str, usize, usize)>) {
+        let level = level.map(|(label, index, count)| ProgressLevel { label: label.to_owned(), index, count });
+        let mut guard = self.level.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = level;
     }
 
     #[must_use]
@@ -147,6 +182,8 @@ impl ProgressSlot {
     }
 
     pub fn set(&self, _progress: WireProgress) {}
+
+    pub fn set_level(&self, _level: Option<(&str, usize, usize)>) {}
 
     #[must_use]
     pub fn get(&self) -> Option<WireProgress> {
@@ -389,6 +426,34 @@ mod native {
         WireSurfaceField::from_bytes(&bytes).ok()
     }
 
+    /// File name of the volume mesh kept in a result's cache entry.
+    pub const VOLUME_VTU_NAME: &str = "mesh.vtu";
+
+    /// Move the worker's volume mesh `results_dir/rel` into `<cache_root>/results/<solve_hash>/mesh.vtu`
+    /// (copying when a rename crosses file systems). A name that leaves the results dir is ignored.
+    fn keep_volume_vtu(cache_root: &Path, solve_hash: &str, results_dir: &Path, rel: &str) {
+        let rel_path = Path::new(rel);
+        let plain = rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || rel.trim().is_empty() {
+            return;
+        }
+        let src = results_dir.join(rel_path);
+        let dir = cache_root.join("results").join(solve_hash);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let dst = dir.join(VOLUME_VTU_NAME);
+        if std::fs::rename(&src, &dst).is_err() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    /// The cached volume mesh for `solve_hash`, if one was exported.
+    pub fn cached_volume_vtu(cache_root: &Path, solve_hash: &str) -> Option<PathBuf> {
+        let path = cache_root.join("results").join(solve_hash).join(VOLUME_VTU_NAME);
+        path.is_file().then_some(path)
+    }
+
     /// Write summary and optional surface field bytes atomically into `<cache_root>/results/<solve_hash>/`,
     /// then prune oldest cache entries beyond caps and orphaned job directories older than 1 hour.
     pub fn write_cached(cache_root: &Path, solve_hash: &str, summary: &WireResultSummary, surface_field_bytes: Option<&[u8]>) -> Result<(), String> {
@@ -611,6 +676,11 @@ mod native {
         let sf_bytes = summary.surface_field_file.as_deref().and_then(|rel| std::fs::read(results_dir.join(rel)).ok());
         let sf = sf_bytes.as_deref().and_then(|b| WireSurfaceField::from_bytes(b).ok());
 
+        // A requested volume mesh moves into the result's cache entry before the job dir goes.
+        if let Some(rel) = summary.volume_vtu_file.as_deref() {
+            keep_volume_vtu(cache_root, solve_hash, &results_dir, rel);
+        }
+
         let _ = std::fs::remove_dir_all(&job_dir);
         Ok((summary, sf, sf_bytes))
     }
@@ -677,6 +747,37 @@ pub(crate) fn require_worker_info(explicit_worker: Option<&str>) -> Result<(std:
                 Err(SolveFailure::plain(msg))
             }
         }
+    }
+}
+
+/// The sidecar cache root: `explicit`, else `FX_FEA_CACHE_DIR`, else the platform cache folder.
+///
+/// # Errors
+/// No cache folder in the browser build.
+pub fn resolve_cache_root(explicit_cache_dir: Option<&str>) -> Result<std::path::PathBuf, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::resolve_cache_dir(explicit_cache_dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = explicit_cache_dir;
+        Err("the browser build has no FEA cache folder".to_owned())
+    }
+}
+
+/// The cached volume mesh (`mesh.vtu`) for `solve_hash`, if one was exported.
+#[must_use]
+pub fn cached_volume_vtu(solve_hash: &str, explicit_cache_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cache_root = native::resolve_cache_dir(explicit_cache_dir).ok()?;
+        native::cached_volume_vtu(&cache_root, solve_hash)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (solve_hash, explicit_cache_dir);
+        None
     }
 }
 
@@ -850,6 +951,118 @@ impl Drop for FeaSolveJob {
     }
 }
 
+/// What a convergence study tracks and where it runs (see [`crate::converge::run_convergence_study`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConvergeRequest {
+    /// Track the peak averaged von Mises stress on this CAD face.
+    pub face_name: Option<String>,
+    /// Track the stress at the exterior node nearest this point (metres).
+    pub probe_point_m: Option<[f64; 3]>,
+    pub worker_bin: Option<String>,
+    pub cache_dir: Option<String>,
+}
+
+type ConvergeOutcome = Result<(fx_fea_types::ConvergenceReport, CompletedSolve), SolveFailure>;
+
+/// Non-blocking background 3-level mesh convergence study for desktop UI threads.
+pub struct FeaConvergeJob {
+    pub study_id: String,
+    pub session_uid: u64,
+    pub doc_revision: u64,
+    cancel: CancelHandle,
+    progress: ProgressSlot,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<ConvergeOutcome>,
+    #[cfg(target_arch = "wasm32")]
+    immediate: Option<ConvergeOutcome>,
+}
+
+impl FeaConvergeJob {
+    /// Spawn a background convergence study tagged with `(session_uid, doc_revision)`.
+    pub fn start(
+        doc_json: String,
+        study: fx_fea_types::FeaStudy,
+        doc_revision: u64,
+        session_uid: u64,
+        tolerance: solidcraft_exchange::Tolerance,
+        request: ConvergeRequest,
+    ) -> Self {
+        let study_id = study.id.clone();
+        let cancel = CancelHandle::new();
+        let progress = ProgressSlot::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel_bg = cancel.clone();
+            let progress_bg = progress.clone();
+            let _ = std::thread::Builder::new().name("fx-fea-converge".into()).spawn(move || {
+                let outcome = crate::converge::run_convergence_study(
+                    &doc_json,
+                    &study,
+                    tolerance,
+                    request.worker_bin.as_deref(),
+                    request.cache_dir.as_deref(),
+                    request.face_name.as_deref(),
+                    request.probe_point_m,
+                    Some(&cancel_bg),
+                    Some(&progress_bg),
+                );
+                let _ = tx.send(outcome);
+            });
+            Self { study_id, session_uid, doc_revision, cancel, progress, rx }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (doc_json, study, tolerance, request);
+            Self {
+                study_id,
+                session_uid,
+                doc_revision,
+                cancel,
+                progress,
+                immediate: Some(Err(SolveFailure::plain(
+                    "sim.converge requires the native fea-worker process and is not available in the browser build yet",
+                ))),
+            }
+        }
+    }
+
+    /// Latest progress, labelled with its mesh level (`Coarse (1/3): …`).
+    #[must_use]
+    pub fn progress(&self) -> Option<WireProgress> {
+        self.progress.get()
+    }
+
+    /// Cancel the running study (closing the current worker's stdin).
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Non-blocking poll for completion.
+    pub fn try_poll(&mut self) -> Option<ConvergeOutcome> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(SolveFailure::plain("FEA convergence thread terminated unexpectedly")))
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.immediate.take()
+        }
+    }
+}
+
+impl Drop for FeaConvergeJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// Non-blocking background staleness, broken-BC, and cache-hit checker for desktop UI threads.
 pub struct FeaCheckJob {
     pub session_uid: u64,
@@ -936,6 +1149,23 @@ mod tests {
         assert!(remaining.contains(&"hash-4".to_owned()), "newest hash should remain: {remaining:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_levels_label_messages_and_map_fractions_into_the_whole_run() {
+        let slot = ProgressSlot::new();
+        slot.set_level(Some(("Medium (2/3)", 1, 3)));
+        slot.set(WireProgress { stage: fx_fea_types::WireStage::Solving, message: "Factorizing".into(), fraction: Some(0.5) });
+        let p = slot.get().unwrap();
+        assert_eq!(p.message, "Medium (2/3): Factorizing");
+        assert!((p.fraction.unwrap() - 0.5).abs() < 1e-6, "{p:?}");
+        slot.set(WireProgress { stage: fx_fea_types::WireStage::Meshing, message: String::new(), fraction: None });
+        let p = slot.get().unwrap();
+        assert_eq!(p.message, "Medium (2/3)");
+        assert!((p.fraction.unwrap() - 1.0 / 3.0).abs() < 1e-6);
+        slot.set_level(None);
+        slot.set(WireProgress { stage: fx_fea_types::WireStage::Solving, message: "plain".into(), fraction: Some(f32::NAN) });
+        assert_eq!(slot.get().unwrap().message, "plain");
     }
 
     #[test]

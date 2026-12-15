@@ -758,3 +758,230 @@ fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2d-bar");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "trust-bar",
+            "name": "Trust <Bar>",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // A uniform bar is exact on every mesh: the study converges and keeps the safety factor 25.
+    let conv = run(&mut s, "sim.converge", json!({"study_id": "trust-bar", "face_name": "F1:+x", "worker_bin": wb, "cache_dir": cd}));
+    let report = &conv["report"];
+    let levels = report["levels"].as_array().unwrap();
+    assert_eq!(levels.iter().map(|l| l["label"].as_str().unwrap()).collect::<Vec<_>>(), ["Coarse", "Medium", "Fine"]);
+    let sizes: Vec<f64> = levels.iter().map(|l| l["target_size_m"].as_f64().unwrap()).collect();
+    assert!((sizes[0] - 0.009).abs() < 1e-12 && (sizes[1] - 0.006).abs() < 1e-12 && (sizes[2] - 0.0039).abs() < 1e-12, "{sizes:?}");
+    let elements: Vec<u64> = levels.iter().map(|l| l["element_count"].as_u64().unwrap()).collect();
+    assert!(elements[0] < elements[2], "Fine must have more elements than Coarse: {elements:?}");
+    assert_eq!(report["verdict"], "converged", "{report}");
+    assert_eq!(report["safety_factor_withheld"], false);
+    let sf = report["safety_factor"].as_f64().unwrap();
+    assert!((sf - 25.0).abs() / 25.0 < 1e-3, "safety factor {sf}");
+    assert_eq!(conv["fine_summary"]["element_count"], levels[2]["element_count"]);
+    assert_eq!(conv["staleness"]["solve_hash"], levels[2]["solve_hash"]);
+
+    // Surface .vtu into an explicit path.
+    let vtu_path = cache_dir.join("out").join("bar.vtu");
+    let vtu =
+        run(&mut s, "sim.export.vtu", json!({"study_id": "trust-bar", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(vtu["volumetric"], false);
+    let xml = std::fs::read_to_string(&vtu_path).unwrap();
+    assert_eq!(vtu["bytes"].as_u64().unwrap() as usize, xml.len());
+    assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\"") && xml.contains("Name=\"von_mises_avg_pa\"") && xml.contains("Name=\"cad_face_id\""));
+
+    // Default export folder: <cache>/exports/<study>.vtu.
+    let vtu_default = run(&mut s, "sim.export.vtu", json!({"study_id": "trust-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(PathBuf::from(vtu_default["path"].as_str().unwrap()), cache_dir.join("exports").join("trust-bar.vtu"));
+
+    // Volume mesh: must now be written by fea-worker as volumetric Tet10 VTU (cell type 24).
+    let vol_vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "trust-bar", "volumetric": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(vol_vtu["volumetric"], true);
+    let vol_text = std::fs::read_to_string(vol_vtu["path"].as_str().unwrap()).unwrap();
+    assert!(
+        vol_text.contains("<VTKFile type=\"UnstructuredGrid\"")
+            && vol_text.contains("Name=\"von_mises_elem_max_pa\"")
+            && vol_text.contains("24"),
+        "expected volumetric Tet10 VTU XML"
+    );
+
+    // Confirm Phase 2D mesh_quality histogram and stress_jump stats came back from fea-worker.
+    let mq = &conv["fine_summary"]["mesh_quality"];
+    let bins = mq["jacobian_bins"].as_array().expect("mesh_quality.jacobian_bins");
+    let bin_sum: u64 = bins.iter().map(|v| v.as_u64().unwrap()).sum();
+    assert_eq!(bin_sum, conv["fine_summary"]["element_count"].as_u64().unwrap());
+    let sj = &conv["fine_summary"]["stress_jump"];
+    assert!(sj["max_jump_rel"].as_f64().unwrap() < 1e-2, "uniform bar should have near-zero stress jump: {sj}");
+
+    // HTML report with the mesh study included.
+    let html_path = cache_dir.join("out").join("bar.html");
+    let rep = run(
+        &mut s,
+        "sim.report.html",
+        json!({"study_id": "trust-bar", "out_path": html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
+    );
+    assert_eq!(rep["safety_factor_withheld"], false);
+    assert_eq!(rep["solve_hash"], levels[2]["solve_hash"], "the report shows the Fine level, served from the mesh study's cache");
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("Trust &lt;Bar&gt;") && html.contains(levels[2]["solve_hash"].as_str().unwrap()));
+    assert!(html.contains("Mesh convergence study") && html.contains("Converged"));
+
+    // Bad inputs are refused before any work.
+    let bad_shot = cache_dir.join("not-a-png.png");
+    std::fs::write(&bad_shot, b"GIF89a").unwrap();
+    assert!(s.execute("sim.report.html", &json!({"study_id": "trust-bar", "screenshot_path": bad_shot.to_string_lossy()})).is_err());
+    assert!(s.execute("sim.converge", &json!({"study_id": "trust-bar", "probe_point_m": [f64::MAX, 0.0, 0.0]})).is_err());
+    assert!(s.execute("sim.export.vtu", &json!({"study_id": "missing"})).is_err());
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_withheld() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2d-singularity");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    // --- Gate A: Smooth stress concentration (quarter plate with circular hole) converges cleanly ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterPlate"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, 0], [60, 0]], "ids": ["bot"]}));
+        run(&mut s, "sketch.line", json!({"points": ["bot.end", [60, 20]], "ids": ["right"]}));
+        run(&mut s, "sketch.line", json!({"points": ["right.end", [0, 20]], "ids": ["top"]}));
+        run(&mut s, "sketch.line", json!({"points": ["top.end", [0, 6]], "ids": ["left"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "bot.start", "end": "left.end", "id": "hole"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 6, "body_name": "Plate"}));
+
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "conv-plate-hole",
+                "name": "Converging Plate with Hole",
+                "body": "Plate",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {
+                    "target_size_m": 0.006,
+                    "quadratic": true,
+                    "max_tets": 150000,
+                    "layers_through_thickness": 2.0,
+                    "local_sizes": [{"name": "HoleRefine", "face_names": ["F2:side:hole"], "target_size_m": 0.0018}]
+                },
+                "constraints": [
+                    {"kind": "symmetry", "name": "SymX", "face_names": ["F2:side:left"]},
+                    {"kind": "symmetry", "name": "SymY", "face_names": ["F2:side:bot"]},
+                    {"kind": "frictionless", "name": "ZSlide", "face_names": ["F2:start"]}
+                ],
+                "loads": [{"kind": "pressure", "name": "Tension", "face_names": ["F2:side:right"], "pressure_pa": -10e6}]
+            }),
+        );
+
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "conv-plate-hole", "worker_bin": wb, "cache_dir": cd}));
+        let report = &conv["report"];
+        let lvls = report["levels"].as_array().unwrap();
+        let stresses_mpa: Vec<f64> = lvls.iter().map(|l| l["tracked_von_mises_pa"].as_f64().unwrap() * 1e-6).collect();
+        eprintln!(
+            "Phase 2D Plate-with-Hole convergence: verdict={} disp_chg={:.2}% stress_chg={:.2}% stresses_mpa={stresses_mpa:?} sf={:?}",
+            report["verdict"],
+            report["disp_change_rel"].as_f64().unwrap() * 100.0,
+            report["stress_change_rel"].as_f64().unwrap() * 100.0,
+            report["safety_factor"]
+        );
+        assert_eq!(report["verdict"], "converged", "plate with hole should converge cleanly: {report}");
+        assert_eq!(report["safety_factor_withheld"], false);
+        assert!(report["safety_factor"].as_f64().is_some_and(|sf| sf > 5.0 && sf < 9.0));
+    }
+
+    // --- Gate B: Sharp 90-degree re-entrant L-bracket corner -> ProbablySingular & SF withheld ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+
+        // Sharp L-bracket in XY: outer legs 50x50 mm, leg thickness 15 mm, sharp 90-degree inner corner at (15, 15).
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "LProfile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["bot"]}));
+        run(&mut s, "sketch.line", json!({"points": ["bot.end", [50, 15]], "ids": ["tip"]}));
+        run(&mut s, "sketch.line", json!({"points": ["tip.end", [15, 15]], "ids": ["inner_h"]}));
+        run(&mut s, "sketch.line", json!({"points": ["inner_h.end", [15, 50]], "ids": ["inner_v"]}));
+        run(&mut s, "sketch.line", json!({"points": ["inner_v.end", [0, 50]], "ids": ["top"]}));
+        run(&mut s, "sketch.line", json!({"points": ["top.end", "bot.start"], "ids": ["back"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 12, "body_name": "LBracket"}));
+
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "sharp-l-bracket",
+                "name": "Sharp L-Bracket Singularity",
+                "body": "LBracket",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {
+                    "target_size_m": 0.008,
+                    "quadratic": true,
+                    "max_tets": 180000,
+                    "layers_through_thickness": 2.0,
+                    "local_sizes": [{"name": "CornerRefine", "face_names": ["F2:side:inner_h", "F2:side:inner_v"], "target_size_m": 0.004}]
+                },
+                "constraints": [{"kind": "fixed", "name": "TopClamp", "face_names": ["F2:side:top"]}],
+                "loads": [{"kind": "force_on_faces", "name": "TipPull", "face_names": ["F2:side:tip"], "force_n": [0.0, -500.0, 0.0]}]
+            }),
+        );
+
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "sharp-l-bracket", "worker_bin": wb, "cache_dir": cd}));
+        let report = &conv["report"];
+        let lvls = report["levels"].as_array().unwrap();
+        let stresses_mpa: Vec<f64> = lvls.iter().map(|l| l["tracked_von_mises_pa"].as_f64().unwrap() * 1e-6).collect();
+        let jumps: Vec<f64> = lvls.iter().map(|l| l["stress_jump_rel"].as_f64().unwrap()).collect();
+        eprintln!(
+            "Phase 2D Sharp L-Bracket singularity: verdict={} disp_chg={:.2}% stress_chg={:.2}% stresses_mpa={stresses_mpa:?} jumps={jumps:?} withheld={} sf={:?}",
+            report["verdict"],
+            report["disp_change_rel"].as_f64().unwrap() * 100.0,
+            report["stress_change_rel"].as_f64().unwrap() * 100.0,
+            report["safety_factor_withheld"],
+            report["safety_factor"]
+        );
+        assert_eq!(report["verdict"], "probably_singular", "sharp 90-deg re-entrant corner must flag probably_singular: {report}");
+        assert_eq!(report["safety_factor_withheld"], true);
+        assert!(report["safety_factor"].is_null(), "safety factor must be withheld for singular corner");
+
+        // HTML report must withhold safety factor and include versions, hashes, warnings & convergence table.
+        let html_path = cache_dir.join("out").join("l_bracket_singular.html");
+        let rep = run(
+            &mut s,
+            "sim.report.html",
+            json!({
+                "study_id": "sharp-l-bracket",
+                "out_path": html_path.to_string_lossy(),
+                "include_convergence": true,
+                "worker_bin": wb,
+                "cache_dir": cd
+            }),
+        );
+        assert_eq!(rep["safety_factor_withheld"], true);
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("WITHHELD"), "HTML report must prominently state WITHHELD for singular corner");
+        assert!(html.contains("cd61ee70") && html.contains("<svg"), "HTML report must include FieldCraft rev and inline SVG charts");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

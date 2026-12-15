@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 pub mod cad_material;
+pub mod converge;
+pub mod export_vtu;
+pub mod report_html;
 pub mod schema;
 pub mod worker;
 
@@ -15,7 +18,8 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES, PROTOCOL_VERSION,
-    WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, compute_staleness_keys_with_material,
+    StalenessKeys, WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireWorkerInfo,
+    compute_staleness_keys_with_material,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -26,8 +30,9 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimPanelParams, SimPanelResult, SimPingParams, SimPingResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult,
-    SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
+    SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult,
+    SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams,
+    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -38,6 +43,12 @@ const CREATE_CMD: &str = "sim.study.create";
 const UPDATE_CMD: &str = "sim.study.update";
 const DELETE_CMD: &str = "sim.study.delete";
 const SOLVE_CMD: &str = "sim.solve";
+const CONVERGE_CMD: &str = "sim.converge";
+const EXPORT_VTU_CMD: &str = "sim.export.vtu";
+const REPORT_HTML_CMD: &str = "sim.report.html";
+
+/// SolidCraft's version (the workspace's), as reports record it.
+pub const SOLIDCRAFT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PANEL_CONTRACT: TypedContract<SimPanelParams> = TypedContract::new();
 const PING_CONTRACT: TypedContract<SimPingParams> = TypedContract::new();
@@ -46,6 +57,11 @@ const CREATE_CONTRACT: TypedContract<SimStudyCreateParams> = TypedContract::new(
 const UPDATE_CONTRACT: TypedContract<SimStudyUpdateParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<SimStudyDeleteParams> = TypedContract::new();
 const SOLVE_CONTRACT: TypedContract<SimSolveParams> = TypedContract::new();
+const CONVERGE_CONTRACT: TypedContract<SimConvergeParams> = TypedContract::new();
+const EXPORT_VTU_CONTRACT: TypedContract<SimExportVtuParams> = TypedContract::new();
+const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::new();
+/// Longest file path a command accepts.
+const MAX_PATH_LEN: usize = 4096;
 
 const MAX_NAME_LEN: usize = 128;
 const MAX_TETS_LIMIT: usize = 5_000_000;
@@ -112,6 +128,27 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SOLVE_CONTRACT)
         .output(output_schema_for::<SimSolveResult>)
         .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads? -> study_id, body, cached, staleness, inferred_face_warnings, summary"),
+    CommandSpec::new(CONVERGE_CMD, "Mesh Convergence Study", solidcraft_engine::checked!("sim.converge", run_study_converge))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&CONVERGE_CONTRACT)
+        .output(output_schema_for::<SimConvergeResult>)
+        .params("study_id, face_name?, probe_point_m? ([x, y, z] m), worker_bin?, cache_dir? -> study_id, body, report, fine_summary, staleness"),
+    CommandSpec::new(EXPORT_VTU_CMD, "Export Simulation VTU", solidcraft_engine::checked!("sim.export.vtu", run_export_vtu))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&EXPORT_VTU_CONTRACT)
+        .output(output_schema_for::<SimExportVtuResult>)
+        .params("study_id, out_path? (default <cache>/exports/<study>.vtu), volumetric?, worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash"),
+    CommandSpec::new(REPORT_HTML_CMD, "Simulation HTML Report", solidcraft_engine::checked!("sim.report.html", run_report_html))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&REPORT_HTML_CONTRACT)
+        .output(output_schema_for::<SimReportHtmlResult>)
+        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir? -> path, bytes, solve_hash, safety_factor_withheld"),
 ];
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
@@ -579,8 +616,7 @@ pub fn load_faces(load: &WireLoad) -> Option<(&str, &[String])> {
 /// The material `study` solves with, given the CAD body's (`cad`): a CAD material that would not
 /// validate falls back to the study's own.
 fn resolve_material(study: &FeaStudy, cad: Option<WireMaterial>) -> WireMaterial {
-    let cad = cad.filter(|m| validate_material("", m).is_ok());
-    cad_material::effective_material(study, cad.as_ref())
+    solved_material(study, cad).0
 }
 
 fn inspect_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -> (Vec<(String, String)>, Vec<String>) {
@@ -691,6 +727,109 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     CheckOutcome::Stale { keys: staleness }
 }
 
+/// A study's geometry, face bindings, worker identity and solved-with material, read once from
+/// the design so several solves (a convergence study's mesh levels) can share it.
+pub(crate) struct PreparedStudy {
+    pub(crate) adapted: fx_fea_exchange::AdaptedBody,
+    pub(crate) inferred_face_warnings: Vec<String>,
+    pub(crate) solver_fingerprint: String,
+    pub(crate) material: WireMaterial,
+    /// `material` is the body's CAD material (else the study's own).
+    pub(crate) material_from_cad: bool,
+    /// The worker's identity (`None` where no worker runs: the browser).
+    pub(crate) worker_info: Option<WireWorkerInfo>,
+    /// The kernel's size of the body (its bounding-box diagonal) in metres.
+    pub(crate) body_size_m: f64,
+}
+
+pub(crate) fn prepare_study(
+    doc_json: &str,
+    study: &FeaStudy,
+    tolerance: Tolerance,
+    worker_bin: Option<&str>,
+    cancel: Option<&CancelHandle>,
+) -> std::result::Result<PreparedStudy, SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
+    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
+    let snapshot =
+        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| SolveFailure::plain(format!("exchange snapshot failed: {e}")))?;
+    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
+    let body_size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == study.body).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
+
+    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
+    let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let worker_info = Some(worker::require_worker_info(worker_bin)?.1);
+    #[cfg(target_arch = "wasm32")]
+    let worker_info: Option<WireWorkerInfo> = {
+        let _ = worker_bin;
+        None
+    };
+    let solver_fingerprint = worker_info.as_ref().map(WireWorkerInfo::cache_fingerprint).unwrap_or_default();
+
+    let (material, material_from_cad) = solved_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
+    Ok(PreparedStudy { adapted, inferred_face_warnings, solver_fingerprint, material, material_from_cad, worker_info, body_size_m })
+}
+
+impl PreparedStudy {
+    /// The staleness keys `study` (perhaps a convergence level of it) solves under.
+    pub(crate) fn staleness(&self, study: &FeaStudy) -> StalenessKeys {
+        compute_staleness_keys_with_material(&self.adapted.geometry_hash, study, &self.material, &self.solver_fingerprint)
+    }
+}
+
+/// The material `study` solves with given the CAD body's (`cad`), and whether it is that CAD
+/// material (else the study's own override).
+#[must_use]
+pub fn solved_material(study: &FeaStudy, cad: Option<WireMaterial>) -> (WireMaterial, bool) {
+    let cad = cad.filter(|m| validate_material("", m).is_ok());
+    let from_cad = study.use_cad_material && cad.is_some();
+    (cad_material::effective_material(study, cad.as_ref()), from_cad)
+}
+
+/// Solve `study` on already prepared geometry (its mesh settings may differ from the stored
+/// study's: a convergence level).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_prepared(
+    prepared: &PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    bypass_cache: bool,
+    export_volume_vtu: bool,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> std::result::Result<CompletedSolve, SolveFailure> {
+    let staleness = prepared.staleness(study);
+    let job = WireJob {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: staleness.solve_hash.clone(),
+        study_id: study.id.clone(),
+        geometry: prepared.adapted.geometry.clone(),
+        material: prepared.material.clone(),
+        mesh: study.mesh.clone(),
+        constraints: study.constraints.clone(),
+        loads: study.loads.clone(),
+        limits: study.limits.clone(),
+        export_volume_vtu,
+    };
+
+    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
+
+    Ok(CompletedSolve {
+        study_id: study.id.clone(),
+        body: prepared.adapted.body_name.clone(),
+        cached,
+        staleness,
+        inferred_face_warnings: prepared.inferred_face_warnings.clone(),
+        summary,
+        surface_field,
+    })
+}
+
 /// Core study pipeline (safe to call off the window thread via [`worker::FeaSolveJob`]).
 #[allow(clippy::too_many_arguments)]
 pub fn run_study_pipeline(
@@ -703,42 +842,8 @@ pub fn run_study_pipeline(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> std::result::Result<CompletedSolve, SolveFailure> {
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Err(SolveFailure::cancelled());
-    }
-    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
-    let snapshot =
-        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| SolveFailure::plain(format!("exchange snapshot failed: {e}")))?;
-    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| SolveFailure::plain(format!("exchange adaptation failed: {e}")))?;
-
-    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
-    let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let solver_fingerprint = {
-        let (_bin, info) = worker::require_worker_info(worker_bin)?;
-        info.cache_fingerprint()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let solver_fingerprint = String::new();
-
-    let material = resolve_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
-    let staleness = compute_staleness_keys_with_material(&adapted.geometry_hash, study, &material, &solver_fingerprint);
-    let job = WireJob {
-        protocol_version: PROTOCOL_VERSION,
-        job_id: staleness.solve_hash.clone(),
-        study_id: study.id.clone(),
-        geometry: adapted.geometry,
-        material,
-        mesh: study.mesh.clone(),
-        constraints: study.constraints.clone(),
-        loads: study.loads.clone(),
-        limits: study.limits.clone(),
-    };
-
-    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
-
-    Ok(CompletedSolve { study_id: study.id.clone(), body: adapted.body_name, cached, staleness, inferred_face_warnings, summary, surface_field })
+    let prepared = prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
+    solve_prepared(&prepared, study, worker_bin, cache_dir, bypass_cache, false, cancel, progress)
 }
 
 fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
@@ -773,13 +878,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     let doc_json = s.doc.to_json();
     let completed =
         run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
-            .map_err(|fail| {
-                if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
-                    bad(SOLVE_CMD, fail.to_string())
-                } else {
-                    EngineError::Other(fail.to_string())
-                }
-            })?;
+            .map_err(|fail| solve_error(SOLVE_CMD, &fail))?;
 
     reply(
         SOLVE_CMD,
@@ -790,6 +889,173 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
             staleness: completed.staleness,
             inferred_face_warnings: completed.inferred_face_warnings,
             summary: completed.summary,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// A failed solve as a command error: a broken face binding is the caller's to fix.
+fn solve_error(cmd: &str, fail: &SolveFailure) -> EngineError {
+    if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
+        bad(cmd, fail.to_string())
+    } else {
+        EngineError::Other(fail.to_string())
+    }
+}
+
+/// A file path parameter: non-empty, at most [`MAX_PATH_LEN`] bytes, no control characters.
+fn validate_path_text(cmd: &str, field: &str, path: &str) -> Result<()> {
+    if path.trim().is_empty() {
+        return Err(bad(cmd, format!("`{field}` must not be empty")));
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Err(bad(cmd, format!("`{field}` is longer than {MAX_PATH_LEN} bytes")));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(bad(cmd, format!("`{field}` must not contain control characters")));
+    }
+    Ok(())
+}
+
+/// The stored study `study_id`, validated.
+fn stored_study(cmd: &str, s: &Session, study_id: &str) -> Result<FeaStudy> {
+    validate_non_empty_text(cmd, "study_id", study_id)?;
+    let (data, _) = read_workspace_data(cmd, s)?;
+    let study = data.studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| bad(cmd, format!("no study `{study_id}`")))?;
+    validate_study(cmd, &study)?;
+    Ok(study)
+}
+
+/// The output path: the given one, else `<cache>/exports/<study>.<ext>`.
+fn output_path(cmd: &str, out_path: Option<&str>, cache_dir: Option<&str>, study_id: &str, ext: &str) -> Result<std::path::PathBuf> {
+    match out_path {
+        Some(p) => Ok(std::path::PathBuf::from(p)),
+        None => export_vtu::default_export_path(cache_dir, study_id, ext).map_err(|e| EngineError::Other(format!("{cmd}: {e}"))),
+    }
+}
+
+fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimConvergeParams = parse_params(CONVERGE_CMD, p)?;
+    if let Some(face) = &params.face_name {
+        validate_non_empty_text(CONVERGE_CMD, "face_name", face)?;
+    }
+    if let Some(point) = &params.probe_point_m {
+        validate_point(CONVERGE_CMD, "probe_point_m", point)?;
+    }
+    let study = stored_study(CONVERGE_CMD, s, &params.study_id)?;
+    let doc_json = s.doc.to_json();
+    let (report, fine) = converge::run_convergence_study(
+        &doc_json,
+        &study,
+        default_exchange_tolerance(),
+        params.worker_bin.as_deref(),
+        params.cache_dir.as_deref(),
+        params.face_name.as_deref().map(str::trim),
+        params.probe_point_m,
+        None,
+        None,
+    )
+    .map_err(|fail| solve_error(CONVERGE_CMD, &fail))?;
+    reply(
+        CONVERGE_CMD,
+        SimConvergeResult {
+            study_id: fine.study_id,
+            body: fine.body,
+            report,
+            fine_summary: fine.summary,
+            staleness: fine.staleness,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimExportVtuParams = parse_params(EXPORT_VTU_CMD, p)?;
+    if let Some(out) = &params.out_path {
+        validate_path_text(EXPORT_VTU_CMD, "out_path", out)?;
+    }
+    let study = stored_study(EXPORT_VTU_CMD, s, &params.study_id)?;
+    let cache_dir = params.cache_dir.as_deref();
+    let path = output_path(EXPORT_VTU_CMD, params.out_path.as_deref(), cache_dir, &study.id, "vtu")?;
+    let doc_json = s.doc.to_json();
+    let export = export_vtu::export_study_vtu(
+        &doc_json,
+        &study,
+        default_exchange_tolerance(),
+        params.worker_bin.as_deref(),
+        cache_dir,
+        Some(&path),
+        params.volumetric,
+        None,
+        None,
+    )
+    .map_err(|fail| solve_error(EXPORT_VTU_CMD, &fail))?;
+    reply(
+        EXPORT_VTU_CMD,
+        SimExportVtuResult {
+            path: export.path.to_string_lossy().into_owned(),
+            bytes: export.bytes,
+            volumetric: export.volumetric,
+            solve_hash: export.solve_hash,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// Read a PNG screenshot to embed: at most [`report_html::MAX_SCREENSHOT_BYTES`], PNG signature.
+fn read_screenshot(cmd: &str, path: &str) -> Result<Vec<u8>> {
+    let len = std::fs::metadata(path).map_err(|e| bad(cmd, format!("`screenshot_path` `{path}`: {e}")))?.len();
+    if usize::try_from(len).map_or(true, |n| n > report_html::MAX_SCREENSHOT_BYTES) {
+        return Err(bad(cmd, format!("`screenshot_path` is larger than {} bytes", report_html::MAX_SCREENSHOT_BYTES)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| bad(cmd, format!("`screenshot_path` `{path}`: {e}")))?;
+    if !bytes.starts_with(&report_html::PNG_MAGIC) || bytes.len() > report_html::MAX_SCREENSHOT_BYTES {
+        return Err(bad(cmd, "`screenshot_path` is not a PNG image"));
+    }
+    Ok(bytes)
+}
+
+fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimReportHtmlParams = parse_params(REPORT_HTML_CMD, p)?;
+    if let Some(out) = &params.out_path {
+        validate_path_text(REPORT_HTML_CMD, "out_path", out)?;
+    }
+    if let Some(shot) = &params.screenshot_path {
+        validate_path_text(REPORT_HTML_CMD, "screenshot_path", shot)?;
+    }
+    let study = stored_study(REPORT_HTML_CMD, s, &params.study_id)?;
+    let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
+    let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
+    let path = output_path(REPORT_HTML_CMD, params.out_path.as_deref(), cache_dir, &study.id, "html")?;
+
+    let doc_json = s.doc.to_json();
+    let failed = |fail: SolveFailure| solve_error(REPORT_HTML_CMD, &fail);
+    let prepared = prepare_study(&doc_json, &study, default_exchange_tolerance(), worker_bin, None).map_err(failed)?;
+    let (completed, convergence) = if params.include_convergence {
+        let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, None, None).map_err(failed)?;
+        (fine, Some(report))
+    } else {
+        (solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, None, None).map_err(failed)?, None)
+    };
+    let input = report_html::HtmlReportInput {
+        solidcraft_version: SOLIDCRAFT_VERSION,
+        worker_info: prepared.worker_info.as_ref(),
+        study: &study,
+        material: &prepared.material,
+        material_from_cad: prepared.material_from_cad,
+        completed: &completed,
+        convergence: convergence.as_ref(),
+        screenshot_png: screenshot.as_deref(),
+    };
+    let safety_factor_withheld = report_html::safety_factor_withheld(&input);
+    let bytes = report_html::write_html_report(&input, &path).map_err(|e| EngineError::Other(format!("{REPORT_HTML_CMD}: {e}")))?;
+    reply(
+        REPORT_HTML_CMD,
+        SimReportHtmlResult {
+            path: path.to_string_lossy().into_owned(),
+            bytes,
+            solve_hash: completed.staleness.solve_hash,
+            safety_factor_withheld,
             param_warnings: Vec::new(),
         },
     )

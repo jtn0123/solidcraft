@@ -2,7 +2,9 @@
 //!
 //! Holds the floating Simulation card, shared face-picking bridge, non-blocking off-thread
 //! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the banded 3D
-//! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe.
+//! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
+//! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
+//! singularity, and `.vtu` / HTML report exports of the results on screen.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -11,8 +13,10 @@ pub mod overlay;
 pub mod panel;
 pub mod pins;
 
-use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, FeaCheckJob, FeaSolveJob};
-use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress};
+use std::path::PathBuf;
+
+use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob};
+use fx_fea_types::{ConvergenceReport, FeaStudy, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireProgress};
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_viewport::AnalysisMode;
@@ -123,8 +127,27 @@ pub struct State {
     pub last_seen_study_id: Option<String>,
     pub status: ResultStatus,
     pub active_progress: Option<WireProgress>,
+    /// The selected study's last 3-level mesh study (cleared with the results' identity).
+    pub last_convergence: Option<ConvergenceReport>,
+    /// Why the last mesh study failed (the results on screen stay).
+    pub last_converge_error: Option<String>,
+    /// Where the last export was saved, or why it failed.
+    pub last_export_notice: Option<String>,
+    /// `last_export_notice` reports a failure.
+    pub export_notice_is_error: bool,
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
+    converge_job: Option<FeaConvergeJob>,
+}
+
+/// What the panel's headline safety factor shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeadlineSafetyFactor {
+    /// No yield strength, or no results.
+    None,
+    Value(f64),
+    /// The mesh study found a probable stress singularity: no safety factor is shown.
+    Withheld,
 }
 
 impl Default for State {
@@ -169,8 +192,13 @@ impl Default for State {
             last_seen_study_id: None,
             status: ResultStatus::Empty,
             active_progress: None,
+            last_convergence: None,
+            last_converge_error: None,
+            last_export_notice: None,
+            export_notice_is_error: false,
             job: None,
             check_job: None,
+            converge_job: None,
         }
     }
 }
@@ -178,7 +206,72 @@ impl Default for State {
 impl State {
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.converge_job.is_some()
+    }
+
+    /// A 3-level mesh study is running.
+    #[must_use]
+    pub fn is_converging(&self) -> bool {
+        self.converge_job.is_some()
+    }
+
+    /// The mesh study of the results on screen, if one was run.
+    #[must_use]
+    pub fn current_convergence(&self) -> Option<&ConvergenceReport> {
+        let study = self.result_study_id.as_deref()?;
+        self.last_convergence.as_ref().filter(|c| c.study_id == study && self.selected_study_id.as_deref() == Some(study))
+    }
+
+    /// Forget the mesh study and the export notice (their results changed).
+    fn clear_trust(&mut self) {
+        let had = self.last_convergence.take().is_some() | self.last_converge_error.take().is_some() | self.last_export_notice.take().is_some();
+        self.export_notice_is_error = false;
+        if had {
+            self.bump_revision();
+        }
+    }
+
+    /// Cancel a running mesh study, returning `true` if one was running.
+    fn cancel_converge(&mut self) -> bool {
+        match self.converge_job.take() {
+            Some(job) => {
+                job.cancel();
+                self.active_progress = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Launch the non-blocking 3-level mesh study on `study`, tracking `request`'s target.
+    pub fn start_converge(&mut self, session: &Session, study: FeaStudy, request: ConvergeRequest) {
+        self.cancel_job();
+        self.check_job = None;
+        self.last_converge_error = None;
+        self.selected_study_id = Some(study.id.clone());
+        self.last_seen_session_uid = Some(session.uid);
+        self.last_seen_doc_revision = Some(session.doc_revision());
+        self.last_seen_study_id = self.selected_study_id.clone();
+        self.converge_job = Some(FeaConvergeJob::start(
+            session.doc.to_json(),
+            study,
+            session.doc_revision(),
+            session.uid,
+            fx_engine_fea::default_exchange_tolerance(),
+            request,
+        ));
+        self.bump_revision();
+    }
+
+    /// The probe's position (m) on the results on screen, for the mesh study to track.
+    #[must_use]
+    pub fn probe_point_m(&self) -> Option<[f64; 3]> {
+        if !self.is_overlay_valid() {
+            return None;
+        }
+        let hit = self.probe.as_ref()?;
+        let field = self.last_result.as_ref()?.surface_field.as_ref()?;
+        field.positions_m.get(usize::try_from(hit.vertex).ok()?).map(|p| p.map(f64::from))
     }
 
     pub fn bump_revision(&mut self) {
@@ -227,11 +320,12 @@ impl State {
     /// Cancel an active solve job, returning `true` if one was running.
     pub fn cancel_job(&mut self) -> bool {
         self.active_progress = None;
+        let converging = self.cancel_converge();
         if let Some(job) = self.job.take() {
             job.cancel();
             true
         } else {
-            false
+            converging
         }
     }
 
@@ -244,6 +338,7 @@ impl State {
         self.result_doc_revision = None;
         self.result_study_id = None;
         self.status = ResultStatus::Empty;
+        self.clear_trust();
         self.bump_revision();
     }
 
@@ -366,6 +461,9 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
 
     st.cancel_job();
     st.check_job = None;
+    if st.last_convergence.as_ref().is_some_and(|c| c.study_id != study_id) || st.result_doc_revision != Some(session.doc_revision()) {
+        st.clear_trust();
+    }
     st.selected_study_id = Some(study_id.clone());
     st.result_session_uid = Some(session.uid);
     st.result_doc_revision = Some(session.doc_revision());
@@ -379,6 +477,130 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     st.show_overlay = true;
     st.open = true;
     st.rebuild_overlay();
+}
+
+/// Adopt a `sim.converge` command reply: its Fine level's results and its report.
+pub fn load_converge_result(st: &mut State, session: &Session, reply: &Value) {
+    let Ok(report) = serde_json::from_value::<ConvergenceReport>(reply.get("report").cloned().unwrap_or(Value::Null)) else {
+        return;
+    };
+    let mut solve = reply.clone();
+    if let Some(obj) = solve.as_object_mut() {
+        obj.insert("summary".to_owned(), reply.get("fine_summary").cloned().unwrap_or(Value::Null));
+        obj.insert("cached".to_owned(), Value::Bool(true));
+    }
+    load_command_result(st, session, &solve);
+    if st.result_study_id.as_deref() == Some(report.study_id.as_str()) && st.result_doc_revision == Some(session.doc_revision()) {
+        st.last_converge_error = None;
+        st.last_convergence = Some(report);
+        st.bump_revision();
+    }
+}
+
+/// The panel's headline safety factor: withheld when the mesh study found a probable singularity,
+/// the converged study's when it ran, else the single solve's.
+#[must_use]
+pub fn headline_safety_factor(st: &State) -> HeadlineSafetyFactor {
+    if let Some(conv) = st.current_convergence() {
+        if conv.safety_factor_withheld {
+            return HeadlineSafetyFactor::Withheld;
+        }
+        if let Some(sf) = conv.safety_factor.filter(|v| v.is_finite()) {
+            return HeadlineSafetyFactor::Value(sf);
+        }
+    }
+    match st.last_result.as_ref().and_then(|r| r.summary.min_safety_factor).filter(|v| v.is_finite()) {
+        Some(sf) => HeadlineSafetyFactor::Value(sf),
+        None => HeadlineSafetyFactor::None,
+    }
+}
+
+/// The ribbon's and panel's Mesh Study: run the selected study on Coarse, Medium and Fine meshes
+/// in the background, tracking the probe when one is placed, else the global peak.
+///
+/// # Errors
+/// Why nothing started: no study yet, or the study lacks a support or a load.
+pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String> {
+    set_open(st, Some(true));
+    if st.is_converging() {
+        return Ok(());
+    }
+    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    if study.constraints.is_empty() || study.loads.is_empty() {
+        return Err(format!("Study `{}` needs at least one support and one load", study.name));
+    }
+    let request = ConvergeRequest { probe_point_m: st.probe_point_m(), ..ConvergeRequest::default() };
+    st.start_converge(session, study, request);
+    Ok(())
+}
+
+/// The results on screen, when they are current for the selected study.
+fn current_result(st: &State) -> Result<&CompletedSolve, String> {
+    let res = st.last_result.as_ref().ok_or_else(|| "Solve the study first".to_owned())?;
+    if st.status != ResultStatus::UpToDate || st.selected_study_id.as_deref() != Some(res.study_id.as_str()) {
+        return Err("The results are out of date: solve the study again first".to_owned());
+    }
+    Ok(res)
+}
+
+fn note_export(st: &mut State, outcome: &Result<PathBuf, String>) {
+    st.export_notice_is_error = outcome.is_err();
+    st.last_export_notice = Some(match outcome {
+        Ok(path) => format!("Saved {}", path.display()),
+        Err(why) => why.clone(),
+    });
+    st.bump_revision();
+}
+
+/// The ribbon's and panel's Export VTU: write the surface results on screen to
+/// `<cache>/exports/<study>.vtu` (no new solve).
+///
+/// # Errors
+/// No current results, or the file could not be written.
+pub fn export_vtu_selected(st: &mut State) -> Result<PathBuf, String> {
+    let outcome = (|| {
+        let res = current_result(st)?;
+        let field = res.surface_field.as_ref().ok_or_else(|| "These results carry no surface field to export".to_owned())?;
+        let path = fx_engine_fea::export_vtu::default_export_path(None, &res.study_id, "vtu")?;
+        fx_engine_fea::export_vtu::write_surface_vtu(field, &path)?;
+        Ok(path)
+    })();
+    note_export(st, &outcome);
+    outcome
+}
+
+/// The ribbon's and panel's HTML Report: write the results on screen (with their mesh study when
+/// one ran) to `<cache>/exports/<study>.html` (no new solve).
+///
+/// # Errors
+/// No current results or study, or the file could not be written.
+pub fn export_report_selected(st: &mut State, session: &Session) -> Result<PathBuf, String> {
+    let outcome = (|| {
+        let res = current_result(st)?;
+        let study = fx_engine_fea::load_studies(&session.doc)
+            .studies
+            .into_iter()
+            .find(|s| s.id == res.study_id)
+            .ok_or_else(|| "The study is no longer in the design".to_owned())?;
+        let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+        let (material, material_from_cad) = fx_engine_fea::solved_material(&study, cad);
+        let worker_info = fx_engine_fea::worker::probe_runtime(None).worker_info;
+        let input = fx_engine_fea::report_html::HtmlReportInput {
+            solidcraft_version: fx_engine_fea::SOLIDCRAFT_VERSION,
+            worker_info: worker_info.as_ref(),
+            study: &study,
+            material: &material,
+            material_from_cad,
+            completed: res,
+            convergence: st.current_convergence(),
+            screenshot_png: None,
+        };
+        let path = fx_engine_fea::export_vtu::default_export_path(None, &study.id, "html")?;
+        fx_engine_fea::report_html::write_html_report(&input, &path)?;
+        Ok(path)
+    })();
+    note_export(st, &outcome);
+    outcome
 }
 
 /// The ribbon's New Study: open the panel with its study name field focused.
@@ -454,7 +676,12 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         if st.job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
             st.cancel_job();
         }
+        if st.converge_job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
+            st.cancel_converge();
+        }
         st.check_job = None;
+        // A mesh study and an export describe the old revision's results.
+        st.clear_trust();
 
         let had_result = st.last_result.is_some() || st.cached_overlay.is_some() || st.status == ResultStatus::UpToDate;
         let active_study = find_selected_study(st, session);
@@ -477,6 +704,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     if st.last_seen_study_id != st.selected_study_id {
         st.last_seen_study_id = st.selected_study_id.clone();
         st.check_job = None;
+        st.clear_trust();
         let active_study = find_selected_study(st, session);
         if st.result_study_id != st.selected_study_id {
             st.bump_revision();
@@ -592,6 +820,51 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 if !fail.is_cancelled() {
                     st.cached_overlay = None;
                     st.status = ResultStatus::Failed { message: fail.message, wire_error: fail.wire_error.map(|e| *e) };
+                    st.bump_revision();
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    // 6. Poll the 3-level mesh study: its Fine level becomes the results on screen.
+    if let Some(job) = st.converge_job.as_mut() {
+        st.active_progress = job.progress();
+        match job.try_poll() {
+            None => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Some(Ok((report, completed))) => {
+                let done_job = st.converge_job.take();
+                st.active_progress = None;
+                let still_current = done_job.is_some_and(|j| j.session_uid == cur_uid && j.doc_revision == cur_rev);
+                if still_current {
+                    if st.last_result.as_ref().is_none_or(|r| r.study_id != completed.study_id) {
+                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
+                    }
+                    st.selected_study_id = Some(completed.study_id.clone());
+                    st.last_seen_study_id = Some(completed.study_id.clone());
+                    st.result_session_uid = Some(cur_uid);
+                    st.result_doc_revision = Some(cur_rev);
+                    st.result_study_id = Some(completed.study_id.clone());
+                    st.last_result = Some(completed);
+                    st.last_convergence = Some(report);
+                    st.last_converge_error = None;
+                    st.status = ResultStatus::UpToDate;
+                    st.show_overlay = true;
+                    st.rebuild_overlay();
+                } else {
+                    st.status = ResultStatus::Stale { reason: "Model changed during the mesh study".into() };
+                    st.bump_revision();
+                }
+                ctx.request_repaint();
+            }
+            Some(Err(fail)) => {
+                st.converge_job = None;
+                st.active_progress = None;
+                if !fail.is_cancelled() {
+                    // The results on screen stay valid: only the study failed.
+                    st.last_converge_error = Some(fail.message);
                     st.bump_revision();
                 }
                 ctx.request_repaint();
@@ -783,6 +1056,9 @@ pub(crate) mod tests_support {
                 surface_max_von_mises_pa: 10e6,
                 stress_is_nodal_averaged: true,
                 worker_fingerprint: "p2:0.2.0:test:test".into(),
+                mesh_quality: None,
+                stress_jump: None,
+                volume_vtu_file: None,
             },
             surface_field: Some(sample_surface_field()),
         }
@@ -929,5 +1205,118 @@ mod tests {
         assert!(st.last_result.is_none());
         assert!(st.cached_overlay.is_none());
         assert!(!hides_body(&st, "Bar"));
+    }
+
+    fn report(study_id: &str, verdict: fx_fea_types::ConvergenceVerdict, withheld: bool) -> ConvergenceReport {
+        ConvergenceReport {
+            study_id: study_id.into(),
+            body: "Bar".into(),
+            tracked_target: None,
+            levels: Vec::new(),
+            disp_change_rel: 0.001,
+            stress_change_rel: if withheld { 0.3 } else { 0.01 },
+            verdict,
+            safety_factor_withheld: withheld,
+            safety_factor: (!withheld).then_some(19.5),
+            explanation: "test".into(),
+        }
+    }
+
+    #[test]
+    fn a_probable_singularity_withholds_the_headline_safety_factor() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(20.8), "a single solve shows its own safety factor");
+
+        st.last_convergence = Some(report("study-1", fx_fea_types::ConvergenceVerdict::ProbablySingular, true));
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
+
+        st.last_convergence = Some(report("study-1", fx_fea_types::ConvergenceVerdict::Converged, false));
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(19.5), "a converged study's safety factor wins");
+
+        // Another study's report never speaks for these results.
+        st.last_convergence = Some(report("study-2", fx_fea_types::ConvergenceVerdict::ProbablySingular, true));
+        assert!(st.current_convergence().is_none());
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(20.8));
+
+        assert_eq!(panel::stress_jump_level(0.05), 0);
+        assert_eq!(panel::stress_jump_level(0.12), 1);
+        assert_eq!(panel::stress_jump_level(0.4), 2);
+        assert_eq!(panel::stress_jump_level(f64::NAN), 2);
+        assert_eq!(panel::verdict_badge(fx_fea_types::ConvergenceVerdict::ProbablySingular).1, 2);
+    }
+
+    #[test]
+    fn mesh_study_and_export_notice_clear_when_the_results_identity_changes() {
+        let mut s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
+        let ctx = egui::Context::default();
+        let arm = |s: &Session| {
+            let mut st = armed_state(s, "study-1", "Bar");
+            st.last_convergence = Some(report("study-1", fx_fea_types::ConvergenceVerdict::ProbablySingular, true));
+            st.last_export_notice = Some("Saved /tmp/x.vtu".into());
+            st.last_converge_error = Some("old".into());
+            st
+        };
+
+        // Document revision change.
+        let mut st = arm(&s1);
+        s1.doc_mut().name = "Edited".into();
+        tick(&mut st, &s1, &ctx);
+        assert!(st.last_convergence.is_none() && st.last_export_notice.is_none() && st.last_converge_error.is_none());
+        assert_ne!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
+
+        // Study selection change.
+        let mut st = arm(&s1);
+        st.selected_study_id = Some("study-2".into());
+        tick(&mut st, &s1, &ctx);
+        assert!(st.last_convergence.is_none() && st.last_export_notice.is_none());
+
+        // Session switch.
+        let mut st = arm(&s1);
+        let s2 = Session::new(solidcraft_engine::doc::Document::new("Part2"));
+        tick(&mut st, &s2, &ctx);
+        assert!(st.last_convergence.is_none() && st.last_export_notice.is_none());
+
+        // Escape cancels a running mesh study as it does a solve.
+        let mut st = arm(&s1);
+        assert!(!cancel(&mut st), "nothing running yet");
+        assert!(!st.is_converging());
+    }
+
+    #[test]
+    fn exports_refuse_missing_or_stale_results_and_say_why() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = State::default();
+        assert!(export_vtu_selected(&mut st).is_err());
+        assert!(st.export_notice_is_error && st.last_export_notice.as_deref().is_some_and(|n| n.contains("Solve")));
+
+        let mut st = armed_state(&session, "study-1", "Bar");
+        st.status = ResultStatus::Stale { reason: "Edited".into() };
+        assert!(export_report_selected(&mut st, &session).is_err());
+        assert!(st.last_export_notice.as_deref().is_some_and(|n| n.contains("out of date")));
+
+        // Mesh study needs a study with a support and a load.
+        let mut st = State::default();
+        assert!(converge_selected(&mut st, &session).is_err());
+        assert!(!st.is_converging());
+    }
+
+    #[test]
+    fn a_converge_reply_adopts_the_fine_results_and_its_report() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let done = crate::tests_support::sample_completed_solve("study-1", "Bar");
+        let reply = serde_json::json!({
+            "study_id": "study-1",
+            "body": "Bar",
+            "report": report("study-1", fx_fea_types::ConvergenceVerdict::ProbablySingular, true),
+            "fine_summary": done.summary,
+            "staleness": done.staleness,
+        });
+        let mut st = State::default();
+        load_converge_result(&mut st, &session, &reply);
+        assert_eq!(st.status, ResultStatus::UpToDate);
+        assert_eq!(st.result_study_id.as_deref(), Some("study-1"));
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
+        assert!(st.probe_point_m().is_none(), "no probe placed");
     }
 }

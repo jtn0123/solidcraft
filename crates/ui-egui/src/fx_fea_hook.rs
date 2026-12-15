@@ -26,6 +26,21 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
                 app.set_status(why, true);
             }
         }
+        // A background 3-level mesh study of the panel's study.
+        "sim.converge" => {
+            if let Err(why) = fx_ui_fea::converge_selected(&mut app.plugins.fea, &app.session) {
+                app.set_status(why, true);
+            }
+        }
+        // Exports write the results on screen to the cache's exports folder: no new solve.
+        "sim.export.vtu" => {
+            let saved = fx_ui_fea::export_vtu_selected(&mut app.plugins.fea);
+            report_saved(app, saved);
+        }
+        "sim.report.html" => {
+            let saved = fx_ui_fea::export_report_selected(&mut app.plugins.fea, &app.session);
+            report_saved(app, saved);
+        }
         "sim.ping" => match app.run(id, serde_json::json!({})) {
             Ok(reply) if reply.get("worker_available").and_then(serde_json::Value::as_bool) == Some(true) => {
                 app.set_status("Simulation worker is ready", false);
@@ -38,8 +53,22 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+fn report_saved(app: &mut SolveApp, saved: Result<std::path::PathBuf, String>) {
+    match saved {
+        Ok(path) => {
+            fx_ui_fea::set_open(&mut app.plugins.fea, Some(true));
+            app.set_localized_status(crate::tr!("ui.saved_to", path = crate::display_user_path(&path.to_string_lossy())), false);
+        }
+        Err(why) => app.set_status(why, true),
+    }
+}
+
 pub(crate) fn load_command_result(app: &mut SolveApp, reply: &serde_json::Value) {
     fx_ui_fea::load_command_result(&mut app.plugins.fea, &app.session, reply);
+}
+
+pub(crate) fn load_converge_result(app: &mut SolveApp, reply: &serde_json::Value) {
+    fx_ui_fea::load_converge_result(&mut app.plugins.fea, &app.session, reply);
 }
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {

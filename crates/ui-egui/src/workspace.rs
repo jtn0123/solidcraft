@@ -1123,7 +1123,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
     // Finite-element studies: set one up in the Simulation panel, then solve it.
     Section { tab: "SIMULATE", panel: "STUDY", promoted: 3, ids: &["sim.panel", "sim.study.create", "sim.study.list"] },
-    Section { tab: "SIMULATE", panel: "SOLVE", promoted: 2, ids: &["sim.solve", "sim.ping"] },
+    Section { tab: "SIMULATE", panel: "SOLVE", promoted: 3, ids: &["sim.solve", "sim.converge", "sim.ping"] },
+    Section { tab: "SIMULATE", panel: "EXPORT", promoted: 2, ids: &["sim.report.html", "sim.export.vtu"] },
 ];
 
 const LEGACY_SURFACE_CREATE: Section =
@@ -1290,8 +1291,11 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sheet.manage_rules", "Sheet Rules"),
     ("sheet.path_flange", "Path"),
     ("frame.plate", "Plate"),
+    ("sim.converge", "Mesh Study"),
+    ("sim.export.vtu", "Export VTU"),
     ("sim.panel", "Simulation"),
     ("sim.ping", "Check Worker"),
+    ("sim.report.html", "HTML Report"),
     ("sim.solve", "Solve"),
     ("sim.study.create", "New Study"),
     ("sim.study.list", "Studies"),
@@ -2826,13 +2830,14 @@ mod tests {
             (commands.iter().map(|c| c.id).collect::<Vec<_>>(), count)
         };
         assert_eq!(ids("STUDY"), (vec!["sim.panel", "sim.study.create", "sim.study.list"], 3));
-        assert_eq!(ids("SOLVE"), (vec!["sim.solve", "sim.ping"], 2));
+        assert_eq!(ids("SOLVE"), (vec!["sim.solve", "sim.converge", "sim.ping"], 3));
+        assert_eq!(ids("EXPORT"), (vec!["sim.report.html", "sim.export.vtu"], 2));
         assert_eq!(SPECIALTY_TABS.last().map(|t| t.tab), Some("SIMULATE"));
         assert_eq!(tab_icon("SIMULATE"), "settings");
         let label = |id| ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
         assert_eq!(
-            ["sim.panel", "sim.study.create", "sim.study.list", "sim.solve", "sim.ping"].map(label),
-            ["Simulation", "New Study", "Studies", "Solve", "Check Worker"]
+            ["sim.panel", "sim.study.create", "sim.study.list", "sim.solve", "sim.converge", "sim.ping", "sim.report.html", "sim.export.vtu"].map(label),
+            ["Simulation", "New Study", "Studies", "Solve", "Mesh Study", "Check Worker", "HTML Report", "Export VTU"]
         );
 
         let mut h = crate::scenario::Harness::new();
@@ -2852,6 +2857,15 @@ mod tests {
         h.app.start("sim.solve");
         let status = h.app.status.clone().unwrap();
         assert!(status.2 && status.0.contains("study"), "{status:?}");
+
+        // So do Mesh Study and the exports: they act on the panel's study and its results.
+        for id in ["sim.converge", "sim.export.vtu", "sim.report.html"] {
+            h.app.status = None;
+            h.app.start(id);
+            let status = h.app.status.clone().unwrap();
+            assert!(status.2 && (status.0.contains("study") || status.0.contains("Solve")), "{id}: {status:?}");
+        }
+        assert!(!h.app.plugins.fea.is_running(), "nothing started without a study");
 
         // Studies keeps the panel open.
         crate::fx_fea_hook::set_open(&mut h.app, Some(false));

@@ -85,6 +85,14 @@ pub struct WireJob {
     pub loads: Vec<WireLoad>,
     #[serde(default)]
     pub limits: WireLimits,
+    /// Ask the worker to also write the full volume mesh with nodal results as
+    /// `results/mesh.vtu` (named by [`WireResultSummary::volume_vtu_file`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub export_volume_vtu: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
@@ -356,6 +364,100 @@ pub struct WireResultSummary {
     pub stress_is_nodal_averaged: bool,
     #[serde(default)]
     pub worker_fingerprint: String,
+    /// Volume-mesh quality statistics (Phase 2D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_quality: Option<WireMeshQuality>,
+    /// Inter-element stress-jump error indicator (Phase 2D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_jump: Option<WireStressJumpStats>,
+    /// Relative filename of the volume mesh written when [`WireJob::export_volume_vtu`] is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_vtu_file: Option<String>,
+}
+
+/// Volume-mesh quality statistics reported by `fea-worker`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireMeshQuality {
+    pub min_scaled_jacobian: f64,
+    pub mean_scaled_jacobian: f64,
+    pub min_dihedral_deg: f64,
+    pub max_dihedral_deg: f64,
+    pub min_radius_ratio: f64,
+    /// Elements with a near-zero dihedral angle (flat "sliver" tetrahedra).
+    pub sliver_count: usize,
+    /// Elements whose scaled Jacobian is at or below zero.
+    pub inadmissible_count: usize,
+    /// Element counts per scaled-Jacobian bin: `<0.2`, `0.2..0.4`, `0.4..0.6`, `0.6..0.8`, `>=0.8`.
+    pub jacobian_bins: [usize; 5],
+}
+
+/// Inter-element stress-jump error indicator: how far the unaveraged element stresses disagree
+/// across shared faces (large jumps mark an under-resolved mesh or a singularity).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireStressJumpStats {
+    pub max_jump_pa: f64,
+    /// Largest jump relative to the peak averaged von Mises stress.
+    pub max_jump_rel: f64,
+    pub rms_jump_rel: f64,
+    /// Where the largest jump sits (metres).
+    pub max_jump_pos_m: [f64; 3],
+    /// CAD faces next to the largest jump, if it sits on the boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub max_jump_faces: Vec<String>,
+    pub max_unaveraged_von_mises_pa: f64,
+}
+
+/// Outcome of a 3-level mesh convergence study.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvergenceVerdict {
+    /// Displacement and tracked stress settled between the Medium and Fine meshes.
+    Converged,
+    /// Still changing: refine further before trusting the stress.
+    Refining,
+    /// Displacement settled while stress keeps climbing with refinement: a stress singularity.
+    ProbablySingular,
+}
+
+/// One mesh level of a convergence study.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConvergenceLevel {
+    /// `Coarse`, `Medium` or `Fine`.
+    pub label: String,
+    pub target_size_m: f64,
+    pub element_count: usize,
+    pub node_count: usize,
+    pub dof_count: usize,
+    pub max_displacement_m: f64,
+    /// Von Mises stress at the tracked target (probe point, face or global peak).
+    pub tracked_von_mises_pa: f64,
+    pub global_max_von_mises_pa: f64,
+    pub max_unaveraged_von_mises_pa: f64,
+    /// Relative maximum stress jump (`0.0` when the worker did not report one).
+    pub stress_jump_rel: f64,
+    pub min_scaled_jacobian: f64,
+    pub solve_hash: String,
+    pub elapsed_ms: u64,
+}
+
+/// Report of a 3-level (Coarse / Medium / Fine) mesh convergence study.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConvergenceReport {
+    pub study_id: String,
+    pub body: String,
+    /// What was tracked: a probe point, a face, or `None` for the global peak.
+    pub tracked_target: Option<String>,
+    pub levels: Vec<ConvergenceLevel>,
+    /// `|u_fine - u_medium| / u_fine`.
+    pub disp_change_rel: f64,
+    /// `|s_fine - s_medium| / s_fine` for the tracked stress.
+    pub stress_change_rel: f64,
+    pub verdict: ConvergenceVerdict,
+    /// The headline safety factor is withheld (a probable singularity makes it meaningless).
+    pub safety_factor_withheld: bool,
+    /// `yield / s_fine` when not withheld and the material has a yield strength.
+    pub safety_factor: Option<f64>,
+    pub explanation: String,
 }
 
 pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
@@ -1111,6 +1213,7 @@ mod tests {
             constraints: sample_study().constraints,
             loads: sample_study().loads,
             limits: WireLimits { max_threads: Some(4), max_dofs: Some(500_000), max_factor_entries: Some(50_000_000) },
+            export_volume_vtu: false,
         };
         let encoded = serde_json::to_string(&job).unwrap();
         let decoded: WireJob = serde_json::from_str(&encoded).unwrap();
@@ -1174,6 +1277,9 @@ mod tests {
             surface_max_von_mises_pa: 10e6,
             stress_is_nodal_averaged: true,
             worker_fingerprint: info.cache_fingerprint(),
+            mesh_quality: None,
+            stress_jump: None,
+            volume_vtu_file: None,
         };
         let sum_json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
@@ -1255,6 +1361,116 @@ mod tests {
         let json = serde_json::to_string(&mesh).unwrap();
         assert!(json.contains(r#""layers_through_thickness":3.0"#) && json.contains(r#""local_sizes":[{"name":"Fillet""#));
         assert_eq!(serde_json::from_str::<WireMeshSettings>(&json).unwrap(), mesh);
+    }
+
+    #[test]
+    fn phase_2d_summary_fields_roundtrip_and_stay_absent_when_unset() {
+        let quality = WireMeshQuality {
+            min_scaled_jacobian: 0.31,
+            mean_scaled_jacobian: 0.82,
+            min_dihedral_deg: 9.5,
+            max_dihedral_deg: 161.0,
+            min_radius_ratio: 0.22,
+            sliver_count: 2,
+            inadmissible_count: 0,
+            jacobian_bins: [0, 3, 10, 120, 900],
+        };
+        let jump = WireStressJumpStats {
+            max_jump_pa: 4.0e6,
+            max_jump_rel: 0.18,
+            rms_jump_rel: 0.03,
+            max_jump_pos_m: [0.01, 0.0, 0.005],
+            max_jump_faces: vec!["F1:+z".into()],
+            max_unaveraged_von_mises_pa: 31.0e6,
+        };
+        let json = serde_json::to_value(&quality).unwrap();
+        assert_eq!(json["jacobian_bins"], serde_json::json!([0, 3, 10, 120, 900]));
+        assert_eq!(serde_json::from_value::<WireMeshQuality>(json).unwrap(), quality);
+        let jump_json = serde_json::to_value(&jump).unwrap();
+        assert_eq!(serde_json::from_value::<WireStressJumpStats>(jump_json).unwrap(), jump);
+        // Empty face list is skipped and defaults back.
+        let bare = WireStressJumpStats { max_jump_faces: Vec::new(), ..jump.clone() };
+        let bare_json = serde_json::to_value(&bare).unwrap();
+        assert!(bare_json.get("max_jump_faces").is_none());
+        assert_eq!(serde_json::from_value::<WireStressJumpStats>(bare_json).unwrap(), bare);
+
+        // A Phase 2C summary (no Phase 2D keys) still parses, with the new fields absent.
+        let legacy_json = r#"{"protocol_version":2,"job_id":"j","study_id":"s","node_count":1,"element_count":1,"dof_count":3,
+            "equation_count":3,"factor_entries":9,"mesh_volume_m3":1e-6,"cad_volume_error_rel":null,"min_scaled_jacobian":0.5,
+            "straightened_edges":0,"unsnapped_vertices":0,"max_displacement_m":1e-6,"max_von_mises_pa":1e6,"min_safety_factor":null,
+            "applied_force_n":[1.0,0.0,0.0],"reaction_force_n":[-1.0,0.0,0.0],"equilibrium_error_rel":0.0,"strain_energy_j":0.0,
+            "mesh_elapsed_ms":1,"solve_elapsed_ms":1,"warnings":[]}"#;
+        let legacy: WireResultSummary = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.mesh_quality.is_none() && legacy.stress_jump.is_none() && legacy.volume_vtu_file.is_none());
+        let re = serde_json::to_string(&legacy).unwrap();
+        for key in ["mesh_quality", "stress_jump", "volume_vtu_file"] {
+            assert!(!re.contains(key), "unset `{key}` must not be serialized: {re}");
+        }
+
+        let mut full = legacy;
+        full.mesh_quality = Some(quality);
+        full.stress_jump = Some(jump);
+        full.volume_vtu_file = Some("mesh.vtu".into());
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(text.contains(r#""volume_vtu_file":"mesh.vtu""#));
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), full);
+    }
+
+    #[test]
+    fn export_volume_vtu_flag_is_skipped_when_off() {
+        let mut job: WireJob = serde_json::from_value(serde_json::json!({
+            "protocol_version": 2, "job_id": "j", "study_id": "s",
+            "geometry": {"positions_m": [], "triangles": [], "tri_face": [], "faces": [], "cad_volume_m3": null},
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3},
+            "mesh": {}, "constraints": [], "loads": []
+        }))
+        .unwrap();
+        assert!(!job.export_volume_vtu);
+        assert!(!serde_json::to_string(&job).unwrap().contains("export_volume_vtu"));
+        job.export_volume_vtu = true;
+        let text = serde_json::to_string(&job).unwrap();
+        assert!(text.contains(r#""export_volume_vtu":true"#));
+        assert_eq!(serde_json::from_str::<WireJob>(&text).unwrap(), job);
+    }
+
+    #[test]
+    fn convergence_report_roundtrips_with_snake_case_verdicts() {
+        let level = |label: &str, h: f64, s: f64| ConvergenceLevel {
+            label: label.into(),
+            target_size_m: h,
+            element_count: 100,
+            node_count: 200,
+            dof_count: 600,
+            max_displacement_m: 1e-5,
+            tracked_von_mises_pa: s,
+            global_max_von_mises_pa: s,
+            max_unaveraged_von_mises_pa: s * 1.1,
+            stress_jump_rel: 0.1,
+            min_scaled_jacobian: 0.4,
+            solve_hash: format!("hash-{label}"),
+            elapsed_ms: 12,
+        };
+        for (verdict, tag) in [
+            (ConvergenceVerdict::Converged, "converged"),
+            (ConvergenceVerdict::Refining, "refining"),
+            (ConvergenceVerdict::ProbablySingular, "probably_singular"),
+        ] {
+            let report = ConvergenceReport {
+                study_id: "s".into(),
+                body: "Bar".into(),
+                tracked_target: None,
+                levels: vec![level("Coarse", 0.003, 1e6), level("Medium", 0.002, 1.1e6), level("Fine", 0.0013, 1.2e6)],
+                disp_change_rel: 0.01,
+                stress_change_rel: 0.08,
+                verdict,
+                safety_factor_withheld: verdict == ConvergenceVerdict::ProbablySingular,
+                safety_factor: (verdict != ConvergenceVerdict::ProbablySingular).then_some(2.0),
+                explanation: "why".into(),
+            };
+            let text = serde_json::to_string(&report).unwrap();
+            assert!(text.contains(&format!(r#""verdict":"{tag}""#)), "{text}");
+            assert_eq!(serde_json::from_str::<ConvergenceReport>(&text).unwrap(), report);
+        }
     }
 
     #[test]

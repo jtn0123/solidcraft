@@ -2784,6 +2784,7 @@ impl SolveApp {
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "sim.panel" => fx_fea_hook::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "sim.solve" => fx_fea_hook::load_command_result(self, v),
+                "sim.converge" => fx_fea_hook::load_converge_result(self, v),
                 "view.next_tab" | "view.previous_tab" => {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {

@@ -3,7 +3,10 @@
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
-use fx_fea_types::{FeaStudy, WireConstraint, WireError, WireErrorCode, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshSettings};
+use fx_fea_types::{
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, WireConstraint, WireError, WireErrorCode, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality,
+    WireMeshSettings, WireStressJumpStats,
+};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
@@ -12,7 +15,7 @@ use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{BAND_COUNT, ContourStyle, OverlayMesh, ResultQuantity, auto_deform_scale, band_colors, colormap_rgb, quantity_available};
 use crate::pins::{ProbeHit, fmt_value, probe_vertex};
-use crate::{PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, picked_faces};
+use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, headline_safety_factor, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -111,6 +114,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let mut start_solve_study: Option<FeaStudy> = None;
     let mut cancel_solve = false;
     let mut rebuild_overlay_needed = false;
+    let mut trust = TrustActions::default();
 
     let shown = container
         .area(Id::unique("fx_fea_simulation_panel"))
@@ -147,6 +151,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 ui.add_space(t.space_4);
                                 show_solve_bar(st, active, ui, &mut start_solve_study, &mut cancel_solve);
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
+                                show_trust_section(st, active, ui, &mut trust);
                                 ui.add_space(t.space_4);
                                 show_study_editor(st, session, active, &picked, ui, &mut actions);
                             } else {
@@ -175,6 +180,19 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     if rebuild_overlay_needed {
         st.rebuild_overlay();
         ctx.request_repaint();
+    }
+    if trust.converge {
+        if let Err(why) = crate::converge_selected(st, session) {
+            st.last_converge_error = Some(why);
+        }
+        ctx.request_repaint();
+    }
+    // Failures land in the panel's export notice.
+    if trust.export_vtu {
+        let _ = crate::export_vtu_selected(st);
+    }
+    if trust.export_report {
+        let _ = crate::export_report_selected(st, session);
     }
     actions
 }
@@ -973,6 +991,7 @@ fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_s
                 }
                 None => "Starting fea-worker…".to_owned(),
             };
+            let headline = if st.is_converging() { format!("Mesh study · {headline}") } else { headline };
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(RichText::new(headline).color(t.text));
@@ -1143,15 +1162,16 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 
     let sum = &res.summary;
-    ui.label(
-        RichText::new(format!(
-            "Peak von Mises (nodal avg): {:.3} MPa{}",
-            sum.max_von_mises_pa * 1e-6,
-            sum.min_safety_factor.map(|sf| format!("  (SF {:.2})", sf)).unwrap_or_default()
-        ))
-        .size(t.font_small)
-        .color(value_color),
-    );
+    let headline_sf = headline_safety_factor(st);
+    let sf_text = match headline_sf {
+        HeadlineSafetyFactor::Value(sf) => format!("  (SF {sf:.2})"),
+        HeadlineSafetyFactor::None | HeadlineSafetyFactor::Withheld => String::new(),
+    };
+    ui.label(RichText::new(format!("Peak von Mises (nodal avg): {:.3} MPa{sf_text}", sum.max_von_mises_pa * 1e-6)).size(t.font_small).color(value_color));
+    if headline_sf == HeadlineSafetyFactor::Withheld {
+        draw_pill(ui, "SF withheld (probable singularity)", t.form_error, t.form_error_fill)
+            .backing_on_hover_text("The mesh study's stress keeps rising as the mesh refines: the peak is a singularity, not a real stress");
+    }
     if sum.max_von_mises_pa > sum.surface_max_von_mises_pa * 1.05 && sum.surface_max_von_mises_pa > 0.0 {
         ui.label(
             RichText::new(format!(
@@ -1221,6 +1241,210 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         } else if st.probe_mode {
             ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
         }
+    }
+}
+
+/// A small rounded label in theme colours.
+fn draw_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
+    let t = Tokens::get();
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, fg))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(t.font_badge).strong().color(fg));
+        })
+        .response
+}
+
+/// What the Trust & Diagnostics section asked for this frame.
+#[derive(Debug, Default)]
+struct TrustActions {
+    converge: bool,
+    export_vtu: bool,
+    export_report: bool,
+}
+
+/// How much to trust a stress-jump estimate: fine below 10%, doubtful below 25%, else poor.
+#[must_use]
+pub fn stress_jump_level(max_jump_rel: f64) -> u8 {
+    if !max_jump_rel.is_finite() || max_jump_rel >= 0.25 {
+        2
+    } else if max_jump_rel >= 0.10 {
+        1
+    } else {
+        0
+    }
+}
+
+fn trust_colors(level: u8) -> (Color32, Color32) {
+    let t = Tokens::get();
+    match level {
+        0 => (t.form_success, t.form_success_fill),
+        1 => (t.warning, t.warning.gamma_multiply(0.18)),
+        _ => (t.form_error, t.form_error_fill),
+    }
+}
+
+/// Verdict badge text and level for a mesh study.
+#[must_use]
+pub fn verdict_badge(verdict: ConvergenceVerdict) -> (&'static str, u8) {
+    match verdict {
+        ConvergenceVerdict::Converged => ("Converged", 0),
+        ConvergenceVerdict::Refining => ("Still refining", 1),
+        ConvergenceVerdict::ProbablySingular => ("Probable singularity", 2),
+    }
+}
+
+fn show_stress_jump(ui: &mut egui::Ui, jump: Option<&WireStressJumpStats>) {
+    let t = Tokens::get();
+    let Some(jump) = jump else {
+        ui.label(RichText::new("Stress-jump error: not reported by this worker").size(t.font_small).color(t.text_dim));
+        return;
+    };
+    let (fg, bg) = trust_colors(stress_jump_level(jump.max_jump_rel));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Stress-jump error").size(t.font_small).color(t.text_dim));
+        draw_pill(ui, &format!("{:.0}% max", jump.max_jump_rel * 100.0), fg, bg).backing_on_hover_text(
+            "How much the element stresses disagree across shared nodes: large jumps mean the mesh is too coarse there",
+        );
+        ui.label(RichText::new(format!("{:.1}% RMS", jump.rms_jump_rel * 100.0)).size(t.font_small).color(t.text_dim));
+    });
+    if !jump.max_jump_faces.is_empty() {
+        let faces = jump.max_jump_faces.join(", ");
+        ui.add(egui::Label::new(RichText::new(format!("Largest near {faces}")).size(t.font_small).color(t.text_dim)).wrap());
+    }
+}
+
+fn show_mesh_quality(ui: &mut egui::Ui, quality: Option<&WireMeshQuality>, min_sj: f64) {
+    let t = Tokens::get();
+    let Some(q) = quality else {
+        ui.label(RichText::new(format!("Mesh quality: min scaled Jacobian {min_sj:.3}")).size(t.font_small).color(t.text_dim));
+        return;
+    };
+    ui.label(
+        RichText::new(format!(
+            "Mesh quality: SJ min {:.3} / mean {:.3} · dihedral {:.0}°–{:.0}° · {} slivers",
+            q.min_scaled_jacobian, q.mean_scaled_jacobian, q.min_dihedral_deg, q.max_dihedral_deg, q.sliver_count
+        ))
+        .size(t.font_small)
+        .color(t.text_dim),
+    );
+    // Five bars, worst (scaled Jacobian < 0.2) to best (>= 0.8).
+    let peak = q.jacobian_bins.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let fills = [t.form_error, t.warning, t.warning, t.accent, t.form_success];
+    let size = Vec2::new(ui.available_width().clamp(120.0, 200.0), 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let slot = rect.width() / 5.0;
+    for (i, (count, fill)) in q.jacobian_bins.iter().zip(fills).enumerate() {
+        let h = (rect.height() - 4.0) * (*count as f32 / peak);
+        let x0 = rect.left() + slot * i as f32 + slot * 0.15;
+        let bar = Rect::from_min_max(pos2(x0, rect.bottom() - 2.0 - h), pos2(x0 + slot * 0.7, rect.bottom() - 2.0));
+        painter.rect_filled(bar, 1.0, fill);
+    }
+    painter.rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let bins = q.jacobian_bins;
+    response.backing_on_hover_text(format!(
+        "Elements by scaled Jacobian: <0.2: {} · 0.2–0.4: {} · 0.4–0.6: {} · 0.6–0.8: {} · ≥0.8: {}",
+        bins[0], bins[1], bins[2], bins[3], bins[4]
+    ));
+}
+
+fn show_convergence(ui: &mut egui::Ui, report: &ConvergenceReport) {
+    let t = Tokens::get();
+    let (label, level) = verdict_badge(report.verdict);
+    let (fg, bg) = trust_colors(level);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Mesh study").strong().size(t.font_small).color(t.text));
+        draw_pill(ui, label, fg, bg);
+    });
+    if let Some(target) = &report.tracked_target {
+        ui.label(RichText::new(format!("Tracking {target}")).size(t.font_small).color(t.text_dim));
+    }
+    egui::Grid::new("fx_fea_convergence_table").num_columns(5).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+        for head in ["Level", "Size", "Elements", "|u| max", "σ tracked"] {
+            ui.label(RichText::new(head).size(t.font_small).strong().color(t.text_dim));
+        }
+        ui.end_row();
+        for l in &report.levels {
+            ui.label(RichText::new(&l.label).size(t.font_small).color(t.text));
+            ui.label(RichText::new(format!("{:.2} mm", l.target_size_m * 1e3)).size(t.font_small).color(t.text));
+            ui.label(RichText::new(l.element_count.to_string()).size(t.font_small).color(t.text));
+            ui.label(RichText::new(format!("{:.4} mm", l.max_displacement_m * 1e3)).size(t.font_small).color(t.text));
+            ui.label(RichText::new(format!("{:.2} MPa", l.tracked_von_mises_pa * 1e-6)).size(t.font_small).color(t.text));
+            ui.end_row();
+        }
+    });
+    ui.label(
+        RichText::new(format!(
+            "Medium → Fine: displacement {:.1}%, stress {:.1}%",
+            report.disp_change_rel * 100.0,
+            report.stress_change_rel * 100.0
+        ))
+        .size(t.font_small)
+        .color(t.text_dim),
+    );
+    ui.add(egui::Label::new(RichText::new(&report.explanation).size(t.font_small).color(fg)).wrap());
+}
+
+/// Trust & Diagnostics: the stress-jump indicator, mesh quality, the 3-level mesh study, and the
+/// `.vtu` / HTML report exports.
+fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut TrustActions) {
+    let t = Tokens::get();
+    let current = st.last_result.as_ref().filter(|r| st.status == ResultStatus::UpToDate && st.selected_study_id.as_deref() == Some(r.study_id.as_str()));
+    ui.add_space(t.space_4);
+    ui.separator();
+    ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
+    if let Some(res) = current {
+        show_stress_jump(ui, res.summary.stress_jump.as_ref());
+        show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ready = !study.constraints.is_empty() && !study.loads.is_empty() && !st.is_running();
+        let tip = if st.probe.is_some() && st.is_overlay_valid() {
+            "Solve on Coarse, Medium and Fine meshes and track the stress at the probe"
+        } else {
+            "Solve on Coarse, Medium and Fine meshes and track the peak stress"
+        };
+        ui.add_space(t.space_2);
+        if ui.add_enabled(ready, egui::Button::new("Mesh Study (3-level)")).backing_on_hover_text(tip).clicked() {
+            out.converge = true;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = study;
+    }
+    if let Some(why) = &st.last_converge_error {
+        ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
+    }
+    if let Some(report) = st.current_convergence() {
+        ui.add_space(t.space_2);
+        show_convergence(ui, report);
+    }
+
+    ui.add_space(t.space_2);
+    ui.horizontal_wrapped(|ui| {
+        let can = current.is_some();
+        if ui.add_enabled(can, egui::Button::new("Export .vtu")).backing_on_hover_text("Save the results for ParaView in the cache's exports folder").clicked() {
+            out.export_vtu = true;
+        }
+        if ui
+            .add_enabled(can, egui::Button::new("HTML Report"))
+            .backing_on_hover_text("Save a self-contained engineering report in the cache's exports folder")
+            .clicked()
+        {
+            out.export_report = true;
+        }
+    });
+    if let Some(notice) = &st.last_export_notice {
+        let color = if st.export_notice_is_error { t.form_error } else { t.text_dim };
+        ui.add(egui::Label::new(RichText::new(notice).size(t.font_small).color(color)).wrap());
     }
 }
 
@@ -1353,7 +1577,12 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
         line(ui, "|u|", opt(r.disp_mag_mm, "mm"));
         line(ui, "σ1", opt(r.principal_max_mpa, "MPa"));
         line(ui, "σ3", opt(r.principal_min_mpa, "MPa"));
-        line(ui, "Safety factor", r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value));
+        let sf = if headline_safety_factor(st) == HeadlineSafetyFactor::Withheld {
+            "withheld".to_owned()
+        } else {
+            r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value)
+        };
+        line(ui, "Safety factor", sf);
     });
     if clear {
         st.probe = None;

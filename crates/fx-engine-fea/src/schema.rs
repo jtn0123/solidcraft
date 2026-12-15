@@ -1,7 +1,7 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -193,6 +193,107 @@ pub struct SimSolveResult {
     pub staleness: StalenessKeys,
     pub inferred_face_warnings: Vec<String>,
     pub summary: WireResultSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.converge`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimConvergeParams {
+    /// Identifier of the study to run the 3-level mesh study on.
+    pub study_id: String,
+    /// Track the peak von Mises stress on this persistent face (else the global peak).
+    #[serde(default)]
+    pub face_name: Option<String>,
+    /// Track the von Mises stress at the surface vertex nearest this point (m); wins over `face_name`.
+    #[serde(default)]
+    pub probe_point_m: Option<[f64; 3]>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.converge`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimConvergeResult {
+    pub study_id: String,
+    pub body: String,
+    /// The three levels, the verdict and whether the safety factor is withheld.
+    pub report: ConvergenceReport,
+    /// The Fine level's result summary.
+    pub fine_summary: WireResultSummary,
+    /// The Fine level's staleness keys.
+    pub staleness: StalenessKeys,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.export.vtu`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimExportVtuParams {
+    /// Identifier of the study whose results to export.
+    pub study_id: String,
+    /// Where to write the `.vtu` file (default: `<cache>/exports/<study>.vtu`).
+    #[serde(default)]
+    pub out_path: Option<String>,
+    /// Export the whole volume mesh (asks the worker for it) instead of the surface field.
+    #[serde(default)]
+    pub volumetric: bool,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.export.vtu`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimExportVtuResult {
+    pub path: String,
+    pub bytes: usize,
+    pub volumetric: bool,
+    pub solve_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.report.html`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimReportHtmlParams {
+    /// Identifier of the study to report on.
+    pub study_id: String,
+    /// Where to write the `.html` file (default: `<cache>/exports/<study>.html`).
+    #[serde(default)]
+    pub out_path: Option<String>,
+    /// Run the 3-level mesh study first and include it (the report then shows the Fine mesh).
+    #[serde(default)]
+    pub include_convergence: bool,
+    /// A PNG screenshot to embed.
+    #[serde(default)]
+    pub screenshot_path: Option<String>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.report.html`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimReportHtmlResult {
+    pub path: String,
+    pub bytes: usize,
+    pub solve_hash: String,
+    /// The mesh study found a probable singularity, so the report withholds the safety factor.
+    pub safety_factor_withheld: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
