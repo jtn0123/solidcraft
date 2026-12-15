@@ -1,0 +1,378 @@
+//! Phase 0 Real SolidCraft CAD -> `solidcraft-exchange` -> `fx-fea-exchange` -> `fea-worker`
+//! End-to-End Verification Gate.
+
+use std::path::PathBuf;
+
+use fx_fea_exchange::adapt_snapshot_body;
+use fx_fea_types::WireAnalyticSurface;
+use serde_json::{Value, json};
+use solidcraft_engine::Session;
+use solidcraft_engine::schema::ParamCheck;
+use solidcraft_exchange::{BodyName, Options};
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id}({p}) failed: {e}"),
+    }
+}
+
+fn temp_cache_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fx-fea-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn locate_fea_worker() -> PathBuf {
+    if let Ok(env_bin) = std::env::var("FX_FEA_WORKER_BIN") {
+        let pb = PathBuf::from(env_bin);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap();
+    let sibling = workspace_root.parent().unwrap().join("fea-worker").join("target").join("release").join(if cfg!(windows) {
+        "fea-worker.exe"
+    } else {
+        "fea-worker"
+    });
+    assert!(
+        sibling.is_file(),
+        "fea-worker release binary not found at {}; build it with `cargo build --release` in fea-worker or set FX_FEA_WORKER_BIN",
+        sibling.display()
+    );
+    sibling
+}
+
+#[test]
+fn study_crud_is_undoable_evaluates_zero_geometry_and_rejects_bad_topology() {
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let evals_before = s.evaluations();
+
+    let ping = run(&mut s, "sim.ping", json!({}));
+    assert_eq!(ping["status"], "ok");
+    assert_eq!(ping["protocol_version"], fx_fea_types::PROTOCOL_VERSION);
+
+    let created = run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "name": "Axial Bar",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+    let study_id = created["study"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(study_id, "axial-bar");
+    assert_eq!(created["study_count"], 1);
+    assert_eq!(s.evaluations(), evals_before, "creating a study must evaluate zero geometry");
+
+    // Update, undo, redo, delete, undo: still zero geometry evaluations.
+    run(
+        &mut s,
+        "sim.study.update",
+        json!({
+            "id": study_id,
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [2000.0, 0.0, 0.0]}]
+        }),
+    );
+    let listed = run(&mut s, "sim.study.list", json!({}));
+    assert_eq!(listed["studies"][0]["loads"][0]["force_n"][0], 2000.0);
+
+    run(&mut s, "edit.undo", json!({}));
+    let listed = run(&mut s, "sim.study.list", json!({}));
+    assert_eq!(listed["studies"][0]["loads"][0]["force_n"][0], 1000.0);
+
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "sim.study.delete", json!({"id": study_id}));
+    let listed = run(&mut s, "sim.study.list", json!({}));
+    assert_eq!(listed["studies"].as_array().unwrap().len(), 0);
+    assert!(s.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY).is_none());
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.evaluations(), evals_before, "all study edits and undo/redo must evaluate zero geometry");
+
+    // Bad material / missing face binding must fail cleanly.
+    assert!(
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "name": "Bad Mat",
+                "body": "Bar",
+                "material": {"name": "Bad", "young_pa": -1.0, "poisson": 0.3}
+            })
+        )
+        .is_err()
+    );
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "missing-face",
+            "name": "Missing Face",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F99:does_not_exist"]}]
+        }),
+    );
+    let err = s.execute("sim.solve", &json!({"study_id": "missing-face"})).unwrap_err().to_string();
+    assert!(err.contains("F99:does_not_exist") && err.contains("never auto-repaired"), "unexpected error for missing face: {err}");
+}
+
+#[test]
+fn cad_to_worker_axial_bar_exact_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("axial-bar");
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "axial-100",
+            "name": "Axial Bar 100x10x10",
+            "body": "Bar",
+            "material": {
+                "name": "Steel-NoPoisson",
+                "young_pa": 200e9,
+                "poisson": 0.0,
+                "density_kg_m3": 7850.0,
+                "yield_pa": 250e6
+            },
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+
+    let r1 = run(
+        &mut s,
+        "sim.solve",
+        json!({
+            "study_id": "axial-100",
+            "worker_bin": worker_bin.to_string_lossy(),
+            "cache_dir": cache_dir.to_string_lossy()
+        }),
+    );
+    assert_eq!(r1["cached"], false);
+    let sum = &r1["summary"];
+    let u_max = sum["max_displacement_m"].as_f64().unwrap();
+    let vm_max = sum["max_von_mises_pa"].as_f64().unwrap();
+    let rx = sum["reaction_force_n"][0].as_f64().unwrap();
+    let energy = sum["strain_energy_j"].as_f64().unwrap();
+    let eq_err = sum["equilibrium_error_rel"].as_f64().unwrap();
+    let vol_err = sum["cad_volume_error_rel"].as_f64().unwrap();
+    let min_sj = sum["min_scaled_jacobian"].as_f64().unwrap();
+
+    eprintln!(
+        "E2E Axial Bar (SolidCraft -> fea-worker): u={:.6} mm (want 0.005000), vm={:.4} MPa (want 10.0000), R_x={:.3} N (want -1000.000), U={:.6} J (want 0.002500), vol_err={:.3}%, min_sj={:.3}, eq_err={:.2e}",
+        u_max * 1e3,
+        vm_max * 1e-6,
+        rx,
+        energy,
+        vol_err * 100.0,
+        min_sj,
+        eq_err
+    );
+
+    assert!((u_max - 5e-6).abs() / 5e-6 < 1e-4, "axial bar u mismatch: {u_max}");
+    assert!((vm_max - 10e6).abs() / 10e6 < 1e-4, "axial bar vm mismatch: {vm_max}");
+    assert!((rx + 1000.0).abs() < 1e-4, "axial bar reaction mismatch: {rx}");
+    assert!((energy - 0.0025).abs() / 0.0025 < 1e-3, "axial bar strain energy mismatch: {energy}");
+    assert!(eq_err < 1e-9, "axial bar equilibrium error too high: {eq_err}");
+    assert!(vol_err < 1e-4, "axial bar volume parity error too high: {vol_err}");
+    assert!(min_sj > 0.2, "axial bar mesh quality too low: {min_sj}");
+
+    // Second solve hits the sidecar cache.
+    let r2 = run(
+        &mut s,
+        "sim.solve",
+        json!({
+            "study_id": "axial-100",
+            "worker_bin": worker_bin.to_string_lossy(),
+            "cache_dir": cache_dir.to_string_lossy()
+        }),
+    );
+    assert_eq!(r2["cached"], true);
+    assert_eq!(r2["staleness"], r1["staleness"]);
+    assert_eq!(r2["summary"], r1["summary"]);
+
+    // Updating only the load preserves geometry/mesh/stiffness hashes and doubles u_max.
+    run(
+        &mut s,
+        "sim.study.update",
+        json!({
+            "id": "axial-100",
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [2000.0, 0.0, 0.0]}]
+        }),
+    );
+    let r3 = run(
+        &mut s,
+        "sim.solve",
+        json!({
+            "study_id": "axial-100",
+            "worker_bin": worker_bin.to_string_lossy(),
+            "cache_dir": cache_dir.to_string_lossy()
+        }),
+    );
+    assert_eq!(r3["cached"], false);
+    assert_eq!(r3["staleness"]["geometry_hash"], r1["staleness"]["geometry_hash"]);
+    assert_eq!(r3["staleness"]["mesh_hash"], r1["staleness"]["mesh_hash"]);
+    assert_eq!(r3["staleness"]["stiffness_hash"], r1["staleness"]["stiffness_hash"]);
+    assert_ne!(r3["staleness"]["solve_hash"], r1["staleness"]["solve_hash"]);
+    let u_doubled = r3["summary"]["max_displacement_m"].as_f64().unwrap();
+    assert!((u_doubled - 10e-6).abs() / 10e-6 < 1e-4, "doubled-load u mismatch: {u_doubled}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("quarter-cyl");
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // Build curved thick-walled quarter cylinder natively in SolidCraft (ri=20, ro=40, h=20 mm).
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterProfile"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["edge_y0"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "edge_y0.end", "end": [0, 40], "id": "outer"}));
+    run(&mut s, "sketch.line", json!({"points": ["outer.end", [0, 20]], "ids": ["edge_x0"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "edge_y0.start", "end": "edge_x0.end", "id": "inner"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "QuarterCyl"}));
+
+    // Verify exact analytic surfaces and CAD volume from solidcraft-exchange BEFORE solving.
+    let doc_json = s.doc.to_json();
+    let snapshot =
+        solidcraft_exchange::snapshot(doc_json.as_bytes(), &Options::default().with_mass(true).with_bodies(vec![BodyName("QuarterCyl".into())]))
+            .expect("exchange snapshot of QuarterCyl");
+    let adapted = adapt_snapshot_body(&snapshot, Some("QuarterCyl")).expect("adapt QuarterCyl");
+
+    let expected_vol_m3 = 0.25 * std::f64::consts::PI * (0.04 * 0.04 - 0.02 * 0.02) * 0.02;
+    let cad_vol_m3 = adapted.geometry.cad_volume_m3.expect("CAD volume from Body.mass");
+    let cad_vol_err = ((cad_vol_m3 - expected_vol_m3) / expected_vol_m3).abs();
+    assert!(cad_vol_err < 1e-3, "SolidCraft CAD mass volume error {cad_vol_err:.4}");
+
+    let face_names: Vec<&str> = adapted.geometry.faces.iter().map(|f| f.persistent_name.as_str()).collect();
+    eprintln!("QuarterCyl exchange faces ({} tris): {face_names:?}", adapted.geometry.tri_indices.len());
+
+    // Locate the inner/outer cylinder faces and 4 symmetry planes by analytic geometry + persistent name.
+    let inner_face = adapted
+        .geometry
+        .faces
+        .iter()
+        .find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Cylinder { radius_m, .. }) if (radius_m - 0.02).abs() < 1e-5))
+        .expect("exact AnalyticSurface::Cylinder for inner r=20 mm")
+        .persistent_name
+        .clone();
+    let outer_face = adapted
+        .geometry
+        .faces
+        .iter()
+        .find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Cylinder { radius_m, .. }) if (radius_m - 0.04).abs() < 1e-5))
+        .expect("exact AnalyticSurface::Cylinder for outer r=40 mm")
+        .persistent_name
+        .clone();
+    assert_ne!(inner_face, outer_face);
+
+    let find_plane = |want_normal: [f64; 3]| -> String {
+        adapted
+            .geometry
+            .faces
+            .iter()
+            .find(|f| {
+                matches!(f.analytic, Some(WireAnalyticSurface::Plane { normal, .. })
+                    if (normal[0] - want_normal[0]).abs() < 1e-4
+                    && (normal[1] - want_normal[1]).abs() < 1e-4
+                    && (normal[2] - want_normal[2]).abs() < 1e-4)
+            })
+            .unwrap_or_else(|| panic!("missing plane with normal {want_normal:?} in {face_names:?}"))
+            .persistent_name
+            .clone()
+    };
+    let face_x0 = find_plane([-1.0, 0.0, 0.0]);
+    let face_y0 = find_plane([0.0, -1.0, 0.0]);
+    let face_z0 = find_plane([0.0, 0.0, -1.0]);
+    let face_z1 = find_plane([0.0, 0.0, 1.0]);
+
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "lame-quarter",
+            "name": "Lame Quarter Cylinder",
+            "body": "QuarterCyl",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
+            "constraints": [
+                {"kind": "displacement", "name": "SymX", "face_names": [face_x0], "values_m": [0.0, null, null]},
+                {"kind": "displacement", "name": "SymY", "face_names": [face_y0], "values_m": [null, 0.0, null]},
+                {"kind": "displacement", "name": "PlaneStrainZ0", "face_names": [face_z0], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "PlaneStrainZ1", "face_names": [face_z1], "values_m": [null, null, 0.0]}
+            ],
+            "loads": [
+                {"kind": "pressure", "name": "InternalPressure", "face_names": [inner_face], "pressure_pa": 10e6}
+            ]
+        }),
+    );
+
+    let res = run(
+        &mut s,
+        "sim.solve",
+        json!({
+            "study_id": "lame-quarter",
+            "worker_bin": worker_bin.to_string_lossy(),
+            "cache_dir": cache_dir.to_string_lossy()
+        }),
+    );
+    let sum = &res["summary"];
+    let min_sj = sum["min_scaled_jacobian"].as_f64().unwrap();
+    let straightened = sum["straightened_edges"].as_u64().unwrap();
+    let unsnapped = sum["unsnapped_vertices"].as_u64().unwrap();
+    let vol_err = sum["cad_volume_error_rel"].as_f64().unwrap();
+    let u_r_max = sum["max_displacement_m"].as_f64().unwrap();
+    let eq_err = sum["equilibrium_error_rel"].as_f64().unwrap();
+
+    // Exact plane-strain Lamé inner radial displacement:
+    // u_r(ri) = ((1+nu)*p*ri / (E*(ro^2 - ri^2))) * ((1-2*nu)*ri^2 + ro^2)
+    let (ri, ro, p, e, nu) = (0.02_f64, 0.04_f64, 10e6_f64, 200e9_f64, 0.3_f64);
+    let expected_ur = ((1.0 + nu) * p * ri / (e * (ro * ro - ri * ri))) * ((1.0 - 2.0 * nu) * ri * ri + ro * ro);
+    let ur_err = ((u_r_max - expected_ur) / expected_ur).abs();
+
+    eprintln!(
+        "E2E Curved Quarter Cylinder (SolidCraft -> fea-worker): nodes={} elems={} min_sj={:.3} straightened={} unsnapped={} vol_err={:.3}% u_r_max={:.6} mm (Lame {:.6} mm, err={:.3}%) eq_err={:.2e}",
+        sum["node_count"],
+        sum["element_count"],
+        min_sj,
+        straightened,
+        unsnapped,
+        vol_err * 100.0,
+        u_r_max * 1e3,
+        expected_ur * 1e3,
+        ur_err * 100.0,
+        eq_err
+    );
+
+    assert!(min_sj > 0.1, "curved Tet10 min scaled Jacobian too low: {min_sj}");
+    assert_eq!(straightened, 0, "unexpected straightened curved edges");
+    assert_eq!(unsnapped, 0, "unexpected unsnapped vertices");
+    assert!(vol_err < 0.005, "curved cylinder volume parity error > 0.5%: {:.3}%", vol_err * 100.0);
+    assert!(ur_err < 0.01, "Lame radial displacement error > 1%: {:.3}%", ur_err * 100.0);
+    assert!(eq_err < 1e-6, "curved cylinder equilibrium error too high: {eq_err:e}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

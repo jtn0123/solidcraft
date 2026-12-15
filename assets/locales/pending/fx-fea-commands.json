@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.sim.ping": "Simulation Ping",
+    "cmd.sim.solve": "Run Simulation Study",
+    "cmd.sim.study.create": "Create Simulation Study",
+    "cmd.sim.study.delete": "Delete Simulation Study",
+    "cmd.sim.study.list": "List Simulation Studies",
+    "cmd.sim.study.update": "Update Simulation Study"
+  },
+  "ar": {
+    "cmd.sim.ping": "فحص المحاكاة",
+    "cmd.sim.solve": "تشغيل دراسة المحاكاة",
+    "cmd.sim.study.create": "إنشاء دراسة محاكاة",
+    "cmd.sim.study.delete": "حذف دراسة محاكاة",
+    "cmd.sim.study.list": "قائمة دراسات المحاكاة",
+    "cmd.sim.study.update": "تحديث دراسة محاكاة"
+  },
+  "he": {
+    "cmd.sim.ping": "בדיקת סימולציה",
+    "cmd.sim.solve": "הרצת מחקר סימולציה",
+    "cmd.sim.study.create": "יצירת מחקר סימולציה",
+    "cmd.sim.study.delete": "מחיקת מחקר סימולציה",
+    "cmd.sim.study.list": "רשימת מחקרי סימולציה",
+    "cmd.sim.study.update": "עדכון מחקר סימולציה"
+  },
+  "ja": {
+    "cmd.sim.ping": "シミュレーション接続確認",
+    "cmd.sim.solve": "シミュレーションスタディを実行",
+    "cmd.sim.study.create": "シミュレーションスタディを作成",
+    "cmd.sim.study.delete": "シミュレーションスタディを削除",
+    "cmd.sim.study.list": "シミュレーションスタディ一覧",
+    "cmd.sim.study.update": "シミュレーションスタディを更新"
+  },
+  "vi": {
+    "cmd.sim.ping": "Kiểm tra mô phỏng",
+    "cmd.sim.solve": "Chạy nghiên cứu mô phỏng",
+    "cmd.sim.study.create": "Tạo nghiên cứu mô phỏng",
+    "cmd.sim.study.delete": "Xóa nghiên cứu mô phỏng",
+    "cmd.sim.study.list": "Danh sách nghiên cứu mô phỏng",
+    "cmd.sim.study.update": "Cập nhật nghiên cứu mô phỏng"
+  },
+  "zh": {
+    "cmd.sim.ping": "仿真连通性检查",
+    "cmd.sim.solve": "运行仿真算例",
+    "cmd.sim.study.create": "创建仿真算例",
+    "cmd.sim.study.delete": "删除仿真算例",
+    "cmd.sim.study.list": "列出仿真算例",
+    "cmd.sim.study.update": "更新仿真算例"
+  }
+}

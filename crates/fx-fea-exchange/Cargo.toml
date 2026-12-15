@@ -1,0 +1,21 @@
+[package]
+include = ["**"]
+name = "fx-fea-exchange"
+description = "Adapter from solidcraft-exchange snapshots to canonical SI WireGeometry for fea-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship; off in the kernel stub build (`cargo xtask kernel-stub`).
+solidcore = ["solidcraft-exchange/solidcore"]
+
+[dependencies]
+fx-fea-types = { workspace = true }
+sha2 = { workspace = true }
+solidcraft-exchange = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,167 @@
+//! Typed command contracts and result types for the `sim.*` FEA command family.
+
+use fx_fea_types::{FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Parameters for `sim.ping`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimPingParams {
+    /// Optional explicit path to the `fea-worker` executable to probe.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+}
+
+/// Result returned by `sim.ping`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimPingResult {
+    pub status: String,
+    pub protocol_version: u32,
+    pub worker_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.study.list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimStudyListParams {}
+
+/// Result returned by `sim.study.list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimStudyListResult {
+    pub version: u32,
+    pub studies: Vec<FeaStudy>,
+    pub metadata_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.study.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimStudyCreateParams {
+    /// Optional explicit study identifier (generated from name if omitted).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Human-readable study name.
+    pub name: String,
+    /// Persistent name of the SolidCraft body to analyse.
+    pub body: String,
+    /// Isotropic material properties in SI units.
+    pub material: WireMaterial,
+    /// Volume meshing settings.
+    #[serde(default)]
+    pub mesh: Option<WireMeshSettings>,
+    /// Boundary constraints bound to persistent SolidCraft face names.
+    #[serde(default)]
+    pub constraints: Vec<WireConstraint>,
+    /// Applied loads bound to persistent SolidCraft face names or body gravity.
+    #[serde(default)]
+    pub loads: Vec<WireLoad>,
+    /// Optional worker execution limits.
+    #[serde(default)]
+    pub limits: Option<WireLimits>,
+}
+
+/// Result returned by `sim.study.create`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimStudyCreateResult {
+    pub study: FeaStudy,
+    pub study_count: usize,
+    pub metadata_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.study.update`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimStudyUpdateParams {
+    /// Identifier of the study to update.
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub material: Option<WireMaterial>,
+    #[serde(default)]
+    pub mesh: Option<WireMeshSettings>,
+    #[serde(default)]
+    pub constraints: Option<Vec<WireConstraint>>,
+    #[serde(default)]
+    pub loads: Option<Vec<WireLoad>>,
+    #[serde(default)]
+    pub limits: Option<WireLimits>,
+}
+
+/// Result returned by `sim.study.update`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimStudyUpdateResult {
+    pub study: FeaStudy,
+    pub metadata_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.study.delete`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimStudyDeleteParams {
+    /// Identifier of the study to delete.
+    pub id: String,
+}
+
+/// Result returned by `sim.study.delete`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimStudyDeleteResult {
+    pub deleted: String,
+    pub remaining: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.solve`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimSolveParams {
+    /// Identifier of the study stored in `document.metadata["com.jtn0123.fea"]`.
+    pub study_id: String,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// If true, always execute `fea-worker` even when a cached result exists for `solve_hash`.
+    #[serde(default)]
+    pub bypass_cache: bool,
+    /// Optional relative chord tolerance for `solidcraft-exchange` (1e-6..=0.1).
+    #[serde(default)]
+    pub tolerance_relative: Option<f64>,
+    /// Optional absolute chord tolerance in mm for `solidcraft-exchange` (1e-3..=1e4).
+    #[serde(default)]
+    pub tolerance_absolute_mm: Option<f64>,
+    /// Optional override for the worker thread cap.
+    #[serde(default)]
+    pub max_threads: Option<usize>,
+}
+
+/// Result returned by `sim.solve`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimSolveResult {
+    pub study_id: String,
+    pub body: String,
+    pub cached: bool,
+    pub staleness: StalenessKeys,
+    pub inferred_face_warnings: Vec<String>,
+    pub summary: WireResultSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

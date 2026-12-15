@@ -12,7 +12,7 @@ use solidcraft_engine::{CommandSpec, Session};
 /// in `main`; tests needn't (the `test-support` feature calls it at load). Calling it again does
 /// nothing.
 pub fn install() {
-    solidcraft_engine::cmd::install(&[("cam", solidcraft_engine_cam::COMMANDS)]);
+    solidcraft_engine::cmd::install(&[("cam", solidcraft_engine_cam::COMMANDS), ("fea", fx_engine_fea::COMMANDS)]);
 }
 
 /// Test binaries: [`install`] runs when the binary loads, before the test harness starts, so no

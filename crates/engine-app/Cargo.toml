@@ -25,7 +25,7 @@ print_stderr = "deny"
 default = ["solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-cam/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-cam/solidcore", "fx-engine-fea/solidcore"]
 # Test binaries only, turned on from [dev-dependencies]: install() runs when the binary loads, so
 # every test sees every command family without calling it. Never a normal dependency's feature:
 # a program that forgets install() must still panic at its first lookup.
@@ -34,3 +34,4 @@ test-support = []
 [dependencies]
 solidcraft-engine = { workspace = true }
 solidcraft-engine-cam = { workspace = true }
+fx-engine-fea = { workspace = true }

@@ -107,6 +107,10 @@ pub const TABLE: &[(&str, Class)] = &[
     // every family to the engine for each program (solidcraft_engine_app::install)
     ("engine-cam", Class::Layer(4)),
     ("engine-app", Class::Layer(4)),
+    // FEA simulation fork crates (contiguous block)
+    ("fx-fea-types", Class::Layer(0)),
+    ("fx-fea-exchange", Class::Layer(3)),
+    ("fx-engine-fea", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
@@ -204,6 +208,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["feature-sheet-metal", "feature-plastic"],
     // a command family builds on the engine; engine-app installs every family
     &["engine", "engine-cam", "engine-app"],
+    // FEA simulation fork crates intra-layer ordering
+    &["exchange", "fx-fea-exchange"],
+    &["engine", "fx-engine-fea", "engine-app"],
+    &["engine-app", "fx-engine-fea"],
     // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
     &["engine-app", "engine"],
 ];

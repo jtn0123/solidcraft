@@ -2673,6 +2673,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "fx-engine-fea"
+version = "0.65.0"
+dependencies = [
+ "fx-fea-exchange",
+ "fx-fea-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "solidcraft-doc",
+ "solidcraft-engine",
+ "solidcraft-engine-app",
+ "solidcraft-exchange",
+]
+
+[[package]]
+name = "fx-fea-exchange"
+version = "0.65.0"
+dependencies = [
+ "fx-fea-types",
+ "sha2 0.10.9",
+ "solidcraft-exchange",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fx-fea-types"
+version = "0.65.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6616,6 +6651,7 @@ dependencies = [
 name = "solidcraft-engine-app"
 version = "0.65.0"
 dependencies = [
+ "fx-engine-fea",
  "solidcraft-engine",
  "solidcraft-engine-cam",
 ]

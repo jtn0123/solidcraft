@@ -76,6 +76,10 @@ solidcraft-icon-svg = { path = "crates/icon-svg" }
 solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
 solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
 solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
+# FEA simulation fork crates (thin-seam extension; see scripts/check-seam-ledger.sh)
+fx-fea-types = { path = "crates/fx-fea-types" }
+fx-fea-exchange = { path = "crates/fx-fea-exchange", default-features = false }
+fx-engine-fea = { path = "crates/fx-engine-fea", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }

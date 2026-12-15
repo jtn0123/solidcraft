@@ -1,0 +1,32 @@
+[package]
+include = ["**"]
+name = "fx-engine-fea"
+description = "SolidCraft FEA simulation command family (sim.ping, sim.study.*, sim.solve)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship; off in the kernel stub build (`cargo xtask kernel-stub`).
+solidcore = [
+    "solidcraft-engine/solidcore",
+    "solidcraft-exchange/solidcore",
+    "fx-fea-exchange/solidcore",
+]
+
+[dependencies]
+fx-fea-exchange = { workspace = true }
+fx-fea-types = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+solidcraft-doc = { workspace = true }
+solidcraft-engine = { workspace = true }
+solidcraft-exchange = { workspace = true }
+
+[dev-dependencies]
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
