@@ -1,11 +1,17 @@
 //! 3D FEA contour & deformed-shape overlay builder for `solidcraft_viewport_gpu::view::GpuScene`.
 //!
-//! Two contour styles, both with zero modifications to `viewport-gpu`:
-//! - [`ContourStyle::Banded`] (default): a 10-band engineering colormap derived from theme tokens.
-//!   Every display triangle is split exactly along the band isovalues (Sutherland–Hodgman clip
-//!   per band) and emitted as plain coloured `GpuScene::tri` triangles, so no shader mode is used.
-//! - [`ContourStyle::Smooth`]: per-corner values through `GpuScene::tri_value` and the shader's
-//!   `AnalysisMode::Thickness` ramp.
+//! Every coloured triangle is emitted once through `GpuScene::tri_value` with its corner values and
+//! shaded per pixel by the shader's `AnalysisMode::ScalarField` (mode 9): a scientific palette
+//! (Turbo, Inferno, Coolwarm, Viridis or the safety-factor ramp) under the studio lighting, with
+//! optional discrete bands ([`ContourStyle::Banded`]), anti-aliased isolines, a magenta highlight
+//! for values past the scale (yielding, `SF < 1`) and an iso-clip that dims the safe region.
+//! [`palette_rgb`] repeats the shader's ramps exactly so the legends match the 3D pixels.
+//!
+//! The undeformed shape rides along ([`OverlayMesh::undeformed_mm`]) as a translucent ghost with
+//! its CAD face boundaries, so the deformation reads against where the part started.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use cad_values::Vec3;
 use fx_fea_types::{
@@ -13,11 +19,29 @@ use fx_fea_types::{
     FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField,
 };
 use solidcraft_theme::Tokens;
-use solidcraft_viewport::AnalysisMode;
+use solidcraft_viewport::{AnalysisMode, ScalarPalette};
 use solidcraft_viewport_gpu::view::GpuScene;
 
-/// Number of discrete bands in the engineering colormap.
-pub const BAND_COUNT: usize = 10;
+/// Discrete bands the shader draws for [`ContourStyle::Banded`].
+pub const BAND_COUNT: u32 = 12;
+/// Isolines the shader draws over the contour when they are on.
+pub const ISOLINE_COUNT: u32 = 10;
+/// The safety-factor scale: failing at or below 1, safe from 3.
+pub const SF_RANGE: (f32, f32) = (1.0, 3.0);
+/// The safety factor above which Iso-Clip dims a region as safe.
+pub const SF_ISO_HIGH: f32 = 1.5;
+/// Largest safety factor plotted (a near-unstressed corner would otherwise read thousands).
+pub const SF_CAP: f32 = 15.0;
+/// The shader's over-scale (yielding, `SF < low`) highlight, sRGB 0..1.
+pub const OVER_HIGHLIGHT_RGB: [f32; 3] = [0.98, 0.10, 0.45];
+/// The shader's iso-clip slate for the dimmed safe region, sRGB 0..1.
+pub const ISO_CLIP_RGB: [f32; 3] = [0.34, 0.37, 0.42];
+/// Base colour of the valued overlay triangles (the shader replaces it with the palette).
+pub const NEUTRAL_RGBA: [u8; 4] = [180, 185, 195, 255];
+/// The undeformed ghost's translucent glass.
+pub const GHOST_RGBA: [u8; 4] = [175, 185, 200, 42];
+/// The undeformed ghost's face-boundary lines.
+pub const GHOST_EDGE_RGBA: [u8; 4] = [165, 175, 195, 90];
 
 /// Which scalar result field to plot on the 3D contour overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +49,8 @@ pub enum ResultQuantity {
     #[default]
     VonMisesAvgMpa,
     VonMisesUnavgMpa,
+    /// Local safety factor `yield / von Mises (avg)`, per body's yield strength.
+    SafetyFactor,
     PrincipalMaxMpa,
     PrincipalMinMpa,
     DisplacementMagMm,
@@ -42,6 +68,7 @@ impl ResultQuantity {
     pub const ALL: &'static [ResultQuantity] = &[
         ResultQuantity::VonMisesAvgMpa,
         ResultQuantity::VonMisesUnavgMpa,
+        ResultQuantity::SafetyFactor,
         ResultQuantity::PrincipalMaxMpa,
         ResultQuantity::PrincipalMinMpa,
         ResultQuantity::DisplacementMagMm,
@@ -52,11 +79,11 @@ impl ResultQuantity {
         ResultQuantity::HeatFluxWm2,
     ];
 
-    /// The frame-0 field name written by `fea-worker`.
+    /// The frame-0 field name written by `fea-worker` (the safety factor derives from von Mises).
     #[must_use]
     pub const fn field_name(self) -> &'static str {
         match self {
-            ResultQuantity::VonMisesAvgMpa => FIELD_VON_MISES_AVG,
+            ResultQuantity::VonMisesAvgMpa | ResultQuantity::SafetyFactor => FIELD_VON_MISES_AVG,
             ResultQuantity::VonMisesUnavgMpa => FIELD_VON_MISES_UNAVG,
             ResultQuantity::PrincipalMaxMpa => FIELD_PRINCIPAL_MAX,
             ResultQuantity::PrincipalMinMpa => FIELD_PRINCIPAL_MIN,
@@ -74,6 +101,7 @@ impl ResultQuantity {
         match self {
             ResultQuantity::VonMisesAvgMpa => "von Mises (avg)",
             ResultQuantity::VonMisesUnavgMpa => "von Mises (elem)",
+            ResultQuantity::SafetyFactor => "Safety Factor",
             ResultQuantity::PrincipalMaxMpa => "Principal σ1 (max)",
             ResultQuantity::PrincipalMinMpa => "Principal σ3 (min)",
             ResultQuantity::DisplacementMagMm => "Displacement |u|",
@@ -91,6 +119,7 @@ impl ResultQuantity {
         match self {
             ResultQuantity::VonMisesAvgMpa => "von Mises (avg)",
             ResultQuantity::VonMisesUnavgMpa => "von Mises (elem)",
+            ResultQuantity::SafetyFactor => "Safety Factor",
             ResultQuantity::PrincipalMaxMpa => "Principal σ1",
             ResultQuantity::PrincipalMinMpa => "Principal σ3",
             ResultQuantity::DisplacementMagMm => "|u|",
@@ -108,20 +137,22 @@ impl ResultQuantity {
             ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
                 "MPa"
             }
+            ResultQuantity::SafetyFactor => "",
             ResultQuantity::TemperatureC => "°C",
             ResultQuantity::HeatFluxWm2 => "W/m²",
             _ => "mm",
         }
     }
 
-    /// Multiplier from the wire unit (Pa, m, °C or W/m²) to the display unit (MPa, mm, °C or W/m²).
+    /// Multiplier from the wire unit (Pa, m, °C or W/m²) to the display unit (MPa, mm, °C or W/m²);
+    /// the safety factor is computed in its display form.
     #[must_use]
     pub const fn scale(self) -> f32 {
         match self {
             ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa => {
                 1e-6
             }
-            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 => 1.0,
+            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::SafetyFactor => 1.0,
             _ => 1e3,
         }
     }
@@ -141,10 +172,41 @@ impl ResultQuantity {
         matches!(self, ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2)
     }
 
-    /// A structural quantity (stress or displacement).
+    /// A structural quantity (stress, safety factor or displacement).
     #[must_use]
     pub const fn is_structural(self) -> bool {
         !self.is_thermal()
+    }
+
+    /// A stress quantity (MPa).
+    #[must_use]
+    pub const fn is_stress(self) -> bool {
+        matches!(
+            self,
+            ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa | ResultQuantity::PrincipalMinMpa
+        )
+    }
+
+    /// Whether the scale may stop at the yield strength ([`ScaleMode::YieldCap`]).
+    #[must_use]
+    pub const fn supports_yield_cap(self) -> bool {
+        matches!(self, ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::PrincipalMaxMpa)
+    }
+
+    /// The palette [`PaletteChoice::Auto`] picks: Turbo for magnitudes, Inferno for heat,
+    /// Coolwarm for signed components, the safety-factor ramp for the safety factor.
+    #[must_use]
+    pub const fn default_palette(self) -> ScalarPalette {
+        match self {
+            ResultQuantity::VonMisesAvgMpa | ResultQuantity::VonMisesUnavgMpa | ResultQuantity::DisplacementMagMm => ScalarPalette::Turbo,
+            ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 => ScalarPalette::Inferno,
+            ResultQuantity::DisplacementXMm
+            | ResultQuantity::DisplacementYMm
+            | ResultQuantity::DisplacementZMm
+            | ResultQuantity::PrincipalMaxMpa
+            | ResultQuantity::PrincipalMinMpa => ScalarPalette::Coolwarm,
+            ResultQuantity::SafetyFactor => ScalarPalette::SafetyFactor,
+        }
     }
 
     /// The legend label; a normalised mode shape (modal or buckling) has no physical size.
@@ -184,6 +246,166 @@ impl ResultQuantity {
     }
 }
 
+/// The colour palette the panel picks; [`PaletteChoice::Auto`] follows the quantity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteChoice {
+    #[default]
+    Auto,
+    Turbo,
+    Inferno,
+    Coolwarm,
+    Viridis,
+}
+
+impl PaletteChoice {
+    /// Every choice, in panel order.
+    pub const ALL: &'static [PaletteChoice] =
+        &[PaletteChoice::Auto, PaletteChoice::Turbo, PaletteChoice::Inferno, PaletteChoice::Coolwarm, PaletteChoice::Viridis];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            PaletteChoice::Auto => "Auto",
+            PaletteChoice::Turbo => "Turbo",
+            PaletteChoice::Inferno => "Inferno",
+            PaletteChoice::Coolwarm => "Coolwarm",
+            PaletteChoice::Viridis => "Viridis",
+        }
+    }
+
+    /// The shader palette for `quantity`. The safety factor always uses its own ramp: its
+    /// highlight marks the low end (failing), which only that ramp means.
+    #[must_use]
+    pub const fn resolve(self, quantity: ResultQuantity) -> ScalarPalette {
+        if matches!(quantity, ResultQuantity::SafetyFactor) {
+            return ScalarPalette::SafetyFactor;
+        }
+        match self {
+            PaletteChoice::Auto => quantity.default_palette(),
+            PaletteChoice::Turbo => ScalarPalette::Turbo,
+            PaletteChoice::Inferno => ScalarPalette::Inferno,
+            PaletteChoice::Coolwarm => ScalarPalette::Coolwarm,
+            PaletteChoice::Viridis => ScalarPalette::Viridis,
+        }
+    }
+}
+
+/// How the colour scale's range is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScaleMode {
+    /// The field's own minimum and maximum (a signed Coolwarm field centred on 0; the safety
+    /// factor on 1..3).
+    #[default]
+    Auto,
+    /// Minimum to the 98th percentile of the corner values, the rest highlighted: one sharp
+    /// corner no longer crushes the rest of the part into one colour.
+    Percentile98,
+    /// 0 to the lowest yield strength, yielded regions highlighted.
+    YieldCap,
+    /// A fixed range typed by the user.
+    Custom { low: f32, high: f32 },
+}
+
+impl ScaleMode {
+    /// The panel chip label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            ScaleMode::Auto => "Auto",
+            ScaleMode::Percentile98 => "98%",
+            ScaleMode::YieldCap => "Yield",
+            ScaleMode::Custom { .. } => "Custom",
+        }
+    }
+
+    /// The legend's status tag (none for Auto).
+    #[must_use]
+    pub const fn tag(self) -> Option<&'static str> {
+        match self {
+            ScaleMode::Auto => None,
+            ScaleMode::Percentile98 => Some("98% Clip"),
+            ScaleMode::YieldCap => Some("Yield Cap"),
+            ScaleMode::Custom { .. } => Some("Custom"),
+        }
+    }
+}
+
+/// The scale choices the panel holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaleSettings {
+    pub mode: ScaleMode,
+    /// Dim the safe region to slate so only the critical one stays coloured.
+    pub iso_clip: bool,
+    /// [`ScaleMode::Custom`]: highlight values past the scale.
+    pub custom_highlight: bool,
+}
+
+/// The colour scale in effect: what the shader and the legends draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedScale {
+    pub low: f32,
+    pub high: f32,
+    /// Values past the scale (below `low` for the safety factor) glow magenta.
+    pub over_highlight: bool,
+    /// The safe region (below `low`, above `high` for the safety factor) is dimmed to slate.
+    pub iso_clip: bool,
+    /// The mode in effect (a mode that does not apply falls back to Auto).
+    pub mode: ScaleMode,
+}
+
+impl ResolvedScale {
+    /// The legend's status tags: the mode's, then Iso-Clip.
+    #[must_use]
+    pub fn tags(&self) -> Vec<&'static str> {
+        self.mode.tag().into_iter().chain(self.iso_clip.then_some("Iso-Clip")).collect()
+    }
+}
+
+/// Yield strengths (MPa) of the bodies a result covers, by world name, and the study's own for
+/// faces that name no body (a single-body result).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BodyYields {
+    pub by_body: Vec<(String, f32)>,
+    pub fallback_mpa: Option<f32>,
+}
+
+fn positive(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+impl BodyYields {
+    /// Whether any body has a positive yield strength (the safety factor can be plotted).
+    #[must_use]
+    pub fn any_positive(&self) -> bool {
+        self.min_mpa().is_some()
+    }
+
+    /// The lowest positive yield strength (MPa), for the yield-capped scale.
+    #[must_use]
+    pub fn min_mpa(&self) -> Option<f32> {
+        self.by_body.iter().map(|(_, y)| *y).chain(self.fallback_mpa).filter_map(positive).reduce(f32::min)
+    }
+
+    /// The yield strength (MPa) for surface face `face_name`: a body-qualified name
+    /// (`<body>::<face>`) takes the longest matching body's, anything else the fallback.
+    #[must_use]
+    pub fn for_face(&self, face_name: &str) -> Option<f32> {
+        let mut best: Option<(usize, f32)> = None;
+        if face_name.contains("::") {
+            for (body, y) in &self.by_body {
+                let qualified = face_name.strip_prefix(body.as_str()).is_some_and(|rest| rest.starts_with("::"));
+                if qualified
+                    && let Some(y) = positive(*y)
+                    && best.is_none_or(|(len, _)| body.len() > len)
+                {
+                    best = Some((body.len(), y));
+                }
+            }
+        }
+        best.map(|(_, y)| y).or_else(|| self.fallback_mpa.and_then(positive))
+    }
+}
+
 /// Which frame of a surface field is shown: frame 0 of a static solve, or one mode of a modal or
 /// linear buckling solve (frame `idx` is mode `idx + 1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,14 +426,25 @@ impl FrameSel {
     }
 }
 
-/// How the contour is coloured.
+/// How the contour is coloured; both are per-pixel `AnalysisMode::ScalarField` shading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContourStyle {
-    /// Exact isovalue bands with the theme-derived 10-band colormap (no shader mode).
+    /// A continuous palette ramp.
     #[default]
-    Banded,
-    /// Continuous per-vertex shading through `AnalysisMode::Thickness`.
     Smooth,
+    /// [`BAND_COUNT`] crisp bands.
+    Banded,
+}
+
+impl ContourStyle {
+    /// The shader's band count (0: smooth).
+    #[must_use]
+    pub const fn bands(self) -> u32 {
+        match self {
+            ContourStyle::Smooth => 0,
+            ContourStyle::Banded => BAND_COUNT,
+        }
+    }
 }
 
 /// One exact field sample on the overlay: where it is (deformed, display millimetres), which
@@ -233,14 +466,22 @@ pub struct OverlayMesh {
     /// Deformed positions in display millimetres.
     pub positions_mm: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// Undeformed positions in display millimetres (the ghost).
+    pub undeformed_mm: Vec<[f32; 3]>,
+    /// Smooth vertex normals of the undeformed shape.
+    pub undeformed_normals: Vec<[f32; 3]>,
     pub tri_indices: Vec<[u32; 3]>,
     /// Display-unit value at each corner of each triangle (works for Node and TriangleCorner fields).
     pub tri_values: Vec<[f32; 3]>,
     /// Tet10 element boundary edges for the wireframe.
     pub element_edges: Vec<[u32; 2]>,
+    /// CAD face boundary and open edges of the surface, for the ghost's outline.
+    pub feature_edges: Vec<[u32; 2]>,
     /// Exact field extremes (display units) over every drawn corner.
     pub field_min: f32,
     pub field_max: f32,
+    /// The 98th percentile of the finite corner values ([`ScaleMode::Percentile98`]).
+    pub field_p98: Option<f32>,
     pub min_sample: Option<FieldSample>,
     pub max_sample: Option<FieldSample>,
     /// Whether the selected field exists in the result (else the overlay is the bare deformed shape).
@@ -265,7 +506,7 @@ impl OverlayMesh {
         self.quantity.unit_for(self.frame.is_mode)
     }
 
-    /// The range the colormap spans: a finite fixed override (ordered), else the field's own extremes.
+    /// The range of a fixed override (ordered) when finite, else the field's own extremes.
     #[must_use]
     pub fn active_range(&self, range_override: Option<(f32, f32)>) -> (f32, f32) {
         match range_override {
@@ -294,17 +535,30 @@ enum Source<'a> {
     DispMag(&'a [[f32; 3]]),
     /// One displacement component derived from the frame's displacements.
     DispComponent(&'a [[f32; 3]], usize),
+    /// `yield / von Mises (avg)`, with each CAD face's body yield strength (MPa).
+    SafetyFactor {
+        vm: &'a NamedScalarField,
+        tri_face: &'a [u32],
+        face_yield: Vec<Option<f32>>,
+        fallback: Option<f32>,
+    },
 }
 
-fn magnitude3(v: [f32; 3]) -> f32 {
+pub(crate) fn magnitude3(v: [f32; 3]) -> f32 {
     let sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     if sq.is_finite() && sq > 0.0 { sq.sqrt() } else { 0.0 }
 }
 
-fn source_for(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity) -> Option<Source<'_>> {
+fn source_for<'a>(field: &'a WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, yields: Option<&BodyYields>) -> Option<Source<'a>> {
     if frame.is_mode && !quantity.is_displacement() {
         // Mode shapes carry no stress.
         return None;
+    }
+    if quantity == ResultQuantity::SafetyFactor {
+        let yields = yields.filter(|y| y.any_positive())?;
+        let vm = field.field(frame.idx, FIELD_VON_MISES_AVG)?;
+        let face_yield = field.face_names.iter().map(|n| yields.for_face(n)).collect();
+        return Some(Source::SafetyFactor { vm, tri_face: &field.tri_face, face_yield, fallback: yields.fallback_mpa.and_then(positive) });
     }
     if let Some(f) = field.field(frame.idx, quantity.field_name()) {
         return Some(Source::Field(f));
@@ -322,6 +576,14 @@ fn source_for(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantit
     }
 }
 
+/// The safety factor of a von Mises stress `vm_pa` (Pa) against `yield_mpa`, within `0..=SF_CAP`.
+#[must_use]
+pub fn safety_factor(yield_mpa: f32, vm_pa: f32) -> f32 {
+    let vm_mpa = (vm_pa * 1e-6).max(1e-3);
+    let sf = yield_mpa / vm_mpa;
+    if sf.is_finite() { sf.clamp(0.0, SF_CAP) } else { SF_CAP }
+}
+
 fn source_corner_values(src: &Source<'_>, tri: usize, corners: [u32; 3]) -> Option<[f32; 3]> {
     match src {
         Source::Field(f) => f.corner_values(tri, corners),
@@ -331,6 +593,15 @@ fn source_corner_values(src: &Source<'_>, tri: usize, corners: [u32; 3]) -> Opti
         Source::DispComponent(d, k) => {
             let k = *k;
             Some([*d.get(corners[0] as usize)?.get(k)?, *d.get(corners[1] as usize)?.get(k)?, *d.get(corners[2] as usize)?.get(k)?])
+        }
+        Source::SafetyFactor { vm, tri_face, face_yield, fallback } => {
+            let vm = vm.corner_values(tri, corners)?;
+            let y = tri_face.get(tri).and_then(|f| face_yield.get(*f as usize).copied().flatten()).or(*fallback);
+            Some(match y {
+                Some(y) => vm.map(|v| safety_factor(y, v)),
+                // A face of a body without a yield strength reads as safe as plotted.
+                None => [SF_CAP; 3],
+            })
         }
     }
 }
@@ -342,7 +613,7 @@ pub fn frame_displacements(field: &WireSurfaceField, idx: usize) -> &[[f32; 3]] 
 }
 
 /// The display-unit value of `quantity` in `frame` at corner `corner` of triangle `tri` (vertex
-/// indices `corners`), when the result carries it.
+/// indices `corners`), when the result carries it (the safety factor needs the yields: never).
 #[must_use]
 pub fn corner_value(
     field: &WireSurfaceField,
@@ -352,7 +623,7 @@ pub fn corner_value(
     corners: [u32; 3],
     corner: usize,
 ) -> Option<f32> {
-    let src = source_for(field, frame, quantity)?;
+    let src = source_for(field, frame, quantity, None)?;
     let v = *source_corner_values(&src, tri, corners)?.get(corner)?;
     let scaled = v * quantity.scale_for(frame.is_mode);
     scaled.is_finite().then_some(scaled)
@@ -361,7 +632,24 @@ pub fn corner_value(
 /// Whether `frame` carries values for `quantity` (directly or derived from displacements).
 #[must_use]
 pub fn quantity_available(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity) -> bool {
-    source_for(field, frame, quantity).is_some()
+    source_for(field, frame, quantity, None).is_some()
+}
+
+/// [`quantity_available`] with the bodies' yield strengths: the safety factor is available with
+/// the von Mises field and at least one positive yield strength.
+#[must_use]
+pub fn quantity_available_with(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, yields: &BodyYields) -> bool {
+    source_for(field, frame, quantity, Some(yields)).is_some()
+}
+
+/// What to build an overlay of.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayRequest<'a> {
+    pub frame: FrameSel,
+    pub quantity: ResultQuantity,
+    /// Signed deformation exaggeration (a mode shape swings through negative values).
+    pub deform_scale: f32,
+    pub yields: &'a BodyYields,
 }
 
 /// Build an [`OverlayMesh`] of frame 0 of a static result in SolidCraft display coordinates (mm)
@@ -389,25 +677,48 @@ pub fn build_overlay_for_frame(
     deform_scale: f32,
     fallback_normals: Option<&[[f32; 3]]>,
 ) -> OverlayMesh {
-    let nv = field.positions_m.len();
+    let yields = BodyYields::default();
+    build_overlay_with(bodies, field, OverlayRequest { frame, quantity, deform_scale, yields: &yields }, fallback_normals, None)
+}
+
+/// Smooth display normals through solidcore's kernel service, else `fallback`, else +Z.
+fn smooth_normals(points_mm: &[[f32; 3]], tris: &[[u32; 3]], fallback: Option<&[[f32; 3]]>) -> Vec<[f32; 3]> {
+    let nv = points_mm.len();
+    let pts: Vec<Vec3> = points_mm.iter().map(|q| Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))).collect();
+    match solidcraft_engine::kernel::form_maths::vertex_normals(&pts, tris) {
+        Ok(ns) if ns.len() == nv => ns.into_iter().map(|n| [n.x as f32, n.y as f32, n.z as f32]).collect(),
+        _ => match fallback {
+            Some(prev) if prev.len() == nv => prev.to_vec(),
+            _ => vec![[0.0, 0.0, 1.0]; nv],
+        },
+    }
+}
+
+/// The overlay of `request` with every option: the safety factor reads `request.yields`, and
+/// `reuse` (the previous overlay of the same field) lends its undeformed normals and outline so an
+/// animation frame does not recompute them.
+#[must_use]
+pub fn build_overlay_with(
+    bodies: Vec<String>,
+    field: &WireSurfaceField,
+    request: OverlayRequest<'_>,
+    fallback_normals: Option<&[[f32; 3]]>,
+    reuse: Option<&OverlayMesh>,
+) -> OverlayMesh {
+    let OverlayRequest { frame, quantity, deform_scale, yields } = request;
     let scale = if deform_scale.is_finite() { deform_scale } else { 0.0 };
     let disp = frame_displacements(field, frame.idx);
+    let finite_or_zero = |c: f32| if c.is_finite() { c } else { 0.0 };
 
-    let mut positions_mm = Vec::with_capacity(nv);
-    let mut vec3_pts = Vec::with_capacity(nv);
+    let undeformed_mm: Vec<[f32; 3]> = field.positions_m.iter().map(|p| p.map(|c| finite_or_zero(c * 1000.0))).collect();
+    let mut positions_mm = Vec::with_capacity(undeformed_mm.len());
     for (i, p) in field.positions_m.iter().enumerate() {
         let u = disp.get(i).copied().unwrap_or([0.0; 3]);
         // SI metres -> display millimetres with optional deformation exaggeration.
-        let mut q = [0.0f32; 3];
-        for k in 0..3 {
-            let c = (p[k] + scale * u[k]) * 1000.0;
-            q[k] = if c.is_finite() { c } else { 0.0 };
-        }
-        positions_mm.push(q);
-        vec3_pts.push(Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2])));
+        positions_mm.push([0, 1, 2].map(|k| finite_or_zero((p[k] + scale * u[k]) * 1000.0)));
     }
 
-    let src = source_for(field, frame, quantity);
+    let src = source_for(field, frame, quantity, Some(yields));
     let field_available = src.is_some();
     let qscale = quantity.scale_for(frame.is_mode);
     let mut tri_values = Vec::with_capacity(field.tri_indices.len());
@@ -417,8 +728,7 @@ pub fn build_overlay_for_frame(
         let raw = src.as_ref().and_then(|s| source_corner_values(s, ti, *tri)).unwrap_or([0.0; 3]);
         let mut vals = [0.0f32; 3];
         for c in 0..3 {
-            let v = raw[c] * qscale;
-            let v = if v.is_finite() { v } else { 0.0 };
+            let v = finite_or_zero(raw[c] * qscale);
             vals[c] = v;
             if !field_available {
                 continue;
@@ -440,25 +750,36 @@ pub fn build_overlay_for_frame(
         (Some(lo), Some(hi)) => (lo.value, hi.value),
         _ => (0.0, 1.0),
     };
+    let field_p98 = if field_available { percentile(tri_values.iter().flatten().copied(), 0.98) } else { None };
 
-    // Smooth display normals through solidcore's kernel service; fall back cleanly if refused.
-    let normals: Vec<[f32; 3]> = match solidcraft_engine::kernel::form_maths::vertex_normals(&vec3_pts, &field.tri_indices) {
-        Ok(ns) if ns.len() == nv => ns.into_iter().map(|n| [n.x as f32, n.y as f32, n.z as f32]).collect(),
-        _ => match fallback_normals {
-            Some(prev) if prev.len() == nv => prev.to_vec(),
-            _ => vec![[0.0, 0.0, 1.0]; nv],
-        },
+    let normals = smooth_normals(&positions_mm, &field.tri_indices, fallback_normals);
+    let same_shape = reuse.filter(|r| r.undeformed_mm == undeformed_mm && r.tri_indices == field.tri_indices);
+    let undeformed_normals = if scale == 0.0 {
+        normals.clone()
+    } else {
+        match same_shape {
+            Some(r) if r.undeformed_normals.len() == undeformed_mm.len() => r.undeformed_normals.clone(),
+            _ => smooth_normals(&undeformed_mm, &field.tri_indices, Some(&normals)),
+        }
+    };
+    let feature_edges = match same_shape {
+        Some(r) => r.feature_edges.clone(),
+        None => feature_edges(&field.tri_indices, &field.tri_face),
     };
 
     OverlayMesh {
         bodies,
         positions_mm,
         normals,
+        undeformed_mm,
+        undeformed_normals,
         tri_indices: field.tri_indices.clone(),
         tri_values,
         element_edges: field.element_edges.clone(),
+        feature_edges,
         field_min,
         field_max,
+        field_p98,
         min_sample,
         max_sample,
         field_available,
@@ -466,6 +787,43 @@ pub fn build_overlay_for_frame(
         deform_scale: scale,
         frame,
     }
+}
+
+/// The `p` quantile (0..=1, nearest rank) of the finite `values`, in linear time.
+#[must_use]
+pub fn percentile(values: impl Iterator<Item = f32>, p: f32) -> Option<f32> {
+    let mut finite: Vec<f32> = values.filter(|v| v.is_finite()).collect();
+    let last = finite.len().checked_sub(1)?;
+    let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 };
+    let k = ((p * last as f32).round() as usize).min(last);
+    let (_, nth, _) = finite.select_nth_unstable_by(k, f32::total_cmp);
+    Some(*nth)
+}
+
+/// The surface edges where two CAD faces meet, plus open (single-triangle) edges, sorted.
+#[must_use]
+pub fn feature_edges(tris: &[[u32; 3]], tri_face: &[u32]) -> Vec<[u32; 2]> {
+    // (face of the first triangle, triangles using the edge, faces differ)
+    let mut seen: HashMap<(u32, u32), (u32, u32, bool)> = HashMap::with_capacity(tris.len() * 2);
+    for (ti, t) in tris.iter().enumerate() {
+        let face = tri_face.get(ti).copied().unwrap_or(u32::MAX);
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            match seen.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert((face, 1, false));
+                }
+                Entry::Occupied(mut e) => {
+                    let slot = e.get_mut();
+                    slot.1 += 1;
+                    slot.2 |= slot.0 != face;
+                }
+            }
+        }
+    }
+    let mut out: Vec<[u32; 2]> = seen.into_iter().filter(|(_, (_, n, crease))| *n == 1 || *crease).map(|(k, _)| [k.0, k.1]).collect();
+    out.sort_unstable();
+    out
 }
 
 /// Suggest an automatic deformation exaggeration factor (~5% of model bounding span) for visual clarity.
@@ -496,11 +854,12 @@ pub fn auto_deform_scale_for_frame(field: &WireSurfaceField, frame_idx: usize) -
     bounding_span_m(field).map_or(1.0, |span| (0.08 * span / NORMALISED_PEAK).clamp(1e-9, 10_000.0))
 }
 
-/// The model's largest bounding-box extent in metres, when it has one.
-fn bounding_span_m(field: &WireSurfaceField) -> Option<f32> {
+/// The largest bounding-box extent of `points`, when they have one.
+#[must_use]
+pub fn bounding_span(points: &[[f32; 3]]) -> Option<f32> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for p in &field.positions_m {
+    for p in points {
         for k in 0..3 {
             lo[k] = lo[k].min(p[k]);
             hi[k] = hi[k].max(p[k]);
@@ -510,68 +869,70 @@ fn bounding_span_m(field: &WireSurfaceField) -> Option<f32> {
     (span.is_finite() && span > 0.0).then_some(span)
 }
 
+/// The model's largest bounding-box extent in metres, when it has one.
+fn bounding_span_m(field: &WireSurfaceField) -> Option<f32> {
+    bounding_span(&field.positions_m)
+}
+
 // ---------------------------------------------------------------------------------------------
-// Theme-derived 10-band engineering colormap
+// Scientific palettes (the shader's `fea_palette`, exactly)
 // ---------------------------------------------------------------------------------------------
 
-fn color_to_rgb(c: egui::Color32) -> [f32; 3] {
-    let a = c.to_srgba_unmultiplied();
-    [f32::from(a[0]) / 255.0, f32::from(a[1]) / 255.0, f32::from(a[2]) / 255.0]
+/// The shader's `ramp6`: piecewise-linear over six evenly spaced stops.
+fn ramp6(t: f32, stops: &[[f32; 3]]) -> [f32; 3] {
+    let s = t.clamp(0.0, 1.0) * 5.0;
+    let seg = if s < 1.0 {
+        0
+    } else if s < 2.0 {
+        1
+    } else if s < 3.0 {
+        2
+    } else if s < 4.0 {
+        3
+    } else {
+        4
+    };
+    let (Some(a), Some(b)) = (stops.get(seg), stops.get(seg + 1)) else { return [0.0; 3] };
+    let f = s - seg as f32;
+    [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f)
 }
 
-/// The five colormap stops (0, 0.25, 0.5, 0.75, 1) from theme tokens, as sRGB 0..1.
+const INFERNO: &[[f32; 3]] =
+    &[[0.08, 0.04, 0.21], [0.36, 0.07, 0.43], [0.71, 0.21, 0.47], [0.93, 0.42, 0.14], [0.99, 0.71, 0.10], [0.99, 1.00, 0.64]];
+const COOLWARM: &[[f32; 3]] =
+    &[[0.15, 0.28, 0.66], [0.39, 0.57, 0.89], [0.78, 0.82, 0.88], [0.91, 0.84, 0.80], [0.91, 0.49, 0.38], [0.71, 0.09, 0.17]];
+const VIRIDIS: &[[f32; 3]] =
+    &[[0.27, 0.01, 0.33], [0.25, 0.27, 0.53], [0.16, 0.47, 0.56], [0.13, 0.66, 0.52], [0.48, 0.82, 0.32], [0.99, 0.91, 0.15]];
+const SAFETY: &[[f32; 3]] = &[[0.92, 0.16, 0.22], [0.95, 0.52, 0.14], [0.95, 0.78, 0.20], [0.22, 0.72, 0.56], [0.19, 0.58, 0.68], [0.26, 0.43, 0.64]];
+
+/// `palette` at `t` in `[0, 1]` (clamped; non-finite reads 0), sRGB 0..1: the same formulas and
+/// stops as the shader's `fea_palette`, so legends match the 3D pixels.
 #[must_use]
-pub fn colormap_stops(tk: &Tokens) -> [[f32; 3]; 5] {
-    [tk.analysis.curvature[0], color_to_rgb(tk.accent), tk.analysis.draft[0], tk.analysis.draft[1], tk.analysis.draft[2]]
-}
-
-/// Piecewise-linear sRGB sample of the theme colormap at `u` in `[0, 1]`.
-#[must_use]
-pub fn colormap_rgb(tk: &Tokens, u: f32) -> [f32; 3] {
-    let stops = colormap_stops(tk);
-    let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
-    let seg = ((u * 4.0).floor() as usize).min(3);
-    let local = u * 4.0 - seg as f32;
-    let a = stops[seg];
-    let b = stops[seg + 1];
-    [a[0] + (b[0] - a[0]) * local, a[1] + (b[1] - a[1]) * local, a[2] + (b[2] - a[2]) * local]
-}
-
-fn rgb_to_rgba8(rgb: [f32; 3]) -> [u8; 4] {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), 255]
-}
-
-/// The 10 band colours (opaque RGBA8), band 0 exactly the first stop and band 9 exactly the last.
-#[must_use]
-pub fn band_colors(tk: &Tokens) -> [[u8; 4]; BAND_COUNT] {
-    let mut out = [[0u8; 4]; BAND_COUNT];
-    for (b, slot) in out.iter_mut().enumerate() {
-        *slot = rgb_to_rgba8(colormap_rgb(tk, b as f32 / (BAND_COUNT - 1) as f32));
+pub fn palette_rgb(palette: ScalarPalette, t: f32) -> [f32; 3] {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    match palette {
+        ScalarPalette::Turbo => {
+            let r = 0.135_721_38 + t * (4.615_392_6 + t * (-42.660_32 + t * (132.131_08 + t * (-152.942_4 + t * 59.286_38))));
+            let g = 0.091_402_61 + t * (2.194_188_4 + t * (4.842_966_6 + t * (-14.185_033 + t * (4.277_298_6 + t * 2.829_566))));
+            let b = 0.106_673_3 + t * (12.641_946 + t * (-60.582_05 + t * (110.362_77 + t * (-89.903_11 + t * 27.348_25))));
+            [r, g, b].map(|c| c.clamp(0.0, 1.0))
+        }
+        ScalarPalette::Inferno => ramp6(t, INFERNO),
+        ScalarPalette::Coolwarm => ramp6(t, COOLWARM),
+        ScalarPalette::Viridis => ramp6(t, VIRIDIS),
+        ScalarPalette::SafetyFactor => ramp6(t, SAFETY),
     }
-    out
 }
 
-// ---------------------------------------------------------------------------------------------
-// Exact isovalue band splitting
-// ---------------------------------------------------------------------------------------------
-
-/// A triangle corner carried through the band clip: position, normal and normalised value `t`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BandVertex {
-    pub p: [f32; 3],
-    pub n: [f32; 3],
-    pub t: f32,
-}
-
-fn lerp3(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]
-}
-
-/// Unit-length copy of `v`, or `fallback` when `v` is degenerate.
-fn unit3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
-    let len = magnitude3(v);
-    if len > 1e-20 { [v[0] / len, v[1] / len, v[2] / len] } else { fallback }
+/// [`palette_rgb`] with the shader's banding: `bands > 1` samples each band's middle.
+#[must_use]
+pub fn banded_rgb(palette: ScalarPalette, t: f32, bands: u32) -> [f32; 3] {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    if bands > 1 {
+        let n = bands as f32;
+        return palette_rgb(palette, ((t * n).min(n - 1.0).floor() + 0.5) / n);
+    }
+    palette_rgb(palette, t)
 }
 
 /// Map `v` into `[lo, hi]` as `t`; a flat or non-finite range maps everything to the middle (0.5).
@@ -585,110 +946,122 @@ pub fn normalize_value(v: f32, lo: f32, hi: f32) -> f32 {
     if t.is_finite() { t } else { 0.5 }
 }
 
-/// The band index (0..[`BAND_COUNT`]) a normalised value falls in; below 0 is band 0, above 1 the top band.
+// ---------------------------------------------------------------------------------------------
+// The colour scale
+// ---------------------------------------------------------------------------------------------
+
+/// The colour scale for `overlay` on `palette` with `settings`; `min_yield_mpa` is the lowest
+/// yield strength of the result's bodies (for [`ScaleMode::YieldCap`]).
 #[must_use]
-pub fn band_of(t: f32) -> usize {
-    if !t.is_finite() {
-        return 0;
+pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: ScaleSettings, min_yield_mpa: Option<f32>) -> ResolvedScale {
+    let (fmin, fmax) =
+        if overlay.field_min.is_finite() && overlay.field_max.is_finite() { (overlay.field_min, overlay.field_max) } else { (0.0, 1.0) };
+    let sf = palette == ScalarPalette::SafetyFactor;
+    let auto = || {
+        if sf {
+            (SF_RANGE.0, SF_RANGE.1, true, ScaleMode::Auto)
+        } else if palette == ScalarPalette::Coolwarm && fmin < 0.0 && fmax > 0.0 {
+            // A signed field centred on 0: zero sits in the palette's neutral middle.
+            let m = fmin.abs().max(fmax.abs());
+            (-m, m, false, ScaleMode::Auto)
+        } else {
+            (fmin, fmax, false, ScaleMode::Auto)
+        }
+    };
+    let (mut low, mut high, over_highlight, mode) = match settings.mode {
+        ScaleMode::Custom { low, high } if low.is_finite() && high.is_finite() => {
+            (low.min(high), low.max(high), settings.custom_highlight, settings.mode)
+        }
+        // Only when there is something above the percentile to clip.
+        ScaleMode::Percentile98 if !sf => match overlay.field_p98 {
+            Some(p) if p.is_finite() && p < fmax => (fmin, p.max(fmin), true, ScaleMode::Percentile98),
+            _ => auto(),
+        },
+        ScaleMode::YieldCap if !sf && overlay.quantity.supports_yield_cap() => match min_yield_mpa.and_then(positive) {
+            Some(y) => (0.0, y, true, ScaleMode::YieldCap),
+            None => auto(),
+        },
+        _ => auto(),
+    };
+    if settings.iso_clip && !matches!(mode, ScaleMode::Custom { .. }) {
+        if sf {
+            high = SF_ISO_HIGH.max(low);
+        } else {
+            low += 0.5 * (high - low);
+        }
     }
-    let b = (t * BAND_COUNT as f32).floor();
-    if b <= 0.0 { 0 } else { (b as usize).min(BAND_COUNT - 1) }
+    if !(high > low) {
+        // A flat field: a small symmetric span puts every value in the palette's middle.
+        let pad = (low.abs() * 1e-3).max(1e-6);
+        (low, high) = (low - pad, low + pad);
+    }
+    ResolvedScale { low, high, over_highlight, iso_clip: settings.iso_clip, mode }
 }
 
-/// Clip a convex polygon against `t >= k` (`keep_above`) or `t <= k`.
-fn clip_polygon(poly: &[BandVertex], k: f32, keep_above: bool) -> Vec<BandVertex> {
-    let inside = |v: &BandVertex| if keep_above { v.t >= k } else { v.t <= k };
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    let Some(&last) = poly.last() else { return out };
-    let mut prev = last;
-    for &cur in poly {
-        let (pi, ci) = (inside(&prev), inside(&cur));
-        if pi != ci {
-            let denom = cur.t - prev.t;
-            let s = if denom != 0.0 { ((k - prev.t) / denom).clamp(0.0, 1.0) } else { 0.0 };
-            out.push(BandVertex { p: lerp3(prev.p, cur.p, s), n: lerp3(prev.n, cur.n, s), t: k });
-        }
-        if ci {
-            out.push(cur);
-        }
-        prev = cur;
-    }
-    out
-}
-
-/// Split one triangle along the band isovalues `k / BAND_COUNT`. Returns `(band, convex polygon)`
-/// pairs that exactly tile the triangle; a triangle inside one band comes back whole.
+/// The shader [`AnalysisMode::ScalarField`] that draws `scale` on `palette` in `style`.
 #[must_use]
-pub fn split_triangle_bands(tri: [BandVertex; 3]) -> Vec<(usize, Vec<BandVertex>)> {
-    let tmin = tri[0].t.min(tri[1].t).min(tri[2].t);
-    let tmax = tri[0].t.max(tri[1].t).max(tri[2].t);
-    let b0 = band_of(tmin);
-    let b1 = band_of(tmax);
-    if b0 >= b1 {
-        return vec![(b0, tri.to_vec())];
+pub fn scalar_field_mode(scale: &ResolvedScale, style: ContourStyle, palette: ScalarPalette, isolines: bool) -> AnalysisMode {
+    AnalysisMode::ScalarField {
+        low: f64::from(scale.low),
+        high: f64::from(scale.high),
+        palette,
+        bands: style.bands(),
+        isolines: if isolines { ISOLINE_COUNT } else { 0 },
+        over_highlight: scale.over_highlight,
+        iso_clip: scale.iso_clip,
     }
-    let mut out = Vec::with_capacity(b1 - b0 + 1);
-    for b in b0..=b1 {
-        let lo = b as f32 / BAND_COUNT as f32;
-        let hi = (b + 1) as f32 / BAND_COUNT as f32;
-        let mut poly = tri.to_vec();
-        if b > b0 {
-            poly = clip_polygon(&poly, lo, true);
-            // Only touching the threshold (no area above it): skip the sliver.
-            if poly.iter().all(|v| v.t <= lo) {
-                continue;
-            }
-        }
-        if b < b1 {
-            poly = clip_polygon(&poly, hi, false);
-            if poly.iter().all(|v| v.t >= hi) {
-                continue;
-            }
-        }
-        if poly.len() >= 3 {
-            out.push((b, poly));
-        }
-    }
-    out
 }
 
-/// What [`draw_overlay`] draws.
-#[derive(Clone, Copy, Debug)]
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// What [`draw_overlay`] draws besides the contour.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DrawOptions {
-    pub style: ContourStyle,
-    pub range: (f32, f32),
+    /// The Tet10 element edges over the contour.
     pub show_edges: bool,
+    /// The undeformed shape as translucent glass with its face boundaries.
+    pub show_ghost: bool,
 }
 
-/// Push the contour overlay mesh (and optional element wireframe) into the live `GpuScene`.
+fn tri_corners(points: &[[f32; 3]], normals: &[[f32; 3]], tri: [u32; 3]) -> Option<[([f32; 3], [f32; 3]); 3]> {
+    let get = |i: u32| -> Option<([f32; 3], [f32; 3])> { Some((*points.get(i as usize)?, *normals.get(i as usize)?)) };
+    Some([get(tri[0])?, get(tri[1])?, get(tri[2])?])
+}
+
+/// Push the contour overlay mesh (valued triangles for `AnalysisMode::ScalarField`), the optional
+/// undeformed ghost and the optional element wireframe into the live `GpuScene`.
 pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions) {
     let tk = Tokens::get();
-    let (lo, hi) = opts.range;
-    let up = [0.0, 0.0, 1.0];
-    match opts.style {
-        ContourStyle::Banded => {
-            let palette = band_colors(&tk).map(|c| sc.color(c));
-            for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
-                let Some(corners) = tri_corners(overlay, *tri) else { continue };
-                let bv = [0, 1, 2].map(|c| BandVertex { p: corners[c].0, n: corners[c].1, t: normalize_value(vals[c], lo, hi) });
-                for (band, poly) in split_triangle_bands(bv) {
-                    let col = palette.get(band).copied().unwrap_or(palette[0]);
-                    let Some((&first, rest)) = poly.split_first() else { continue };
-                    for pair in rest.windows(2) {
-                        for v in [first, pair[0], pair[1]] {
-                            sc.tri(v.p, unit3(v.n, up), col);
-                        }
-                    }
-                }
+    let base = sc.color(NEUTRAL_RGBA);
+    for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
+        let Some(corners) = tri_corners(&overlay.positions_mm, &overlay.normals, *tri) else { continue };
+        for c in 0..3 {
+            let (p, n) = corners[c];
+            if overlay.field_available {
+                // Raw values: the shader needs those past the scale for its highlight and clip.
+                sc.tri_value(p, n, base, vals[c]);
+            } else {
+                sc.tri(p, n, base);
             }
         }
-        ContourStyle::Smooth => {
-            let base_col = sc.color(tk.dialog_body.to_srgba_unmultiplied());
-            let (clo, chi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
-                let Some(corners) = tri_corners(overlay, *tri) else { continue };
-                for c in 0..3 {
-                    sc.tri_value(corners[c].0, corners[c].1, base_col, vals[c].clamp(clo, chi));
+    }
+
+    if opts.show_ghost && !overlay.undeformed_mm.is_empty() {
+        // Glass carries no value, so the scalar-field shading leaves it as glass.
+        let ghost = sc.color(GHOST_RGBA);
+        for tri in &overlay.tri_indices {
+            let Some(corners) = tri_corners(&overlay.undeformed_mm, &overlay.undeformed_normals, *tri) else { continue };
+            for (p, n) in corners {
+                sc.glass_tri(p, n, ghost);
+            }
+        }
+        if !opts.show_edges {
+            let edge = sc.color(GHOST_EDGE_RGBA);
+            for e in &overlay.feature_edges {
+                if let (Some(&a), Some(&b)) = (overlay.undeformed_mm.get(e[0] as usize), overlay.undeformed_mm.get(e[1] as usize)) {
+                    sc.line(a, b, edge, 1.0, false);
                 }
             }
         }
@@ -707,122 +1080,10 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
     }
 }
 
-fn tri_corners(overlay: &OverlayMesh, tri: [u32; 3]) -> Option<[([f32; 3], [f32; 3]); 3]> {
-    let get = |i: u32| -> Option<([f32; 3], [f32; 3])> { Some((*overlay.positions_mm.get(i as usize)?, *overlay.normals.get(i as usize)?)) };
-    Some([get(tri[0])?, get(tri[1])?, get(tri[2])?])
-}
-
-/// The shader [`AnalysisMode`] the overlay needs: `None` for banded contours (plain colours),
-/// `Thickness` over the active range for smooth contours.
-#[must_use]
-pub fn overlay_analysis_mode(style: ContourStyle, range: (f32, f32)) -> Option<AnalysisMode> {
-    match style {
-        ContourStyle::Banded => None,
-        ContourStyle::Smooth => {
-            let (a, b) = range;
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let low = f64::from(lo);
-            // Keep `high` slightly above the peak so no vertex trips Thickness's >high hatch clip.
-            let span = (f64::from(hi) - low).abs();
-            let pad = (span * 0.002).max(1e-6);
-            Some(AnalysisMode::Thickness { low, high: f64::from(hi) + pad, clip_low: false, focus: false })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use fx_fea_types::{FieldLocation, SurfaceFrame};
-
-    fn area(poly: &[BandVertex]) -> f32 {
-        let Some((&a, rest)) = poly.split_first() else { return 0.0 };
-        rest.windows(2)
-            .map(|w| {
-                let u = [w[0].p[0] - a.p[0], w[0].p[1] - a.p[1], w[0].p[2] - a.p[2]];
-                let v = [w[1].p[0] - a.p[0], w[1].p[1] - a.p[1], w[1].p[2] - a.p[2]];
-                let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-                0.5 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
-            })
-            .sum()
-    }
-
-    fn bv(p: [f32; 3], t: f32) -> BandVertex {
-        BandVertex { p, n: [0.0, 0.0, 1.0], t }
-    }
-
-    #[test]
-    fn band_split_preserves_area_and_band_bounds() {
-        let tri = [bv([0.0, 0.0, 0.0], 0.03), bv([10.0, 0.0, 0.0], 0.97), bv([0.0, 6.0, 0.0], 0.41)];
-        let whole = area(&tri);
-        let parts = split_triangle_bands(tri);
-        assert_eq!(parts.len(), 10, "0.03..0.97 spans all ten bands");
-        let total: f32 = parts.iter().map(|(_, p)| area(p)).sum();
-        assert!((total - whole).abs() < 1e-3 * whole, "coverage {total} vs {whole}");
-        for (b, poly) in &parts {
-            let lo = *b as f32 / 10.0 - 1e-5;
-            let hi = (*b + 1) as f32 / 10.0 + 1e-5;
-            for v in poly {
-                assert!(v.t >= lo && v.t <= hi, "band {b} vertex t={} outside [{lo}, {hi}]", v.t);
-            }
-            // Each piece is convex and non-degenerate.
-            assert!(poly.len() >= 3 && area(poly) > 0.0);
-        }
-        // Linear interpolation: each split vertex's t matches its barycentric position.
-        let bands: Vec<usize> = parts.iter().map(|(b, _)| *b).collect();
-        assert_eq!(bands, (0..10).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn band_split_keeps_single_band_triangles_whole_and_handles_degenerate_values() {
-        let tri = [bv([0.0, 0.0, 0.0], 0.51), bv([1.0, 0.0, 0.0], 0.52), bv([0.0, 1.0, 0.0], 0.55)];
-        let parts = split_triangle_bands(tri);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, 5);
-        assert_eq!(parts[0].1, tri.to_vec());
-
-        // Values out of range clamp to the end bands with full coverage.
-        let tri = [bv([0.0, 0.0, 0.0], -3.0), bv([1.0, 0.0, 0.0], 4.0), bv([0.0, 1.0, 0.0], 0.5)];
-        let parts = split_triangle_bands(tri);
-        let total: f32 = parts.iter().map(|(_, p)| area(p)).sum();
-        assert!((total - area(&tri)).abs() < 1e-4);
-        assert_eq!(parts.first().map(|p| p.0), Some(0));
-        assert_eq!(parts.last().map(|p| p.0), Some(9));
-
-        // A vertex exactly on a threshold produces no zero-area slivers.
-        let tri = [bv([0.0, 0.0, 0.0], 0.1), bv([1.0, 0.0, 0.0], 0.2), bv([0.0, 1.0, 0.0], 0.2)];
-        let parts = split_triangle_bands(tri);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, 1);
-
-        // Non-finite values never panic.
-        let tri = [bv([0.0, 0.0, 0.0], f32::NAN), bv([1.0, 0.0, 0.0], f32::INFINITY), bv([0.0, 1.0, 0.0], 0.5)];
-        let _ = split_triangle_bands(tri);
-
-        // Flat or inverted ranges map to the middle band.
-        assert_eq!(normalize_value(5.0, 5.0, 5.0), 0.5);
-        assert_eq!(normalize_value(5.0, 6.0, 5.0), 0.5);
-        assert_eq!(normalize_value(f32::NAN, 0.0, 1.0), 0.5);
-        assert_eq!(band_of(0.5), 5);
-        assert_eq!(band_of(1.0), 9);
-        assert_eq!(band_of(-0.1), 0);
-    }
-
-    #[test]
-    fn band_colors_come_from_theme_tokens() {
-        let tk = Tokens::get();
-        let bands = band_colors(&tk);
-        let first = rgb_to_rgba8(tk.analysis.curvature[0]);
-        let last = rgb_to_rgba8(tk.analysis.draft[2]);
-        assert_eq!(bands[0], first, "band 0 is the theme's deep curvature colour");
-        assert_eq!(bands[9], last, "band 9 is the theme's draft red");
-        assert!(bands.iter().all(|c| c[3] == 255));
-        // Middle stops are the accent and the draft green exactly.
-        assert_eq!(rgb_to_rgba8(colormap_rgb(&tk, 0.25)), rgb_to_rgba8(color_to_rgb(tk.accent)));
-        assert_eq!(rgb_to_rgba8(colormap_rgb(&tk, 0.5)), rgb_to_rgba8(tk.analysis.draft[0]));
-        // Distinct neighbouring bands.
-        assert!(bands.windows(2).all(|w| w[0] != w[1]));
-    }
 
     fn corner_field() -> WireSurfaceField {
         WireSurfaceField {
@@ -847,6 +1108,50 @@ mod tests {
         }
     }
 
+    fn node_field(name: &str, values: Vec<f32>) -> NamedScalarField {
+        let min_val = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_val = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        NamedScalarField { name: name.into(), unit: "Pa".into(), location: FieldLocation::Node, min_val, max_val, values }
+    }
+
+    /// A strip of `n` vertex pairs (2n vertices, 2(n-1) triangles) along X, faces alternating per
+    /// segment, with a node von Mises field `vm(i)` (Pa).
+    fn strip(n: usize, vm: impl Fn(usize) -> f32, face_names: Vec<String>) -> WireSurfaceField {
+        let mut positions_m = Vec::new();
+        let mut vm_values = Vec::new();
+        for i in 0..n {
+            positions_m.push([i as f32 * 0.001, 0.0, 0.0]);
+            positions_m.push([i as f32 * 0.001, 0.001, 0.0]);
+            vm_values.push(vm(2 * i));
+            vm_values.push(vm(2 * i + 1));
+        }
+        let mut tri_indices = Vec::new();
+        let mut tri_face = Vec::new();
+        let faces = face_names.len().max(1) as u32;
+        for i in 0..n.saturating_sub(1) {
+            let (a, b, c, d) = ((2 * i) as u32, (2 * i + 1) as u32, (2 * i + 2) as u32, (2 * i + 3) as u32);
+            tri_indices.push([a, c, b]);
+            tri_indices.push([b, c, d]);
+            let f = if (i as u32) < (n as u32 - 1) / 2 { 0 } else { faces - 1 };
+            tri_face.push(f);
+            tri_face.push(f);
+        }
+        let nv = positions_m.len();
+        WireSurfaceField {
+            positions_m,
+            tri_indices,
+            tri_face,
+            face_names,
+            element_edges: Vec::new(),
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0, 0.0, 1e-6]; nv],
+                max_displacement_m: 1e-6,
+                fields: vec![node_field(FIELD_VON_MISES_AVG, vm_values)],
+            }],
+        }
+    }
+
     #[test]
     fn overlay_tracks_exact_extremes_for_corner_and_derived_fields() {
         let sf = corner_field();
@@ -858,8 +1163,10 @@ mod tests {
         assert_eq!((max.tri, max.corner, max.vertex), (1, 0, 1));
         assert_eq!(ov.max_pos_mm(), Some([10.0, 0.0, 0.0]));
         assert_eq!(ov.element_edges.len(), 4);
-        assert_eq!(overlay_analysis_mode(ContourStyle::Banded, ov.active_range(None)), None);
-        assert!(matches!(overlay_analysis_mode(ContourStyle::Smooth, (1.0, 9.0)), Some(AnalysisMode::Thickness { .. })));
+        // The undeformed ghost and its outline ride along; a flat drawing shares its normals.
+        assert_eq!(ov.undeformed_mm, ov.positions_mm);
+        assert_eq!(ov.undeformed_normals, ov.normals);
+        assert_eq!(ov.feature_edges, vec![[0, 1], [0, 2], [1, 3], [2, 3]], "one face: only the open rim");
 
         // Missing stress field: unavailable, bare deformed shape.
         let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
@@ -875,6 +1182,9 @@ mod tests {
         assert!((ov.field_max - 3e-3).abs() < 1e-9);
         // Deformed position includes the 1000x exaggeration: z = 3e-6 m * 1000 -> 3 mm.
         assert!((ov.max_pos_mm().unwrap()[2] - 3.0).abs() < 1e-4);
+        // The ghost stays where the part started.
+        assert!((ov.undeformed_mm[3][2]).abs() < 1e-6);
+        assert_eq!(ov.undeformed_normals.len(), 4);
 
         // Fixed ranges are ordered; non-finite overrides fall back to auto.
         assert_eq!(ov.active_range(Some((5.0, 1.0))), (1.0, 5.0));
@@ -882,20 +1192,245 @@ mod tests {
     }
 
     #[test]
-    fn draw_overlay_emits_band_triangles_and_edges() {
-        let sf = corner_field();
-        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 0.0, None);
-        let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { style: ContourStyle::Banded, range: ov.active_range(None), show_edges: true });
-        let tri_size = solidcraft_viewport_gpu::view::TRI_SIZE;
-        // Multi-band triangles emit more than the 2 source triangles' 6 vertices.
-        assert!(sc.tris.len() / tri_size > 6);
-        assert_eq!(sc.tris.len() % (3 * tri_size), 0);
-        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 4);
+    fn every_palette_is_finite_in_range_with_distinct_ends_and_matches_the_shader_stops() {
+        for p in [ScalarPalette::Turbo, ScalarPalette::Inferno, ScalarPalette::Coolwarm, ScalarPalette::Viridis, ScalarPalette::SafetyFactor] {
+            for i in 0..=200 {
+                let c = palette_rgb(p, i as f32 / 200.0);
+                assert!(c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{p:?} at {i}: {c:?}");
+            }
+            let (a, b) = (palette_rgb(p, 0.0), palette_rgb(p, 1.0));
+            assert!((0..3).map(|k| (a[k] - b[k]).abs()).sum::<f32>() > 0.3, "{p:?}: ends {a:?} {b:?}");
+            // Out-of-range and non-finite inputs clamp.
+            assert_eq!(palette_rgb(p, -4.0), a);
+            assert_eq!(palette_rgb(p, 9.0), b);
+            assert_eq!(palette_rgb(p, f32::NAN), a);
+        }
+        // Exact shader stops.
+        assert_eq!(palette_rgb(ScalarPalette::Inferno, 0.0), [0.08, 0.04, 0.21]);
+        assert_eq!(palette_rgb(ScalarPalette::Viridis, 1.0), [0.99, 0.91, 0.15]);
+        let mid = palette_rgb(ScalarPalette::Coolwarm, 0.4);
+        assert!((0..3).all(|k| (mid[k] - [0.78, 0.82, 0.88][k]).abs() < 1e-5), "Coolwarm's neutral middle: {mid:?}");
+        // Turbo: dark blue-violet at 0, dark red at 1 (the polynomial's ends).
+        let (lo, hi) = (palette_rgb(ScalarPalette::Turbo, 0.0), palette_rgb(ScalarPalette::Turbo, 1.0));
+        assert!((lo[0] - 0.135_721_38).abs() < 1e-6 && (lo[1] - 0.091_402_61).abs() < 1e-6 && (lo[2] - 0.106_673_3).abs() < 1e-6);
+        assert!(hi[0] > hi[1] && hi[0] > hi[2]);
+        // The safety-factor ramp: red failing end, blue safe end.
+        let (fail, safe) = (palette_rgb(ScalarPalette::SafetyFactor, 0.0), palette_rgb(ScalarPalette::SafetyFactor, 1.0));
+        assert!(fail[0] > 0.9 && fail[0] > fail[1] && fail[0] > fail[2], "failing is red: {fail:?}");
+        assert!(safe[2] > safe[0] && safe[2] > 0.6, "safe is blue: {safe:?}");
+        // Banding samples band middles.
+        assert_eq!(banded_rgb(ScalarPalette::Viridis, 0.01, 12), palette_rgb(ScalarPalette::Viridis, 0.5 / 12.0));
+        assert_eq!(banded_rgb(ScalarPalette::Viridis, 1.0, 12), palette_rgb(ScalarPalette::Viridis, 11.5 / 12.0));
+        assert_eq!(banded_rgb(ScalarPalette::Viridis, 0.3, 0), palette_rgb(ScalarPalette::Viridis, 0.3));
+    }
 
+    #[test]
+    fn auto_palettes_follow_the_quantity_and_the_safety_factor_keeps_its_ramp() {
+        use ResultQuantity as Q;
+        for (q, p) in [
+            (Q::VonMisesAvgMpa, ScalarPalette::Turbo),
+            (Q::VonMisesUnavgMpa, ScalarPalette::Turbo),
+            (Q::DisplacementMagMm, ScalarPalette::Turbo),
+            (Q::TemperatureC, ScalarPalette::Inferno),
+            (Q::HeatFluxWm2, ScalarPalette::Inferno),
+            (Q::DisplacementXMm, ScalarPalette::Coolwarm),
+            (Q::DisplacementYMm, ScalarPalette::Coolwarm),
+            (Q::DisplacementZMm, ScalarPalette::Coolwarm),
+            (Q::PrincipalMaxMpa, ScalarPalette::Coolwarm),
+            (Q::PrincipalMinMpa, ScalarPalette::Coolwarm),
+            (Q::SafetyFactor, ScalarPalette::SafetyFactor),
+        ] {
+            assert_eq!(PaletteChoice::Auto.resolve(q), p, "{q:?}");
+        }
+        assert_eq!(PaletteChoice::Viridis.resolve(Q::VonMisesAvgMpa), ScalarPalette::Viridis);
+        assert_eq!(PaletteChoice::Turbo.resolve(Q::SafetyFactor), ScalarPalette::SafetyFactor);
+        assert_eq!(Q::SafetyFactor.label(), "Safety Factor");
+        assert_eq!(Q::SafetyFactor.short_label(), "Safety Factor");
+        assert_eq!(Q::SafetyFactor.unit(), "");
+        assert!(Q::SafetyFactor.is_structural() && !Q::SafetyFactor.is_stress());
+    }
+
+    #[test]
+    fn the_safety_factor_uses_each_bodys_own_yield_strength() {
+        // Left half on the steel body (250 MPa), right half on the aluminium one (276 MPa).
+        let names = vec!["Steel Plate::F1:+z".to_owned(), "Al Bracket::F2:+z".to_owned()];
+        let field = strip(10, |_| 100e6, names);
+        let yields = BodyYields { by_body: vec![("Steel Plate".into(), 250.0), ("Al Bracket".into(), 276.0)], fallback_mpa: None };
+        let req = OverlayRequest { frame: FrameSel::STATIC, quantity: ResultQuantity::SafetyFactor, deform_scale: 0.0, yields: &yields };
+        let ov = build_overlay_with(vec!["Steel Plate".into(), "Al Bracket".into()], &field, req, None, None);
+        assert!(ov.field_available);
+        let first = ov.tri_values.first().copied().unwrap();
+        let last = ov.tri_values.last().copied().unwrap();
+        assert!(first.iter().all(|v| (v - 2.5).abs() < 1e-4), "steel: 250 / 100 = 2.5, got {first:?}");
+        assert!(last.iter().all(|v| (v - 2.76).abs() < 1e-4), "aluminium: 276 / 100 = 2.76, got {last:?}");
+        assert!((ov.field_min - 2.5).abs() < 1e-4 && (ov.field_max - 2.76).abs() < 1e-4);
+        assert!(quantity_available_with(&field, FrameSel::STATIC, ResultQuantity::SafetyFactor, &yields));
+
+        // The longest body name wins, an unqualified face takes the fallback, none is none.
+        let y = BodyYields { by_body: vec![("Al".into(), 1.0), ("Al Bracket".into(), 276.0)], fallback_mpa: Some(40.0) };
+        assert_eq!(y.for_face("Al Bracket::F2:+z"), Some(276.0));
+        assert_eq!(y.for_face("F1:+z"), Some(40.0));
+        assert_eq!(y.for_face("Other::F1"), Some(40.0));
+        assert_eq!(y.min_mpa(), Some(1.0));
+        assert_eq!(BodyYields::default().for_face("Al::F"), None);
+
+        // No positive yield strength anywhere: no safety factor.
+        let none = BodyYields { by_body: vec![("Steel Plate".into(), 0.0)], fallback_mpa: Some(f32::NAN) };
+        assert!(!none.any_positive());
+        assert!(!quantity_available_with(&field, FrameSel::STATIC, ResultQuantity::SafetyFactor, &none));
+        assert!(!quantity_available(&field, FrameSel::STATIC, ResultQuantity::SafetyFactor), "the yields are needed");
+        // Mode shapes carry no stress.
+        assert!(!quantity_available_with(&field, FrameSel::mode(0), ResultQuantity::SafetyFactor, &yields));
+
+        // Clamped into 0..=15, and a near-zero stress reads the cap.
+        assert_eq!(safety_factor(250.0, 0.0), SF_CAP);
+        assert_eq!(safety_factor(250.0, 500e6), 0.5);
+        assert_eq!(safety_factor(250.0, f32::NAN), SF_CAP);
+    }
+
+    #[test]
+    fn the_safety_factor_scale_spans_one_to_three_and_highlights_failure() {
+        let field = strip(6, |i| if i == 0 { 400e6 } else { 50e6 }, vec!["F1".into()]);
+        let yields = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
+        let req = OverlayRequest { frame: FrameSel::STATIC, quantity: ResultQuantity::SafetyFactor, deform_scale: 0.0, yields: &yields };
+        let ov = build_overlay_with(vec!["B".into()], &field, req, None, None);
+        assert!((ov.field_min - 0.625).abs() < 1e-4, "a yielding corner: {}", ov.field_min);
+        let palette = PaletteChoice::Auto.resolve(ov.quantity);
+        let s = resolve_scale(&ov, palette, ScaleSettings::default(), yields.min_mpa());
+        assert_eq!((s.low, s.high, s.over_highlight, s.iso_clip), (1.0, 3.0, true, false));
+        match scalar_field_mode(&s, ContourStyle::Smooth, palette, true) {
+            AnalysisMode::ScalarField { low, high, palette, bands, isolines, over_highlight, iso_clip } => {
+                assert_eq!((low, high, palette, bands, isolines), (1.0, 3.0, ScalarPalette::SafetyFactor, 0, ISOLINE_COUNT));
+                assert!(over_highlight && !iso_clip);
+            }
+            other => panic!("expected ScalarField, got {other:?}"),
+        }
+        // Iso-Clip lights only SF <= 1.5.
+        let s = resolve_scale(&ov, palette, ScaleSettings { iso_clip: true, ..Default::default() }, None);
+        assert_eq!((s.low, s.high, s.iso_clip), (1.0, SF_ISO_HIGH, true));
+        assert_eq!(s.tags(), vec!["Iso-Clip"]);
+        // 98% and Yield do not apply to the safety factor.
+        let s = resolve_scale(&ov, palette, ScaleSettings { mode: ScaleMode::YieldCap, ..Default::default() }, Some(250.0));
+        assert_eq!((s.low, s.high, s.mode), (1.0, 3.0, ScaleMode::Auto));
+    }
+
+    #[test]
+    fn the_98_percent_scale_ignores_one_singular_corner() {
+        // 100 vertices: one sharp corner at 1000 MPa, every other at 50 MPa.
+        let field = strip(50, |i| if i == 7 { 1000e6 } else { 50e6 }, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        assert_eq!(ov.field_max, 1000.0);
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { mode: ScaleMode::Percentile98, ..Default::default() }, None);
+        assert!((s.high - 50.0).abs() < 0.1, "capped near the 50 MPa bulk, not the 1000 MPa spike: {}", s.high);
+        assert!(s.low <= 50.0);
+        assert!(s.over_highlight, "the spike glows past the scale");
+        assert_eq!(s.mode, ScaleMode::Percentile98);
+        assert_eq!(s.tags(), vec!["98% Clip"]);
+        // Auto keeps the full range.
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings::default(), None);
+        assert_eq!((s.high, s.over_highlight), (1000.0, false));
+        // A varied bulk caps at its own 98th percentile.
+        let field = strip(50, |i| if i == 7 { 1000e6 } else { (40.0 + (i % 11) as f32) * 1e6 }, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { mode: ScaleMode::Percentile98, ..Default::default() }, None);
+        assert!(s.high <= 50.0 && s.high >= 48.0 && s.low == 40.0, "{s:?}");
+        // Nothing above the percentile: Auto.
+        let field = strip(4, |i| i as f32 * 1e6, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { mode: ScaleMode::Percentile98, ..Default::default() }, None);
+        assert_eq!(s.mode, ScaleMode::Auto);
+        assert_eq!(percentile([3.0, 1.0, 2.0, f32::NAN].into_iter(), 0.5), Some(2.0));
+        assert_eq!(percentile(std::iter::empty(), 0.98), None);
+    }
+
+    #[test]
+    fn yield_cap_iso_clip_custom_and_signed_scales_set_the_shader_mode() {
+        let field = strip(10, |i| (i as f32 + 1.0) * 40e6, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        assert_eq!((ov.field_min, ov.field_max), (40.0, 800.0));
+
+        // Yield Cap: 0 .. yield, yielded regions magenta.
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { mode: ScaleMode::YieldCap, ..Default::default() }, Some(250.0));
+        assert_eq!((s.low, s.high, s.over_highlight, s.mode), (0.0, 250.0, true, ScaleMode::YieldCap));
+        assert_eq!(s.tags(), vec!["Yield Cap"]);
+        match scalar_field_mode(&s, ContourStyle::Banded, ScalarPalette::Turbo, false) {
+            AnalysisMode::ScalarField { low, high, bands, isolines, over_highlight, iso_clip, .. } => {
+                assert_eq!((low, high, bands, isolines), (0.0, 250.0, BAND_COUNT, 0));
+                assert!(over_highlight && !iso_clip);
+            }
+            other => panic!("expected ScalarField, got {other:?}"),
+        }
+        // No yield strength: Auto.
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { mode: ScaleMode::YieldCap, ..Default::default() }, None);
+        assert_eq!((s.low, s.high, s.mode), (40.0, 800.0, ScaleMode::Auto));
+
+        // Iso-Clip on Auto: the lower half dims to slate.
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings { iso_clip: true, ..Default::default() }, None);
+        assert_eq!((s.low, s.high, s.iso_clip), (420.0, 800.0, true));
+        match scalar_field_mode(&s, ContourStyle::Smooth, ScalarPalette::Turbo, true) {
+            AnalysisMode::ScalarField { iso_clip, low, .. } => assert!(iso_clip && low == 420.0),
+            other => panic!("expected ScalarField, got {other:?}"),
+        }
+
+        // Custom: typed range (ordered) and its own highlight; Iso-Clip keeps the typed range.
+        let custom = ScaleSettings { mode: ScaleMode::Custom { low: 500.0, high: 100.0 }, iso_clip: true, custom_highlight: true };
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, custom, None);
+        assert_eq!((s.low, s.high, s.over_highlight, s.iso_clip), (100.0, 500.0, true, true));
+        assert_eq!(s.tags(), vec!["Custom", "Iso-Clip"]);
+
+        // A signed Coolwarm field centres 0.
+        let field = strip(4, |i| if i == 0 { -2e6 } else { 5e6 }, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Coolwarm, ScaleSettings::default(), None);
+        assert_eq!((s.low, s.high), (-5.0, 5.0));
+        // A flat field gets a small span around its value.
+        let field = strip(4, |_| 7e6, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings::default(), None);
+        assert!(s.low < 7.0 && s.high > 7.0 && s.high - s.low < 0.1);
+    }
+
+    #[test]
+    fn draw_overlay_emits_valued_triangles_ghost_glass_and_edges() {
+        let sf = corner_field();
+        let tri_size = solidcraft_viewport_gpu::view::TRI_SIZE;
+        let line_size = solidcraft_viewport_gpu::view::LINE_SIZE;
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 1000.0, None);
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { style: ContourStyle::Smooth, range: (0.0, 10.0), show_edges: false });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false });
+        // One valued vertex per corner: no CPU band splitting.
         assert_eq!(sc.tris.len() / tri_size, 6);
-        assert!(sc.lines.is_empty());
+        assert!(sc.glass.is_empty());
+        assert_eq!(sc.lines.len() / line_size, 4);
+
+        // The ghost: the undeformed triangles as glass, outlined by its face boundaries.
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true });
+        assert_eq!(sc.tris.len() / tri_size, 6);
+        assert_eq!(sc.glass.len() / tri_size, 6, "every undeformed triangle as glass");
+        assert_eq!(sc.lines.len() / line_size, ov.feature_edges.len());
+
+        // A missing field draws the bare shape without values.
+        let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions::default());
+        assert_eq!(sc.tris.len() / tri_size, 6);
+    }
+
+    #[test]
+    fn feature_edges_follow_face_boundaries() {
+        // Two triangles of one face: the shared diagonal is no feature edge.
+        assert_eq!(feature_edges(&[[0, 1, 2], [1, 3, 2]], &[0, 0]).len(), 4);
+        // Different faces: the shared diagonal is.
+        assert_eq!(feature_edges(&[[0, 1, 2], [1, 3, 2]], &[0, 1]).len(), 5);
+        assert!(feature_edges(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn normalize_value_handles_flat_and_non_finite_ranges() {
+        assert_eq!(normalize_value(5.0, 5.0, 5.0), 0.5);
+        assert_eq!(normalize_value(5.0, 6.0, 5.0), 0.5);
+        assert_eq!(normalize_value(f32::NAN, 0.0, 1.0), 0.5);
+        assert_eq!(normalize_value(2.5, 0.0, 10.0), 0.25);
     }
 }

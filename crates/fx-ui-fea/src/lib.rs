@@ -1,8 +1,9 @@
 //! SolidCraft FEA Simulation UI crate (Layer 5).
 //!
 //! Holds the floating Simulation card, shared face-picking bridge, non-blocking off-thread
-//! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the banded 3D
-//! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
+//! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the 3D result
+//! contour overlay (per-pixel scientific palettes, isolines, safety factor, scale modes, the
+//! undeformed ghost, result vectors and a viewport colour bar), support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
 //! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
 //! singularity, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
 //! results show one mode shape at a time, animated harmonically with a sine lookup table. Tied
@@ -30,12 +31,12 @@ use solidcraft_engine::{Sel, Session};
 use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
 
-use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_setup_glyphs};
+use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_result_vectors, draw_setup_glyphs};
 use crate::overlay::{
-    ContourStyle, DrawOptions, FrameSel, OverlayMesh, ResultQuantity, auto_deform_scale, auto_deform_scale_for_frame, build_overlay,
-    build_overlay_for_frame, draw_overlay, overlay_analysis_mode,
+    BodyYields, ContourStyle, DrawOptions, FrameSel, OverlayMesh, OverlayRequest, PaletteChoice, ResolvedScale, ResultQuantity, ScaleMode,
+    ScaleSettings, auto_deform_scale, auto_deform_scale_for_frame, build_overlay_with, draw_overlay, resolve_scale, scalar_field_mode,
 };
-use crate::pins::{ProbeHit, ProjectFn, paint_extreme_pins, paint_probe, probe_at_screen_pos, probe_vertex};
+use crate::pins::{ProbeHit, ProjectFn, draw_viewport_legend, paint_extreme_pins, paint_probe, probe_at_screen_pos, probe_vertex};
 
 /// A SolidCraft face picked via the shared selection model, resolved to its persistent `FaceName`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,10 +179,28 @@ pub struct State {
     pub show_overlay: bool,
     pub quantity: ResultQuantity,
     pub deform_scale: f32,
-    /// Banded isovalue contours (default) or smooth shader shading.
+    /// A smooth palette ramp (default) or crisp bands.
     pub style: ContourStyle,
-    /// Fixed colormap range in display units; `None` is the field's own min..max.
-    pub range_override: Option<(f32, f32)>,
+    /// How the colour scale's range is chosen (Custom holds a fixed range in display units).
+    pub scale_mode: ScaleMode,
+    /// [`ScaleMode::Custom`]: highlight values past the scale.
+    pub custom_highlight: bool,
+    /// Iso-Clip: dim the safe region so only the critical one stays coloured.
+    pub iso_clip: bool,
+    /// The colour palette (Auto follows the quantity).
+    pub palette_choice: PaletteChoice,
+    /// Draw isolines over the contour.
+    pub show_isolines: bool,
+    /// Draw the undeformed shape as a translucent ghost while the part is deformed.
+    pub show_ghost: bool,
+    /// Draw heat-flux or displacement arrows over the contour.
+    pub show_vectors: bool,
+    /// Yield strengths of the result's bodies, for the safety factor and the yield-capped scale.
+    pub body_yields: BodyYields,
+    /// What `body_yields` was read for: session, revision and study.
+    yields_key: Option<(u64, u64, String)>,
+    /// The viewport colour bar's last screen rectangle (probe clicks there are the legend's).
+    pub legend_rect: Option<egui::Rect>,
     /// Draw the Tet10 element boundary edges over the contour.
     pub show_mesh_edges: bool,
     /// Draw the `MAX` / `MIN` callout pins.
@@ -223,7 +242,8 @@ pub struct State {
     pub active_mode_idx: usize,
     /// The mode shape is animating.
     pub anim_playing: bool,
-    /// Animation phase in `[0, 1)`: the drawn deformation is `deform_scale * sin(2π phase)`.
+    /// Animation phase in `[0, 1)`: a mode shape swings by `sin(2π phase)`, a static or thermal
+    /// stress result ramps its load by [`load_ramp`] (full load at the rest phase, one half cycle).
     pub anim_phase: f32,
     /// Animation cycles per second.
     pub anim_speed_hz: f32,
@@ -254,6 +274,8 @@ pub const MAX_ANIM_SPEED_HZ: f32 = 10.0;
 const MAX_ANIM_STEP_S: f64 = 0.1;
 /// Phase a freshly loaded mode shape is shown at: its peak deflection.
 pub const PEAK_PHASE: f32 = 0.25;
+/// Phase a static or thermal stress result rests at: full load ([`load_ramp`] is 1).
+pub const STATIC_REST_PHASE: f32 = 0.5;
 
 /// `sin(2π i / 64)` for `i` in `0..=64` (the last entry closes the cycle), for harmonic mode-shape
 /// animation without a transcendental call per frame.
@@ -340,6 +362,17 @@ pub fn lut_sin(phase: f32) -> f32 {
     a + (b - a) * frac
 }
 
+/// The load fraction at animation `phase` of a static or thermal stress result:
+/// `0.5 (1 - cos 2π phase)`, 0 at phase 0, a half at a quarter, full load at a half (with
+/// `cos p = sin(p + 90°)` from [`SIN_LUT`]).
+#[must_use]
+pub fn load_ramp(phase: f32) -> f32 {
+    if !phase.is_finite() {
+        return 1.0;
+    }
+    (0.5 * (1.0 - lut_sin(phase + 0.25))).clamp(0.0, 1.0)
+}
+
 /// What the panel's headline safety factor shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeadlineSafetyFactor {
@@ -369,8 +402,17 @@ impl Default for State {
             show_overlay: true,
             quantity: ResultQuantity::VonMisesAvgMpa,
             deform_scale: 0.0,
-            style: ContourStyle::Banded,
-            range_override: None,
+            style: ContourStyle::Smooth,
+            scale_mode: ScaleMode::Auto,
+            custom_highlight: true,
+            iso_clip: false,
+            palette_choice: PaletteChoice::Auto,
+            show_isolines: true,
+            show_ghost: true,
+            show_vectors: false,
+            body_yields: BodyYields::default(),
+            yields_key: None,
+            legend_rect: None,
             show_mesh_edges: false,
             show_pins: true,
             show_glyphs: true,
@@ -399,7 +441,7 @@ impl Default for State {
             export_notice_is_error: false,
             active_mode_idx: 0,
             anim_playing: false,
-            anim_phase: 0.0,
+            anim_phase: STATIC_REST_PHASE,
             anim_speed_hz: DEFAULT_ANIM_SPEED_HZ,
             anim_last_time: None,
             anim_was_reset: false,
@@ -532,10 +574,60 @@ impl State {
         FrameSel::mode(self.active_mode_idx.min(frames.saturating_sub(1)))
     }
 
-    /// The deformation drawn now: a mode result swings `deform_scale` by `sin(2π phase)`.
+    /// The deformation drawn now: a mode result swings `deform_scale` by `sin(2π phase)`, a static
+    /// or thermal stress result ramps it by [`load_ramp`]; a pure thermal result has none.
     #[must_use]
     pub fn display_deform_scale(&self) -> f32 {
-        if self.is_mode_result() { self.deform_scale * lut_sin(self.anim_phase) } else { self.deform_scale }
+        if self.is_mode_result() {
+            self.deform_scale * lut_sin(self.anim_phase)
+        } else if self.is_load_ramp_result() {
+            self.deform_scale * load_ramp(self.anim_phase)
+        } else {
+            self.deform_scale
+        }
+    }
+
+    /// The results on screen ramp their load when animated: a static or thermal stress solve.
+    #[must_use]
+    pub fn is_load_ramp_result(&self) -> bool {
+        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result()
+    }
+
+    /// The animation applies to the results on screen (mode shapes or a load ramp).
+    #[must_use]
+    pub fn is_animatable_result(&self) -> bool {
+        (self.is_mode_result() && self.mode_frame_count() > 0) || self.is_load_ramp_result()
+    }
+
+    /// The palette drawn for the current quantity.
+    #[must_use]
+    pub fn palette(&self) -> solidcraft_viewport::ScalarPalette {
+        self.palette_choice.resolve(self.quantity)
+    }
+
+    /// The scale choices the panel holds.
+    #[must_use]
+    pub fn scale_settings(&self) -> ScaleSettings {
+        ScaleSettings { mode: self.scale_mode, iso_clip: self.iso_clip, custom_highlight: self.custom_highlight }
+    }
+
+    /// The colour scale in effect for the overlay on screen.
+    #[must_use]
+    pub fn resolved_scale(&self) -> Option<ResolvedScale> {
+        let overlay = self.cached_overlay.as_ref()?;
+        Some(resolve_scale(overlay, self.palette(), self.scale_settings(), self.body_yields.min_mpa()))
+    }
+
+    /// Plot `quantity` (a typed Custom range does not carry over to another quantity).
+    pub fn set_quantity(&mut self, quantity: ResultQuantity) {
+        if self.quantity == quantity {
+            return;
+        }
+        self.quantity = quantity;
+        if matches!(self.scale_mode, ScaleMode::Custom { .. }) {
+            self.scale_mode = ScaleMode::Auto;
+        }
+        self.rebuild_overlay();
     }
 
     /// Show mode `idx` of the mode result on screen (rescaled to its own shape).
@@ -569,16 +661,17 @@ impl State {
     /// Set the animation phase (wrapped into `[0, 1)`) and redraw: the phase slider, also paused.
     pub fn set_anim_phase(&mut self, phase: f32) {
         self.anim_phase = if phase.is_finite() { phase.rem_euclid(1.0) } else { 0.0 };
-        if self.is_mode_result() {
+        if self.is_mode_result() || self.is_load_ramp_result() {
             self.rebuild_overlay();
         }
     }
 
-    /// Stop the mode-shape animation and show mode 1 at rest (results changed identity).
+    /// Stop the animation and show mode 1 at rest, or a static result at full load (results
+    /// changed identity).
     fn reset_animation(&mut self) {
         self.anim_playing = false;
         self.active_mode_idx = 0;
-        self.anim_phase = 0.0;
+        self.anim_phase = if self.is_mode_result() { 0.0 } else { STATIC_REST_PHASE };
         self.anim_last_time = None;
         self.anim_was_reset = true;
     }
@@ -607,13 +700,13 @@ impl State {
                 self.anim_phase = PEAK_PHASE;
                 self.anim_last_time = None;
                 self.anim_was_reset = false;
-                self.range_override = None;
+                self.scale_mode = ScaleMode::Auto;
             }
         } else if is_thermal_only_solve(completed) {
             // Temperatures do not move the part: no deformation, and a thermal field to show.
             if !same_study || was_modal || !was_thermal_only || !self.quantity.is_thermal() {
                 self.quantity = ResultQuantity::TemperatureC;
-                self.range_override = None;
+                self.scale_mode = ScaleMode::Auto;
             }
             self.deform_scale = 0.0;
             if !same_study || was_modal {
@@ -625,13 +718,15 @@ impl State {
                 self.deform_scale = auto_deform_scale(sf);
                 if was_modal || was_thermal_only {
                     self.quantity = ResultQuantity::VonMisesAvgMpa;
-                    self.range_override = None;
+                    self.scale_mode = ScaleMode::Auto;
                 }
                 self.reset_animation();
+                // A static result rests at full load (the reset ran for the previous kind).
+                self.anim_phase = STATIC_REST_PHASE;
             }
             if thermal_gone {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.range_override = None;
+                self.scale_mode = ScaleMode::Auto;
             }
         }
     }
@@ -688,6 +783,8 @@ impl State {
 
     /// Clear all cached results and identity stamps (used on session switch).
     fn clear_results(&mut self) {
+        // Rewind while the cleared result's kind still decides the rest phase.
+        self.reset_animation();
         self.last_result = None;
         self.cached_overlay = None;
         self.probe = None;
@@ -695,7 +792,6 @@ impl State {
         self.result_doc_revision = None;
         self.result_study_id = None;
         self.status = ResultStatus::Empty;
-        self.reset_animation();
         self.clear_trust();
         self.bump_revision();
     }
@@ -763,12 +859,14 @@ impl State {
             self.bump_revision();
             return;
         };
-        let prev_normals = self.cached_overlay.as_ref().map(|o| o.normals.as_slice());
-        let overlay = if self.is_mode_result() {
-            build_overlay_for_frame(result_bodies(res), sf, self.active_frame(), self.quantity, self.display_deform_scale(), prev_normals)
-        } else {
-            build_overlay(result_bodies(res), sf, self.quantity, self.deform_scale, prev_normals)
+        let prev = self.cached_overlay.as_ref();
+        let request = OverlayRequest {
+            frame: self.active_frame(),
+            quantity: self.quantity,
+            deform_scale: self.display_deform_scale(),
+            yields: &self.body_yields,
         };
+        let overlay = build_overlay_with(result_bodies(res), sf, request, prev.map(|o| o.normals.as_slice()), prev);
         self.cached_overlay = Some(overlay);
         let prev = self.probe.take();
         self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
@@ -784,6 +882,34 @@ impl State {
     #[must_use]
     pub fn wants_projection(&self) -> bool {
         self.is_overlay_valid() && (self.show_pins || self.probe_mode || self.probe.is_some())
+    }
+
+    /// Re-read the result bodies' yield strengths when the session, revision or study changed;
+    /// a changed safety factor is redrawn.
+    fn refresh_yields(&mut self, session: &Session) {
+        let Some(res) = self.last_result.as_ref() else {
+            self.yields_key = None;
+            if self.body_yields != BodyYields::default() {
+                self.body_yields = BodyYields::default();
+            }
+            return;
+        };
+        let key = (session.uid, session.doc_revision(), res.study_id.clone());
+        if self.yields_key.as_ref() == Some(&key) {
+            return;
+        }
+        let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == res.study_id);
+        let yields = study.map(|s| body_yields_for(session, &s, res)).unwrap_or_default();
+        self.yields_key = Some(key);
+        if yields != self.body_yields {
+            self.body_yields = yields;
+            // The safety factor's values change; the yield-capped scale reads the yields live.
+            if self.quantity == ResultQuantity::SafetyFactor {
+                self.rebuild_overlay();
+            } else {
+                self.bump_revision();
+            }
+        }
     }
 
     /// Rebuild the support/load glyphs when the session, revision, study or hovered row changed.
@@ -816,6 +942,34 @@ impl State {
         self.glyph_key = Some(key);
         self.bump_revision();
     }
+}
+
+/// MPa from Pa, when positive and finite.
+fn yield_mpa(yield_pa: Option<f64>) -> Option<f32> {
+    yield_pa.filter(|y| y.is_finite() && *y > 0.0).map(|y| (y * 1e-6) as f32)
+}
+
+/// The yield strengths `res`'s bodies solved with: each body's own in a multi-body study (the
+/// lowest stands for faces that name no body), else the study's material.
+#[must_use]
+pub fn body_yields_for(session: &Session, study: &FeaStudy, res: &CompletedSolve) -> BodyYields {
+    if study.is_multibody() {
+        let by_body: Vec<(String, f32)> = study
+            .bodies
+            .iter()
+            .zip(res.bodies.iter())
+            .filter_map(|(body, name)| {
+                let cad = body.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, name)).flatten();
+                let (m, _) = fx_engine_fea::body_solved_material(study, body, cad);
+                yield_mpa(m.yield_pa).map(|y| (name.clone(), y))
+            })
+            .collect();
+        let fallback_mpa = by_body.iter().map(|(_, y)| *y).reduce(f32::min);
+        return BodyYields { by_body, fallback_mpa };
+    }
+    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let material = fx_engine_fea::cad_material::effective_material(study, cad.as_ref());
+    BodyYields { by_body: Vec::new(), fallback_mpa: yield_mpa(material.yield_pa) }
 }
 
 /// Every body a result covers (its world names; the single body for an older result).
@@ -1178,15 +1332,17 @@ fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
 /// without blocking the window thread, then refresh the setup glyphs.
 pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
     tick_jobs(st, session, ctx);
+    st.refresh_yields(session);
     tick_animation(st, ctx);
     st.refresh_glyphs(session);
 }
 
-/// Whether the mode-shape animation runs this frame: playing, overlay shown and valid, and a
-/// modal or buckling result with at least one mode shape.
+/// Whether the animation runs this frame: playing, overlay shown and valid, and a modal or
+/// buckling result with at least one mode shape, or a deformed static or thermal stress result.
 #[must_use]
 pub fn animation_active(st: &State) -> bool {
-    st.anim_playing && st.show_overlay && st.is_overlay_valid() && st.is_mode_result() && st.mode_frame_count() > 0
+    let animatable = (st.is_mode_result() && st.mode_frame_count() > 0) || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9);
+    st.anim_playing && st.show_overlay && st.is_overlay_valid() && animatable
 }
 
 /// Advance the mode-shape animation by the frame's elapsed time and redraw. Asks for a repaint
@@ -1516,6 +1672,7 @@ pub fn show(
                 && rect.contains(at)
                 && !pointer_covered
                 && !st.panel_rect.is_some_and(|r| r.contains(at))
+                && !st.legend_rect.is_some_and(|r| r.contains(at))
             {
                 st.yield_pa = active_yield_pa(st, session);
                 if let Some(hit) = probe_at_screen_pos(st, at, project) {
@@ -1527,12 +1684,21 @@ pub fn show(
         if let Some(overlay) = &st.cached_overlay {
             let painter = ui.painter_at(rect);
             if st.show_pins && overlay.field_available {
-                paint_extreme_pins(&painter, overlay, project);
+                paint_extreme_pins(&painter, overlay, st.palette(), project);
             }
             if let Some(hit) = &st.probe {
                 paint_probe(&painter, overlay, hit, project);
             }
         }
+    }
+    st.legend_rect = None;
+    if st.is_overlay_valid()
+        && let (Some(overlay), Some(scale)) = (st.cached_overlay.as_ref(), st.resolved_scale())
+        && overlay.field_available
+    {
+        let panel_left = st.open.then(|| st.panel_rect.map_or_else(|| panel::card_left(rect), |r| r.left()));
+        let legend = pins::LegendSpec { overlay, scale: &scale, palette: st.palette(), bands: st.style.bands() };
+        st.legend_rect = draw_viewport_legend(&ui.painter_at(rect), rect, panel_left, &legend);
     }
     if !st.open {
         st.panel_rect = None;
@@ -1548,8 +1714,14 @@ pub fn show(
 pub fn draw(st: &State, sc: &mut GpuScene) {
     let valid = st.is_overlay_valid();
     if valid && let Some(overlay) = &st.cached_overlay {
-        let range = overlay.active_range(st.range_override);
-        draw_overlay(overlay, sc, DrawOptions { style: st.style, range, show_edges: st.show_mesh_edges });
+        // The nominal scale decides, so the ghost does not blink as a load ramp passes zero.
+        let ghost = st.show_ghost && st.deform_scale.abs() > 1e-6 && !st.is_thermal_only_result();
+        draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_mesh_edges, show_ghost: ghost });
+        if st.show_vectors
+            && let Some(field) = st.last_result.as_ref().and_then(|r| r.surface_field.as_ref())
+        {
+            draw_result_vectors(sc, field, overlay, solidcraft_theme::Tokens::get());
+        }
     }
     if st.glyphs_wanted()
         && let Some(g) = &st.glyphs
@@ -1559,14 +1731,16 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
     }
 }
 
-/// Active shader `AnalysisMode` when the smooth FEA contour overlay is visible and valid
-/// (banded contours are plain colours and need none).
+/// Active shader `AnalysisMode::ScalarField` while the FEA contour overlay is visible and valid
+/// and plots a field the result carries.
 #[must_use]
 pub fn analysis_mode(st: &State) -> Option<AnalysisMode> {
     if !st.is_overlay_valid() {
         return None;
     }
-    st.cached_overlay.as_ref().and_then(|o| overlay_analysis_mode(st.style, o.active_range(st.range_override)))
+    let overlay = st.cached_overlay.as_ref().filter(|o| o.field_available)?;
+    let scale = resolve_scale(overlay, st.palette(), st.scale_settings(), st.body_yields.min_mpa());
+    Some(scalar_field_mode(&scale, st.style, st.palette(), st.show_isolines))
 }
 
 /// Scene cache revision key while the FEA overlay or setup glyphs are drawn.
@@ -1833,7 +2007,9 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::{BAND_COUNT, ISOLINE_COUNT, build_overlay, build_overlay_for_frame};
     use crate::tests_support::{armed_buckling_state, armed_modal_state, armed_state, sample_modal_field, sample_surface_field};
+    use solidcraft_viewport::ScalarPalette;
 
     /// Run one headless frame at time `t` that ticks the panel; whether it asked for a repaint.
     fn tick_at(st: &mut State, session: &Session, ctx: &egui::Context, t: f64) -> bool {
@@ -1919,10 +2095,12 @@ mod tests {
             st.active_frame(),
             ResultQuantity::VonMisesAvgMpa
         ));
-        // A static result never animates, whatever the flags say.
+        // A static result ramps its load instead (only when deformed); its frame stays frame 0.
         let static_st = State { anim_playing: true, ..armed_state(&session, "study-1", "Bar") };
-        assert!(!animation_active(&static_st));
+        assert_eq!(animation_active(&static_st), static_st.deform_scale.abs() > 1e-9);
         assert_eq!(static_st.active_frame(), FrameSel::STATIC);
+        let flat = State { anim_playing: true, deform_scale: 0.0, ..armed_state(&session, "study-1", "Bar") };
+        assert!(!animation_active(&flat));
     }
 
     #[test]
@@ -2154,33 +2332,113 @@ mod tests {
     }
 
     #[test]
-    fn overlay_builds_deformed_banded_contour_without_shader_mode() {
+    fn overlay_builds_a_deformed_contour_for_the_scalar_field_shader() {
         let sf = sample_surface_field();
         let ov = build_overlay(vec!["Bar".into()], &sf, ResultQuantity::VonMisesAvgMpa, 100.0, None);
         assert_eq!(ov.positions_mm.len(), 4);
         assert!((ov.positions_mm[1][0] - 100.5).abs() < 1e-4, "expected 100.5 mm deformed x, got {}", ov.positions_mm[1][0]);
+        assert!((ov.undeformed_mm[1][0] - 100.0).abs() < 1e-4, "the ghost stays undeformed");
+        assert_eq!(ov.undeformed_normals.len(), 4);
         assert_eq!(ov.field_max, 12.0);
         assert_eq!(ov.field_min, 8.0);
-        assert_eq!(overlay_analysis_mode(ContourStyle::Banded, ov.active_range(None)), None);
-        match overlay_analysis_mode(ContourStyle::Smooth, ov.active_range(None)) {
-            Some(AnalysisMode::Thickness { low, high, clip_low, focus }) => {
-                assert!(!clip_low && !focus);
-                assert!(high > low && high > 12.0);
+        let scale = resolve_scale(&ov, ScalarPalette::Turbo, ScaleSettings::default(), None);
+        match scalar_field_mode(&scale, ContourStyle::Smooth, ScalarPalette::Turbo, true) {
+            AnalysisMode::ScalarField { low, high, palette, bands, isolines, over_highlight, iso_clip } => {
+                assert_eq!((low, high), (8.0, 12.0));
+                assert_eq!((palette, bands, isolines), (ScalarPalette::Turbo, 0, ISOLINE_COUNT));
+                assert!(!over_highlight && !iso_clip);
             }
-            other => panic!("expected Thickness mode, got {other:?}"),
+            other => panic!("expected ScalarField, got {other:?}"),
         }
     }
 
     #[test]
-    fn analysis_mode_follows_contour_style() {
+    fn analysis_mode_follows_contour_style_isolines_and_palette() {
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
         let mut st = armed_state(&session, "study-1", "Bar");
-        assert!(analysis_mode(&st).is_none(), "banded contours never touch the shader mode");
-        st.style = ContourStyle::Smooth;
-        assert!(analysis_mode(&st).is_some());
+        let mode = |st: &State| match analysis_mode(st) {
+            Some(AnalysisMode::ScalarField { palette, bands, isolines, .. }) => (palette, bands, isolines),
+            other => panic!("expected ScalarField, got {other:?}"),
+        };
+        // Defaults: a smooth Turbo ramp with isolines.
+        assert_eq!(st.style, ContourStyle::Smooth);
+        assert_eq!(mode(&st), (ScalarPalette::Turbo, 0, ISOLINE_COUNT));
+        st.style = ContourStyle::Banded;
+        assert_eq!(mode(&st), (ScalarPalette::Turbo, BAND_COUNT, ISOLINE_COUNT));
+        st.show_isolines = false;
+        assert_eq!(mode(&st).2, 0);
+        st.palette_choice = PaletteChoice::Viridis;
+        assert_eq!(mode(&st).0, ScalarPalette::Viridis);
+        st.palette_choice = PaletteChoice::Auto;
+        st.set_quantity(ResultQuantity::DisplacementXMm);
+        assert_eq!(mode(&st).0, ScalarPalette::Coolwarm, "signed components default to Coolwarm");
+
+        // Every contour triangle carries its value; the ghost draws while deformed.
         let mut sc = GpuScene::default();
         draw(&st, &mut sc);
         assert!(!sc.tris.is_empty());
+        assert_eq!(sc.glass.is_empty(), st.deform_scale.abs() <= 1e-6);
+        st.deform_scale = 50.0;
+        st.rebuild_overlay();
+        let mut sc = GpuScene::default();
+        draw(&st, &mut sc);
+        assert!(!sc.glass.is_empty(), "the undeformed ghost");
+        st.show_ghost = false;
+        let mut sc = GpuScene::default();
+        draw(&st, &mut sc);
+        assert!(sc.glass.is_empty());
+    }
+
+    #[test]
+    fn a_static_result_ramps_its_load_from_none_to_full() {
+        assert!(load_ramp(0.0).abs() < 1e-6, "0°: no load");
+        assert!((load_ramp(0.25) - 0.5).abs() < 2e-3, "90°: half load");
+        assert!((load_ramp(0.5) - 1.0).abs() < 1e-6, "180°: full load");
+        assert!((load_ramp(0.75) - 0.5).abs() < 2e-3);
+        assert_eq!(load_ramp(f32::NAN), 1.0);
+        assert!((0..=100).all(|i| (0.0..=1.0).contains(&load_ramp(i as f32 / 100.0))));
+
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        st.deform_scale = 100.0;
+        // Paused by default at full load.
+        assert_eq!(st.anim_phase, STATIC_REST_PHASE);
+        assert!((st.display_deform_scale() - 100.0).abs() < 1e-3);
+        st.set_anim_phase(0.25);
+        assert!((st.display_deform_scale() - 50.0).abs() < 0.2);
+        let half = st.cached_overlay.as_ref().map(|o| o.deform_scale);
+        assert!(half.is_some_and(|d| (d - 50.0).abs() < 0.2), "the overlay is rebuilt at the ramped load: {half:?}");
+        st.set_anim_phase(0.0);
+        assert!(st.display_deform_scale().abs() < 1e-3);
+        // Playing animates a deformed static result; an undeformed one has nothing to ramp.
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        st.deform_scale = 0.0;
+        assert!(!animation_active(&st));
+    }
+
+    #[test]
+    fn the_safety_factor_follows_the_studys_yield_strength() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert!(!crate::panel::offered_quantities(&st).contains(&ResultQuantity::SafetyFactor), "no yield strength, no safety factor");
+        st.body_yields = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
+        assert!(crate::panel::offered_quantities(&st).contains(&ResultQuantity::SafetyFactor));
+        st.set_quantity(ResultQuantity::SafetyFactor);
+        let ov = st.cached_overlay.as_ref().filter(|o| o.field_available);
+        // von Mises 8..12 MPa against 250 MPa: 20.8..31.3, plotted at the 15 cap.
+        assert!(ov.is_some_and(|o| o.field_min == crate::overlay::SF_CAP && o.field_max == crate::overlay::SF_CAP));
+        match analysis_mode(&st) {
+            Some(AnalysisMode::ScalarField { low, high, palette, over_highlight, .. }) => {
+                assert_eq!((low, high, palette), (1.0, 3.0, ScalarPalette::SafetyFactor));
+                assert!(over_highlight, "SF < 1 glows");
+            }
+            other => panic!("expected ScalarField, got {other:?}"),
+        }
+        // A typed range does not carry over to another quantity.
+        st.scale_mode = ScaleMode::Custom { low: 2.0, high: 4.0 };
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        assert_eq!(st.scale_mode, ScaleMode::Auto);
     }
 
     #[test]
@@ -2217,7 +2475,6 @@ mod tests {
         assert!(hides_body(&st, "Bar"));
         assert!(!hides_body(&st, "OtherBody"));
         assert!(scene_key(&st).is_some());
-        st.style = ContourStyle::Smooth;
         assert!(analysis_mode(&st).is_some());
 
         // 1. Non-UpToDate status immediately reveals live CAD body.
@@ -2459,6 +2716,7 @@ mod tests {
         assert!(!st.is_thermal_only_result() && st.has_thermal_result());
         assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
         assert!(st.deform_scale > 0.0);
+        st.body_yields = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
         assert_eq!(panel::offered_quantities(&st).len(), ResultQuantity::ALL.len());
         for &q in ResultQuantity::ALL {
             st.quantity = q;

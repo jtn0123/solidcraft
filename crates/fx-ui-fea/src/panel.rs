@@ -16,8 +16,8 @@ use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{
-    BAND_COUNT, ContourStyle, OverlayMesh, ResultQuantity, auto_deform_scale, auto_deform_scale_for_frame, band_colors, colormap_rgb,
-    quantity_available,
+    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, auto_deform_scale, auto_deform_scale_for_frame, banded_rgb,
+    quantity_available_with,
 };
 use crate::pins::{ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
 use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
@@ -94,8 +94,11 @@ fn preset_material(idx: usize) -> WireMaterial {
     }
 }
 
-fn band_color32(rgba: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+/// The panel card's left edge in the viewport `rect` (the colour bar sits left of it).
+#[must_use]
+pub fn card_left(rect: Rect) -> f32 {
+    let t = Tokens::get();
+    (rect.right() - PANEL_WIDTH - t.space_8).max(rect.left() + t.space_8)
 }
 
 fn format_scale(v: f64) -> String {
@@ -131,7 +134,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let t = Tokens::get();
     let top = rect.top() + t.space_8;
     let bottom = (rect.bottom() - t.space_8).max(top + 160.0);
-    let left = (rect.right() - PANEL_WIDTH - t.space_8).max(rect.left() + t.space_8);
+    let left = card_left(rect);
     let right = (rect.right() - t.space_8).max(left + 200.0);
     let bounds = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
     if !bounds.is_positive() || bounds.width() < 200.0 {
@@ -311,8 +314,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Type:").size(t.font_small).color(t.text_dim));
         let mut idx = st.draft_kind.index();
-        let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        let changed = ui.push_id("fx_fea_draft_kind", |ui| solidcraft_ui_kit::segmented(ui, &mut idx, STUDY_TYPES, segments)).inner;
+        let changed = ui.push_id("fx_fea_draft_kind", |ui| study_type_chips(ui, &mut idx)).inner;
         if changed {
             let from = default_study_name(st.draft_kind);
             st.draft_kind = StudyKind::from_index(idx);
@@ -332,6 +334,20 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             }
         });
     }
+}
+
+/// The study type chips: each takes its own text's width and wraps as a whole, so no type name
+/// is ever cut short. Returns whether the choice changed.
+fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
+    let t = Tokens::get();
+    let mut changed = false;
+    for (i, name) in STUDY_TYPES.iter().enumerate() {
+        if ui.selectable_label(*idx == i, RichText::new(*name).size(t.font_small)).clicked() && *idx != i {
+            *idx = i;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
@@ -1620,8 +1636,7 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         ui.label(RichText::new("Study type").strong().size(t.font_small).color(t.text_dim));
         let current = StudyKind::of(&study.analysis);
         let mut idx = current.index();
-        let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-        let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| solidcraft_ui_kit::segmented(ui, &mut idx, STUDY_TYPES, segments)).inner;
+        let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| study_type_chips(ui, &mut idx)).inner;
         if changed && StudyKind::from_index(idx) != current {
             let analysis = StudyKind::from_index(idx).default_analysis();
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
@@ -2144,13 +2159,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         }
     });
 
-    // Deduplicated warnings across inferred face bindings + solver summary warnings.
-    let mut all_warnings: Vec<String> = Vec::new();
-    for w in res.inferred_face_warnings.iter().chain(res.summary.warnings.iter()) {
-        if !all_warnings.iter().any(|existing| existing == w) {
-            all_warnings.push(w.clone());
-        }
-    }
+    let all_warnings = result_warnings(&res);
     if !all_warnings.is_empty() {
         let heading = format!("Warnings ({})", all_warnings.len());
         egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.warning))
@@ -2275,6 +2284,9 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
                 st.deform_scale = scale_f64 as f32;
                 *rebuild_overlay_needed = true;
             }
+            if st.deform_scale > 0.0 {
+                show_load_ramp_bar(st, ui);
+            }
 
             if let Some(overlay) = st.cached_overlay.clone() {
                 show_legend(st, ui, &overlay);
@@ -2286,6 +2298,21 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
         }
     }
+}
+
+/// The results' warnings, deduplicated across inferred face bindings and the solver summary;
+/// a buckling result's conservative-bound note is left out (its own amber box shows it).
+#[must_use]
+pub fn result_warnings(res: &fx_engine_fea::worker::CompletedSolve) -> Vec<String> {
+    let buckling_note = res.summary.buckling.as_ref().map(|b| b.conservative_warning.trim()).filter(|w| !w.is_empty());
+    let mut all: Vec<String> = Vec::new();
+    for w in res.inferred_face_warnings.iter().chain(res.summary.warnings.iter()) {
+        let is_note = buckling_note.is_some_and(|n| w.trim() == n) || (res.summary.buckling.is_some() && w.trim() == BUCKLING_CONSERVATIVE_NOTE);
+        if !is_note && !all.iter().any(|existing| existing == w) {
+            all.push(w.clone());
+        }
+    }
+    all
 }
 
 /// Heat balance error above which the thermal results warn (5%).
@@ -2375,6 +2402,8 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
                 q.is_displacement()
             } else if thermal_only {
                 q.is_thermal()
+            } else if *q == ResultQuantity::SafetyFactor {
+                st.body_yields.any_positive()
             } else {
                 thermal || q.is_structural()
             }
@@ -2389,13 +2418,15 @@ fn show_quantity_chips(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::Wir
     ui.add_space(t.space_2);
     ui.horizontal_wrapped(|ui| {
         for q in offered_quantities(st) {
-            let available = quantity_available(sf, frame, q);
+            let available = quantity_available_with(sf, frame, q, &st.body_yields);
             let chip = ui.add_enabled(available, egui::Button::selectable(st.quantity == q, q.short_label_for(frame.is_mode)));
             let chip =
                 if available { chip.backing_on_hover_text(q.label_for(frame.is_mode)) } else { chip.backing_on_hover_text("Not in these results") };
             if chip.clicked() && st.quantity != q {
                 st.quantity = q;
-                st.range_override = None;
+                if matches!(st.scale_mode, ScaleMode::Custom { .. }) {
+                    st.scale_mode = ScaleMode::Auto;
+                }
                 *rebuild_overlay_needed = true;
             }
         }
@@ -2577,6 +2608,37 @@ fn show_animation_bar(st: &mut State, ui: &mut egui::Ui, title: Option<String>) 
                 st.anim_speed_hz = speed;
             }
         }
+    });
+    let mut deg = f64::from(st.anim_phase) * 360.0;
+    let slider_opts = Slider { format: format_deg, ..Default::default() };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Phase:").size(t.font_small).color(t.text_dim));
+        if solidcraft_ui_kit::slider(ui, &mut deg, 0.0..=360.0, slider_opts).changed() && deg.is_finite() {
+            st.set_anim_phase((deg / 360.0) as f32);
+        }
+    });
+}
+
+/// Play / Pause, speed chips and the load slider of a static or thermal stress result: the load
+/// ramps from none to full (`0.5 (1 - cos phase)`) and back while playing.
+fn show_load_ramp_bar(st: &mut State, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    ui.horizontal_wrapped(|ui| {
+        let (label, tip) =
+            if st.anim_playing { ("Pause", "Hold the load where it is") } else { ("Play", "Ramp the load from none to full and back") };
+        if ui.button(label).backing_on_hover_text(tip).clicked() {
+            st.set_anim_playing(!st.anim_playing);
+            ui.ctx().request_repaint();
+        }
+        for (text, k) in SPEED_CHOICES {
+            let speed = crate::DEFAULT_ANIM_SPEED_HZ * k;
+            let on = (st.anim_speed_hz - speed).abs() < 1e-4;
+            if ui.selectable_label(on, RichText::new(text).size(t.font_small)).backing_on_hover_text("Animation speed").clicked() {
+                st.anim_speed_hz = speed;
+            }
+        }
+        let pct = crate::load_ramp(st.anim_phase) * 100.0;
+        ui.label(RichText::new(format!("Load {pct:.0}%")).size(t.font_small).color(t.text_dim));
     });
     let mut deg = f64::from(st.anim_phase) * 360.0;
     let slider_opts = Slider { format: format_deg, ..Default::default() };
@@ -2793,18 +2855,28 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     }
 }
 
-/// One row of view toggles: overlay, banded or smooth contours, mesh edges, pins, BC glyphs, probe.
+/// One row of view toggles: overlay, undeformed ghost, isolines, bands, mesh edges, vectors,
+/// pins, BC glyphs, probe.
 fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
     let mut changed = false;
+    let thermal_only = st.is_thermal_only_result();
+    let mode = st.is_mode_result();
     ui.horizontal_wrapped(|ui| {
         changed |= ui.toggle_value(&mut st.show_overlay, "Overlay").backing_on_hover_text("Show the result contour on the model").changed();
+        if !thermal_only {
+            changed |= ui.toggle_value(&mut st.show_ghost, "Ghost").backing_on_hover_text("Show the undeformed shape as glass").changed();
+        }
+        changed |= ui.toggle_value(&mut st.show_isolines, "Isolines").backing_on_hover_text("Draw lines of equal value over the colours").changed();
         let mut banded = st.style == ContourStyle::Banded;
-        let label = if banded { "Bands" } else { "Smooth" };
-        if ui.toggle_value(&mut banded, label).backing_on_hover_text("Switch between stepped bands and a smooth colour ramp").changed() {
+        if ui.toggle_value(&mut banded, "Bands").backing_on_hover_text("Stepped colour bands instead of a smooth ramp").changed() {
             st.style = if banded { ContourStyle::Banded } else { ContourStyle::Smooth };
             changed = true;
         }
         changed |= ui.toggle_value(&mut st.show_mesh_edges, "Mesh").backing_on_hover_text("Show the element edges").changed();
+        if !mode {
+            let tip = if thermal_only { "Show heat flux arrows" } else { "Show heat flux or displacement arrows for the field shown" };
+            changed |= ui.toggle_value(&mut st.show_vectors, "Vectors").backing_on_hover_text(tip).changed();
+        }
         changed |= ui.toggle_value(&mut st.show_pins, "Pins").backing_on_hover_text("Label the maximum and minimum").changed();
         changed |= ui.toggle_value(&mut st.show_glyphs, "BCs").backing_on_hover_text("Show supports and loads").changed();
         changed |= ui.toggle_value(&mut st.probe_mode, "Probe").backing_on_hover_text("Click the model to read values at a node").changed();
@@ -2814,10 +2886,10 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
     }
 }
 
-/// Stepped (or smooth) legend with Min/Mid/Max ticks and the Auto/Fixed range controls.
+/// The panel legend: the palette as drawn, Min/Mid/Max ticks, the scale mode (Auto, 98%, Yield,
+/// Custom with its range and highlight), Isolate and the palette choice.
 fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     let t = Tokens::get();
-    let (lo, hi) = overlay.active_range(st.range_override);
     let unit = overlay.unit();
     ui.add_space(t.space_2);
     let title = if unit.is_empty() { overlay.quantity_label().to_owned() } else { format!("{} ({unit})", overlay.quantity_label()) };
@@ -2826,29 +2898,19 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
         ui.label(RichText::new("This field is not in these results.").size(t.font_small).color(t.warning));
         return;
     }
+    let Some(scale) = st.resolved_scale() else { return };
+    let (lo, hi) = (scale.low, scale.high);
+    let palette = st.palette();
     let bar_size = Vec2::new(ui.available_width().max(120.0), 12.0);
     let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
     let painter = ui.painter();
-    match st.style {
-        ContourStyle::Banded => {
-            let colors = band_colors(&t);
-            let step_w = rect.width() / BAND_COUNT as f32;
-            for (i, c) in colors.iter().enumerate() {
-                let x0 = rect.left() + i as f32 * step_w;
-                let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x0 + step_w, rect.bottom()));
-                painter.rect_filled(seg, 0.0, band_color32(*c));
-            }
-        }
-        ContourStyle::Smooth => {
-            let steps = 48usize;
-            let step_w = rect.width() / steps as f32;
-            for i in 0..steps {
-                let u = (i as f32 + 0.5) / steps as f32;
-                let x0 = rect.left() + i as f32 * step_w;
-                let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x0 + step_w, rect.bottom()));
-                painter.rect_filled(seg, 0.0, solidcraft_theme::srgb(colormap_rgb(&t, u)));
-            }
-        }
+    let steps = 48usize;
+    let step_w = rect.width() / steps as f32;
+    for i in 0..steps {
+        let u = (i as f32 + 0.5) / steps as f32;
+        let x0 = rect.left() + i as f32 * step_w;
+        let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x0 + step_w + 0.5, rect.bottom()));
+        painter.rect_filled(seg, 0.0, solidcraft_theme::srgb(banded_rgb(palette, u, st.style.bands())));
     }
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
 
@@ -2862,29 +2924,60 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
         });
     });
 
-    let mut fixed = st.range_override.is_some();
     let mut changed = false;
-    ui.horizontal(|ui| {
-        if ui.checkbox(&mut fixed, "Fixed range").backing_on_hover_text("Hold the colour range while results change").changed() {
-            st.range_override = fixed.then_some((lo, hi));
-            changed = true;
-        }
-        if let Some((mut a, mut b)) = st.range_override {
-            let speed = f64::from(((b - a).abs() * 0.01).max(1e-6));
-            let ra = ui.add(egui::DragValue::new(&mut a).speed(speed));
-            let rb = ui.add(egui::DragValue::new(&mut b).speed(speed));
-            if (ra.changed() || rb.changed()) && a.is_finite() && b.is_finite() {
-                st.range_override = Some((a, b));
+    let is_sf = overlay.quantity == ResultQuantity::SafetyFactor;
+    let can_p98 = !is_sf && overlay.field_p98.is_some();
+    let can_yield = !is_sf && overlay.quantity.supports_yield_cap() && st.body_yields.min_mpa().is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Scale").size(t.font_small).color(t.text_dim));
+        let choices = [
+            (ScaleMode::Auto, true, "The field's own minimum and maximum"),
+            (ScaleMode::Percentile98, can_p98, "Stop at the 98th percentile so one sharp corner does not wash out the rest"),
+            (ScaleMode::YieldCap, can_yield, "Stop at the yield strength; yielded regions glow magenta"),
+            (ScaleMode::Custom { low: lo, high: hi }, true, "Type your own range"),
+        ];
+        for (mode, enabled, tip) in choices {
+            let on = std::mem::discriminant(&st.scale_mode) == std::mem::discriminant(&mode);
+            let chip = ui.add_enabled(enabled, egui::Button::selectable(on, RichText::new(mode.label()).size(t.font_small)));
+            if chip.backing_on_hover_text(tip).clicked() && !on {
+                st.scale_mode = mode;
                 changed = true;
             }
-            if ui.small_button("Reset").backing_on_hover_text("Use the results' own minimum and maximum").clicked() {
-                st.range_override = None;
-                changed = true;
-            }
-        } else {
-            ui.label(RichText::new("Auto").size(t.font_small).color(t.text_dim));
         }
+        changed |= ui
+            .toggle_value(&mut st.iso_clip, RichText::new("Isolate").size(t.font_small))
+            .backing_on_hover_text("Dim the safe region so only the critical one stays coloured")
+            .changed();
     });
+    if let ScaleMode::Custom { mut low, mut high } = st.scale_mode {
+        ui.horizontal_wrapped(|ui| {
+            let speed = f64::from(((high - low).abs() * 0.01).max(1e-6));
+            ui.label(RichText::new("Min").size(t.font_small).color(t.text_dim));
+            let ra = ui.add(egui::DragValue::new(&mut low).speed(speed));
+            ui.label(RichText::new("Max").size(t.font_small).color(t.text_dim));
+            let rb = ui.add(egui::DragValue::new(&mut high).speed(speed));
+            if (ra.changed() || rb.changed()) && low.is_finite() && high.is_finite() {
+                st.scale_mode = ScaleMode::Custom { low, high };
+                changed = true;
+            }
+            changed |= ui
+                .checkbox(&mut st.custom_highlight, RichText::new("Highlight > Max").size(t.font_small))
+                .backing_on_hover_text("Colour values past the range magenta")
+                .changed();
+        });
+    }
+    if !is_sf {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Palette").size(t.font_small).color(t.text_dim));
+            for choice in PaletteChoice::ALL {
+                let on = st.palette_choice == *choice;
+                if ui.selectable_label(on, RichText::new(choice.label()).size(t.font_small)).clicked() && !on {
+                    st.palette_choice = *choice;
+                    changed = true;
+                }
+            }
+        });
+    }
     if changed {
         st.bump_revision();
     }
@@ -2961,6 +3054,34 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
 mod tests {
     use super::*;
     use solidcraft_engine::schema::ParamCheck;
+
+    #[test]
+    fn the_buckling_note_is_not_repeated_in_the_warnings_list() {
+        let mut res = crate::tests_support::sample_completed_buckling("b", "Bar", &[2.0, 3.0], Vec::new());
+        let note = res.summary.buckling.as_ref().map(|b| b.conservative_warning.clone()).unwrap_or_default();
+        assert!(!note.is_empty());
+        res.summary.warnings = vec![note.clone(), "Mesh is coarse".into(), "Mesh is coarse".into()];
+        res.inferred_face_warnings = vec![BUCKLING_CONSERVATIVE_NOTE.into()];
+        assert_eq!(result_warnings(&res), vec!["Mesh is coarse".to_owned()]);
+        // Without a buckling summary the same text is an ordinary warning.
+        res.summary.buckling = None;
+        assert_eq!(result_warnings(&res).len(), 3);
+    }
+
+    #[test]
+    fn every_study_type_name_shows_in_full() {
+        let ctx = egui::Context::default();
+        let mut idx = 4;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            ui.horizontal_wrapped(|ui| {
+                assert!(!study_type_chips(ui, &mut idx));
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(idx, 4);
+        assert!(STUDY_TYPES.contains(&"Th.Stress"));
+    }
 
     fn bar_session() -> Session {
         let mut s = solidcraft_engine_app::session();

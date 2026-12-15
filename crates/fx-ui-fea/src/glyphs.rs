@@ -1122,6 +1122,110 @@ pub fn draw_setup_glyphs(g: &SetupGlyphs, sc: &mut GpuScene, highlights: bool) {
     }
 }
 
+/// Most result arrows drawn over the contour.
+pub const MAX_RESULT_ARROWS: usize = 120;
+/// Vectors shorter than this fraction of the peak are not drawn.
+const VECTOR_FLOOR: f32 = 0.05;
+
+/// One result arrow in display millimetres: heat flux (`heat`) or displacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResultArrow {
+    pub tail: [f32; 3],
+    pub tip: [f32; 3],
+    pub heat: bool,
+}
+
+/// Per-vertex heat-flux vectors (W/m²) of frame 0, averaged over the corners that carry them.
+fn heat_flux_vectors(field: &fx_fea_types::WireSurfaceField) -> Option<Vec<[f32; 3]>> {
+    use fx_fea_types::{FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z};
+    let comps = [field.field(0, FIELD_HEAT_FLUX_X)?, field.field(0, FIELD_HEAT_FLUX_Y)?, field.field(0, FIELD_HEAT_FLUX_Z)?];
+    let nv = field.positions_m.len();
+    let mut sum = vec![[0.0f32; 3]; nv];
+    let mut count = vec![0u32; nv];
+    for (ti, tri) in field.tri_indices.iter().enumerate() {
+        let (Some(x), Some(y), Some(z)) = (comps[0].corner_values(ti, *tri), comps[1].corner_values(ti, *tri), comps[2].corner_values(ti, *tri))
+        else {
+            continue;
+        };
+        for c in 0..3 {
+            let v = [x[c], y[c], z[c]];
+            if let (Some(s), Some(n)) = (sum.get_mut(tri[c] as usize), count.get_mut(tri[c] as usize))
+                && finite3(v)
+            {
+                *s = add(*s, v);
+                *n += 1;
+            }
+        }
+    }
+    Some(sum.into_iter().zip(count).map(|(s, n)| if n > 0 { scale(s, 1.0 / n as f32) } else { [0.0; 3] }).collect())
+}
+
+/// The arrows the overlay's quantity shows: heat flux (frame 0) for a thermal quantity, else the
+/// drawn frame's displacements (signed like the deformation drawn). At most
+/// [`MAX_RESULT_ARROWS`], spread by stride over the vertices at least 5% of the peak, each
+/// 3–6% of the model span by its size, standing outside the surface.
+#[must_use]
+pub fn sample_result_vectors(field: &fx_fea_types::WireSurfaceField, overlay: &crate::overlay::OverlayMesh) -> Vec<ResultArrow> {
+    let heat = overlay.quantity.is_thermal();
+    let vectors: Vec<[f32; 3]> = if heat {
+        match heat_flux_vectors(field) {
+            Some(v) => v,
+            None => return Vec::new(),
+        }
+    } else {
+        let sign = if overlay.deform_scale < 0.0 { -1.0 } else { 1.0 };
+        crate::overlay::frame_displacements(field, overlay.frame.idx).iter().map(|u| scale(*u, sign)).collect()
+    };
+    let Some(span) = crate::overlay::bounding_span(&overlay.positions_mm) else { return Vec::new() };
+    let mags: Vec<f32> = vectors.iter().map(|v| length3(*v)).collect();
+    let peak = mags.iter().copied().fold(0.0f32, f32::max);
+    if !(peak.is_finite() && peak > 0.0) {
+        return Vec::new();
+    }
+    let candidates: Vec<usize> = mags
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| **m >= VECTOR_FLOOR * peak && overlay.positions_mm.get(*i).is_some_and(|p| finite3(*p)))
+        .map(|(i, _)| i)
+        .collect();
+    let stride = candidates.len().div_ceil(MAX_RESULT_ARROWS).max(1);
+    let lift = 0.004 * span;
+    let mut out = Vec::with_capacity(candidates.len().min(MAX_RESULT_ARROWS));
+    for &i in candidates.iter().step_by(stride).take(MAX_RESULT_ARROWS) {
+        let (Some(&v), Some(&m), Some(&p)) = (vectors.get(i), mags.get(i), overlay.positions_mm.get(i)) else { continue };
+        let Some(d) = unit3(v) else { continue };
+        let n = overlay.normals.get(i).copied().and_then(unit3).unwrap_or([0.0, 0.0, 0.0]);
+        let len = span * (0.03 + 0.03 * (m / peak).clamp(0.0, 1.0));
+        let base = add(p, scale(n, lift));
+        // An arrow pointing into the part ends at its surface instead of starting there.
+        let (tail, tip) = if dot3(d, n) < 0.0 { (sub(base, scale(d, len)), base) } else { (base, add(base, scale(d, len))) };
+        out.push(ResultArrow { tail, tip, heat });
+    }
+    out
+}
+
+/// Draw the overlay's heat-flux or displacement arrows (warning or accent colour) into `sc`.
+pub fn draw_result_vectors(sc: &mut GpuScene, field: &fx_fea_types::WireSurfaceField, overlay: &crate::overlay::OverlayMesh, tk: Tokens) {
+    let arrows = sample_result_vectors(field, overlay);
+    if arrows.is_empty() {
+        return;
+    }
+    let heat_col = sc.color(tk.warning.to_srgba_unmultiplied());
+    let disp_col = sc.color(tk.accent.to_srgba_unmultiplied());
+    for a in &arrows {
+        let col = if a.heat { heat_col } else { disp_col };
+        sc.line(a.tail, a.tip, col, 2.2, false);
+        let shaft = sub(a.tip, a.tail);
+        let Some(d) = unit3(shaft) else { continue };
+        let len = length3(shaft);
+        let (u, v) = basis(d);
+        let back = sub(a.tip, scale(d, 0.3 * len));
+        for side in [u, v, scale(u, -1.0), scale(v, -1.0)] {
+            sc.line(a.tip, add(back, scale(side, 0.12 * len)), col, 2.2, false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1532,5 +1636,95 @@ mod tests {
         assert!(on1.count(GlyphKind::HeatGeneration).0 > 0);
         st.loads = vec![WireLoad::HeatGeneration { name: "G".into(), body: None, power_w_m3: 1e4 }];
         assert!(build_setup_glyphs(&mesh, &study_on_body(&st, 2), Hovered::default()).count(GlyphKind::HeatGeneration).0 > 0);
+    }
+
+    /// A `n` x `n` grid over 100 x 100 mm (+z normals) whose vertex `i` carries `vec(i)` as its
+    /// heat flux (W/m²) and as its displacement (m).
+    fn vector_grid(n: usize, vec: impl Fn(usize) -> [f32; 3]) -> fx_fea_types::WireSurfaceField {
+        use fx_fea_types::{FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FieldLocation, NamedScalarField, SurfaceFrame};
+        let mut positions_m = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                positions_m.push([i as f32 * 0.1 / (n - 1) as f32, j as f32 * 0.1 / (n - 1) as f32, 0.0]);
+            }
+        }
+        let mut tri_indices = Vec::new();
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = (j * n + i) as u32;
+                let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
+                tri_indices.push([a, b, d]);
+                tri_indices.push([a, d, c]);
+            }
+        }
+        let vecs: Vec<[f32; 3]> = (0..n * n).map(&vec).collect();
+        let comp = |name: &str, k: usize| NamedScalarField {
+            name: name.into(),
+            unit: "W/m^2".into(),
+            location: FieldLocation::Node,
+            min_val: 0.0,
+            max_val: 1.0,
+            values: vecs.iter().map(|v| v[k]).collect(),
+        };
+        let tri_face = vec![0; tri_indices.len()];
+        fx_fea_types::WireSurfaceField {
+            positions_m,
+            tri_indices,
+            tri_face,
+            face_names: vec!["F1".into()],
+            element_edges: Vec::new(),
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vecs.clone(),
+                max_displacement_m: 1e-3,
+                fields: vec![comp(FIELD_HEAT_FLUX_X, 0), comp(FIELD_HEAT_FLUX_Y, 1), comp(FIELD_HEAT_FLUX_Z, 2)],
+            }],
+        }
+    }
+
+    #[test]
+    fn result_vectors_sample_at_most_120_arrows_and_skip_near_zero_ones() {
+        use crate::overlay::{ResultQuantity, build_overlay};
+        // 30 x 30 = 900 vertices: the left third flows +x strongly, the rest barely moves.
+        let field = vector_grid(30, |i| if i % 30 < 10 { [1.0e4, 0.0, 0.0] } else { [1.0, 0.0, 0.0] });
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::TemperatureC, 0.0, None);
+        let heat = sample_result_vectors(&field, &ov);
+        assert!(!heat.is_empty() && heat.len() <= MAX_RESULT_ARROWS, "{} arrows", heat.len());
+        assert!(heat.iter().all(|a| a.heat));
+        // Only the strong third (x <= 31 mm) is drawn; each arrow points along +x, 3–6% of the span.
+        assert!(heat.iter().all(|a| a.tail[0] <= 31.1), "near-zero vectors are skipped");
+        for a in &heat {
+            let d = sub(a.tip, a.tail);
+            assert!(d[0] > 0.0 && d[1].abs() < 1e-3 && d[2].abs() < 1e-3);
+            assert!((2.9..=6.1).contains(&length3(d)), "arrow length {}", length3(d));
+        }
+
+        // Every vertex strong: still capped at 120, spread over the whole part.
+        let field = vector_grid(30, |i| [0.0, 0.0, 1e-3 * (1.0 + (i % 7) as f32)]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::DisplacementMagMm, 10.0, None);
+        let disp = sample_result_vectors(&field, &ov);
+        assert!(disp.len() <= MAX_RESULT_ARROWS && disp.len() >= MAX_RESULT_ARROWS / 2, "{} arrows", disp.len());
+        assert!(disp.iter().all(|a| !a.heat && a.tip[2] > a.tail[2]), "displacement arrows point along +z");
+        let ys: Vec<f32> = disp.iter().map(|a| a.tail[1]).collect();
+        assert!(ys.iter().copied().fold(f32::INFINITY, f32::min) < 10.0 && ys.iter().copied().fold(0.0, f32::max) > 80.0);
+
+        // A heat-flux arrow pointing into the part ends at its surface.
+        let field = vector_grid(4, |_| [0.0, 0.0, -5.0e3]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::HeatFluxWm2, 0.0, None);
+        assert!(sample_result_vectors(&field, &ov).iter().all(|a| a.tail[2] > a.tip[2] && a.tip[2] >= 0.0));
+
+        // No heat-flux components, or no motion at all: no arrows; drawing them is harmless.
+        let mut bare = vector_grid(4, |_| [1.0, 0.0, 0.0]);
+        bare.frames[0].fields.clear();
+        let ov = build_overlay(vec!["B".into()], &bare, ResultQuantity::TemperatureC, 0.0, None);
+        assert!(sample_result_vectors(&bare, &ov).is_empty());
+        let still = vector_grid(4, |_| [0.0; 3]);
+        let ov = build_overlay(vec!["B".into()], &still, ResultQuantity::DisplacementMagMm, 0.0, None);
+        assert!(sample_result_vectors(&still, &ov).is_empty());
+        let field = vector_grid(6, |_| [1.0, 0.0, 0.0]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::TemperatureC, 0.0, None);
+        let mut sc = GpuScene::default();
+        draw_result_vectors(&mut sc, &field, &ov, Tokens::get());
+        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 36 * 5, "a shaft and four fins per arrow");
     }
 }

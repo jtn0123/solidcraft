@@ -584,8 +584,9 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
+    let fv = fwidth(i.v);
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(i, front, k, ndv, fw);
+    return solid_shaded(i, front, k, ndv, fw, fv);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -596,16 +597,21 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    return solid_shaded(i, front, k, ndv, fw);
+    let fv = fwidth(i.v);
+    return solid_shaded(i, front, k, ndv, fw, fv);
 }
 
-/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
-fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
+/// `solid` past its cut: `k`, `ndv`, `fw` and `fv` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, fv: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        if (u.ana.x > 7.5) {
+        if (u.ana.x > 8.5) {
+            if (i.hv != 0u) {
+                return fea_scalar(i, fv);
+            }
+        } else if (u.ana.x > 7.5) {
             if (thickness_shaded(i)) {
                 return analysis(i, k);
             }
@@ -940,6 +946,110 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
 /// The curvature colours' ramp at `t` (0 to 1): flat, through the middle colour, to tight.
 fn ramp(t: f32) -> vec3<f32> {
     return select(mix(u.ana_c[6].rgb, u.ana_c[7].rgb, t * 2.0 - 1.0), mix(u.ana_c[5].rgb, u.ana_c[6].rgb, t * 2.0), t < 0.5);
+}
+
+/// Piecewise-linear 6-stop sRGB ramp helper for scientific FEA palettes.
+fn ramp6(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>, c4: vec3<f32>, c5: vec3<f32>) -> vec3<f32> {
+    let s = clamp(t, 0.0, 1.0) * 5.0;
+    if (s < 1.0) { return mix(c0, c1, s); }
+    if (s < 2.0) { return mix(c1, c2, s - 1.0); }
+    if (s < 3.0) { return mix(c2, c3, s - 2.0); }
+    if (s < 4.0) { return mix(c3, c4, s - 3.0); }
+    return mix(c4, c5, s - 4.0);
+}
+
+/// Scientific per-pixel colourmap for `AnalysisMode::ScalarField` (mode 9).
+/// 0 = Turbo (Mikhailov 2019, Apache-2.0), 1 = Inferno, 2 = Coolwarm, 3 = Viridis, 4 = SafetyFactor.
+fn fea_palette(pid: f32, t_in: f32) -> vec3<f32> {
+    let t = clamp(t_in, 0.0, 1.0);
+    if (pid < 0.5) {
+        let r = 0.13572138 + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))));
+        let g = 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))));
+        let b = 0.10667330 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))));
+        return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (pid < 1.5) {
+        // Inferno (blackbody thermal): deep indigo -> violet -> crimson -> orange -> amber -> pale yellow.
+        return ramp6(
+            t,
+            vec3<f32>(0.08, 0.04, 0.21),
+            vec3<f32>(0.36, 0.07, 0.43),
+            vec3<f32>(0.71, 0.21, 0.47),
+            vec3<f32>(0.93, 0.42, 0.14),
+            vec3<f32>(0.99, 0.71, 0.10),
+            vec3<f32>(0.99, 1.00, 0.64),
+        );
+    }
+    if (pid < 2.5) {
+        // Coolwarm (diverging): deep blue -> sky blue -> neutral silver -> salmon -> crimson.
+        return ramp6(
+            t,
+            vec3<f32>(0.15, 0.28, 0.66),
+            vec3<f32>(0.39, 0.57, 0.89),
+            vec3<f32>(0.78, 0.82, 0.88),
+            vec3<f32>(0.91, 0.84, 0.80),
+            vec3<f32>(0.91, 0.49, 0.38),
+            vec3<f32>(0.71, 0.09, 0.17),
+        );
+    }
+    if (pid < 3.5) {
+        // Viridis (colourblind-safe sequential).
+        return ramp6(
+            t,
+            vec3<f32>(0.27, 0.01, 0.33),
+            vec3<f32>(0.25, 0.27, 0.53),
+            vec3<f32>(0.16, 0.47, 0.56),
+            vec3<f32>(0.13, 0.66, 0.52),
+            vec3<f32>(0.48, 0.82, 0.32),
+            vec3<f32>(0.99, 0.91, 0.15),
+        );
+    }
+    // SafetyFactor: t=0 (SF <= low) red-orange failing -> amber marginal -> teal -> cool slate-blue safe.
+    return ramp6(
+        t,
+        vec3<f32>(0.92, 0.16, 0.22),
+        vec3<f32>(0.95, 0.52, 0.14),
+        vec3<f32>(0.95, 0.78, 0.20),
+        vec3<f32>(0.22, 0.72, 0.56),
+        vec3<f32>(0.19, 0.58, 0.68),
+        vec3<f32>(0.26, 0.43, 0.64),
+    );
+}
+
+/// Mode 9 (`AnalysisMode::ScalarField`): per-pixel scientific FEA contour with studio lighting,
+/// optional discrete banding, anti-aliased `fwidth` isolines, over-cap/yield highlight and iso-clip.
+fn fea_scalar(i: TOut, fv: f32) -> vec4<f32> {
+    let span = max(u.ana.z - u.ana.y, 1e-12);
+    let raw_t = (i.v - u.ana.y) / span;
+    let t_clamped = clamp(raw_t, 0.0, 1.0);
+    var t_col = t_clamped;
+    if (u.pull.x > 1.5) {
+        let n = floor(u.pull.x);
+        t_col = (floor(min(t_clamped * n, n - 1.0)) + 0.5) / n;
+    }
+    var col = fea_palette(u.ana.w, t_col);
+    let is_sf = u.ana.w > 3.5;
+    let eps = 1e-4;
+    let exceeded = select((raw_t > 1.0 + eps), (raw_t < -eps), is_sf);
+    if (u.pull.z > 0.5 && exceeded) {
+        // Vivid magenta-crimson highlight for over-cap / yielding regions.
+        col = vec3<f32>(0.98, 0.10, 0.45);
+    }
+    if (u.pull.w > 0.5) {
+        // Iso-clip: dim safe/in-bounds regions to neutral slate so critical zones pop.
+        let safe = select((raw_t < -eps), (raw_t > 1.0 + eps), is_sf);
+        if (safe) {
+            col = vec3<f32>(0.34, 0.37, 0.42);
+        }
+    }
+    if (u.pull.y > 1.5 && fv > 1e-12) {
+        let lines = u.pull.y;
+        let scaled = t_clamped * lines;
+        let dist = abs(fract(scaled - 0.5) - 0.5) / max(fv * lines / span, 1e-6);
+        let line_a = (1.0 - smoothstep(0.55, 1.35, dist)) * 0.34;
+        col = mix(col, vec3<f32>(0.05, 0.06, 0.08), line_a);
+    }
+    return lit_color(i, occlusion(i), vec4<f32>(col, 1.0), false);
 }
 
 /// A "bad" analysis face (negative draft, overhang, blocked): with the stripes on (colour vision modes), the

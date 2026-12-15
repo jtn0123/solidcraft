@@ -8,7 +8,12 @@ use fx_fea_types::WireSurfaceField;
 use solidcraft_theme::Tokens;
 
 use crate::State;
-use crate::overlay::{FieldSample, FrameSel, OverlayMesh, ResultQuantity, band_colors, corner_value, frame_displacements};
+use solidcraft_viewport::ScalarPalette;
+
+use crate::overlay::{
+    FieldSample, FrameSel, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb, corner_value,
+    frame_displacements, palette_rgb,
+};
 
 /// Pick radius of the probe, in screen points.
 pub const PROBE_RADIUS_PX: f32 = 20.0;
@@ -211,10 +216,6 @@ pub fn fmt_quantity(quantity: ResultQuantity, mode_shape: bool, v: f32) -> Strin
     }
 }
 
-fn to_color32(rgba: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
-}
-
 /// The pill rectangle a callout with `text` would take at `anchor + offset`.
 fn callout_rect(painter: &Painter, anchor: Pos2, offset: Vec2, text: &str) -> (Rect, std::sync::Arc<egui::Galley>) {
     let t = Tokens::get();
@@ -240,10 +241,10 @@ fn paint_callout(painter: &Painter, anchor: Pos2, offset: Vec2, rect: Rect, gall
     painter.galley(rect.min + pad, galley, t.text);
 }
 
-/// Paint the `MAX` / `MIN` callouts for `overlay`, keeping the two pills apart on screen.
-pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &ProjectFn<'_>) {
-    let tk = Tokens::get();
-    let bands = band_colors(&tk);
+/// Paint the `MAX` / `MIN` callouts for `overlay`, keeping the two pills apart on screen; each
+/// is edged in its end of `palette`.
+pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, palette: ScalarPalette, project: &ProjectFn<'_>) {
+    let (low_col, high_col) = (solidcraft_theme::srgb(palette_rgb(palette, 0.0)), solidcraft_theme::srgb(palette_rgb(palette, 1.0)));
     let text_of = |v: f32| fmt_quantity(overlay.quantity, overlay.frame.is_mode, v);
     let clip = painter.clip_rect();
     let place = |s: &FieldSample| project(s.pos_mm).filter(|p| clip.contains(*p));
@@ -253,7 +254,7 @@ pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &Pr
     if let Some((p, v)) = max {
         let offset = vec2(22.0, -26.0);
         let (rect, galley) = callout_rect(painter, p, offset, &format!("MAX {}", text_of(v)));
-        paint_callout(painter, p, offset, rect, galley, to_color32(bands[bands.len() - 1]));
+        paint_callout(painter, p, offset, rect, galley, high_col);
         max_rect = Some(rect);
     }
     if let Some((p, v)) = min {
@@ -268,8 +269,116 @@ pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &Pr
                 tries += 1;
             }
         }
-        paint_callout(painter, p, offset, rect, galley, to_color32(bands[0]));
+        paint_callout(painter, p, offset, rect, galley, low_col);
     }
+}
+
+/// What the viewport colour bar shows.
+#[derive(Clone, Copy, Debug)]
+pub struct LegendSpec<'a> {
+    pub overlay: &'a OverlayMesh,
+    pub scale: &'a ResolvedScale,
+    pub palette: ScalarPalette,
+    /// The shader's band count (0: smooth).
+    pub bands: u32,
+}
+
+/// Width of the viewport colour bar's card.
+pub const LEGEND_WIDTH: f32 = 116.0;
+/// Height of the viewport colour bar's card.
+pub const LEGEND_HEIGHT: f32 = 198.0;
+/// Gap between the card and the viewport edges.
+const LEGEND_GAP: f32 = 16.0;
+/// Room left under the card for the viewport's bottom toolbar.
+const LEGEND_BOTTOM: f32 = 52.0;
+/// Colour steps of the bar.
+const LEGEND_STEPS: usize = 32;
+
+/// The colour bar card's rectangle in the bottom-left of `viewport`, staying clear of `panel_left`
+/// (the open panel's left edge); `None` when the viewport is too small for it.
+#[must_use]
+pub fn legend_rect(viewport: Rect, panel_left: Option<f32>) -> Option<Rect> {
+    let right_edge = panel_left.map_or(viewport.right(), |x| x.min(viewport.right()));
+    let left = viewport.left() + LEGEND_GAP;
+    let bottom = viewport.bottom() - LEGEND_BOTTOM;
+    let rect = Rect::from_min_max(Pos2::new(left, bottom - LEGEND_HEIGHT), Pos2::new(left + LEGEND_WIDTH, bottom));
+    let fits = rect.right() <= right_edge - LEGEND_GAP && rect.top() >= viewport.top() + LEGEND_GAP;
+    (fits && rect.is_finite()).then_some(rect)
+}
+
+/// The five tick values of the bar, top (the scale's high end) to bottom.
+#[must_use]
+pub fn legend_ticks(scale: &ResolvedScale) -> [f32; 5] {
+    [1.0, 0.75, 0.5, 0.25, 0.0].map(|f| scale.low + f * (scale.high - scale.low))
+}
+
+/// Draw the viewport colour bar: a translucent card at the bottom right of the canvas with the
+/// quantity, its unit, the palette as drawn on the part (top is the scale's high end), the
+/// over-scale and iso-clip swatches, five ticks and the scale's status tags. Returns the card's
+/// rectangle, or `None` when the viewport is too small.
+pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Option<f32>, spec: &LegendSpec<'_>) -> Option<Rect> {
+    let card = legend_rect(viewport, panel_left)?;
+    let t = Tokens::get();
+    let painter = painter.with_clip_rect(card.intersect(painter.clip_rect()));
+    painter.rect_filled(card, f32::from(t.radius_sm), t.overlay.gamma_multiply(0.9));
+    painter.rect_stroke(card, f32::from(t.radius_sm), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+
+    let pad = 8.0;
+    let small = FontId::proportional(t.font_small);
+    let mut y = card.top() + pad;
+    let title = painter.layout_no_wrap(spec.overlay.quantity_label().to_owned(), small.clone(), t.text);
+    let title_h = title.size().y;
+    painter.galley(Pos2::new(card.left() + pad, y), title, t.text);
+    y += title_h;
+    let unit = spec.overlay.unit();
+    let unit_text = if unit.is_empty() && spec.overlay.quantity == ResultQuantity::SafetyFactor { "yield / σvm" } else { unit };
+    let unit_g = painter.layout_no_wrap(unit_text.to_owned(), small.clone(), t.text_dim);
+    let unit_h = unit_g.size().y.max(12.0);
+    painter.galley(Pos2::new(card.left() + pad, y), unit_g, t.text_dim);
+    y += unit_h + 4.0;
+
+    let swatch_h = 8.0;
+    let tags = spec.scale.tags();
+    let tag_h = if tags.is_empty() { 0.0 } else { 14.0 };
+    let bar_w = 14.0;
+    let bar_left = card.right() - pad - bar_w;
+    let bar_top = y + swatch_h + 3.0;
+    let bar_bottom = card.bottom() - pad - tag_h - swatch_h - 3.0;
+    if bar_bottom - bar_top < 40.0 {
+        return Some(card);
+    }
+    let step = (bar_bottom - bar_top) / LEGEND_STEPS as f32;
+    for i in 0..LEGEND_STEPS {
+        let tv = 1.0 - (i as f32 + 0.5) / LEGEND_STEPS as f32;
+        let r = Rect::from_min_size(Pos2::new(bar_left, bar_top + step * i as f32), vec2(bar_w, step + 0.5));
+        painter.rect_filled(r, 0.0, solidcraft_theme::srgb(banded_rgb(spec.palette, tv, spec.bands)));
+    }
+    let bar = Rect::from_min_max(Pos2::new(bar_left, bar_top), Pos2::new(bar_left + bar_w, bar_bottom));
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, t.border), egui::StrokeKind::Outside);
+
+    // The safety factor fails at its low end, so its highlight sits under the bar.
+    let sf = spec.palette == ScalarPalette::SafetyFactor;
+    let above = Rect::from_min_size(Pos2::new(bar_left, bar_top - swatch_h - 3.0), vec2(bar_w, swatch_h));
+    let below = Rect::from_min_size(Pos2::new(bar_left, bar_bottom + 3.0), vec2(bar_w, swatch_h));
+    let (over_at, clip_at) = if sf { (below, above) } else { (above, below) };
+    if spec.scale.over_highlight {
+        painter.rect_filled(over_at, 0.0, solidcraft_theme::srgb(OVER_HIGHLIGHT_RGB));
+    }
+    if spec.scale.iso_clip {
+        painter.rect_filled(clip_at, 0.0, solidcraft_theme::srgb(ISO_CLIP_RGB));
+    }
+
+    for (k, v) in legend_ticks(spec.scale).iter().enumerate() {
+        let ty = bar_top + (bar_bottom - bar_top) * k as f32 * 0.25;
+        painter.line_segment([Pos2::new(bar_left - 3.0, ty), Pos2::new(bar_left, ty)], Stroke::new(1.0, t.text_dim));
+        painter.text(Pos2::new(bar_left - 6.0, ty), egui::Align2::RIGHT_CENTER, fmt_value(*v), small.clone(), t.text);
+    }
+
+    if !tags.is_empty() {
+        let text = tags.join(" · ");
+        painter.text(Pos2::new(card.left() + pad, card.bottom() - pad), egui::Align2::LEFT_BOTTOM, text, small, t.warning);
+    }
+    Some(card)
 }
 
 /// Paint the probe crosshair and its value pill.
@@ -295,6 +404,32 @@ pub fn paint_probe(painter: &Painter, overlay: &OverlayMesh, hit: &ProbeHit, pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_viewport_legend_sits_left_of_the_panel_above_the_toolbar() {
+        let viewport = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        let open = legend_rect(viewport, Some(880.0)).unwrap();
+        assert_eq!((open.left(), open.bottom()), (16.0, 748.0));
+        assert_eq!((open.width(), open.height()), (LEGEND_WIDTH, LEGEND_HEIGHT));
+        let closed = legend_rect(viewport, None).unwrap();
+        assert_eq!(closed.left(), 16.0);
+        assert!(legend_rect(viewport, Some(100.0)).is_none(), "blocked by panel");
+        assert!(legend_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)), None).is_none(), "too small");
+        let scale = ResolvedScale { low: 0.0, high: 200.0, over_highlight: true, iso_clip: false, mode: crate::overlay::ScaleMode::YieldCap };
+        assert_eq!(legend_ticks(&scale), [200.0, 150.0, 100.0, 50.0, 0.0]);
+
+        // It paints into a frame without panicking and reports where it is.
+        let st = armed_state(&solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("P")), "study-1", "Bar");
+        let overlay = st.cached_overlay.clone().unwrap();
+        let ctx = egui::Context::default();
+        let mut got = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let spec = LegendSpec { overlay: &overlay, scale: &scale, palette: ScalarPalette::Turbo, bands: 0 };
+            got = draw_viewport_legend(ui.painter(), viewport, Some(880.0), &spec);
+        });
+        out.textures_delta.clear();
+        assert_eq!(got, Some(open));
+    }
     use crate::overlay::build_overlay;
     use crate::tests_support::{armed_state, sample_completed_solve};
     use egui::pos2;
