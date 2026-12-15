@@ -10,7 +10,8 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
-use crate::overlay::{ResultQuantity, auto_deform_scale};
+use crate::overlay::{BAND_COUNT, ContourStyle, OverlayMesh, ResultQuantity, auto_deform_scale, band_colors, colormap_rgb, quantity_available};
+use crate::pins::{ProbeHit, fmt_value, probe_vertex};
 use crate::{PickedFace, ResultStatus, State, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
@@ -42,13 +43,8 @@ fn preset_material(idx: usize) -> WireMaterial {
     }
 }
 
-fn color32_from_rgb_f32(rgb: [f32; 3]) -> Color32 {
-    let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgb(u(rgb[0]), u(rgb[1]), u(rgb[2]))
-}
-
-fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+fn band_color32(rgba: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
 fn format_scale(v: f64) -> String {
@@ -93,6 +89,16 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let bodies: Vec<String> = session.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
     if st.draft_body.is_empty() || !bodies.iter().any(|b| b == &st.draft_body) {
         st.draft_body = bodies.first().cloned().unwrap_or_default();
+    }
+
+    // Hover is re-detected every frame; a change re-keys the setup glyphs on the next tick.
+    st.hovered_bc_idx = None;
+    st.hovered_load_idx = None;
+    let active_yield = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| s.material.yield_pa);
+    if st.yield_pa != active_yield {
+        st.yield_pa = active_yield;
+        let prev = st.probe.take();
+        st.probe = prev.and_then(|p| probe_vertex(st, p.vertex, p.corner));
     }
 
     let picked = picked_faces(session);
@@ -150,6 +156,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
         });
 
     solidcraft_ui_registry::publish_rect("fx_fea:panel", shown.inner);
+    st.panel_rect = Some(shown.inner);
 
     if close_clicked {
         actions.push(("sim.panel".to_owned(), json!({"visible": false})));
@@ -271,7 +278,14 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
     ui.add_space(t.space_4);
     ui.separator();
     let matching_faces: Vec<&PickedFace> = picked.iter().filter(|f| f.body == study.body).collect();
-    ui.label(RichText::new("Boundary Conditions & Loads").strong().size(t.font_small).color(t.text_dim));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Boundary Conditions & Loads").strong().size(t.font_small).color(t.text_dim));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.checkbox(&mut st.show_glyphs, "Show").backing_on_hover_text("Show supports and loads in the 3D view").changed() {
+                st.bump_revision();
+            }
+        });
+    });
     if matching_faces.is_empty() {
         ui.add(
             egui::Label::new(
@@ -355,7 +369,7 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
                 WireConstraint::Fixed { name, face_names } => format!("Fixed `{name}`: {}", face_names.join(", ")),
                 WireConstraint::Displacement { name, face_names, .. } => format!("Disp `{name}`: {}", face_names.join(", ")),
             };
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
@@ -363,6 +377,9 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
                     }
                 });
             });
+            if row.response.contains_pointer() {
+                st.hovered_bc_idx = Some(i);
+            }
         }
         if let Some(idx) = remove_idx {
             let mut next = study.constraints.clone();
@@ -386,7 +403,7 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
                 }
                 WireLoad::Gravity { name, .. } => format!("Gravity `{name}`"),
             };
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
@@ -394,6 +411,9 @@ fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui
                     }
                 });
             });
+            if row.response.contains_pointer() {
+                st.hovered_load_idx = Some(i);
+            }
         }
         if let Some(idx) = remove_idx {
             let mut next = study.loads.clone();
@@ -681,29 +701,28 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     );
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
 
-    if is_up_to_date && res.surface_field.is_some() {
+    if is_up_to_date && let Some(sf) = &res.surface_field {
         ui.add_space(t.space_4);
-        if ui.checkbox(&mut st.show_overlay, "Show 3D Contour Overlay").changed() {
-            st.bump_revision();
-        }
+        show_view_toggles(st, ui);
         if st.show_overlay {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(st.quantity == ResultQuantity::VonMisesMpa, "von Mises").clicked() {
-                    st.quantity = ResultQuantity::VonMisesMpa;
-                    *rebuild_overlay_needed = true;
-                }
-                if ui.selectable_label(st.quantity == ResultQuantity::DisplacementMm, "Displacement").clicked() {
-                    st.quantity = ResultQuantity::DisplacementMm;
-                    *rebuild_overlay_needed = true;
+            ui.add_space(t.space_2);
+            ui.horizontal_wrapped(|ui| {
+                for q in ResultQuantity::ALL {
+                    let available = quantity_available(sf, q);
+                    let chip = ui.add_enabled(available, egui::Button::selectable(st.quantity == q, q.short_label()));
+                    let chip = if available { chip.backing_on_hover_text(q.label()) } else { chip.backing_on_hover_text("Not in these results") };
+                    if chip.clicked() && st.quantity != q {
+                        st.quantity = q;
+                        st.range_override = None;
+                        *rebuild_overlay_needed = true;
+                    }
                 }
             });
 
             // Deformation scale slider
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Deform:").size(t.font_small).color(t.text_dim));
-                if let Some(sf) = &res.surface_field
-                    && ui.small_button("Auto").clicked()
-                {
+                if ui.small_button("Auto").clicked() {
                     st.deform_scale = auto_deform_scale(sf);
                     *rebuild_overlay_needed = true;
                 }
@@ -720,34 +739,156 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
                 *rebuild_overlay_needed = true;
             }
 
-            // Theme-token continuous color ramp legend bar
-            if let Some(overlay) = &st.cached_overlay {
-                draw_legend_bar(ui, overlay.low, overlay.high, overlay.quantity);
+            if let Some(overlay) = st.cached_overlay.clone() {
+                show_legend(st, ui, &overlay);
             }
+        }
+        if let Some(hit) = st.probe.clone() {
+            show_probe_readout(st, ui, &hit);
+        } else if st.probe_mode {
+            ui.label(RichText::new("Click the model to probe a node.").size(t.font_small).color(t.text_dim));
         }
     }
 }
 
-fn draw_legend_bar(ui: &mut egui::Ui, low: f32, high: f32, qty: ResultQuantity) {
+/// One row of view toggles: overlay, banded or smooth contours, mesh edges, pins, BC glyphs, probe.
+fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        changed |= ui.toggle_value(&mut st.show_overlay, "Overlay").backing_on_hover_text("Show the result contour on the model").changed();
+        let mut banded = st.style == ContourStyle::Banded;
+        let label = if banded { "Bands" } else { "Smooth" };
+        if ui.toggle_value(&mut banded, label).backing_on_hover_text("Switch between stepped bands and a smooth colour ramp").changed() {
+            st.style = if banded { ContourStyle::Banded } else { ContourStyle::Smooth };
+            changed = true;
+        }
+        changed |= ui.toggle_value(&mut st.show_mesh_edges, "Mesh").backing_on_hover_text("Show the element edges").changed();
+        changed |= ui.toggle_value(&mut st.show_pins, "Pins").backing_on_hover_text("Label the maximum and minimum").changed();
+        changed |= ui.toggle_value(&mut st.show_glyphs, "BCs").backing_on_hover_text("Show supports and loads").changed();
+        changed |= ui.toggle_value(&mut st.probe_mode, "Probe").backing_on_hover_text("Click the model to read values at a node").changed();
+    });
+    if changed {
+        st.bump_revision();
+    }
+}
+
+/// Stepped (or smooth) legend with Min/Mid/Max ticks and the Auto/Fixed range controls.
+fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     let t = Tokens::get();
-    let ramp = t.analysis.curvature;
+    let (lo, hi) = overlay.active_range(st.range_override);
+    let unit = overlay.quantity.unit();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new(format!("{} ({unit})", overlay.quantity.label())).size(t.font_small).color(t.text));
+    if !overlay.field_available {
+        ui.label(RichText::new("This field is not in these results.").size(t.font_small).color(t.warning));
+        return;
+    }
     let bar_size = Vec2::new(ui.available_width().max(120.0), 12.0);
     let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
     let painter = ui.painter();
-    let steps = 24usize;
-    let step_w = rect.width() / steps as f32;
-    for i in 0..steps {
-        let u = (i as f32 + 0.5) / steps as f32;
-        let rgb = if u < 0.5 { lerp_rgb(ramp[0], ramp[1], u * 2.0) } else { lerp_rgb(ramp[1], ramp[2], (u - 0.5) * 2.0) };
-        let seg = Rect::from_min_max(pos2(rect.left() + i as f32 * step_w, rect.top()), pos2(rect.left() + (i + 1) as f32 * step_w, rect.bottom()));
-        painter.rect_filled(seg, 0.0, color32_from_rgb_f32(rgb));
+    match st.style {
+        ContourStyle::Banded => {
+            let colors = band_colors(&t);
+            let step_w = rect.width() / BAND_COUNT as f32;
+            for (i, c) in colors.iter().enumerate() {
+                let x0 = rect.left() + i as f32 * step_w;
+                let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x0 + step_w, rect.bottom()));
+                painter.rect_filled(seg, 0.0, band_color32(*c));
+            }
+        }
+        ContourStyle::Smooth => {
+            let steps = 48usize;
+            let step_w = rect.width() / steps as f32;
+            for i in 0..steps {
+                let u = (i as f32 + 0.5) / steps as f32;
+                let x0 = rect.left() + i as f32 * step_w;
+                let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x0 + step_w, rect.bottom()));
+                painter.rect_filled(seg, 0.0, solidcraft_theme::srgb(colormap_rgb(&t, u)));
+            }
+        }
     }
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{low:.3} {}", qty.unit())).size(t.font_small).color(t.text_dim));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(format!("{high:.3} {}", qty.unit())).size(t.font_small).color(t.text_dim));
+    ui.columns(3, |cols| {
+        cols[0].label(RichText::new(format!("Min {}", fmt_value(lo))).size(t.font_small).color(t.text_dim));
+        cols[1].vertical_centered(|ui| {
+            ui.label(RichText::new(format!("Mid {}", fmt_value(0.5 * (lo + hi)))).size(t.font_small).color(t.text_dim));
+        });
+        cols[2].with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+            ui.label(RichText::new(format!("Max {}", fmt_value(hi))).size(t.font_small).color(t.text_dim));
         });
     });
+
+    let mut fixed = st.range_override.is_some();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut fixed, "Fixed range").backing_on_hover_text("Hold the colour range while results change").changed() {
+            st.range_override = fixed.then_some((lo, hi));
+            changed = true;
+        }
+        if let Some((mut a, mut b)) = st.range_override {
+            let speed = f64::from(((b - a).abs() * 0.01).max(1e-6));
+            let ra = ui.add(egui::DragValue::new(&mut a).speed(speed));
+            let rb = ui.add(egui::DragValue::new(&mut b).speed(speed));
+            if (ra.changed() || rb.changed()) && a.is_finite() && b.is_finite() {
+                st.range_override = Some((a, b));
+                changed = true;
+            }
+            if ui.small_button("Reset").backing_on_hover_text("Use the results' own minimum and maximum").clicked() {
+                st.range_override = None;
+                changed = true;
+            }
+        } else {
+            ui.label(RichText::new("Auto").size(t.font_small).color(t.text_dim));
+        }
+    });
+    if changed {
+        st.bump_revision();
+    }
+}
+
+/// Values at the probed node, with a Clear button.
+fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
+    let t = Tokens::get();
+    let r = &hit.readout;
+    let mut clear = false;
+    ui.add_space(t.space_4);
+    egui::Frame::new()
+        .fill(t.panel_header)
+        .stroke(Stroke::new(1.0, t.accent))
+        .corner_radius(t.radius_sm)
+        .inner_margin(t.space_6)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Probe · node {}", hit.vertex)).strong().size(t.font_small).color(t.accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Clear").clicked() {
+                        clear = true;
+                    }
+                });
+            });
+            let line = |ui: &mut egui::Ui, label: &str, value: String| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(value).size(t.font_small).color(t.text));
+                    });
+                });
+            };
+            let opt = |v: Option<f32>, unit: &str| v.map_or_else(|| "—".to_owned(), |v| format!("{} {unit}", fmt_value(v)));
+            line(ui, hit.quantity.label(), format!("{} {}", fmt_value(hit.value), hit.quantity.unit()));
+            line(ui, "von Mises (avg)", opt(r.von_mises_avg_mpa, "MPa"));
+            line(ui, "von Mises (unavg)", opt(r.von_mises_unavg_mpa, "MPa"));
+            if let Some(d) = r.disp_mm {
+                line(ui, "ux / uy / uz", format!("{} / {} / {} mm", fmt_value(d[0]), fmt_value(d[1]), fmt_value(d[2])));
+            }
+            line(ui, "|u|", opt(r.disp_mag_mm, "mm"));
+            line(ui, "σ1", opt(r.principal_max_mpa, "MPa"));
+            line(ui, "σ3", opt(r.principal_min_mpa, "MPa"));
+            line(ui, "Safety factor", r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value));
+        });
+    if clear {
+        st.probe = None;
+        st.bump_revision();
+    }
 }

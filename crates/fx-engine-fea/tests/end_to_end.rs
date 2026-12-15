@@ -235,12 +235,20 @@ fn cad_to_worker_axial_bar_exact_gate() {
     let u_doubled = r3["summary"]["max_displacement_m"].as_f64().unwrap();
     assert!((u_doubled - 10e-6).abs() / 10e-6 < 1e-4, "doubled-load u mismatch: {u_doubled}");
 
-    // Verify cached binary 3D surface field exists and matches summary bounds.
+    // Verify cached binary 3D surface field (FXSF v2) exists and carries all 8 named fields, faces & edges.
     let solve_hash = r3["staleness"]["solve_hash"].as_str().unwrap();
     let sf =
         fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cache_dir.to_string_lossy())).expect("cached surface_field.bin missing");
     assert!(!sf.positions_m.is_empty() && !sf.tri_indices.is_empty());
-    assert!(((sf.max_displacement_m as f64) - u_doubled).abs() / u_doubled < 1e-3);
+    assert_eq!(sf.face_names.len(), 6, "expected 6 CAD face names in FXSF v2");
+    assert_eq!(sf.element_edges.len() * 4, sf.tri_indices.len() * 3, "expected outer Tet10 perimeter edges only");
+    assert_eq!(sf.frames.len(), 1);
+    for fname in ["von_mises_avg", "von_mises_unavg", "principal_max", "principal_min", "disp_mag", "disp_x", "disp_y", "disp_z"] {
+        assert!(sf.field(0, fname).is_some(), "missing FXSF v2 field `{fname}`");
+    }
+    let p1 = sf.field(0, "principal_max").unwrap();
+    assert!(((p1.max_val as f64) - 20e6).abs() / 20e6 < 1e-3, "expected doubled-load principal_max ~20 MPa, got {}", p1.max_val);
+    assert!(((sf.max_displacement_m() as f64) - u_doubled).abs() / u_doubled < 1e-3);
 
     // Verify non-blocking off-thread FeaSolveJob works cleanly.
     let study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().next().unwrap();

@@ -1,13 +1,15 @@
 //! SolidCraft FEA Simulation UI crate (Layer 5).
 //!
 //! Holds the floating Simulation card, shared face-picking bridge, non-blocking off-thread
-//! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, and 3D
-//! stress/displacement contour overlay builder.
+//! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the banded 3D
+//! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod glyphs;
 pub mod overlay;
 pub mod panel;
+pub mod pins;
 
 use fx_engine_fea::worker::{CheckOutcome, CompletedSolve, FeaCheckJob, FeaSolveJob};
 use fx_fea_types::{FeaStudy, WireError, WireProgress};
@@ -17,7 +19,9 @@ use solidcraft_exchange::Tolerance;
 use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
 
-use crate::overlay::{OverlayMesh, ResultQuantity, build_overlay, draw_overlay, overlay_analysis_mode};
+use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_setup_glyphs};
+use crate::overlay::{ContourStyle, DrawOptions, OverlayMesh, ResultQuantity, build_overlay, draw_overlay, overlay_analysis_mode};
+use crate::pins::{ProbeHit, ProjectFn, paint_extreme_pins, paint_probe, probe_at_screen_pos, probe_vertex};
 
 /// A SolidCraft face picked via the shared selection model, resolved to its persistent `FaceName`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +62,28 @@ pub struct State {
     pub show_overlay: bool,
     pub quantity: ResultQuantity,
     pub deform_scale: f32,
+    /// Banded isovalue contours (default) or smooth shader shading.
+    pub style: ContourStyle,
+    /// Fixed colormap range in display units; `None` is the field's own min..max.
+    pub range_override: Option<(f32, f32)>,
+    /// Draw the Tet10 element boundary edges over the contour.
+    pub show_mesh_edges: bool,
+    /// Draw the `MAX` / `MIN` callout pins.
+    pub show_pins: bool,
+    /// Draw support/load glyphs and bound-face highlights.
+    pub show_glyphs: bool,
+    /// A primary click in the viewport probes the nearest result node.
+    pub probe_mode: bool,
+    pub probe: Option<ProbeHit>,
+    /// Yield strength of the active study's material (for the probe's local safety factor).
+    pub yield_pa: Option<f64>,
+    /// Panel rows under the pointer: their faces are highlighted brightly in 3D.
+    pub hovered_bc_idx: Option<usize>,
+    pub hovered_load_idx: Option<usize>,
+    pub glyphs: Option<SetupGlyphs>,
+    glyph_key: Option<GlyphKey>,
+    /// The floating card's last screen rectangle (probe clicks there are the panel's).
+    pub panel_rect: Option<egui::Rect>,
     pub last_result: Option<CompletedSolve>,
     pub cached_overlay: Option<OverlayMesh>,
     pub revision: u64,
@@ -84,8 +110,21 @@ impl Default for State {
             draft_force_n: [1000.0, 0.0, 0.0],
             draft_pressure_mpa: 10.0,
             show_overlay: true,
-            quantity: ResultQuantity::VonMisesMpa,
+            quantity: ResultQuantity::VonMisesAvgMpa,
             deform_scale: 0.0,
+            style: ContourStyle::Banded,
+            range_override: None,
+            show_mesh_edges: false,
+            show_pins: true,
+            show_glyphs: true,
+            probe_mode: false,
+            probe: None,
+            yield_pa: None,
+            hovered_bc_idx: None,
+            hovered_load_idx: None,
+            glyphs: None,
+            glyph_key: None,
+            panel_rect: None,
             last_result: None,
             cached_overlay: None,
             revision: 0,
@@ -166,6 +205,7 @@ impl State {
     fn clear_results(&mut self) {
         self.last_result = None;
         self.cached_overlay = None;
+        self.probe = None;
         self.result_session_uid = None;
         self.result_doc_revision = None;
         self.result_study_id = None;
@@ -191,20 +231,64 @@ impl State {
         self.bump_revision();
     }
 
-    /// Rebuild the GPU overlay mesh from `last_result` with the current quantity and deformation scale.
+    /// Rebuild the GPU overlay mesh from `last_result` with the current quantity and deformation
+    /// scale; a standing probe is re-read at its node.
     pub fn rebuild_overlay(&mut self) {
         let Some(res) = &self.last_result else {
             self.cached_overlay = None;
+            self.probe = None;
             self.bump_revision();
             return;
         };
         let Some(sf) = &res.surface_field else {
             self.cached_overlay = None;
+            self.probe = None;
             self.bump_revision();
             return;
         };
         let prev_normals = self.cached_overlay.as_ref().map(|o| o.normals.as_slice());
         self.cached_overlay = Some(build_overlay(res.body.clone(), sf, self.quantity, self.deform_scale, prev_normals));
+        let prev = self.probe.take();
+        self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
+        self.bump_revision();
+    }
+
+    /// Whether glyphs are wanted now: the panel is open, or results are on screen.
+    fn glyphs_wanted(&self) -> bool {
+        self.show_glyphs && (self.open || self.is_overlay_valid())
+    }
+
+    /// Whether the host must supply a viewport projection to [`show`] this frame.
+    #[must_use]
+    pub fn wants_projection(&self) -> bool {
+        self.is_overlay_valid() && (self.show_pins || self.probe_mode || self.probe.is_some())
+    }
+
+    /// Rebuild the support/load glyphs when the session, revision, study or hovered row changed.
+    fn refresh_glyphs(&mut self, session: &Session) {
+        let wanted = self.glyphs_wanted();
+        let Some(study_id) = self.selected_study_id.clone().filter(|_| wanted) else {
+            if self.glyphs.take().is_some() || self.glyph_key.is_some() {
+                self.glyph_key = None;
+                self.bump_revision();
+            }
+            return;
+        };
+        let key = GlyphKey {
+            session_uid: session.uid,
+            doc_revision: session.doc_revision(),
+            study_id,
+            hovered: Hovered { bc: self.hovered_bc_idx, load: self.hovered_load_idx },
+        };
+        if self.glyph_key.as_ref() == Some(&key) {
+            return;
+        }
+        let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == key.study_id);
+        self.glyphs = match (study, session.world_state()) {
+            (Some(study), Ok(world)) => build_from_world(&world, &study, key.hovered),
+            _ => None,
+        };
+        self.glyph_key = Some(key);
         self.bump_revision();
     }
 }
@@ -217,7 +301,17 @@ pub fn is_open(st: &State) -> bool {
 
 /// Toggle or set panel visibility (`sim.panel`).
 pub fn set_open(st: &mut State, visible: Option<bool>) {
-    st.open = visible.unwrap_or(!st.open);
+    let open = visible.unwrap_or(!st.open);
+    if open != st.open {
+        st.open = open;
+        if !open {
+            st.panel_rect = None;
+            st.hovered_bc_idx = None;
+            st.hovered_load_idx = None;
+        }
+        // Glyph visibility follows the panel.
+        st.bump_revision();
+    }
 }
 
 /// Adopt a `sim.solve` command reply into the live viewport overlay (for command palette / MCP / control channel).
@@ -274,8 +368,13 @@ fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
 }
 
 /// Poll background FEA jobs and maintain strict result identity against `(session.uid, doc_revision, study_id)`
-/// without blocking the window thread.
+/// without blocking the window thread, then refresh the setup glyphs.
 pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
+    tick_jobs(st, session, ctx);
+    st.refresh_glyphs(session);
+}
+
+fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     let cur_uid = session.uid;
     let cur_rev = session.doc_revision();
 
@@ -472,30 +571,86 @@ pub fn picked_faces(session: &Session) -> Vec<PickedFace> {
     out
 }
 
-/// Show the floating Simulation panel and return command actions to run via `app.run`.
-pub fn show(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: egui::Rect) -> Vec<(String, Value)> {
+/// Yield strength of the selected study's material.
+fn active_yield_pa(st: &State, session: &Session) -> Option<f64> {
+    let id = st.selected_study_id.as_deref()?;
+    fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == id)?.material.yield_pa
+}
+
+/// Show the viewport pins/probe and the floating Simulation panel; return command actions to
+/// run via `app.run`. `project` maps display millimetres to the screen through the host's one
+/// camera; `pointer_covered` is whether another card or panel is in front of the pointer.
+pub fn show(
+    st: &mut State,
+    session: &Session,
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    project: &ProjectFn<'_>,
+    pointer_covered: bool,
+) -> Vec<(String, Value)> {
+    if st.is_overlay_valid() {
+        if st.probe_mode {
+            let click = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+            if let Some(at) = click
+                && rect.contains(at)
+                && !pointer_covered
+                && !st.panel_rect.is_some_and(|r| r.contains(at))
+            {
+                st.yield_pa = active_yield_pa(st, session);
+                if let Some(hit) = probe_at_screen_pos(st, at, project) {
+                    st.probe = Some(hit);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if let Some(overlay) = &st.cached_overlay {
+            let painter = ui.painter_at(rect);
+            if st.show_pins && overlay.field_available {
+                paint_extreme_pins(&painter, overlay, project);
+            }
+            if let Some(hit) = &st.probe {
+                paint_probe(&painter, overlay, hit, project);
+            }
+        }
+    }
+    if !st.open {
+        st.panel_rect = None;
+        st.hovered_bc_idx = None;
+        st.hovered_load_idx = None;
+        return Vec::new();
+    }
     panel::show_card(st, session, ui, rect)
 }
 
-/// Draw the active 3D stress/displacement contour overlay into `GpuScene`.
+/// Draw the active 3D result contour overlay and the setup glyphs into `GpuScene`.
 pub fn draw(st: &State, sc: &mut GpuScene) {
-    if st.is_overlay_valid()
-        && let Some(overlay) = &st.cached_overlay
+    let valid = st.is_overlay_valid();
+    if valid && let Some(overlay) = &st.cached_overlay {
+        let range = overlay.active_range(st.range_override);
+        draw_overlay(overlay, sc, DrawOptions { style: st.style, range, show_edges: st.show_mesh_edges });
+    }
+    if st.glyphs_wanted()
+        && let Some(g) = &st.glyphs
     {
-        draw_overlay(overlay, sc);
+        // Face highlights veil the result bands, so after solving only the hovered row's show.
+        draw_setup_glyphs(g, sc, !valid);
     }
 }
 
-/// Active shader `AnalysisMode` when the FEA contour overlay is visible and valid.
+/// Active shader `AnalysisMode` when the smooth FEA contour overlay is visible and valid
+/// (banded contours are plain colours and need none).
 #[must_use]
 pub fn analysis_mode(st: &State) -> Option<AnalysisMode> {
-    if st.is_overlay_valid() { st.cached_overlay.as_ref().map(overlay_analysis_mode) } else { None }
+    if !st.is_overlay_valid() {
+        return None;
+    }
+    st.cached_overlay.as_ref().and_then(|o| overlay_analysis_mode(st.style, o.active_range(st.range_override)))
 }
 
-/// Scene cache revision key when the FEA overlay is visible and valid.
+/// Scene cache revision key while the FEA overlay or setup glyphs are drawn.
 #[must_use]
 pub fn scene_key(st: &State) -> Option<u64> {
-    st.is_overlay_valid().then_some(st.revision)
+    (st.is_overlay_valid() || (st.glyphs_wanted() && st.glyphs.is_some())).then_some(st.revision)
 }
 
 /// Whether the undeformed CAD body `name` should be hidden while its FEA contour overlay is drawn.
@@ -505,24 +660,44 @@ pub fn hides_body(st: &State, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests_support {
     use super::*;
-    use fx_fea_types::{StalenessKeys, WireResultSummary, WireSurfaceField};
+    use fx_fea_types::{FieldLocation, NamedScalarField, StalenessKeys, SurfaceFrame, WireResultSummary, WireSurfaceField};
 
-    fn sample_surface_field() -> WireSurfaceField {
+    pub(crate) fn sample_surface_field() -> WireSurfaceField {
+        let node = |name: &str, unit: &str, values: Vec<f32>| {
+            let min_val = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_val = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            NamedScalarField { name: name.into(), unit: unit.into(), location: FieldLocation::Node, min_val, max_val, values }
+        };
         WireSurfaceField {
-            positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]],
-            displacements_m: vec![[0.0, 0.0, 0.0], [5e-6, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            von_mises_pa: vec![10e6, 10e6, 10e6],
-            tri_indices: vec![[0, 1, 2]],
-            tri_face: vec![0],
-            min_von_mises_pa: 10e6,
-            max_von_mises_pa: 10e6,
-            max_displacement_m: 5e-6,
+            positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.1, 0.01, 0.0]],
+            tri_indices: vec![[0, 1, 2], [1, 3, 2]],
+            tri_face: vec![0, 1],
+            face_names: vec!["F1:base".into(), "F1:end".into()],
+            element_edges: vec![[0, 1], [1, 3], [3, 2], [2, 0]],
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0, 0.0, 0.0], [5e-6, 0.0, 0.0], [0.0, 0.0, 0.0], [4e-6, 0.0, 0.0]],
+                max_displacement_m: 5e-6,
+                fields: vec![
+                    node(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![8e6, 12e6, 9e6, 10e6]),
+                    NamedScalarField {
+                        name: fx_fea_types::FIELD_VON_MISES_UNAVG.into(),
+                        unit: "Pa".into(),
+                        location: FieldLocation::TriangleCorner,
+                        min_val: 7e6,
+                        max_val: 13e6,
+                        values: vec![7e6, 13e6, 9e6, 11e6, 10e6, 8.5e6],
+                    },
+                    node(fx_fea_types::FIELD_PRINCIPAL_MAX, "Pa", vec![9e6, 13e6, 9.5e6, 11e6]),
+                    node(fx_fea_types::FIELD_PRINCIPAL_MIN, "Pa", vec![-1e6, -2e6, -0.5e6, -1.5e6]),
+                ],
+            }],
         }
     }
 
-    fn sample_completed_solve(study_id: &str, body: &str) -> CompletedSolve {
+    pub(crate) fn sample_completed_solve(study_id: &str, body: &str) -> CompletedSolve {
         CompletedSolve {
             study_id: study_id.to_owned(),
             body: body.to_owned(),
@@ -544,8 +719,8 @@ mod tests {
                 straightened_edges: 0,
                 unsnapped_vertices: 0,
                 max_displacement_m: 5e-6,
-                max_von_mises_pa: 10e6,
-                min_safety_factor: Some(25.0),
+                max_von_mises_pa: 12e6,
+                min_safety_factor: Some(20.8),
                 applied_force_n: [1000.0, 0.0, 0.0],
                 reaction_force_n: [-1000.0, 0.0, 0.0],
                 equilibrium_error_rel: 1e-12,
@@ -562,7 +737,7 @@ mod tests {
         }
     }
 
-    fn armed_state(session: &Session, study_id: &str, body: &str) -> State {
+    pub(crate) fn armed_state(session: &Session, study_id: &str, body: &str) -> State {
         let mut st = State {
             open: true,
             show_overlay: true,
@@ -580,21 +755,41 @@ mod tests {
         st.rebuild_overlay();
         st
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests_support::{armed_state, sample_surface_field};
 
     #[test]
-    fn overlay_builds_and_sets_safe_thickness_bounds() {
+    fn overlay_builds_deformed_banded_contour_without_shader_mode() {
         let sf = sample_surface_field();
-        let ov = build_overlay("Bar".into(), &sf, ResultQuantity::VonMisesMpa, 100.0, None);
-        assert_eq!(ov.positions_mm.len(), 3);
+        let ov = build_overlay("Bar".into(), &sf, ResultQuantity::VonMisesAvgMpa, 100.0, None);
+        assert_eq!(ov.positions_mm.len(), 4);
         assert!((ov.positions_mm[1][0] - 100.5).abs() < 1e-4, "expected 100.5 mm deformed x, got {}", ov.positions_mm[1][0]);
-        assert!((ov.values[0] - 10.0).abs() < 1e-4);
-        match overlay_analysis_mode(&ov) {
-            AnalysisMode::Thickness { low, high, clip_low, focus } => {
+        assert_eq!(ov.field_max, 12.0);
+        assert_eq!(ov.field_min, 8.0);
+        assert_eq!(overlay_analysis_mode(ContourStyle::Banded, ov.active_range(None)), None);
+        match overlay_analysis_mode(ContourStyle::Smooth, ov.active_range(None)) {
+            Some(AnalysisMode::Thickness { low, high, clip_low, focus }) => {
                 assert!(!clip_low && !focus);
-                assert!(high > low && high > 10.0);
+                assert!(high > low && high > 12.0);
             }
             other => panic!("expected Thickness mode, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn analysis_mode_follows_contour_style() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert!(analysis_mode(&st).is_none(), "banded contours never touch the shader mode");
+        st.style = ContourStyle::Smooth;
+        assert!(analysis_mode(&st).is_some());
+        let mut sc = GpuScene::default();
+        draw(&st, &mut sc);
+        assert!(!sc.tris.is_empty());
     }
 
     #[test]
@@ -604,6 +799,7 @@ mod tests {
         assert!(hides_body(&st, "Bar"));
         assert!(!hides_body(&st, "OtherBody"));
         assert!(scene_key(&st).is_some());
+        st.style = ContourStyle::Smooth;
         assert!(analysis_mode(&st).is_some());
 
         // 1. Non-UpToDate status immediately reveals live CAD body.
