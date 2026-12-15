@@ -823,6 +823,7 @@ mod tests {
             loads,
             limits: WireLimits::default(),
             use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Static,
         }
     }
 

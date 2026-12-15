@@ -8,7 +8,7 @@ use fx_fea_types::WireSurfaceField;
 use solidcraft_theme::Tokens;
 
 use crate::State;
-use crate::overlay::{FieldSample, OverlayMesh, ResultQuantity, band_colors, corner_value};
+use crate::overlay::{FieldSample, FrameSel, OverlayMesh, ResultQuantity, band_colors, corner_value, frame_displacements};
 
 /// Pick radius of the probe, in screen points.
 pub const PROBE_RADIUS_PX: f32 = 20.0;
@@ -23,7 +23,7 @@ pub struct ProbeReadout {
     pub von_mises_unavg_mpa: Option<f32>,
     pub principal_max_mpa: Option<f32>,
     pub principal_min_mpa: Option<f32>,
-    /// `[ux, uy, uz]` in millimetres.
+    /// `[ux, uy, uz]` in millimetres (normalised, unitless, for a mode shape).
     pub disp_mm: Option<[f32; 3]>,
     pub disp_mag_mm: Option<f32>,
     /// Local safety factor `yield / von Mises (avg)` when the material has a yield strength.
@@ -57,23 +57,30 @@ fn incident_corners(tris: &[[u32; 3]], v: u32) -> Vec<(usize, usize)> {
 
 /// Value of `quantity` at vertex `v`: the hinted corner when given, else the largest of the
 /// incident corners (identical for nodal fields; the conservative pick for element fields).
-fn value_at(sf: &WireSurfaceField, quantity: ResultQuantity, corners: &[(usize, usize)], hint: Option<(u32, u8)>) -> Option<f32> {
+fn value_at(sf: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, corners: &[(usize, usize)], hint: Option<(u32, u8)>) -> Option<f32> {
     let tri_of = |ti: usize| sf.tri_indices.get(ti).copied();
     if let Some((ti, c)) = hint
         && let Some(t) = tri_of(ti as usize)
     {
-        return corner_value(sf, quantity, ti as usize, t, usize::from(c));
+        return corner_value(sf, frame, quantity, ti as usize, t, usize::from(c));
     }
-    corners.iter().filter_map(|&(ti, c)| corner_value(sf, quantity, ti, tri_of(ti)?, c)).reduce(f32::max)
+    corners.iter().filter_map(|&(ti, c)| corner_value(sf, frame, quantity, ti, tri_of(ti)?, c)).reduce(f32::max)
 }
 
-/// The full readout at vertex `v` of the surface field.
+/// The full readout at vertex `v` of frame 0 of a static surface field.
 #[must_use]
 pub fn readout_at(sf: &WireSurfaceField, v: u32, hint: Option<(u32, u8)>, yield_pa: Option<f64>) -> ProbeReadout {
+    readout_in_frame(sf, FrameSel::STATIC, v, hint, yield_pa)
+}
+
+/// The full readout at vertex `v` of `frame` (a mode shape reads its normalised displacements).
+#[must_use]
+pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Option<(u32, u8)>, yield_pa: Option<f64>) -> ProbeReadout {
     let corners = incident_corners(&sf.tri_indices, v);
-    let at = |q: ResultQuantity| value_at(sf, q, &corners, hint);
+    let at = |q: ResultQuantity| value_at(sf, frame, q, &corners, hint);
     let von_mises_avg_mpa = at(ResultQuantity::VonMisesAvgMpa);
-    let disp_mm = sf.displacements_m().get(v as usize).map(|u| [u[0] * 1e3, u[1] * 1e3, u[2] * 1e3]);
+    let k = ResultQuantity::DisplacementXMm.scale_for(frame.modal);
+    let disp_mm = frame_displacements(sf, frame.idx).get(v as usize).map(|u| [u[0] * k, u[1] * k, u[2] * k]);
     let safety_factor = match (yield_pa, von_mises_avg_mpa) {
         (Some(y), Some(vm)) if y.is_finite() && y > 0.0 && vm > 0.0 => {
             let sf = (y * 1e-6) as f32 / vm;
@@ -109,7 +116,7 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
             corners.iter().filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied()).reduce(f32::max).unwrap_or(0.0)
         }
     };
-    Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout: readout_at(sf, vertex, corner, st.yield_pa) })
+    Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout: readout_in_frame(sf, overlay.frame, vertex, corner, st.yield_pa) })
 }
 
 /// Probe the nearest overlay node within [`PROBE_RADIUS_PX`] of `screen_pos`. A `MAX` / `MIN`
@@ -198,7 +205,7 @@ fn paint_callout(painter: &Painter, anchor: Pos2, offset: Vec2, rect: Rect, gall
 pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &ProjectFn<'_>) {
     let tk = Tokens::get();
     let bands = band_colors(&tk);
-    let unit = overlay.quantity.unit();
+    let unit = overlay.unit();
     let clip = painter.clip_rect();
     let place = |s: &FieldSample| project(s.pos_mm).filter(|p| clip.contains(*p));
     let max = overlay.max_sample.as_ref().and_then(|s| place(s).map(|p| (p, s.value)));
@@ -206,12 +213,12 @@ pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, project: &Pr
     let mut max_rect: Option<Rect> = None;
     if let Some((p, v)) = max {
         let offset = vec2(22.0, -26.0);
-        let (rect, galley) = callout_rect(painter, p, offset, &format!("MAX {} {unit}", fmt_value(v)));
+        let (rect, galley) = callout_rect(painter, p, offset, format!("MAX {} {unit}", fmt_value(v)).trim_end());
         paint_callout(painter, p, offset, rect, galley, to_color32(bands[bands.len() - 1]));
         max_rect = Some(rect);
     }
     if let Some((p, v)) = min {
-        let text = format!("MIN {} {unit}", fmt_value(v));
+        let text = format!("MIN {} {unit}", fmt_value(v)).trim_end().to_owned();
         let mut offset = vec2(-22.0, 26.0);
         let (mut rect, mut galley) = callout_rect(painter, p, offset, &text);
         if let Some(mr) = max_rect {
@@ -241,7 +248,7 @@ pub fn paint_probe(painter: &Painter, overlay: &OverlayMesh, hit: &ProbeHit, pro
     }
     painter.circle_stroke(pos, 5.5, Stroke::new(1.5, accent));
     let offset = vec2(24.0, 22.0);
-    let label = format!("PROBE {} {}", fmt_value(hit.value), hit.quantity.unit());
+    let label = format!("PROBE {} {}", fmt_value(hit.value), overlay.unit()).trim_end().to_owned();
     let (rect, galley) = callout_rect(painter, pos, offset, &label);
     paint_callout(painter, pos, offset, rect, galley, accent);
 }

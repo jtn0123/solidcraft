@@ -89,10 +89,92 @@ pub struct WireJob {
     /// `results/mesh.vtu` (named by [`WireResultSummary::volume_vtu_file`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub export_volume_vtu: bool,
+    /// Analysis kind (Phase 3A). Static jobs omit the key, so Phase 2 requests stay byte-identical.
+    #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
+    pub analysis: WireAnalysisType,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Which analysis a study runs: linear static (the Phase 1–2 default) or modal (natural frequencies).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireAnalysisType {
+    /// Linear static stress analysis.
+    #[default]
+    Static,
+    /// Undamped natural frequencies and normalised mode shapes.
+    Modal {
+        /// Number of modes to extract.
+        #[serde(default = "default_modal_modes")]
+        modes: u32,
+        /// Lowest frequency of interest in hertz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hz: Option<f64>,
+        /// Highest frequency of interest in hertz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hz: Option<f64>,
+    },
+}
+
+/// Default number of modes a modal study extracts.
+#[must_use]
+pub fn default_modal_modes() -> u32 {
+    6
+}
+
+impl WireAnalysisType {
+    /// `true` for [`WireAnalysisType::Static`].
+    #[must_use]
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static)
+    }
+
+    /// `true` for [`WireAnalysisType::Modal`].
+    #[must_use]
+    pub fn is_modal(&self) -> bool {
+        matches!(self, Self::Modal { .. })
+    }
+}
+
+/// One extracted vibration mode (Phase 3A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireModeInfo {
+    /// 1-based mode number in ascending frequency order.
+    pub mode_number: usize,
+    pub frequency_hz: f64,
+    /// Generalised eigenvalue `omega^2` in rad^2/s^2.
+    pub eigenvalue: f64,
+    /// Near-zero frequency mode of an under-constrained body.
+    #[serde(default)]
+    pub is_rigid_body: bool,
+    /// Translational participation factors along X/Y/Z.
+    pub participation: [f64; 3],
+    /// Translational effective modal mass along X/Y/Z in kilograms.
+    pub effective_mass_kg: [f64; 3],
+    /// Effective mass as a fraction (0..1) of the total mass along X/Y/Z.
+    pub effective_mass_ratio: [f64; 3],
+    /// Rotational participation factors about X/Y/Z through the centre of mass.
+    #[serde(default)]
+    pub rotation_participation: [f64; 3],
+    /// Rotational effective modal inertia about X/Y/Z.
+    #[serde(default)]
+    pub rotation_effective_mass: [f64; 3],
+}
+
+/// Modal results block of [`WireResultSummary`] (Phase 3A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireModalSummary {
+    pub total_mass_kg: f64,
+    /// Total translational mass seen along X/Y/Z in kilograms.
+    pub total_mass_axis_kg: [f64; 3],
+    pub center_of_mass_m: [f64; 3],
+    pub modes: Vec<WireModeInfo>,
+    /// Sum of effective-mass ratios over all extracted modes along X/Y/Z.
+    pub cumulative_mass_ratio: [f64; 3],
+    pub rigid_body_mode_count: usize,
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
@@ -373,6 +455,9 @@ pub struct WireResultSummary {
     /// Relative filename of the volume mesh written when [`WireJob::export_volume_vtu`] is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_vtu_file: Option<String>,
+    /// Modal results (Phase 3A); absent for static solves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal: Option<WireModalSummary>,
 }
 
 /// Volume-mesh quality statistics reported by `fea-worker`.
@@ -680,6 +765,12 @@ impl WireSurfaceField {
         self.frames.first()
     }
 
+    /// Frame `idx` (0 = static solve or first mode), when present.
+    #[must_use]
+    pub fn frame(&self, idx: usize) -> Option<&SurfaceFrame> {
+        self.frames.get(idx)
+    }
+
     /// The field called `name` in frame `frame_idx`.
     #[must_use]
     pub fn field(&self, frame_idx: usize, name: &str) -> Option<&NamedScalarField> {
@@ -882,7 +973,8 @@ impl WireSurfaceField {
 /// - `geometry_hash`: content hash of body triangulation + persistent face names + analytic surfaces only.
 /// - `mesh_hash`: `H(geometry_hash, mesh settings)`.
 /// - `stiffness_hash`: `H(mesh_hash, material, constraints)`.
-/// - `solve_hash`: `H(stiffness_hash, protocol_version, solver_fingerprint, loads)`.
+/// - `solve_hash`: `H(stiffness_hash, protocol_version, solver_fingerprint, loads)`, plus the
+///   analysis type for non-static studies (static keys are unchanged from Phase 2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StalenessKeys {
     pub geometry_hash: String,
@@ -910,6 +1002,9 @@ pub struct FeaStudy {
     /// body has none with elastic data).
     #[serde(default)]
     pub use_cad_material: bool,
+    /// Analysis kind (Phase 3A). Static studies omit the key, so saved Phase 2 designs are unchanged.
+    #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
+    pub analysis: WireAnalysisType,
 }
 
 /// Top-level payload stored under `document.metadata["com.jtn0123.fea"]`.
@@ -950,7 +1045,11 @@ pub fn compute_staleness_keys_with_material(
 ) -> StalenessKeys {
     let mesh_hash = hash_stage("mesh", geometry_hash, &study.mesh);
     let stiffness_hash = hash_stage("stiffness", &mesh_hash, &(effective_material, &study.constraints));
-    let solve_hash = hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads));
+    let solve_hash = if study.analysis.is_static() {
+        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
+    } else {
+        hash_stage("solve", &stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
+    };
     StalenessKeys { geometry_hash: geometry_hash.to_owned(), mesh_hash, stiffness_hash, solve_hash }
 }
 
@@ -993,6 +1092,7 @@ mod tests {
             loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F2".into()], force_n: [1000.0, 0.0, 0.0] }],
             limits: WireLimits::default(),
             use_cad_material: false,
+            analysis: WireAnalysisType::Static,
         }
     }
 
@@ -1214,6 +1314,7 @@ mod tests {
             loads: sample_study().loads,
             limits: WireLimits { max_threads: Some(4), max_dofs: Some(500_000), max_factor_entries: Some(50_000_000) },
             export_volume_vtu: false,
+            analysis: WireAnalysisType::Static,
         };
         let encoded = serde_json::to_string(&job).unwrap();
         let decoded: WireJob = serde_json::from_str(&encoded).unwrap();
@@ -1280,6 +1381,7 @@ mod tests {
             mesh_quality: None,
             stress_jump: None,
             volume_vtu_file: None,
+            modal: None,
         };
         let sum_json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
@@ -1502,5 +1604,116 @@ mod tests {
         let mut refined = sample_study();
         refined.mesh.local_sizes.push(WireLocalMeshSize { name: "R".into(), face_names: vec!["F1".into()], target_size_m: 0.001 });
         assert_ne!(compute_staleness_keys("geo", &refined, fp).mesh_hash, base.mesh_hash);
+    }
+
+    fn sample_modal_summary() -> WireModalSummary {
+        let mode = |n: usize, hz: f64, rigid: bool| WireModeInfo {
+            mode_number: n,
+            frequency_hz: hz,
+            eigenvalue: (hz * std::f64::consts::TAU) * (hz * std::f64::consts::TAU),
+            is_rigid_body: rigid,
+            participation: [0.1, 0.2, 0.3],
+            effective_mass_kg: [0.01, 0.04, 0.09],
+            effective_mass_ratio: [0.05, 0.2, 0.45],
+            rotation_participation: [0.0, 0.0, 0.01],
+            rotation_effective_mass: [0.0, 0.0, 1e-4],
+        };
+        WireModalSummary {
+            total_mass_kg: 0.785,
+            total_mass_axis_kg: [0.785, 0.785, 0.785],
+            center_of_mass_m: [0.05, 0.005, 0.005],
+            modes: vec![mode(1, 0.0, true), mode(2, 812.5, false)],
+            cumulative_mass_ratio: [0.1, 0.4, 0.9],
+            rigid_body_mode_count: 1,
+        }
+    }
+
+    #[test]
+    fn analysis_type_defaults_static_and_modal_roundtrips() {
+        assert!(WireAnalysisType::default().is_static());
+        let modal = WireAnalysisType::Modal { modes: 10, min_hz: Some(5.0), max_hz: None };
+        let text = serde_json::to_string(&modal).unwrap();
+        assert_eq!(text, r#"{"kind":"modal","modes":10,"min_hz":5.0}"#);
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), modal);
+        // `modes` defaults to 6 when omitted.
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind":"modal"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::Modal { modes: default_modal_modes(), min_hz: None, max_hz: None });
+        assert_eq!(default_modal_modes(), 6);
+        assert!(bare.is_modal() && !bare.is_static());
+        assert_eq!(serde_json::from_str::<WireAnalysisType>(r#"{"kind":"static"}"#).unwrap(), WireAnalysisType::Static);
+    }
+
+    #[test]
+    fn static_study_and_job_omit_analysis_key_and_modal_roundtrips() {
+        let study = sample_study();
+        let text = serde_json::to_string(&study).unwrap();
+        assert!(!text.contains("analysis"), "static studies keep the Phase 2 encoding: {text}");
+        let mut modal = study.clone();
+        modal.analysis = WireAnalysisType::Modal { modes: 8, min_hz: None, max_hz: Some(2000.0) };
+        let text = serde_json::to_string(&modal).unwrap();
+        assert!(text.contains(r#""analysis":{"kind":"modal","modes":8,"max_hz":2000.0}"#), "{text}");
+        assert_eq!(serde_json::from_str::<FeaStudy>(&text).unwrap(), modal);
+    }
+
+    #[test]
+    fn modal_summary_roundtrips_and_is_omitted_for_static() {
+        let modal = sample_modal_summary();
+        let text = serde_json::to_string(&modal).unwrap();
+        assert_eq!(serde_json::from_str::<WireModalSummary>(&text).unwrap(), modal);
+        // Older workers may omit the rotation/rigid-body keys.
+        let mut value = serde_json::to_value(&modal.modes[1]).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("is_rigid_body");
+        obj.remove("rotation_participation");
+        obj.remove("rotation_effective_mass");
+        let legacy: WireModeInfo = serde_json::from_value(value).unwrap();
+        assert!(!legacy.is_rigid_body);
+        assert_eq!(legacy.rotation_participation, [0.0; 3]);
+    }
+
+    #[test]
+    fn static_solve_hash_matches_phase2_formula() {
+        let fp = "p2:0.2.0:abc:def";
+        let study = sample_study();
+        let keys = compute_staleness_keys("geo", &study, fp);
+        let mesh = hash_stage("mesh", "geo", &study.mesh);
+        let stiffness = hash_stage("stiffness", &mesh, &(&study.material, &study.constraints));
+        let solve = hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &study.loads));
+        assert_eq!(keys, StalenessKeys { geometry_hash: "geo".into(), mesh_hash: mesh, stiffness_hash: stiffness, solve_hash: solve });
+    }
+
+    #[test]
+    fn modal_parameters_invalidate_only_the_solve_hash() {
+        let fp = "p2:0.2.0:abc:def";
+        let base_study = sample_study();
+        let base = compute_staleness_keys("geo", &base_study, fp);
+        let with = |a: WireAnalysisType| {
+            let mut s = base_study.clone();
+            s.analysis = a;
+            compute_staleness_keys("geo", &s, fp)
+        };
+        let m6 = with(WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None });
+        let m8 = with(WireAnalysisType::Modal { modes: 8, min_hz: None, max_hz: None });
+        let m6_lo = with(WireAnalysisType::Modal { modes: 6, min_hz: Some(10.0), max_hz: None });
+        let m6_hi = with(WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: Some(500.0) });
+        for k in [&m6, &m8, &m6_lo, &m6_hi] {
+            assert_eq!(k.mesh_hash, base.mesh_hash);
+            assert_eq!(k.stiffness_hash, base.stiffness_hash);
+            assert_ne!(k.solve_hash, base.solve_hash, "static vs modal must not share a cache");
+        }
+        let solves = [&m6.solve_hash, &m8.solve_hash, &m6_lo.solve_hash, &m6_hi.solve_hash];
+        for (i, a) in solves.iter().enumerate() {
+            for b in &solves[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_field_frame_accessor() {
+        let field = sample_surface_field();
+        assert!(field.frame(0).is_some());
+        assert_eq!(field.frame(0), field.frame0());
+        assert!(field.frame(field.frames.len()).is_none());
     }
 }

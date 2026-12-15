@@ -10,7 +10,10 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use fx_fea_types::{ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireMaterial, WireMeshQuality, WireWorkerInfo};
+use fx_fea_types::{
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireMaterial, WireMeshQuality, WireModalSummary,
+    WireModeInfo, WireWorkerInfo,
+};
 use serde_json::Value;
 
 use crate::worker::CompletedSolve;
@@ -114,6 +117,8 @@ th{width:38%;color:#3b4456;font-weight:600}table.grid th{width:auto;background:#
 color:#7f1010}.withheld strong{font-size:17px;display:block;margin-bottom:4px}.ok{background:#e7f6ec;border:1px solid #2e7d32;\
 color:#1b4d20}.warn{background:#fff4e0;border:1px solid #c77700;color:#5c3800}ul{font-size:13px;margin:4px 0;padding-left:20px}\
 code{font-size:12px;word-break:break-all}svg{background:#fff;border:1px solid #e4e7ec;border-radius:4px}\
+.badge{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600}.rigid{background:#eceff3;\
+color:#3b4456;border:1px solid #9aa3b5}.elastic{background:#e3eefb;color:#0d3c78;border:1px solid #1565c0}\
 img.shot{max-width:100%;border:1px solid #d5d9e0;border-radius:4px}footer{margin-top:32px;font-size:12px;color:#5b6475}";
 
 /// One support's or load's row: its kind, name and faces, then its other values.
@@ -244,7 +249,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let study = input.study;
     let done = input.completed;
     let sum = &done.summary;
-    let withheld = safety_factor_withheld(input);
+    let modal = sum.modal.as_ref();
     let mut out = String::with_capacity(32 * 1024);
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -253,83 +258,24 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let _ = writeln!(out, "<h1>{}</h1>", html_escape(&study.name));
     let _ = writeln!(
         out,
-        "<div class=\"sub\">Linear static analysis of body <strong>{}</strong> · study <code>{}</code> · SolidCraft {}</div>",
+        "<div class=\"sub\">{} of body <strong>{}</strong> · study <code>{}</code> · SolidCraft {}</div>",
+        if modal.is_some() || study.analysis.is_modal() { "Modal (natural frequency) analysis" } else { "Linear static analysis" },
         html_escape(&done.body),
         html_escape(&study.id),
         html_escape(input.solidcraft_version)
     );
 
-    // Verdict banner.
-    match input.convergence {
-        Some(c) if c.safety_factor_withheld => {
-            let _ = writeln!(
-                out,
-                "<div class=\"banner withheld\" id=\"sf-withheld\"><strong>Safety factor WITHHELD — probable stress singularity</strong>{}</div>",
-                html_escape(&c.explanation)
-            );
-        }
-        Some(c) => {
-            let class = if c.verdict == ConvergenceVerdict::Converged { "ok" } else { "warn" };
-            let _ = writeln!(
-                out,
-                "<div class=\"banner {class}\"><strong>Mesh study: {}</strong> {}</div>",
-                verdict_label(c.verdict),
-                html_escape(&c.explanation)
-            );
-        }
-        None => {
-            out.push_str(
-                "<div class=\"banner warn\">No mesh convergence study was run: these stresses are from a single mesh and are \
-                 unverified. Run the mesh study (Coarse / Medium / Fine) before trusting a peak stress.</div>\n",
-            );
-        }
-    }
-
-    // Results.
-    out.push_str("<h2>Results</h2>\n<table>\n");
-    row(&mut out, "Peak von Mises (nodal averaged)", &mpa(sum.max_von_mises_pa));
-    if sum.surface_max_von_mises_pa > 0.0 {
-        row(&mut out, "Peak von Mises on the surface (nodal averaged)", &mpa(sum.surface_max_von_mises_pa));
-    }
-    let unavg = crate::converge::max_unaveraged_von_mises_pa(sum, done.surface_field.as_ref());
-    row(&mut out, "Peak von Mises (unaveraged, element)", &mpa(unavg));
-    row(&mut out, "Maximum displacement", &mm(sum.max_displacement_m));
-    let sf_text = if withheld {
-        "WITHHELD — probable stress singularity".to_owned()
-    } else if let Some(sf) = input.convergence.and_then(|c| c.safety_factor) {
-        format!("{} (yield / converged-study Fine stress)", fmt_sig(sf))
-    } else if let Some(sf) = sum.min_safety_factor {
-        format!("{} (yield / peak stress, single mesh)", fmt_sig(sf))
+    if let Some(modal) = modal {
+        modal_results(&mut out, study, sum, modal);
     } else {
-        "— (no yield strength)".to_owned()
-    };
-    row(&mut out, "Safety factor", &sf_text);
-    row(&mut out, "Applied force", &vec3(sum.applied_force_n, "N"));
-    row(&mut out, "Reaction force", &vec3(sum.reaction_force_n, "N"));
-    row(&mut out, "Equilibrium error (relative)", &format!("{:.3e}", sum.equilibrium_error_rel));
-    row(&mut out, "Strain energy", &format!("{} J", fmt_sig(sum.strain_energy_j)));
-    row(
-        &mut out,
-        "Mesh",
-        &format!(
-            "{} nodes, {} elements ({}), {} DOFs, {} equations",
-            sum.node_count,
-            sum.element_count,
-            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
-            sum.dof_count,
-            sum.equation_count
-        ),
-    );
-    row(&mut out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
-    if let Some(err) = sum.cad_volume_error_rel {
-        row(&mut out, "Volume error against CAD (relative)", &format!("{err:.3e}"));
+        static_results(&mut out, input);
     }
-    row(&mut out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
-    out.push_str("</table>\n");
 
     // Trust indicators.
     out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
-    if let Some(jump) = &sum.stress_jump {
+    if modal.is_some() {
+        // Stress-jump statistics measure stress error; a modal solve has no stress field.
+    } else if let Some(jump) = &sum.stress_jump {
         out.push_str("<table>\n");
         row(&mut out, "Stress-jump error indicator (max, relative)", &format!("{:.1}%", jump.max_jump_rel * 100.0));
         row(&mut out, "Stress-jump error indicator (RMS, relative)", &format!("{:.1}%", jump.rms_jump_rel * 100.0));
@@ -405,7 +351,18 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let to_values = |v: Vec<Value>| v;
     item_rows(&mut out, &to_values(study.constraints.iter().filter_map(|c| serde_json::to_value(c).ok()).collect()));
     out.push_str("<h2>Loads</h2>\n");
-    item_rows(&mut out, &to_values(study.loads.iter().filter_map(|l| serde_json::to_value(l).ok()).collect()));
+    if modal.is_some() {
+        out.push_str("<p class=\"sub\">A modal analysis computes free vibration: loads do not affect natural frequencies.</p>\n");
+    } else {
+        item_rows(&mut out, &to_values(study.loads.iter().filter_map(|l| serde_json::to_value(l).ok()).collect()));
+    }
+    if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
+        out.push_str("<h2>Modal settings</h2>\n<table>\n");
+        row(&mut out, "Modes requested", &modes.to_string());
+        row(&mut out, "Lowest frequency of interest", &min_hz.map_or_else(|| "—".to_owned(), |f| format!("{} Hz", fmt_sig(f))));
+        row(&mut out, "Highest frequency of interest", &max_hz.map_or_else(|| "—".to_owned(), |f| format!("{} Hz", fmt_sig(f))));
+        out.push_str("</table>\n");
+    }
     out.push_str("<h2>Mesh settings</h2>\n<table>\n");
     row(&mut out, "Target element size", &study.mesh.target_size_m.map_or_else(|| "Automatic".to_owned(), mm));
     row(&mut out, "Element order", if study.mesh.quadratic { "Quadratic (Tet10)" } else { "Linear (Tet4)" });
@@ -466,6 +423,206 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     out
 }
 
+/// The static banner and Results table (von Mises, safety factor, equilibrium).
+fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
+    let study = input.study;
+    let done = input.completed;
+    let sum = &done.summary;
+    let withheld = safety_factor_withheld(input);
+    // Verdict banner.
+    match input.convergence {
+        Some(c) if c.safety_factor_withheld => {
+            let _ = writeln!(
+                out,
+                "<div class=\"banner withheld\" id=\"sf-withheld\"><strong>Safety factor WITHHELD — probable stress singularity</strong>{}</div>",
+                html_escape(&c.explanation)
+            );
+        }
+        Some(c) => {
+            let class = if c.verdict == ConvergenceVerdict::Converged { "ok" } else { "warn" };
+            let _ = writeln!(
+                out,
+                "<div class=\"banner {class}\"><strong>Mesh study: {}</strong> {}</div>",
+                verdict_label(c.verdict),
+                html_escape(&c.explanation)
+            );
+        }
+        None => {
+            out.push_str(
+                "<div class=\"banner warn\">No mesh convergence study was run: these stresses are from a single mesh and are \
+                 unverified. Run the mesh study (Coarse / Medium / Fine) before trusting a peak stress.</div>\n",
+            );
+        }
+    }
+
+    // Results.
+    out.push_str("<h2>Results</h2>\n<table>\n");
+    row(out, "Peak von Mises (nodal averaged)", &mpa(sum.max_von_mises_pa));
+    if sum.surface_max_von_mises_pa > 0.0 {
+        row(out, "Peak von Mises on the surface (nodal averaged)", &mpa(sum.surface_max_von_mises_pa));
+    }
+    let unavg = crate::converge::max_unaveraged_von_mises_pa(sum, done.surface_field.as_ref());
+    row(out, "Peak von Mises (unaveraged, element)", &mpa(unavg));
+    row(out, "Maximum displacement", &mm(sum.max_displacement_m));
+    let sf_text = if withheld {
+        "WITHHELD — probable stress singularity".to_owned()
+    } else if let Some(sf) = input.convergence.and_then(|c| c.safety_factor) {
+        format!("{} (yield / converged-study Fine stress)", fmt_sig(sf))
+    } else if let Some(sf) = sum.min_safety_factor {
+        format!("{} (yield / peak stress, single mesh)", fmt_sig(sf))
+    } else {
+        "— (no yield strength)".to_owned()
+    };
+    row(out, "Safety factor", &sf_text);
+    row(out, "Applied force", &vec3(sum.applied_force_n, "N"));
+    row(out, "Reaction force", &vec3(sum.reaction_force_n, "N"));
+    row(out, "Equilibrium error (relative)", &format!("{:.3e}", sum.equilibrium_error_rel));
+    row(out, "Strain energy", &format!("{} J", fmt_sig(sum.strain_energy_j)));
+    row(
+        out,
+        "Mesh",
+        &format!(
+            "{} nodes, {} elements ({}), {} DOFs, {} equations",
+            sum.node_count,
+            sum.element_count,
+            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            sum.dof_count,
+            sum.equation_count
+        ),
+    );
+    row(out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
+    if let Some(err) = sum.cad_volume_error_rel {
+        row(out, "Volume error against CAD (relative)", &format!("{err:.3e}"));
+    }
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+}
+
+/// A mode's percentage of the total mass along one axis.
+fn pct(ratio: f64) -> String {
+    if ratio.is_finite() { format!("{:.1}%", ratio * 100.0) } else { "—".to_owned() }
+}
+
+/// The modal banner, mass summary, natural-frequency table and frequency chart.
+fn modal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, modal: &WireModalSummary) {
+    let elastic = modal.modes.iter().filter(|m| !m.is_rigid_body).count();
+    let first_elastic = modal.modes.iter().find(|m| !m.is_rigid_body);
+    let _ = writeln!(
+        out,
+        "<div class=\"banner ok\" id=\"modal-summary\"><strong>{} mode{} extracted</strong>{}</div>",
+        modal.modes.len(),
+        if modal.modes.len() == 1 { "" } else { "s" },
+        first_elastic.map_or_else(
+            || " No elastic mode was found in the requested range.".to_owned(),
+            |m| format!(" First elastic natural frequency: {} Hz (mode {}).", fmt_sig(m.frequency_hz), m.mode_number)
+        )
+    );
+    out.push_str("<h2>Modal Analysis Results</h2>\n<table>\n");
+    row(out, "Total mass", &format!("{} kg", fmt_sig(modal.total_mass_kg)));
+    let com = modal.center_of_mass_m;
+    row(out, "Centre of mass", &vec3([com[0] * 1e3, com[1] * 1e3, com[2] * 1e3], "mm"));
+    row(out, "Modes (elastic / rigid-body)", &format!("{elastic} / {}", modal.rigid_body_mode_count));
+    let cum = modal.cumulative_mass_ratio;
+    row(out, "Cumulative effective mass (X / Y / Z)", &format!("{} / {} / {}", pct(cum[0]), pct(cum[1]), pct(cum[2])));
+    row(
+        out,
+        "Mesh",
+        &format!(
+            "{} nodes, {} elements ({}), {} DOFs",
+            sum.node_count,
+            sum.element_count,
+            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            sum.dof_count
+        ),
+    );
+    row(out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if modal.rigid_body_mode_count > 0 {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"rigid-body-note\">{} rigid-body mode{} (near 0 Hz): the body is free to move without \
+             deforming in {} direction{}. This is expected for a free-free study; add supports to remove them.</div>",
+            modal.rigid_body_mode_count,
+            if modal.rigid_body_mode_count == 1 { "" } else { "s" },
+            modal.rigid_body_mode_count,
+            if modal.rigid_body_mode_count == 1 { "" } else { "s" }
+        );
+    }
+    if cum.iter().any(|c| c.is_finite() && *c < 0.8) && elastic > 0 {
+        out.push_str(
+            "<p class=\"sub\">Less than 80% of the mass participates along at least one axis: extract more modes if the \
+             response along that axis matters.</p>\n",
+        );
+    }
+
+    out.push_str("<h2>Natural Frequencies</h2>\n");
+    if modal.modes.is_empty() {
+        out.push_str("<p class=\"sub\">None.</p>\n");
+        return;
+    }
+    out.push_str(
+        "<table class=\"grid num\" id=\"mode-table\"><tr><th>Mode #</th><th>Frequency (Hz)</th><th>Kind</th><th>Eff. Mass X %</th>\
+         <th>Eff. Mass Y %</th><th>Eff. Mass Z %</th><th>Participation X</th><th>Participation Y</th><th>Participation Z</th></tr>\n",
+    );
+    for m in &modal.modes {
+        let badge = if m.is_rigid_body { "<span class=\"badge rigid\">Rigid</span>" } else { "<span class=\"badge elastic\">Elastic</span>" };
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{badge}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            m.mode_number,
+            fmt_sig(m.frequency_hz),
+            pct(m.effective_mass_ratio[0]),
+            pct(m.effective_mass_ratio[1]),
+            pct(m.effective_mass_ratio[2]),
+            fmt_sig(m.participation[0]),
+            fmt_sig(m.participation[1]),
+            fmt_sig(m.participation[2])
+        );
+    }
+    out.push_str("</table>\n<p class=\"sub\">Natural frequency by mode:</p>\n");
+    out.push_str(&mode_frequency_svg(&modal.modes));
+}
+
+/// Inline SVG bar chart of mode frequencies (rigid-body modes in grey).
+#[must_use]
+pub fn mode_frequency_svg(modes: &[WireModeInfo]) -> String {
+    let (w, h, left, right, top, base) = (480.0_f64, 190.0_f64, 56.0_f64, 16.0_f64, 18.0_f64, 150.0_f64);
+    let peak = modes.iter().map(|m| m.frequency_hz).filter(|f| f.is_finite()).fold(0.0_f64, f64::max).max(1e-9);
+    let n = modes.len().max(1) as f64;
+    let slot = (w - left - right) / n;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Natural frequency by mode\" id=\"mode-frequency-chart\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, top + 4.0, fmt_sig(peak));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{base:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0);
+    let _ = writeln!(svg, "<text x=\"6\" y=\"{:.1}\" font-size=\"11\" transform=\"rotate(-90 6 {:.1})\">Hz</text>", top + 60.0, top + 60.0);
+    for (i, m) in modes.iter().enumerate() {
+        let f = if m.frequency_hz.is_finite() { m.frequency_hz.max(0.0) } else { 0.0 };
+        let bar_h = (f / peak) * (base - top);
+        let x = left + slot * i as f64 + slot * 0.15;
+        let bw = slot * 0.7;
+        let fill = if m.is_rigid_body { "#9aa3b5" } else { "#1565c0" };
+        let _ = writeln!(svg, "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" fill=\"{fill}\"/>", base - bar_h);
+        let cx = x + bw / 2.0;
+        if modes.len() <= 24 {
+            let _ =
+                writeln!(svg, "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"10\" text-anchor=\"middle\">{}</text>", base - bar_h - 4.0, fmt_sig(f));
+        }
+        let _ = writeln!(
+            svg,
+            "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"middle\" fill=\"#3b4456\">{}</text>",
+            base + 16.0,
+            m.mode_number
+        );
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
 /// Render the report and write it to `path` (folders made as needed); returns the bytes written.
 ///
 /// # Errors
@@ -497,6 +654,7 @@ mod tests {
             loads: vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["F1:+x".into()], force_n: [1000.0, 0.0, 0.0] }],
             limits: WireLimits::default(),
             use_cad_material: true,
+            analysis: fx_fea_types::WireAnalysisType::Static,
         }
     }
 
@@ -672,5 +830,77 @@ mod tests {
         let n = write_html_report(&inp, &path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, n);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn modal_completed() -> CompletedSolve {
+        let mode = |n: usize, hz: f64, rigid: bool, ratio: [f64; 3]| fx_fea_types::WireModeInfo {
+            mode_number: n,
+            frequency_hz: hz,
+            eigenvalue: (hz * std::f64::consts::TAU) * (hz * std::f64::consts::TAU),
+            is_rigid_body: rigid,
+            participation: [0.5, -0.25, 0.0],
+            effective_mass_kg: ratio.map(|r| r * 0.785),
+            effective_mass_ratio: ratio,
+            rotation_participation: [0.0; 3],
+            rotation_effective_mass: [0.0; 3],
+        };
+        let mut done = completed();
+        done.summary.stress_jump = None;
+        done.summary.modal = Some(fx_fea_types::WireModalSummary {
+            total_mass_kg: 0.785,
+            total_mass_axis_kg: [0.785; 3],
+            center_of_mass_m: [0.05, 0.005, 0.005],
+            modes: vec![mode(1, 0.0, true, [1.0, 0.0, 0.0]), mode(2, 812.5, false, [0.0, 0.62, 0.0]), mode(3, 2240.0, false, [0.0, 0.0, 0.7])],
+            cumulative_mass_ratio: [1.0, 0.62, 0.7],
+            rigid_body_mode_count: 1,
+        });
+        done
+    }
+
+    #[test]
+    fn modal_report_shows_frequencies_mass_and_chart_instead_of_stress() {
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: Some(5000.0) };
+        let (done, info) = (modal_completed(), info());
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Modal (natural frequency) analysis",
+            "Modal Analysis Results",
+            "Total mass",
+            "0.785 kg",
+            "(50, 5, 5) mm",
+            "1 rigid-body mode",
+            "id=\"rigid-body-note\"",
+            "100.0% / 62.0% / 70.0%",
+            "Natural Frequencies",
+            "id=\"mode-table\"",
+            "<td>812.5</td>",
+            "<td>2240</td>",
+            "badge rigid",
+            "badge elastic",
+            "Eff. Mass X %",
+            "Participation Z",
+            "id=\"mode-frequency-chart\"",
+            "First elastic natural frequency: 812.5 Hz (mode 2)",
+            "Modes requested",
+            "5000 Hz",
+            // Kept from the static report: diagnostics, warnings and reproducibility.
+            "Scaled Jacobian (min / mean)",
+            "Thin wall &lt;2 elements&gt;",
+            "geo-hash-1",
+            "mesh-hash-2",
+            "stiff-hash-3",
+            "solve-hash-4",
+            "p2:0.3.0:abc:def",
+        ] {
+            assert!(html.contains(needle), "modal report lacks `{needle}`");
+        }
+        for absent in ["Peak von Mises", "Safety factor", "No mesh convergence study was run", "Stress-jump error indicator", "Reaction force"] {
+            assert!(!html.contains(absent), "modal report shows static `{absent}`");
+        }
+        assert_eq!(html.matches("<rect").count(), 5 + 3, "five Jacobian bins and one bar per mode");
+        for banned in ["https://", "<script", "<link"] {
+            assert!(!html.contains(banned));
+        }
     }
 }

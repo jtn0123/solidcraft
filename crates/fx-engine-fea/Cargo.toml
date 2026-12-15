@@ -19,6 +19,7 @@ solidcore = [
 ]
 
 [dependencies]
+cad-values = { workspace = true }
 fx-fea-exchange = { workspace = true }
 fx-fea-types = { workspace = true }
 schemars = { workspace = true }

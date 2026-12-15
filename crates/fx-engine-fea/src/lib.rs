@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES, PROTOCOL_VERSION,
-    StalenessKeys, WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireWorkerInfo,
-    compute_staleness_keys_with_material,
+    StalenessKeys, WireAnalysisType, WireConstraint, WireError, WireErrorCode, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
+    WireWorkerInfo, compute_staleness_keys_with_material,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -73,6 +73,10 @@ const MAX_COORD_M: f64 = 1e6;
 const MAX_FORCE: f64 = 1e12;
 /// Largest spin rate (rad/s).
 const MAX_ANGULAR_VELOCITY: f64 = 1e6;
+/// Most modes a modal study may extract.
+pub const MAX_MODAL_MODES: u32 = 64;
+/// Message `sim.converge` returns for a modal study.
+pub const CONVERGE_MODAL_REFUSAL: &str = "3-level stress convergence applies to static studies; modal studies compute natural frequencies";
 
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
 pub static COMMANDS: &[CommandSpec] = &[
@@ -108,13 +112,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits? -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -423,6 +427,31 @@ fn validate_limits(cmd: &str, limits: &WireLimits) -> Result<()> {
     Ok(())
 }
 
+fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
+    let WireAnalysisType::Modal { modes, min_hz, max_hz } = analysis else {
+        return Ok(());
+    };
+    if !(1..=MAX_MODAL_MODES).contains(modes) {
+        return Err(bad(cmd, format!("`analysis.modes` must be in 1..={MAX_MODAL_MODES}")));
+    }
+    if let Some(lo) = min_hz
+        && (!lo.is_finite() || *lo < 0.0)
+    {
+        return Err(bad(cmd, "`analysis.min_hz` must be finite and >= 0 Hz"));
+    }
+    if let Some(hi) = max_hz
+        && (!hi.is_finite() || *hi <= 0.0)
+    {
+        return Err(bad(cmd, "`analysis.max_hz` must be finite and > 0 Hz"));
+    }
+    if let (Some(lo), Some(hi)) = (min_hz, max_hz)
+        && lo >= hi
+    {
+        return Err(bad(cmd, "`analysis.min_hz` must be below `analysis.max_hz`"));
+    }
+    Ok(())
+}
+
 fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_non_empty_text(cmd, "id", &study.id)?;
     validate_non_empty_text(cmd, "name", &study.name)?;
@@ -432,6 +461,7 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_constraints(cmd, &study.constraints)?;
     validate_loads(cmd, &study.loads)?;
     validate_limits(cmd, &study.limits)?;
+    validate_analysis(cmd, &study.analysis)?;
     Ok(())
 }
 
@@ -527,6 +557,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         loads: params.loads,
         limits: params.limits.unwrap_or_default(),
         use_cad_material,
+        analysis: params.analysis.unwrap_or_default(),
     };
     validate_study(CREATE_CMD, &study)?;
 
@@ -566,6 +597,9 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(limits) = params.limits {
         updated.limits = limits;
+    }
+    if let Some(analysis) = params.analysis {
+        updated.analysis = analysis;
     }
     validate_study(UPDATE_CMD, &updated)?;
 
@@ -760,6 +794,8 @@ pub(crate) fn prepare_study(
 
     let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
     let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
+    let (material, material_from_cad) = solved_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
+    check_analysis_ready(study, &material)?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let worker_info = Some(worker::require_worker_info(worker_bin)?.1);
@@ -769,8 +805,6 @@ pub(crate) fn prepare_study(
         None
     };
     let solver_fingerprint = worker_info.as_ref().map(WireWorkerInfo::cache_fingerprint).unwrap_or_default();
-
-    let (material, material_from_cad) = solved_material(study, cad_material::snapshot_cad_material(&snapshot, &adapted));
     Ok(PreparedStudy { adapted, inferred_face_warnings, solver_fingerprint, material, material_from_cad, worker_info, body_size_m })
 }
 
@@ -788,6 +822,32 @@ pub fn solved_material(study: &FeaStudy, cad: Option<WireMaterial>) -> (WireMate
     let cad = cad.filter(|m| validate_material("", m).is_ok());
     let from_cad = study.use_cad_material && cad.is_some();
     (cad_material::effective_material(study, cad.as_ref()), from_cad)
+}
+
+/// An invalid-input solve failure (the caller's to fix).
+pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hint: &str) -> SolveFailure {
+    SolveFailure::from_wire(WireError {
+        protocol_version: PROTOCOL_VERSION,
+        code: WireErrorCode::InvalidInput,
+        message: message.into(),
+        owner: owner.map(str::to_owned),
+        hint: Some(hint.to_owned()),
+        free_motions: Vec::new(),
+    })
+}
+
+/// Analysis-specific preconditions checked before any worker runs. A modal study needs a mass
+/// density but neither loads nor supports (0 supports gives a free-free study with rigid-body
+/// modes); a static study keeps the worker's own checks.
+pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if study.analysis.is_modal() && !material.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+        return Err(invalid_input(
+            format!("modal analysis needs a positive mass density, and material `{}` has none", material.name),
+            Some(&study.name),
+            "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+        ));
+    }
+    Ok(())
 }
 
 /// Solve `study` on already prepared geometry (its mesh settings may differ from the stored
@@ -815,6 +875,7 @@ pub(crate) fn solve_prepared(
         loads: study.loads.clone(),
         limits: study.limits.clone(),
         export_volume_vtu,
+        analysis: study.analysis.clone(),
     };
 
     let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
@@ -894,9 +955,11 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// A failed solve as a command error: a broken face binding is the caller's to fix.
+/// A failed solve as a command error: a broken face binding or invalid input is the caller's to fix.
 fn solve_error(cmd: &str, fail: &SolveFailure) -> EngineError {
-    if fail.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::UnknownFace) || fail.message.contains("never auto-repaired") {
+    if fail.wire_error.as_deref().is_some_and(|e| matches!(e.code, WireErrorCode::UnknownFace | WireErrorCode::InvalidInput))
+        || fail.message.contains("never auto-repaired")
+    {
         bad(cmd, fail.to_string())
     } else {
         EngineError::Other(fail.to_string())
@@ -943,6 +1006,9 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         validate_point(CONVERGE_CMD, "probe_point_m", point)?;
     }
     let study = stored_study(CONVERGE_CMD, s, &params.study_id)?;
+    if study.analysis.is_modal() {
+        return Err(bad(CONVERGE_CMD, CONVERGE_MODAL_REFUSAL));
+    }
     let doc_json = s.doc.to_json();
     let (report, fine) = converge::run_convergence_study(
         &doc_json,
@@ -1024,6 +1090,9 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         validate_path_text(REPORT_HTML_CMD, "screenshot_path", shot)?;
     }
     let study = stored_study(REPORT_HTML_CMD, s, &params.study_id)?;
+    if params.include_convergence && study.analysis.is_modal() {
+        return Err(bad(REPORT_HTML_CMD, format!("`include_convergence`: {CONVERGE_MODAL_REFUSAL}")));
+    }
     let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
     let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
     let path = output_path(REPORT_HTML_CMD, params.out_path.as_deref(), cache_dir, &study.id, "html")?;
@@ -1243,5 +1312,98 @@ mod tests {
             assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
         }
         assert_eq!(studies(&s).into_iter().next().unwrap(), st, "refused updates leave the study unchanged");
+    }
+
+    const NO_WORKER: &str = "/nonexistent/fx-fea-unit/fea-worker";
+
+    #[test]
+    fn modal_studies_create_update_switch_and_refuse_hostile_settings() {
+        let mut s = bar_session();
+        let created = s
+            .execute("sim.study.create", &json!({"id": "modes", "name": "Modes", "body": "Bar", "analysis": {"kind": "modal", "modes": 8}}))
+            .unwrap();
+        assert_eq!(created["study"]["analysis"], json!({"kind": "modal", "modes": 8}));
+        let st = studies(&s).into_iter().next().unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Modal { modes: 8, min_hz: None, max_hz: None });
+        assert!(st.constraints.is_empty() && st.loads.is_empty(), "a modal study needs neither supports nor loads");
+
+        // Static studies stay as before: no `analysis` key stored.
+        s.execute("sim.study.create", &json!({"id": "stat", "name": "Stat", "body": "Bar"})).unwrap();
+        let listed = s.execute("sim.study.list", &json!({})).unwrap();
+        assert!(listed["studies"][1].get("analysis").is_none(), "{listed}");
+
+        s.execute("sim.study.update", &json!({"id": "modes", "analysis": {"kind": "modal", "modes": 12, "min_hz": 10.0, "max_hz": 900.0}})).unwrap();
+        let st = studies(&s).into_iter().find(|st| st.id == "modes").unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Modal { modes: 12, min_hz: Some(10.0), max_hz: Some(900.0) });
+        s.execute("sim.study.update", &json!({"id": "stat", "analysis": {"kind": "modal"}})).unwrap();
+        let st = studies(&s).into_iter().find(|st| st.id == "stat").unwrap();
+        assert_eq!(st.analysis, WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None }, "modes default to 6");
+        s.execute("sim.study.update", &json!({"id": "stat", "analysis": {"kind": "static"}})).unwrap();
+        assert!(studies(&s).into_iter().find(|st| st.id == "stat").unwrap().analysis.is_static());
+
+        let before = studies(&s);
+        for analysis in [
+            json!({"kind": "modal", "modes": 0}),
+            json!({"kind": "modal", "modes": 65}),
+            json!({"kind": "modal", "modes": -1}),
+            json!({"kind": "modal", "min_hz": -1.0}),
+            json!({"kind": "modal", "max_hz": 0.0}),
+            json!({"kind": "modal", "max_hz": -5.0}),
+            json!({"kind": "modal", "min_hz": 100.0, "max_hz": 100.0}),
+            json!({"kind": "modal", "min_hz": 200.0, "max_hz": 100.0}),
+            json!({"kind": "modal", "min_hz": "fast"}),
+            json!({"kind": "buckling"}),
+            json!("modal"),
+        ] {
+            assert!(s.execute("sim.study.update", &json!({"id": "modes", "analysis": analysis})).is_err(), "accepted hostile {analysis}");
+            assert!(
+                s.execute("sim.study.create", &json!({"name": "H", "body": "Bar", "analysis": analysis})).is_err(),
+                "created with hostile {analysis}"
+            );
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the studies unchanged");
+        assert!(s.execute("sim.study.update", &json!({"id": "modes", "analysis": {"kind": "modal", "modes": 64}})).is_ok());
+    }
+
+    #[test]
+    fn modal_solve_needs_density_but_no_supports_or_loads() {
+        let mut s = bar_session();
+        let no_density = json!({"name": "Plastic", "young_pa": 2e9, "poisson": 0.35});
+        s.execute("sim.study.create", &json!({"id": "dry", "name": "Dry", "body": "Bar", "material": no_density, "analysis": {"kind": "modal"}}))
+            .unwrap();
+        let err = s.execute("sim.solve", &json!({"study_id": "dry", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("density"), "{err}");
+        let st = studies(&s).into_iter().next().unwrap();
+        let fail = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+        // The same material is fine for a static study (density is only needed for mass).
+        let mut stat = st.clone();
+        stat.analysis = WireAnalysisType::Static;
+        assert!(check_analysis_ready(&stat, &stat.material).is_ok());
+
+        // With a density, 0 supports and 0 loads pass every check before the worker runs.
+        s.execute("sim.study.create", &json!({"id": "free", "name": "Free", "body": "Bar", "analysis": {"kind": "modal"}})).unwrap();
+        let free = studies(&s).into_iter().find(|st| st.id == "free").unwrap();
+        assert!(free.constraints.is_empty() && free.loads.is_empty());
+        assert!(check_analysis_ready(&free, &free.material).is_ok());
+        let err = s.execute("sim.solve", &json!({"study_id": "free", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(!err.contains("density") && !err.contains("support") && !err.contains("load"), "only the missing worker remains: {err}");
+
+        // Supports a modal study does have are still checked against the body.
+        s.execute("sim.study.update", &json!({"id": "free", "constraints": [{"kind": "fixed", "name": "Ghost", "face_names": ["F9:nowhere"]}]}))
+            .unwrap();
+        let err = s.execute("sim.solve", &json!({"study_id": "free", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("F9:nowhere"), "{err}");
+    }
+
+    #[test]
+    fn convergence_refuses_modal_studies() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "m", "name": "M", "body": "Bar", "analysis": {"kind": "modal"}})).unwrap();
+        let err = s.execute("sim.converge", &json!({"study_id": "m", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_MODAL_REFUSAL), "{err}");
+        let err =
+            s.execute("sim.report.html", &json!({"study_id": "m", "include_convergence": true, "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_MODAL_REFUSAL), "{err}");
     }
 }

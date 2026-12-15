@@ -4,7 +4,8 @@
 //! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the banded 3D
 //! result contour overlay, support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
 //! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
-//! singularity, and `.vtu` / HTML report exports of the results on screen.
+//! singularity, and `.vtu` / HTML report exports of the results on screen. Modal results show one
+//! mode shape at a time, animated harmonically with a sine lookup table.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,10 @@ use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
 
 use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_setup_glyphs};
-use crate::overlay::{ContourStyle, DrawOptions, OverlayMesh, ResultQuantity, build_overlay, draw_overlay, overlay_analysis_mode};
+use crate::overlay::{
+    ContourStyle, DrawOptions, FrameSel, OverlayMesh, ResultQuantity, auto_deform_scale, auto_deform_scale_for_frame, build_overlay,
+    build_overlay_for_frame, draw_overlay, overlay_analysis_mode,
+};
 use crate::pins::{ProbeHit, ProjectFn, paint_extreme_pins, paint_probe, probe_at_screen_pos, probe_vertex};
 
 /// A SolidCraft face picked via the shared selection model, resolved to its persistent `FaceName`.
@@ -77,6 +81,8 @@ pub struct State {
     pub draft_study_name: String,
     pub draft_body: String,
     pub draft_material_idx: usize,
+    /// The new study's analysis kind: static (`false`) or modal (`true`).
+    pub draft_modal: bool,
     /// Kind chosen in the "Add support" builder (index into the panel's support kinds).
     pub draft_bc_kind: usize,
     /// Parameters of the support the builder adds next (names and faces are set on Add).
@@ -135,9 +141,115 @@ pub struct State {
     pub last_export_notice: Option<String>,
     /// `last_export_notice` reports a failure.
     pub export_notice_is_error: bool,
+    /// The mode shown of a modal result (frame index: mode `active_mode_idx + 1`).
+    pub active_mode_idx: usize,
+    /// The mode shape is animating.
+    pub anim_playing: bool,
+    /// Animation phase in `[0, 1)`: the drawn deformation is `deform_scale * sin(2π phase)`.
+    pub anim_phase: f32,
+    /// Animation cycles per second.
+    pub anim_speed_hz: f32,
+    /// `egui` time of the last animated frame (`None` while not animating).
+    anim_last_time: Option<f64>,
+    /// The animation was reset: the next modal result shown takes its display defaults again.
+    anim_was_reset: bool,
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
     converge_job: Option<FeaConvergeJob>,
+}
+
+/// Default mode-shape animation speed (cycles per second).
+pub const DEFAULT_ANIM_SPEED_HZ: f32 = 0.75;
+/// Fastest mode-shape animation (cycles per second).
+pub const MAX_ANIM_SPEED_HZ: f32 = 10.0;
+/// Longest animation step taken in one frame (s), so a stalled frame does not jump the phase.
+const MAX_ANIM_STEP_S: f64 = 0.1;
+/// Phase a freshly loaded mode shape is shown at: its peak deflection.
+pub const PEAK_PHASE: f32 = 0.25;
+
+/// `sin(2π i / 64)` for `i` in `0..=64` (the last entry closes the cycle), for harmonic mode-shape
+/// animation without a transcendental call per frame.
+pub const SIN_LUT: &[f32] = &[
+    0.0,
+    0.098_017_14,
+    0.195_090_32,
+    0.290_284_7,
+    0.382_683_43,
+    0.471_396_74,
+    0.555_570_24,
+    0.634_393_3,
+    std::f32::consts::FRAC_1_SQRT_2,
+    0.773_010_43,
+    0.831_469_6,
+    0.881_921_3,
+    0.923_879_5,
+    0.956_940_35,
+    0.980_785_3,
+    0.995_184_7,
+    1.0,
+    0.995_184_7,
+    0.980_785_3,
+    0.956_940_35,
+    0.923_879_5,
+    0.881_921_3,
+    0.831_469_6,
+    0.773_010_43,
+    std::f32::consts::FRAC_1_SQRT_2,
+    0.634_393_3,
+    0.555_570_24,
+    0.471_396_74,
+    0.382_683_43,
+    0.290_284_7,
+    0.195_090_32,
+    0.098_017_14,
+    0.0,
+    -0.098_017_14,
+    -0.195_090_32,
+    -0.290_284_7,
+    -0.382_683_43,
+    -0.471_396_74,
+    -0.555_570_24,
+    -0.634_393_3,
+    -std::f32::consts::FRAC_1_SQRT_2,
+    -0.773_010_43,
+    -0.831_469_6,
+    -0.881_921_3,
+    -0.923_879_5,
+    -0.956_940_35,
+    -0.980_785_3,
+    -0.995_184_7,
+    -1.0,
+    -0.995_184_7,
+    -0.980_785_3,
+    -0.956_940_35,
+    -0.923_879_5,
+    -0.881_921_3,
+    -0.831_469_6,
+    -0.773_010_43,
+    -std::f32::consts::FRAC_1_SQRT_2,
+    -0.634_393_3,
+    -0.555_570_24,
+    -0.471_396_74,
+    -0.382_683_43,
+    -0.290_284_7,
+    -0.195_090_32,
+    -0.098_017_14,
+    0.0,
+];
+
+/// `sin(2π phase)` by piecewise-linear interpolation of [`SIN_LUT`] (64 segments; error < 0.0013).
+/// Any finite phase wraps into `[0, 1)`; a non-finite one reads 0.
+#[must_use]
+pub fn lut_sin(phase: f32) -> f32 {
+    if !phase.is_finite() {
+        return 0.0;
+    }
+    let t = phase.rem_euclid(1.0) * 64.0;
+    let i = (t.floor() as usize).min(63);
+    let frac = (t - i as f32).clamp(0.0, 1.0);
+    let a = SIN_LUT.get(i).copied().unwrap_or(0.0);
+    let b = SIN_LUT.get(i + 1).copied().unwrap_or(0.0);
+    a + (b - a) * frac
 }
 
 /// What the panel's headline safety factor shows.
@@ -155,9 +267,10 @@ impl Default for State {
         Self {
             open: false,
             selected_study_id: None,
-            draft_study_name: "Static Study".to_owned(),
+            draft_study_name: panel::STATIC_STUDY_NAME.to_owned(),
             draft_body: String::new(),
             draft_material_idx: 0,
+            draft_modal: false,
             draft_bc_kind: 0,
             draft_bc: panel::bc_template(0),
             draft_load_kind: 0,
@@ -196,6 +309,12 @@ impl Default for State {
             last_converge_error: None,
             last_export_notice: None,
             export_notice_is_error: false,
+            active_mode_idx: 0,
+            anim_playing: false,
+            anim_phase: 0.0,
+            anim_speed_hz: DEFAULT_ANIM_SPEED_HZ,
+            anim_last_time: None,
+            anim_was_reset: false,
             job: None,
             check_job: None,
             converge_job: None,
@@ -278,6 +397,102 @@ impl State {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
+    /// The results on screen are a modal solve (mode shapes, natural frequencies).
+    #[must_use]
+    pub fn is_modal_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(|r| r.summary.modal.is_some())
+    }
+
+    /// The frame drawn: the active mode of a modal result (clamped to its frames), else frame 0.
+    #[must_use]
+    pub fn active_frame(&self) -> FrameSel {
+        if !self.is_modal_result() {
+            return FrameSel::STATIC;
+        }
+        let frames = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).map_or(0, |sf| sf.frames.len());
+        FrameSel::mode(self.active_mode_idx.min(frames.saturating_sub(1)))
+    }
+
+    /// The deformation drawn now: a modal result swings `deform_scale` by `sin(2π phase)`.
+    #[must_use]
+    pub fn display_deform_scale(&self) -> f32 {
+        if self.is_modal_result() { self.deform_scale * lut_sin(self.anim_phase) } else { self.deform_scale }
+    }
+
+    /// Show mode `idx` of the modal result on screen (rescaled to its own shape).
+    pub fn set_active_mode(&mut self, idx: usize) {
+        if !self.is_modal_result() {
+            return;
+        }
+        let frames = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).map_or(0, |sf| sf.frames.len());
+        let idx = idx.min(frames.saturating_sub(1));
+        if idx == self.active_mode_idx && self.cached_overlay.as_ref().is_some_and(|o| o.frame.idx == idx) {
+            return;
+        }
+        self.active_mode_idx = idx;
+        if let Some(sf) = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()) {
+            self.deform_scale = auto_deform_scale_for_frame(sf, idx);
+        }
+        self.rebuild_overlay();
+    }
+
+    /// Play or pause the mode-shape animation.
+    pub fn set_anim_playing(&mut self, playing: bool) {
+        self.anim_playing = playing;
+        self.anim_last_time = None;
+        self.bump_revision();
+    }
+
+    /// Set the animation phase (wrapped into `[0, 1)`) and redraw: the phase slider, also paused.
+    pub fn set_anim_phase(&mut self, phase: f32) {
+        self.anim_phase = if phase.is_finite() { phase.rem_euclid(1.0) } else { 0.0 };
+        if self.is_modal_result() {
+            self.rebuild_overlay();
+        }
+    }
+
+    /// Stop the mode-shape animation and show mode 1 at rest (results changed identity).
+    fn reset_animation(&mut self) {
+        self.anim_playing = false;
+        self.active_mode_idx = 0;
+        self.anim_phase = 0.0;
+        self.anim_last_time = None;
+        self.anim_was_reset = true;
+    }
+
+    /// Display defaults for `completed` about to become the results on screen. A modal result
+    /// shows mode 1 at its peak, paused, as its amplitude; with `fresh` (a new solve) this always
+    /// happens, else only when the study or the analysis kind changed or the animation was reset.
+    fn adopt_display_defaults(&mut self, completed: &CompletedSolve, fresh: bool) {
+        let same_study = self.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
+        let was_modal = self.is_modal_result();
+        let Some(sf) = completed.surface_field.as_ref() else {
+            if !same_study {
+                self.deform_scale = 0.0;
+            }
+            return;
+        };
+        if completed.summary.modal.is_some() {
+            if fresh || !same_study || !was_modal || self.anim_was_reset {
+                self.quantity = ResultQuantity::DisplacementMagMm;
+                self.active_mode_idx = 0;
+                self.deform_scale = auto_deform_scale_for_frame(sf, 0);
+                self.anim_playing = false;
+                self.anim_phase = PEAK_PHASE;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.range_override = None;
+            }
+        } else if !same_study || was_modal {
+            self.deform_scale = auto_deform_scale(sf);
+            if was_modal {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
+                self.range_override = None;
+            }
+            self.reset_animation();
+        }
+    }
+
     /// Strict result-identity invariant: the 3D contour overlay may only be drawn (and hide the
     /// live CAD body) when results are `UpToDate` and belong to the active session, document
     /// revision, and selected study.
@@ -304,17 +519,16 @@ impl State {
         self.last_seen_doc_revision = Some(session.doc_revision());
         self.last_seen_study_id = self.selected_study_id.clone();
         let doc_json = session.doc.to_json();
-        self.job =
-            Some(FeaSolveJob::start_for_revision(
-                doc_json,
-                study,
-                session.doc_revision(),
-                session.uid,
-                fx_engine_fea::default_exchange_tolerance(),
-                None,
-                None,
-                false,
-            ));
+        self.job = Some(FeaSolveJob::start_for_revision(
+            doc_json,
+            study,
+            session.doc_revision(),
+            session.uid,
+            fx_engine_fea::default_exchange_tolerance(),
+            None,
+            None,
+            false,
+        ));
     }
 
     /// Cancel an active solve job, returning `true` if one was running.
@@ -338,6 +552,7 @@ impl State {
         self.result_doc_revision = None;
         self.result_study_id = None;
         self.status = ResultStatus::Empty;
+        self.reset_animation();
         self.clear_trust();
         self.bump_revision();
     }
@@ -369,7 +584,12 @@ impl State {
             return;
         };
         let prev_normals = self.cached_overlay.as_ref().map(|o| o.normals.as_slice());
-        self.cached_overlay = Some(build_overlay(res.body.clone(), sf, self.quantity, self.deform_scale, prev_normals));
+        let overlay = if self.is_modal_result() {
+            build_overlay_for_frame(res.body.clone(), sf, self.active_frame(), self.quantity, self.display_deform_scale(), prev_normals)
+        } else {
+            build_overlay(res.body.clone(), sf, self.quantity, self.deform_scale, prev_normals)
+        };
+        self.cached_overlay = Some(overlay);
         let prev = self.probe.take();
         self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
         self.bump_revision();
@@ -457,7 +677,6 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
     let surface_field = fx_engine_fea::worker::load_cached_surface_field(&staleness.solve_hash, None);
-    let auto_scale = surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
 
     st.cancel_job();
     st.check_job = None;
@@ -472,8 +691,11 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     st.last_seen_doc_revision = Some(session.doc_revision());
     st.last_seen_study_id = Some(study_id.clone());
     st.status = ResultStatus::UpToDate;
-    st.last_result = Some(CompletedSolve { study_id, body, cached, staleness, inferred_face_warnings, summary, surface_field });
-    st.deform_scale = auto_scale;
+    let completed = CompletedSolve { study_id, body, cached, staleness, inferred_face_warnings, summary, surface_field };
+    // A command reply is a fresh result: reset the view as a new solve does.
+    st.last_result = None;
+    st.adopt_display_defaults(&completed, true);
+    st.last_result = Some(completed);
     st.show_overlay = true;
     st.open = true;
     st.rebuild_overlay();
@@ -526,6 +748,9 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    if study.analysis.is_modal() {
+        return Err(fx_engine_fea::CONVERGE_MODAL_REFUSAL.to_owned());
+    }
     if study.constraints.is_empty() || study.loads.is_empty() {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
@@ -612,17 +837,41 @@ pub fn request_new_study(st: &mut State) {
 /// The ribbon's Run Study: open the panel and solve its selected study in the background.
 ///
 /// # Errors
-/// Why nothing started: no study yet, or the study lacks a support or a load.
+/// Why nothing started: no study yet, or the study is not ready ([`study_readiness`]).
 pub fn solve_selected(st: &mut State, session: &Session) -> Result<(), String> {
     set_open(st, Some(true));
     if st.is_running() {
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    study_readiness(&study, solve_density(session, &study))?;
+    st.start_job(session, study);
+    Ok(())
+}
+
+/// The mass density (kg/m³) `study` would solve with: the CAD body's material when the study
+/// follows it and it has elastic data, else the study's own.
+#[must_use]
+pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
+    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    fx_engine_fea::solved_material(study, cad).0.density_kg_m3
+}
+
+/// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
+/// a positive density (`density_kg_m3`, the solved-with material's) but neither supports nor loads.
+///
+/// # Errors
+/// What the study still lacks, in words for the panel.
+pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(), String> {
+    if study.analysis.is_modal() {
+        if !density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(format!("Modal study `{}` needs a material with a positive density", study.name));
+        }
+        return Ok(());
+    }
     if study.constraints.is_empty() || study.loads.is_empty() {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
-    st.start_job(session, study);
     Ok(())
 }
 
@@ -643,7 +892,30 @@ fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
 /// without blocking the window thread, then refresh the setup glyphs.
 pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
     tick_jobs(st, session, ctx);
+    tick_animation(st, ctx);
     st.refresh_glyphs(session);
+}
+
+/// Whether the mode-shape animation runs this frame: playing, overlay shown and valid, modal.
+#[must_use]
+pub fn animation_active(st: &State) -> bool {
+    st.anim_playing && st.show_overlay && st.is_overlay_valid() && st.is_modal_result()
+}
+
+/// Advance the mode-shape animation by the frame's elapsed time and redraw. Asks for a repaint
+/// only while animating; otherwise it asks for none, so an idle window stays idle.
+fn tick_animation(st: &mut State, ctx: &egui::Context) {
+    if !animation_active(st) {
+        st.anim_last_time = None;
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let dt = st.anim_last_time.map_or(0.0, |t| if (now - t).is_finite() { (now - t).clamp(0.0, MAX_ANIM_STEP_S) } else { 0.0 });
+    st.anim_last_time = Some(now);
+    let speed = if st.anim_speed_hz.is_finite() { st.anim_speed_hz.clamp(0.0, MAX_ANIM_SPEED_HZ) } else { DEFAULT_ANIM_SPEED_HZ };
+    st.anim_phase = (st.anim_phase + dt as f32 * speed).rem_euclid(1.0);
+    st.rebuild_overlay();
+    ctx.request_repaint();
 }
 
 fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
@@ -682,6 +954,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.check_job = None;
         // A mesh study and an export describe the old revision's results.
         st.clear_trust();
+        st.reset_animation();
 
         let had_result = st.last_result.is_some() || st.cached_overlay.is_some() || st.status == ResultStatus::UpToDate;
         let active_study = find_selected_study(st, session);
@@ -705,6 +978,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.last_seen_study_id = st.selected_study_id.clone();
         st.check_job = None;
         st.clear_trust();
+        st.reset_animation();
         let active_study = find_selected_study(st, session);
         if st.result_study_id != st.selected_study_id {
             st.bump_revision();
@@ -734,10 +1008,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             match outcome {
                 CheckOutcome::CacheHit(completed) => {
                     let completed = *completed;
-                    let same_study = st.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
-                    if !same_study {
-                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
-                    }
+                    st.adopt_display_defaults(&completed, false);
                     st.result_session_uid = Some(cur_uid);
                     st.result_doc_revision = Some(cur_rev);
                     st.result_study_id = Some(completed.study_id.clone());
@@ -795,10 +1066,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 st.active_progress = None;
                 let still_current = done_job.is_some_and(|j| j.session_uid == cur_uid && j.doc_revision == cur_rev);
                 if still_current {
-                    let same_study = st.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
-                    if !same_study {
-                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
-                    }
+                    st.adopt_display_defaults(&completed, true);
                     st.selected_study_id = Some(completed.study_id.clone());
                     st.last_seen_study_id = Some(completed.study_id.clone());
                     st.result_session_uid = Some(cur_uid);
@@ -839,9 +1107,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 st.active_progress = None;
                 let still_current = done_job.is_some_and(|j| j.session_uid == cur_uid && j.doc_revision == cur_rev);
                 if still_current {
-                    if st.last_result.as_ref().is_none_or(|r| r.study_id != completed.study_id) {
-                        st.deform_scale = completed.surface_field.as_ref().map_or(0.0, crate::overlay::auto_deform_scale);
-                    }
+                    st.adopt_display_defaults(&completed, false);
                     st.selected_study_id = Some(completed.study_id.clone());
                     st.last_seen_study_id = Some(completed.study_id.clone());
                     st.result_session_uid = Some(cur_uid);
@@ -1059,9 +1325,63 @@ pub(crate) mod tests_support {
                 mesh_quality: None,
                 stress_jump: None,
                 volume_vtu_file: None,
+                modal: None,
             },
             surface_field: Some(sample_surface_field()),
         }
+    }
+
+    /// Two normalised mode shapes on the sample surface: mode 1 stretches along X, mode 2 bends in Y.
+    pub(crate) fn sample_modal_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |label: &str, displacements_m: Vec<[f32; 3]>| SurfaceFrame {
+            label: label.into(),
+            displacements_m,
+            max_displacement_m: 1.0,
+            fields: Vec::new(),
+        };
+        sf.frames = vec![
+            frame("Mode 1", vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]),
+            frame("Mode 2", vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, -0.5, 0.0]]),
+        ];
+        sf
+    }
+
+    pub(crate) fn sample_completed_modal(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        let mode = |n: usize, hz: f64, ratio: [f64; 3]| fx_fea_types::WireModeInfo {
+            mode_number: n,
+            frequency_hz: hz,
+            eigenvalue: hz * hz,
+            is_rigid_body: false,
+            participation: [0.0; 3],
+            effective_mass_kg: ratio,
+            effective_mass_ratio: ratio,
+            rotation_participation: [0.0; 3],
+            rotation_effective_mass: [0.0; 3],
+        };
+        done.summary.max_von_mises_pa = 0.0;
+        done.summary.min_safety_factor = None;
+        done.summary.modal = Some(fx_fea_types::WireModalSummary {
+            total_mass_kg: 0.785,
+            total_mass_axis_kg: [0.785; 3],
+            center_of_mass_m: [0.05, 0.005, 0.0],
+            modes: vec![mode(1, 512.0, [0.6, 0.0, 0.0]), mode(2, 1430.0, [0.0, 0.7, 0.0])],
+            cumulative_mass_ratio: [0.6, 0.7, 0.0],
+            rigid_body_mode_count: 0,
+        });
+        done.surface_field = Some(sample_modal_field());
+        done
+    }
+
+    /// [`armed_state`] showing a fresh modal solve: mode 1, paused at its peak.
+    pub(crate) fn armed_modal_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        let done = sample_completed_modal(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
     }
 
     pub(crate) fn armed_state(session: &Session, study_id: &str, body: &str) -> State {
@@ -1087,7 +1407,174 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests_support::{armed_state, sample_surface_field};
+    use crate::tests_support::{armed_modal_state, armed_state, sample_modal_field, sample_surface_field};
+
+    /// Run one headless frame at time `t` that ticks the panel; whether it asked for a repaint.
+    fn tick_at(st: &mut State, session: &Session, ctx: &egui::Context, t: f64) -> bool {
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..Default::default() }, |ui| tick(st, session, ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero())
+    }
+
+    /// An independent sine for the check: Taylor series after reduction into `[-π, π]`.
+    fn taylor_sin(x: f64) -> f64 {
+        let x = (x + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        let (mut term, mut sum) = (x, x);
+        for k in 1..20 {
+            term *= -x * x / f64::from((2 * k) * (2 * k + 1));
+            sum += term;
+        }
+        sum
+    }
+
+    #[test]
+    fn lut_sin_matches_sine_everywhere_and_wraps() {
+        for i in 0..=4000 {
+            let t = i as f32 / 1000.0 - 1.5;
+            let exact = taylor_sin(std::f64::consts::TAU * f64::from(t)) as f32;
+            assert!((lut_sin(t) - exact).abs() < 0.003, "lut_sin({t}) = {} vs {exact}", lut_sin(t));
+        }
+        assert_eq!(lut_sin(0.25), 1.0);
+        assert_eq!(lut_sin(0.75), -1.0);
+        assert_eq!(lut_sin(f32::NAN), 0.0);
+        assert_eq!(lut_sin(f32::INFINITY), 0.0);
+        assert_eq!(SIN_LUT.len(), 65);
+        assert_eq!(SIN_LUT.first(), SIN_LUT.last());
+    }
+
+    #[test]
+    fn signed_mode_deformation_flips_the_shape() {
+        let sf = sample_modal_field();
+        let up = build_overlay_for_frame("Bar".into(), &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, 0.002, None);
+        let down = build_overlay_for_frame("Bar".into(), &sf, FrameSel::mode(0), ResultQuantity::DisplacementMagMm, -0.002, None);
+        // Vertex 1 sits at x = 100 mm and moves 1 (normalised) x 0.002 m = 2 mm along X.
+        assert!((up.positions_mm[1][0] - 102.0).abs() < 1e-3, "{:?}", up.positions_mm[1]);
+        assert!((down.positions_mm[1][0] - 98.0).abs() < 1e-3, "{:?}", down.positions_mm[1]);
+        assert!(down.deform_scale < 0.0 && up.deform_scale > 0.0);
+        // The colours show the shape's size, so both swings read the same amplitude.
+        assert_eq!(up.tri_values, down.tri_values);
+        assert_eq!(up.field_max, 1.0);
+        assert_eq!(up.quantity_label(), "Mode Amplitude");
+        assert_eq!(up.unit(), "");
+        // The static path keeps its clamp: a negative scale draws undeformed.
+        let flat = build_overlay("Bar".into(), &sample_surface_field(), ResultQuantity::DisplacementMagMm, -5.0, None);
+        assert!((flat.positions_mm[1][0] - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_modal_result_opens_paused_on_mode_one_and_switching_mode_changes_the_frame() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_modal_state(&session, "study-1", "Bar");
+        assert!(st.is_modal_result() && st.is_overlay_valid());
+        assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm);
+        assert_eq!(st.active_frame(), FrameSel::mode(0));
+        assert!(!st.anim_playing);
+        // Auto amplitude: 8% of the 100 mm part, drawn at the peak of the swing.
+        assert!((st.deform_scale - 0.008).abs() < 1e-6, "scale {}", st.deform_scale);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::mode(0));
+        assert!((ov.positions_mm[1][0] - 108.0).abs() < 1e-3, "{:?}", ov.positions_mm[1]);
+
+        st.set_active_mode(1);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::mode(1));
+        assert!((ov.positions_mm[1][1] - 8.0).abs() < 1e-3, "mode 2 bends in Y: {:?}", ov.positions_mm[1]);
+        assert!((ov.positions_mm[1][0] - 100.0).abs() < 1e-3);
+
+        // Out of range clamps to the last mode; the phase slider redraws while paused.
+        st.set_active_mode(99);
+        assert_eq!(st.active_frame(), FrameSel::mode(1));
+        st.set_anim_phase(0.75);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!((ov.positions_mm[1][1] + 8.0).abs() < 1e-3, "the swing's far side: {:?}", ov.positions_mm[1]);
+        // Stress quantities are not offered for a mode shape.
+        assert!(!overlay::quantity_available(
+            st.last_result.as_ref().unwrap().surface_field.as_ref().unwrap(),
+            st.active_frame(),
+            ResultQuantity::VonMisesAvgMpa
+        ));
+        // A static result never animates, whatever the flags say.
+        let static_st = State { anim_playing: true, ..armed_state(&session, "study-1", "Bar") };
+        assert!(!animation_active(&static_st));
+        assert_eq!(static_st.active_frame(), FrameSel::STATIC);
+    }
+
+    #[test]
+    fn the_animation_advances_only_while_playing_shown_and_valid_and_stops_on_an_edit() {
+        let mut session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let ctx = egui::Context::default();
+        let mut st = armed_modal_state(&session, "study-1", "Bar");
+        // egui itself repaints its first two frames.
+        tick_at(&mut st, &session, &ctx, 0.0);
+        tick_at(&mut st, &session, &ctx, 0.01);
+
+        // Paused: the phase holds and no repaint is asked for.
+        let phase = st.anim_phase;
+        assert!(!tick_at(&mut st, &session, &ctx, 0.05));
+        assert_eq!(st.anim_phase, phase);
+
+        // Playing: the phase moves by speed x dt and every frame asks for the next.
+        st.set_anim_playing(true);
+        assert!(tick_at(&mut st, &session, &ctx, 1.0), "the first playing frame repaints");
+        assert_eq!(st.anim_phase, phase, "the first playing frame only stamps the time");
+        assert!(tick_at(&mut st, &session, &ctx, 1.05));
+        assert!((st.anim_phase - (phase + 0.05 * DEFAULT_ANIM_SPEED_HZ)).abs() < 1e-5, "phase {}", st.anim_phase);
+        let drawn = st.cached_overlay.as_ref().unwrap().deform_scale;
+        assert!((drawn - st.deform_scale * lut_sin(st.anim_phase)).abs() < 1e-7);
+
+        // A long stall advances at most one 0.1 s step.
+        let before = st.anim_phase;
+        tick_at(&mut st, &session, &ctx, 60.0);
+        assert!(((st.anim_phase - before).rem_euclid(1.0) - 0.1 * DEFAULT_ANIM_SPEED_HZ).abs() < 1e-5);
+
+        // Overlay hidden: no advance, and once egui's one follow-up frame of the last request
+        // has run, no repaint.
+        st.show_overlay = false;
+        let before = st.anim_phase;
+        tick_at(&mut st, &session, &ctx, 60.05);
+        assert!(!tick_at(&mut st, &session, &ctx, 60.1));
+        assert_eq!(st.anim_phase, before);
+        st.show_overlay = true;
+        tick_at(&mut st, &session, &ctx, 61.0);
+
+        // A document edit stops it, rewinds to mode 1 and asks for no more frames.
+        st.set_active_mode(1);
+        session.doc_mut().name = "Edited".into();
+        tick_at(&mut st, &session, &ctx, 61.05);
+        assert!(!st.anim_playing && st.active_mode_idx == 0 && st.anim_phase == 0.0);
+        assert!(!animation_active(&st));
+        tick_at(&mut st, &session, &ctx, 61.1);
+        assert_eq!(st.anim_phase, 0.0, "no animation frames after the edit");
+    }
+
+    #[test]
+    fn modal_readiness_needs_density_but_no_supports_or_loads() {
+        let mut study = fx_fea_types::FeaStudy {
+            id: "m".into(),
+            name: "Modal".into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial { name: "Steel".into(), young_pa: 200e9, poisson: 0.3, density_kg_m3: None, yield_pa: None },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None },
+        };
+        assert!(study_readiness(&study, None).is_err_and(|e| e.contains("density")));
+        assert!(study_readiness(&study, Some(0.0)).is_err());
+        assert!(study_readiness(&study, Some(f64::NAN)).is_err());
+        assert!(study_readiness(&study, Some(7850.0)).is_ok(), "free-free modal needs no supports or loads");
+        study.analysis = fx_fea_types::WireAnalysisType::Static;
+        assert!(study_readiness(&study, Some(7850.0)).is_err_and(|e| e.contains("support")));
+        assert!(
+            converge_selected(
+                &mut armed_modal_state(&Session::new(solidcraft_engine::doc::Document::new("P")), "m", "Bar"),
+                &Session::new(solidcraft_engine::doc::Document::new("P"))
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn overlay_builds_deformed_banded_contour_without_shader_mode() {
@@ -1179,6 +1666,7 @@ mod tests {
             loads: Vec::new(),
             limits: fx_fea_types::WireLimits::default(),
             use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Static,
         };
         let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![study] };
         let val = serde_json::to_value(&payload).unwrap();

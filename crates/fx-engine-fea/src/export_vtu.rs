@@ -5,11 +5,16 @@
 //! unaveraged von Mises stress per triangle and the CAD face index. The volumetric export asks
 //! `fea-worker` for its full volume mesh ([`fx_fea_types::WireJob::export_volume_vtu`]), keeps it
 //! in the result's cache entry and copies it out.
+//!
+//! A modal (multi-frame) result also writes every mode's shape as `Mode_N_Shape` (vector) and
+//! `Mode_N_Mag` (scalar) point data; a single static frame's output is unchanged.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use fx_fea_types::{FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, WireSurfaceField};
+use cad_values::Vec3;
+use fx_fea_types::{FIELD_DISP_MAG, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireSurfaceField};
+use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
 
 use crate::worker::{CancelHandle, ProgressSlot, SolveFailure};
@@ -24,8 +29,7 @@ const MAX_STEM: usize = 64;
 /// `_`, at most 64 characters, never empty.
 #[must_use]
 pub fn sanitize_file_stem(raw: &str) -> String {
-    let stem: String =
-        raw.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(MAX_STEM).collect();
+    let stem: String = raw.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(MAX_STEM).collect();
     if stem.chars().all(|c| c == '_') { "study".to_owned() } else { stem }
 }
 
@@ -73,6 +77,50 @@ fn close_array(out: &mut String) {
     out.push_str("\n        </DataArray>\n");
 }
 
+/// The mode number of frame `idx` when it is a mode shape: its `Mode N` label's `N`, else (in a
+/// multi-frame field) `idx + 1`; `None` for a static frame.
+#[must_use]
+pub fn frame_mode_number(field: &WireSurfaceField, idx: usize) -> Option<usize> {
+    let frame = field.frame(idx)?;
+    let label = frame.label.trim();
+    if let Some(rest) = label.strip_prefix("Mode")
+        && let Ok(n) = rest.trim().parse::<usize>()
+    {
+        return Some(n);
+    }
+    (field.frames.len() > 1 && !label.eq_ignore_ascii_case("static")).then_some(idx + 1)
+}
+
+/// A displacement's length, through solidcore's maths (a zero vector has length 0).
+fn displacement_length(u: [f32; 3]) -> f32 {
+    let v = Vec3::new(f64::from(u[0]), f64::from(u[1]), f64::from(u[2]));
+    form_maths::selection_unit(v).map_or(0.0, |dir| form_maths::component_along(v, dir) as f32)
+}
+
+/// One mode's shape vector and magnitude as point data.
+fn write_mode_arrays(out: &mut String, frame: &SurfaceFrame, mode: usize, nv: usize, used: &mut Vec<String>) {
+    let mut shape = format!("Mode_{mode}_Shape");
+    let mut mag = format!("Mode_{mode}_Mag");
+    if used.contains(&shape) {
+        // Two frames claimed the same mode number: keep both, distinctly named.
+        shape = format!("Mode_{mode}_{}_Shape", used.len());
+        mag = format!("Mode_{mode}_{}_Mag", used.len());
+    }
+    used.push(shape.clone());
+    open_array(out, "Float32", &shape, 3);
+    for i in 0..nv {
+        let u = frame.displacements_m.get(i).copied().unwrap_or([0.0; 3]);
+        u.iter().for_each(|c| push_f32(out, *c));
+    }
+    close_array(out);
+    open_array(out, "Float32", &mag, 1);
+    match frame.fields.iter().find(|f| f.name == FIELD_DISP_MAG && f.location == FieldLocation::Node && f.values.len() == nv) {
+        Some(f) => f.values.iter().for_each(|v| push_f32(out, *v)),
+        None => (0..nv).for_each(|i| push_f32(out, displacement_length(frame.displacements_m.get(i).copied().unwrap_or([0.0; 3])))),
+    }
+    close_array(out);
+}
+
 /// The surface field as VTK XML `UnstructuredGrid` text.
 ///
 /// # Errors
@@ -87,7 +135,8 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
         return Err("surface field triangle index out of bounds".into());
     }
     let frame = field.frame0();
-    let node_fields: Vec<_> = frame.map(|f| f.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect()).unwrap_or_default();
+    let node_fields: Vec<_> =
+        frame.map(|f| f.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect()).unwrap_or_default();
     let has_vm = node_fields.iter().any(|f| f.name == FIELD_VON_MISES_AVG);
     let unavg = field.field(0, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
 
@@ -118,6 +167,12 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
         open_array(&mut out, "Float32", &field_array_name(&f.name, &f.unit), 1);
         f.values.iter().for_each(|v| push_f32(&mut out, *v));
         close_array(&mut out);
+    }
+    let mut used = Vec::new();
+    for (idx, frame) in field.frames.iter().enumerate() {
+        if let Some(mode) = frame_mode_number(field, idx) {
+            write_mode_arrays(&mut out, frame, mode, nv, &mut used);
+        }
     }
     out.push_str("      </PointData>\n");
 
@@ -328,6 +383,55 @@ mod tests {
         let n = write_surface_vtu(&field(), &path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, n);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_static_frame_writes_no_mode_arrays() {
+        let xml = surface_vtu_string(&field()).unwrap();
+        assert!(!xml.contains("Mode_"), "static output is unchanged");
+        assert_eq!(frame_mode_number(&field(), 0), None);
+    }
+
+    #[test]
+    fn modal_vtu_writes_every_mode_shape_and_magnitude() {
+        let mode = |n: usize, disp: Vec<[f32; 3]>, with_mag: bool| SurfaceFrame {
+            label: format!("Mode {n}"),
+            max_displacement_m: 1.0,
+            fields: if with_mag {
+                vec![NamedScalarField {
+                    name: fx_fea_types::FIELD_DISP_MAG.into(),
+                    unit: "m".into(),
+                    location: FieldLocation::Node,
+                    min_val: 0.0,
+                    max_val: 1.0,
+                    values: vec![0.0, 1.0, 0.5, 0.25],
+                }]
+            } else {
+                Vec::new()
+            },
+            displacements_m: disp,
+        };
+        let mut modal = field();
+        modal.frames = vec![
+            mode(1, vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.25, 0.0]], true),
+            mode(2, vec![[0.0; 3], [0.6, 0.8, 0.0], [0.0, 0.0, -1.0], [0.0; 3]], false),
+        ];
+        let xml = surface_vtu_string(&modal).unwrap();
+        assert_eq!(array(&xml, "Mode_1_Shape").len(), 12);
+        assert_eq!(array(&xml, "Mode_1_Mag"), ["0", "1", "0.5", "0.25"]);
+        assert_eq!(array(&xml, "Mode_2_Shape")[3..6], ["0.6", "0.8", "0"]);
+        let mag2: Vec<f32> = array(&xml, "Mode_2_Mag").iter().map(|v| v.parse().unwrap()).collect();
+        assert_eq!(mag2.len(), 4);
+        assert!((mag2[1] - 1.0).abs() < 1e-5 && (mag2[2] - 1.0).abs() < 1e-5 && mag2[0] == 0.0, "{mag2:?}");
+        assert!(xml.contains("NumberOfComponents=\"3\" format=\"ascii\">") && xml.contains("Name=\"Mode_2_Shape\" NumberOfComponents=\"3\""));
+        assert_eq!(xml.matches("<DataArray").count(), xml.matches("</DataArray>").count());
+        // Unlabelled extra frames count from 1; a "Static" frame is never a mode.
+        let mut mixed = field();
+        mixed.frames.push(mode(1, vec![[0.0; 3]; 4], true));
+        assert_eq!(frame_mode_number(&mixed, 0), None);
+        assert_eq!(frame_mode_number(&mixed, 1), Some(1));
+        mixed.frames[1].label = "Shape".into();
+        assert_eq!(frame_mode_number(&mixed, 1), Some(2));
     }
 
     #[test]

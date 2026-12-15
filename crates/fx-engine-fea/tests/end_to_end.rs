@@ -985,3 +985,102 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase3a-modal");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // Build a slender 200x10x10 mm steel bar natively in SolidCraft.
+    run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+
+    // Analytical Euler-Bernoulli frequencies:
+    // I = b*h^3/12, A = b*h -> sqrt(E*I / (rho*A)) = h * sqrt(E / (12 * rho))
+    let (l, h, e, rho) = (0.2_f64, 0.01_f64, 200e9_f64, 7850.0_f64);
+    let wave = h * (e / (12.0 * rho)).sqrt();
+    let f1_cantilever = (1.87510407_f64 * 1.87510407 / (2.0 * std::f64::consts::PI * l * l)) * wave;
+    let f1_free_free = (4.73004074_f64 * 4.73004074 / (2.0 * std::f64::consts::PI * l * l)) * wave;
+
+    // --- Gate 1: Clamped cantilever modal (6 modes, 0 loads) ---
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "modal-cantilever",
+            "name": "Cantilever Modal",
+            "body": "Beam",
+            "analysis": {"kind": "modal", "modes": 6},
+            "material": {"name": "Steel", "young_pa": e, "poisson": 0.3, "density_kg_m3": rho, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 150000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": []
+        }),
+    );
+
+    let res = run(&mut s, "sim.solve", json!({"study_id": "modal-cantilever", "worker_bin": wb, "cache_dir": cd}));
+    let modal = &res["summary"]["modal"];
+    assert_eq!(modal["rigid_body_mode_count"], 0);
+    let modes = modal["modes"].as_array().expect("modal.modes array");
+    assert_eq!(modes.len(), 6);
+    let f1 = modes[0]["frequency_hz"].as_f64().unwrap();
+    let f1_err = ((f1 - f1_cantilever) / f1_cantilever).abs();
+    eprintln!("Phase 3A Cantilever Modal (SolidCraft -> fea-worker): f1={f1:.3} Hz (Euler-Bernoulli {f1_cantilever:.3} Hz, err={:.3}%)", f1_err * 100.0);
+    assert!(f1_err < 0.02, "cantilever mode 1 error > 2%: {:.2}%", f1_err * 100.0);
+
+    // Multi-frame FXSF v2 surface field has all 6 frames.
+    let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("FXSF v2 modal surface field");
+    assert_eq!(sf.frames.len(), 6);
+    assert!(sf.field(0, "disp_mag").is_some());
+
+    // Static convergence cleanly refuses modal studies.
+    assert!(s.execute("sim.converge", &json!({"study_id": "modal-cantilever", "worker_bin": wb, "cache_dir": cd})).is_err());
+
+    // Modal HTML report and multi-mode VTU export.
+    let html_path = cache_dir.join("modal_cantilever.html");
+    let rep = run(&mut s, "sim.report.html", json!({"study_id": "modal-cantilever", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(rep["safety_factor_withheld"], false);
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("Modal") && html.contains("Hz") && html.contains("<svg"), "modal HTML report missing modal section/chart");
+
+    let vtu_path = cache_dir.join("modal_cantilever.vtu");
+    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "modal-cantilever", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(vtu["volumetric"], false);
+    let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
+    assert!(vtu_xml.contains("Mode_1_Shape") && vtu_xml.contains("Mode_6_Shape"), "modal surface VTU missing mode shape arrays");
+
+    // --- Gate 2: Free-free beam (0 supports, 0 loads, 10 modes -> 6 rigid-body + elastic modes) ---
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "modal-free-free",
+            "name": "Free-Free Modal",
+            "body": "Beam",
+            "analysis": {"kind": "modal", "modes": 10},
+            "material": {"name": "Steel", "young_pa": e, "poisson": 0.3, "density_kg_m3": rho},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 150000},
+            "constraints": [],
+            "loads": []
+        }),
+    );
+
+    let free_res = run(&mut s, "sim.solve", json!({"study_id": "modal-free-free", "worker_bin": wb, "cache_dir": cd}));
+    let free_modal = &free_res["summary"]["modal"];
+    assert_eq!(free_modal["rigid_body_mode_count"], 6, "free-free body must report 6 rigid-body modes: {free_modal}");
+    let free_modes = free_modal["modes"].as_array().expect("free-free modes");
+    assert_eq!(free_modes.len(), 10);
+    for (i, m) in free_modes.iter().take(6).enumerate() {
+        assert_eq!(m["is_rigid_body"], true, "mode {} should be rigid-body: {m}", i + 1);
+    }
+    let f7 = free_modes[6]["frequency_hz"].as_f64().unwrap();
+    let f7_err = ((f7 - f1_free_free) / f1_free_free).abs();
+    eprintln!("Phase 3A Free-Free Modal (SolidCraft -> fea-worker): 6 rigid-body modes + f7={f7:.2} Hz (Euler-Bernoulli {f1_free_free:.2} Hz, err={:.2}%)", f7_err * 100.0);
+    assert!(f7_err < 0.02, "free-free 1st elastic mode error > 2%: {:.2}%", f7_err * 100.0);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

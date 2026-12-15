@@ -1,7 +1,8 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, StalenessKeys, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, StalenessKeys, WireAnalysisType, WireConstraint, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
+    WireResultSummary, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,10 @@ pub struct SimStudyCreateParams {
     /// Optional worker execution limits.
     #[serde(default)]
     pub limits: Option<WireLimits>,
+    /// Analysis kind: `{"kind":"static"}` (default) or
+    /// `{"kind":"modal","modes":6,"min_hz":..,"max_hz":..}` for natural frequencies.
+    #[serde(default)]
+    pub analysis: Option<WireAnalysisType>,
 }
 
 /// Result returned by `sim.study.create`.
@@ -130,6 +135,9 @@ pub struct SimStudyUpdateParams {
     pub loads: Option<Vec<WireLoad>>,
     #[serde(default)]
     pub limits: Option<WireLimits>,
+    /// Switch between static and modal analysis, or change the modal settings.
+    #[serde(default)]
+    pub analysis: Option<WireAnalysisType>,
 }
 
 /// Result returned by `sim.study.update`.

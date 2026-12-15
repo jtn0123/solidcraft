@@ -110,6 +110,70 @@ impl ResultQuantity {
             _ => 1e3,
         }
     }
+
+    /// A displacement quantity (the ones a modal frame carries).
+    #[must_use]
+    pub const fn is_displacement(self) -> bool {
+        matches!(
+            self,
+            ResultQuantity::DisplacementMagMm | ResultQuantity::DisplacementXMm | ResultQuantity::DisplacementYMm | ResultQuantity::DisplacementZMm
+        )
+    }
+
+    /// The legend label; a modal frame's normalised mode shape has no physical size.
+    #[must_use]
+    pub const fn label_for(self, modal: bool) -> &'static str {
+        match (modal, self) {
+            (true, ResultQuantity::DisplacementMagMm) => "Mode Amplitude",
+            (true, ResultQuantity::DisplacementXMm) => "Ux (norm)",
+            (true, ResultQuantity::DisplacementYMm) => "Uy (norm)",
+            (true, ResultQuantity::DisplacementZMm) => "Uz (norm)",
+            _ => self.label(),
+        }
+    }
+
+    /// The field-selector chip label.
+    #[must_use]
+    pub const fn short_label_for(self, modal: bool) -> &'static str {
+        match (modal, self) {
+            (true, ResultQuantity::DisplacementMagMm) => "Amplitude",
+            (true, ResultQuantity::DisplacementXMm) => "Ux (norm)",
+            (true, ResultQuantity::DisplacementYMm) => "Uy (norm)",
+            (true, ResultQuantity::DisplacementZMm) => "Uz (norm)",
+            _ => self.short_label(),
+        }
+    }
+
+    /// The display unit: none for a modal frame's normalised displacements.
+    #[must_use]
+    pub const fn unit_for(self, modal: bool) -> &'static str {
+        if modal && self.is_displacement() { "" } else { self.unit() }
+    }
+
+    /// Multiplier from the wire value to the display value (1 for normalised mode shapes).
+    #[must_use]
+    pub const fn scale_for(self, modal: bool) -> f32 {
+        if modal && self.is_displacement() { 1.0 } else { self.scale() }
+    }
+}
+
+/// Which frame of a surface field is shown: frame 0 of a static solve, or one mode of a modal
+/// solve (frame `idx` is mode `idx + 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameSel {
+    pub idx: usize,
+    pub modal: bool,
+}
+
+impl FrameSel {
+    /// Frame 0 of a static solve.
+    pub const STATIC: FrameSel = FrameSel { idx: 0, modal: false };
+
+    /// Mode frame `idx` of a modal solve.
+    #[must_use]
+    pub const fn mode(idx: usize) -> Self {
+        Self { idx, modal: true }
+    }
 }
 
 /// How the contour is coloured.
@@ -153,10 +217,25 @@ pub struct OverlayMesh {
     /// Whether the selected field exists in the result (else the overlay is the bare deformed shape).
     pub field_available: bool,
     pub quantity: ResultQuantity,
+    /// The deformation exaggeration drawn (negative while a mode shape swings back).
     pub deform_scale: f32,
+    /// The frame drawn.
+    pub frame: FrameSel,
 }
 
 impl OverlayMesh {
+    /// The legend label of the plotted quantity in this frame.
+    #[must_use]
+    pub fn quantity_label(&self) -> &'static str {
+        self.quantity.label_for(self.frame.modal)
+    }
+
+    /// The display unit of the plotted quantity in this frame (empty for mode shapes).
+    #[must_use]
+    pub fn unit(&self) -> &'static str {
+        self.quantity.unit_for(self.frame.modal)
+    }
+
     /// The range the colormap spans: a finite fixed override (ordered), else the field's own extremes.
     #[must_use]
     pub fn active_range(&self, range_override: Option<(f32, f32)>) -> (f32, f32) {
@@ -182,9 +261,9 @@ impl OverlayMesh {
 /// Where the values of the selected quantity come from in a surface field.
 enum Source<'a> {
     Field(&'a NamedScalarField),
-    /// `|u|` derived from frame-0 displacements when the worker sent no `disp_mag` field.
+    /// `|u|` derived from the frame's displacements when the worker sent no `disp_mag` field.
     DispMag(&'a [[f32; 3]]),
-    /// One displacement component derived from frame-0 displacements.
+    /// One displacement component derived from the frame's displacements.
     DispComponent(&'a [[f32; 3]], usize),
 }
 
@@ -193,11 +272,15 @@ fn magnitude3(v: [f32; 3]) -> f32 {
     if sq.is_finite() && sq > 0.0 { sq.sqrt() } else { 0.0 }
 }
 
-fn source_for(field: &WireSurfaceField, quantity: ResultQuantity) -> Option<Source<'_>> {
-    if let Some(f) = field.field(0, quantity.field_name()) {
+fn source_for(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity) -> Option<Source<'_>> {
+    if frame.modal && !quantity.is_displacement() {
+        // Mode shapes carry no stress.
+        return None;
+    }
+    if let Some(f) = field.field(frame.idx, quantity.field_name()) {
         return Some(Source::Field(f));
     }
-    let disp = field.displacements_m();
+    let disp = frame_displacements(field, frame.idx);
     if disp.len() != field.positions_m.len() || disp.is_empty() {
         return None;
     }
@@ -223,23 +306,37 @@ fn source_corner_values(src: &Source<'_>, tri: usize, corners: [u32; 3]) -> Opti
     }
 }
 
-/// The display-unit value of `quantity` at corner `corner` of triangle `tri` (vertex indices
-/// `corners`), when the result carries it.
+/// Frame `idx`'s nodal displacements, else empty.
 #[must_use]
-pub fn corner_value(field: &WireSurfaceField, quantity: ResultQuantity, tri: usize, corners: [u32; 3], corner: usize) -> Option<f32> {
-    let src = source_for(field, quantity)?;
+pub fn frame_displacements(field: &WireSurfaceField, idx: usize) -> &[[f32; 3]] {
+    field.frame(idx).map_or(&[], |f| f.displacements_m.as_slice())
+}
+
+/// The display-unit value of `quantity` in `frame` at corner `corner` of triangle `tri` (vertex
+/// indices `corners`), when the result carries it.
+#[must_use]
+pub fn corner_value(
+    field: &WireSurfaceField,
+    frame: FrameSel,
+    quantity: ResultQuantity,
+    tri: usize,
+    corners: [u32; 3],
+    corner: usize,
+) -> Option<f32> {
+    let src = source_for(field, frame, quantity)?;
     let v = *source_corner_values(&src, tri, corners)?.get(corner)?;
-    let scaled = v * quantity.scale();
+    let scaled = v * quantity.scale_for(frame.modal);
     scaled.is_finite().then_some(scaled)
 }
 
-/// Whether the result carries values for `quantity` (directly or derived from displacements).
+/// Whether `frame` carries values for `quantity` (directly or derived from displacements).
 #[must_use]
-pub fn quantity_available(field: &WireSurfaceField, quantity: ResultQuantity) -> bool {
-    source_for(field, quantity).is_some()
+pub fn quantity_available(field: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity) -> bool {
+    source_for(field, frame, quantity).is_some()
 }
 
-/// Build an [`OverlayMesh`] in SolidCraft display coordinates (mm) from a SI [`WireSurfaceField`].
+/// Build an [`OverlayMesh`] of frame 0 of a static result in SolidCraft display coordinates (mm)
+/// from a SI [`WireSurfaceField`]; a negative or non-finite `deform_scale` draws the undeformed shape.
 #[must_use]
 pub fn build_overlay(
     body: String,
@@ -248,9 +345,24 @@ pub fn build_overlay(
     deform_scale: f32,
     fallback_normals: Option<&[[f32; 3]]>,
 ) -> OverlayMesh {
-    let nv = field.positions_m.len();
     let scale = if deform_scale.is_finite() && deform_scale >= 0.0 { deform_scale } else { 0.0 };
-    let disp = field.displacements_m();
+    build_overlay_for_frame(body, field, FrameSel::STATIC, quantity, scale, fallback_normals)
+}
+
+/// Build an [`OverlayMesh`] of `frame` with a signed deformation scale: a mode shape animates by
+/// swinging `deform_scale` through negative values, while the contour stays the frame's own values.
+#[must_use]
+pub fn build_overlay_for_frame(
+    body: String,
+    field: &WireSurfaceField,
+    frame: FrameSel,
+    quantity: ResultQuantity,
+    deform_scale: f32,
+    fallback_normals: Option<&[[f32; 3]]>,
+) -> OverlayMesh {
+    let nv = field.positions_m.len();
+    let scale = if deform_scale.is_finite() { deform_scale } else { 0.0 };
+    let disp = frame_displacements(field, frame.idx);
 
     let mut positions_mm = Vec::with_capacity(nv);
     let mut vec3_pts = Vec::with_capacity(nv);
@@ -266,9 +378,9 @@ pub fn build_overlay(
         vec3_pts.push(Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2])));
     }
 
-    let src = source_for(field, quantity);
+    let src = source_for(field, frame, quantity);
     let field_available = src.is_some();
-    let qscale = quantity.scale();
+    let qscale = quantity.scale_for(frame.modal);
     let mut tri_values = Vec::with_capacity(field.tri_indices.len());
     let mut min_sample: Option<FieldSample> = None;
     let mut max_sample: Option<FieldSample> = None;
@@ -323,16 +435,40 @@ pub fn build_overlay(
         field_available,
         quantity,
         deform_scale: scale,
+        frame,
     }
 }
 
 /// Suggest an automatic deformation exaggeration factor (~5% of model bounding span) for visual clarity.
 #[must_use]
 pub fn auto_deform_scale(field: &WireSurfaceField) -> f32 {
-    let max_u = field.max_displacement_m();
-    if field.positions_m.is_empty() || !(max_u > 1e-12) {
+    physical_deform_scale(field, field.max_displacement_m())
+}
+
+/// ~5% of the model's span for a physical peak displacement `max_u` (m), within 1..=10000.
+fn physical_deform_scale(field: &WireSurfaceField, max_u: f32) -> f32 {
+    if !(max_u > 1e-12) {
         return 1.0;
     }
+    bounding_span_m(field).map_or(1.0, |span| ((0.05 * span) / max_u).clamp(1.0, 10_000.0))
+}
+
+/// A normalised mode shape's peak displacement (the worker scales each mode to `max |u| = 1`).
+const NORMALISED_PEAK: f32 = 1.0;
+
+/// [`auto_deform_scale`] for frame `frame_idx`. A normalised mode shape (peak `|u|` of 1) is drawn
+/// with its peak at about 8% of the model's largest extent, which may be well below 1.
+#[must_use]
+pub fn auto_deform_scale_for_frame(field: &WireSurfaceField, frame_idx: usize) -> f32 {
+    let max_u = field.frame(frame_idx).map_or(0.0, |f| f.max_displacement_m);
+    if (max_u - NORMALISED_PEAK).abs() > 1e-4 {
+        return physical_deform_scale(field, max_u);
+    }
+    bounding_span_m(field).map_or(1.0, |span| (0.08 * span / NORMALISED_PEAK).clamp(1e-9, 10_000.0))
+}
+
+/// The model's largest bounding-box extent in metres, when it has one.
+fn bounding_span_m(field: &WireSurfaceField) -> Option<f32> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for p in &field.positions_m {
@@ -342,10 +478,7 @@ pub fn auto_deform_scale(field: &WireSurfaceField) -> f32 {
         }
     }
     let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
-    if !span.is_finite() || span <= 0.0 {
-        return 1.0;
-    }
-    ((0.05 * span) / max_u).clamp(1.0, 10_000.0)
+    (span.is_finite() && span > 0.0).then_some(span)
 }
 
 // ---------------------------------------------------------------------------------------------

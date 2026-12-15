@@ -326,8 +326,17 @@ pub fn run_convergence_study(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve), SolveFailure> {
+    refuse_modal(study)?;
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
     converge_prepared(&prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
+}
+
+/// The 3-level study tracks peak stress, which a modal study does not compute.
+fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
+    if study.analysis.is_modal() {
+        return Err(crate::invalid_input(crate::CONVERGE_MODAL_REFUSAL, Some(&study.name), "Run the modal study with Solve instead"));
+    }
+    Ok(())
 }
 
 /// [`run_convergence_study`] on already prepared geometry.
@@ -342,6 +351,7 @@ pub(crate) fn converge_prepared(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve), SolveFailure> {
+    refuse_modal(study)?;
     let h_med = base_mesh_size(study, prepared.body_size_m, &prepared.adapted.geometry.positions_m)
         .ok_or_else(|| SolveFailure::plain(format!("body `{}` has no size to base the mesh study on", study.body)))?;
 
@@ -359,8 +369,8 @@ pub(crate) fn converge_prepared(
         }
         let h = h_med * factor;
         let level = level_study(study, h, *factor);
-        let done = crate::solve_prepared(prepared, &level, worker_bin, cache_dir, false, false, cancel, progress)
-            .map_err(|f| level_failure(name, f))?;
+        let done =
+            crate::solve_prepared(prepared, &level, worker_bin, cache_dir, false, false, cancel, progress).map_err(|f| level_failure(name, f))?;
         let (tracked, found) = tracked_stress(&done.summary, done.surface_field.as_ref(), face_name, probe_point_m);
         target_missing |= !found;
         levels.push(level_from(name, h, &done, tracked));
@@ -493,7 +503,21 @@ mod tests {
             loads: Vec::new(),
             limits: WireLimits::default(),
             use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Static,
         }
+    }
+
+    #[test]
+    fn modal_studies_are_refused_before_any_work() {
+        let mut modal = study();
+        modal.analysis = fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        let err = refuse_modal(&modal).unwrap_err();
+        assert_eq!(err.message, crate::CONVERGE_MODAL_REFUSAL);
+        assert_eq!(err.wire_error.as_deref().map(|e| e.code), Some(fx_fea_types::WireErrorCode::InvalidInput));
+        // Refused before the document is even read: an empty document cannot fail first.
+        let err = run_convergence_study("{}", &modal, crate::default_exchange_tolerance(), None, None, None, None, None, None).unwrap_err();
+        assert_eq!(err.message, crate::CONVERGE_MODAL_REFUSAL);
+        assert!(refuse_modal(&study()).is_ok());
     }
 
     #[test]
