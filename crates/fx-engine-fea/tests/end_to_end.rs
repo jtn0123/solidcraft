@@ -235,6 +235,32 @@ fn cad_to_worker_axial_bar_exact_gate() {
     let u_doubled = r3["summary"]["max_displacement_m"].as_f64().unwrap();
     assert!((u_doubled - 10e-6).abs() / 10e-6 < 1e-4, "doubled-load u mismatch: {u_doubled}");
 
+    // Verify cached binary 3D surface field exists and matches summary bounds.
+    let solve_hash = r3["staleness"]["solve_hash"].as_str().unwrap();
+    let sf =
+        fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cache_dir.to_string_lossy())).expect("cached surface_field.bin missing");
+    assert!(!sf.positions_m.is_empty() && !sf.tri_indices.is_empty());
+    assert!(((sf.max_displacement_m as f64) - u_doubled).abs() / u_doubled < 1e-3);
+
+    // Verify non-blocking off-thread FeaSolveJob works cleanly.
+    let study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().next().unwrap();
+    let mut job = fx_engine_fea::worker::FeaSolveJob::start(
+        s.doc.to_json(),
+        study,
+        solidcraft_exchange::Tolerance::default(),
+        Some(worker_bin.to_string_lossy().into_owned()),
+        Some(cache_dir.to_string_lossy().into_owned()),
+        true,
+    );
+    let completed = loop {
+        if let Some(res) = job.try_poll() {
+            break res.expect("async FeaSolveJob failed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(!completed.cached);
+    assert!(completed.surface_field.is_some());
+
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 

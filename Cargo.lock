@@ -2708,6 +2708,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fx-ui-fea"
+version = "0.65.0"
+dependencies = [
+ "cad-values",
+ "egui",
+ "fx-engine-fea",
+ "fx-fea-types",
+ "serde_json",
+ "solidcraft-engine",
+ "solidcraft-exchange",
+ "solidcraft-theme",
+ "solidcraft-ui-kit",
+ "solidcraft-ui-registry",
+ "solidcraft-viewport",
+ "solidcraft-viewport-gpu",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7256,6 +7274,7 @@ dependencies = [
  "egui-wgpu",
  "flate2",
  "fontdb",
+ "fx-ui-fea",
  "getrandom 0.2.17",
  "image",
  "log",

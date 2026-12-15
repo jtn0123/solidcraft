@@ -1,5 +1,6 @@
 {
   "en": {
+    "cmd.sim.panel": "Simulation Panel",
     "cmd.sim.ping": "Simulation Ping",
     "cmd.sim.solve": "Run Simulation Study",
     "cmd.sim.study.create": "Create Simulation Study",
@@ -8,6 +9,7 @@
     "cmd.sim.study.update": "Update Simulation Study"
   },
   "ar": {
+    "cmd.sim.panel": "لوحة المحاكاة",
     "cmd.sim.ping": "فحص المحاكاة",
     "cmd.sim.solve": "تشغيل دراسة المحاكاة",
     "cmd.sim.study.create": "إنشاء دراسة محاكاة",
@@ -16,6 +18,7 @@
     "cmd.sim.study.update": "تحديث دراسة محاكاة"
   },
   "he": {
+    "cmd.sim.panel": "חלונית סימולציה",
     "cmd.sim.ping": "בדיקת סימולציה",
     "cmd.sim.solve": "הרצת מחקר סימולציה",
     "cmd.sim.study.create": "יצירת מחקר סימולציה",
@@ -24,6 +27,7 @@
     "cmd.sim.study.update": "עדכון מחקר סימולציה"
   },
   "ja": {
+    "cmd.sim.panel": "シミュレーションパネル",
     "cmd.sim.ping": "シミュレーション接続確認",
     "cmd.sim.solve": "シミュレーションスタディを実行",
     "cmd.sim.study.create": "シミュレーションスタディを作成",
@@ -32,6 +36,7 @@
     "cmd.sim.study.update": "シミュレーションスタディを更新"
   },
   "vi": {
+    "cmd.sim.panel": "Bảng mô phỏng",
     "cmd.sim.ping": "Kiểm tra mô phỏng",
     "cmd.sim.solve": "Chạy nghiên cứu mô phỏng",
     "cmd.sim.study.create": "Tạo nghiên cứu mô phỏng",
@@ -40,6 +45,7 @@
     "cmd.sim.study.update": "Cập nhật nghiên cứu mô phỏng"
   },
   "zh": {
+    "cmd.sim.panel": "仿真面板",
     "cmd.sim.ping": "仿真连通性检查",
     "cmd.sim.solve": "运行仿真算例",
     "cmd.sim.study.create": "创建仿真算例",

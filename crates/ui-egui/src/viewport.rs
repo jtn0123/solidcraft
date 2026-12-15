@@ -1509,6 +1509,7 @@ fn base_scene_key_with_names(
     if thickness.is_some() {
         app.session.thickness_generation().hash(&mut h);
     }
+    crate::fx_fea_hook::scene_key(app).hash(&mut h);
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -4017,6 +4018,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
     control_nets(&mut sc, app);
+    crate::fx_fea_hook::draw(app, &mut sc);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
     for (i, block) in draws.iter().enumerate() {
@@ -4295,7 +4297,9 @@ fn body_scene(
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
     let visible = |b: &&solidcraft_engine::doc::ModelBody| {
-        (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
+        (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some())
+            && !app.preview.effective_replaced().contains(&b.name)
+            && !crate::fx_fea_hook::hides_body(app, &b.name)
     };
     let shown_names: Vec<&str> = st.bodies.iter().filter(visible).map(|b| b.name.as_str()).collect();
     let shown: Vec<&solidcraft_engine::doc::ModelBody> =
@@ -8379,7 +8383,8 @@ fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcr
 /// The section as the shader's clip plane (normal, d), zero when there is none.
 /// The surface analysis for the shader (see `gpu::Frame::analysis`).
 fn analysis_uniform(app: &SolveApp) -> [f32; 8] {
-    solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis_mode(), crate::access::map(app).as_ref())
+    let mode = app.session.analysis_mode().or_else(|| crate::fx_fea_hook::analysis_mode(app));
+    solidcraft_viewport_gpu::view::analysis_uniform(mode, crate::access::map(app).as_ref())
 }
 
 /// While a surface analysis has a colour key, what each of its colours means and
@@ -15634,6 +15639,7 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
     }
     crate::review_pins::poll(app, ui.ctx());
     crate::review_pins::show(app, ui, rect);
+    crate::fx_fea_hook::show(app, ui, rect);
     crate::navigation_bar_view::show(app, ui, rect);
 }
 

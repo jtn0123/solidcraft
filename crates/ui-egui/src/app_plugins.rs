@@ -9,6 +9,8 @@
 pub(crate) struct State {
     /// Design-change notifications for plugins ([`crate::plugin_events`]).
     pub(crate) events: crate::plugin_events::State,
+    /// FEA simulation workspace card & 3D contour overlay state ([`crate::fx_fea_hook`]).
+    pub(crate) fea: fx_ui_fea::State,
     /// Set by the desktop app ([`crate::SolveApp::share_plugin_grants`]): the approved plugin grants
     /// are kept in the plugins folder's grant store too, shared with the command line and headless MCP.
     pub(crate) grant_store: Option<solidcraft_engine::plugin::grant_store::Synced>,

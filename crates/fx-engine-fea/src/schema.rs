@@ -13,6 +13,24 @@ pub struct SimPingParams {
     pub worker_bin: Option<String>,
 }
 
+/// Parameters for `sim.panel`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimPanelParams {
+    /// Explicitly show (`true`) or hide (`false`) the Simulation panel; omit to toggle.
+    #[serde(default)]
+    pub visible: Option<bool>,
+}
+
+/// Result returned by `sim.panel`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimPanelResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Result returned by `sim.ping`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SimPingResult {

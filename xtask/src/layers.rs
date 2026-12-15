@@ -111,6 +111,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("fx-fea-types", Class::Layer(0)),
     ("fx-fea-exchange", Class::Layer(3)),
     ("fx-engine-fea", Class::Layer(4)),
+    ("fx-ui-fea", Class::Layer(5)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
@@ -212,6 +213,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["exchange", "fx-fea-exchange"],
     &["engine", "fx-engine-fea", "engine-app"],
     &["engine-app", "fx-engine-fea"],
+    &["fx-ui-fea", "ui-egui"],
     // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
     &["engine-app", "engine"],
 ];

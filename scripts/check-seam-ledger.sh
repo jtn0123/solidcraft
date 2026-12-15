@@ -30,7 +30,14 @@ ALLOWED_EXACT=(
   "crates/engine/src/cmd/mod.rs"
   "crates/engine-app/Cargo.toml"
   "crates/engine-app/src/lib.rs"
+  "crates/ui-egui/Cargo.toml"
+  "crates/ui-egui/src/app_plugins.rs"
+  "crates/ui-egui/src/fx_fea_hook.rs"
+  "crates/ui-egui/src/lib.rs"
+  "crates/ui-egui/src/toolbar.rs"
+  "crates/ui-egui/src/viewport.rs"
   "scripts/check-seam-ledger.sh"
+  "scripts/run-fea-dev.sh"
 )
 
 ALLOWED_PREFIXES=(

@@ -1,0 +1,560 @@
+//! Floating Simulation (FEA) workspace card rendered through `solidcraft_ui_kit::Container`.
+
+use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
+use fx_fea_types::{FeaStudy, WireConstraint, WireLoad, WireMaterial, WireMeshSettings};
+use serde_json::{Value, json};
+use solidcraft_engine::Session;
+use solidcraft_theme::Tokens;
+use solidcraft_ui_kit::frame::Side;
+use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
+
+use crate::overlay::{ResultQuantity, auto_deform_scale};
+use crate::{PickedFace, State, picked_faces};
+
+const PANEL_WIDTH: f32 = 312.0;
+
+struct MaterialPreset {
+    short: &'static str,
+    label: &'static str,
+    young_pa: f64,
+    poisson: f64,
+    density_kg_m3: f64,
+    yield_pa: f64,
+}
+
+const MATERIAL_PRESETS: &[MaterialPreset] = &[
+    MaterialPreset { short: "Steel", label: "Structural Steel", young_pa: 200e9, poisson: 0.30, density_kg_m3: 7850.0, yield_pa: 250e6 },
+    MaterialPreset { short: "Al 6061", label: "Aluminum 6061-T6", young_pa: 68.9e9, poisson: 0.33, density_kg_m3: 2700.0, yield_pa: 276e6 },
+    MaterialPreset { short: "Ti-6Al-4V", label: "Titanium Ti-6Al-4V", young_pa: 114e9, poisson: 0.34, density_kg_m3: 4430.0, yield_pa: 880e6 },
+    MaterialPreset { short: "ABS", label: "ABS Plastic", young_pa: 2.2e9, poisson: 0.35, density_kg_m3: 1050.0, yield_pa: 40e6 },
+];
+
+fn preset_material(idx: usize) -> WireMaterial {
+    let p = MATERIAL_PRESETS.get(idx).unwrap_or(&MATERIAL_PRESETS[0]);
+    WireMaterial {
+        name: p.label.to_owned(),
+        young_pa: p.young_pa,
+        poisson: p.poisson,
+        density_kg_m3: Some(p.density_kg_m3),
+        yield_pa: Some(p.yield_pa),
+    }
+}
+
+fn color32_from_rgb_f32(rgb: [f32; 3]) -> Color32 {
+    let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgb(u(rgb[0]), u(rgb[1]), u(rgb[2]))
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn format_scale(v: f64) -> String {
+    if v < 0.05 {
+        "0x".to_owned()
+    } else if v < 10.0 {
+        format!("{v:.1}x")
+    } else {
+        format!("{v:.0}x")
+    }
+}
+
+fn format_mm(v: f64) -> String {
+    if v <= 0.01 { "Auto".to_owned() } else { format!("{v:.1} mm") }
+}
+
+/// Show the floating Simulation card on the right side of the viewport.
+/// Returns `(command_id, params)` actions for the host `SolveApp` to execute.
+pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rect) -> Vec<(String, Value)> {
+    let mut actions: Vec<(String, Value)> = Vec::new();
+    if !st.open {
+        return actions;
+    }
+
+    let t = Tokens::get();
+    let top = rect.top() + t.space_8;
+    let bottom = (rect.bottom() - t.space_8).max(top + 160.0);
+    let left = (rect.right() - PANEL_WIDTH - t.space_8).max(rect.left() + t.space_8);
+    let right = (rect.right() - t.space_8).max(left + 200.0);
+    let bounds = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+    if !bounds.is_positive() || bounds.width() < 200.0 {
+        return actions;
+    }
+
+    let ctx = ui.ctx().clone();
+    let doc_data = fx_engine_fea::load_studies(&session.doc);
+    let studies = doc_data.studies;
+    if st.selected_study_id.as_ref().is_none_or(|id| !studies.iter().any(|s| s.id == *id)) {
+        st.selected_study_id = studies.first().map(|s| s.id.clone());
+    }
+
+    let bodies: Vec<String> = session.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
+    if st.draft_body.is_empty() || !bodies.iter().any(|b| b == &st.draft_body) {
+        st.draft_body = bodies.first().cloned().unwrap_or_default();
+    }
+
+    let picked = picked_faces(session);
+    let container = Container::floating_card(Surface::Panel);
+    let mut close_clicked = false;
+    let mut start_solve_study: Option<FeaStudy> = None;
+    let mut cancel_solve = false;
+    let mut rebuild_overlay_needed = false;
+
+    let shown = container
+        .area(Id::unique("fx_fea_simulation_panel"))
+        .movable(false)
+        .order(egui::Order::Middle)
+        .fixed_pos(bounds.min)
+        .constrain_to(bounds)
+        .show(&ctx, |ui| {
+            let frame = container.frame(&ctx, t.dialog_body, Side::Right).inner_margin(t.space_8);
+            container
+                .show_frame(ui, frame, bounds, |ui| {
+                    solidcraft_ui_kit::scope(ui, |ui| {
+                        ui.set_width(PANEL_WIDTH - 2.0 * t.space_8 - 2.0);
+                        ui.set_max_height(bounds.height() - 2.0 * t.space_8);
+
+                        // Header bar
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Simulation (FEA)").strong().color(t.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").backing_on_hover_text("Close Simulation panel").clicked() {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                            // 1. Study list + create new
+                            show_study_selector(st, &studies, &bodies, ui, &mut actions);
+
+                            // 2. Solve bar & results/legend right near the top when results exist
+                            if let Some(active) = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)) {
+                                ui.add_space(t.space_4);
+                                show_solve_bar(st, active, ui, &mut start_solve_study, &mut cancel_solve);
+                                show_results_section(st, ui, &mut rebuild_overlay_needed);
+                                ui.add_space(t.space_4);
+                                show_study_editor(st, active, &picked, ui, &mut actions);
+                            } else {
+                                show_results_section(st, ui, &mut rebuild_overlay_needed);
+                            }
+                        });
+                    })
+                })
+                .response
+                .rect
+        });
+
+    solidcraft_ui_registry::publish_rect("fx_fea:panel", shown.inner);
+
+    if close_clicked {
+        actions.push(("sim.panel".to_owned(), json!({"visible": false})));
+    }
+    if cancel_solve {
+        st.cancel_job();
+    }
+    if let Some(study) = start_solve_study {
+        st.start_job(session, study);
+        ctx.request_repaint();
+    }
+    if rebuild_overlay_needed {
+        st.rebuild_overlay();
+        ctx.request_repaint();
+    }
+    actions
+}
+
+fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    ui.label(RichText::new("Studies").strong().size(t.font_small).color(t.text_dim));
+
+    if studies.is_empty() {
+        ui.label(RichText::new("No studies yet. Create one below.").size(t.font_small).color(t.text_dim));
+    } else {
+        for study in studies {
+            let selected = st.selected_study_id.as_deref() == Some(study.id.as_str());
+            ui.horizontal(|ui| {
+                let text = format!("{} ({})", study.name, study.body);
+                if ui.selectable_label(selected, text).clicked() {
+                    st.selected_study_id = Some(study.id.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").backing_on_hover_text("Delete study").clicked() {
+                        actions.push(("sim.study.delete".to_owned(), json!({"id": study.id})));
+                    }
+                });
+            });
+        }
+    }
+
+    ui.add_space(t.space_4);
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut st.draft_study_name).desired_width(120.0).hint_text("Study name"));
+        let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
+        if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text("Create a static FEA study on the active body").clicked() {
+            let body = st.draft_body.clone();
+            let mat = preset_material(st.draft_material_idx);
+            let name = st.draft_study_name.trim().to_owned();
+            actions.push((
+                "sim.study.create".to_owned(),
+                json!({
+                    "name": name,
+                    "body": body,
+                    "material": mat,
+                    "mesh": WireMeshSettings::default()
+                }),
+            ));
+        }
+    });
+    if bodies.len() > 1 {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Body:").size(t.font_small).color(t.text_dim));
+            for b in bodies {
+                if ui.selectable_label(st.draft_body == *b, b).clicked() {
+                    st.draft_body = b.clone();
+                }
+            }
+        });
+    }
+}
+
+fn show_study_editor(st: &mut State, study: &FeaStudy, picked: &[PickedFace], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    ui.separator();
+
+    // Material preset selector
+    ui.label(RichText::new("Material").strong().size(t.font_small).color(t.text_dim));
+    ui.label(
+        RichText::new(format!(
+            "{}  (E={:.1} GPa, ν={:.2}{})",
+            study.material.name,
+            study.material.young_pa * 1e-9,
+            study.material.poisson,
+            study.material.yield_pa.map(|y| format!(", σy={:.0} MPa", y * 1e-6)).unwrap_or_default()
+        ))
+        .size(t.font_small)
+        .color(t.text),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (idx, preset) in MATERIAL_PRESETS.iter().enumerate() {
+            if ui.selectable_label(study.material.name == preset.label, preset.short).clicked() {
+                st.draft_material_idx = idx;
+                actions.push((
+                    "sim.study.update".to_owned(),
+                    json!({
+                        "id": study.id,
+                        "material": preset_material(idx)
+                    }),
+                ));
+            }
+        }
+    });
+
+    // Mesh size control
+    ui.add_space(t.space_4);
+    ui.label(RichText::new("Mesh (Tet10)").strong().size(t.font_small).color(t.text_dim));
+    let mut mesh_mm = study.mesh.target_size_m.map_or(0.0, |m| m * 1000.0);
+    let slider_opts = Slider { format: format_mm, ..Default::default() };
+    let mesh_resp = solidcraft_ui_kit::slider(ui, &mut mesh_mm, 0.0..=25.0, slider_opts);
+    if mesh_resp.drag_stopped() || (mesh_resp.changed() && !mesh_resp.dragged()) {
+        let target_size_m = (mesh_mm > 0.05).then_some(mesh_mm * 1e-3);
+        let mut next_mesh = study.mesh.clone();
+        next_mesh.target_size_m = target_size_m;
+        actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
+    }
+
+    // Shared face picker status
+    ui.add_space(t.space_4);
+    ui.separator();
+    let matching_faces: Vec<&PickedFace> = picked.iter().filter(|f| f.body == study.body).collect();
+    ui.label(RichText::new("Boundary Conditions & Loads").strong().size(t.font_small).color(t.text_dim));
+    if matching_faces.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Pick face(s) on `{}` in the 3D viewport to bind supports or loads.", study.body))
+                    .size(t.font_small)
+                    .color(t.text_dim),
+            )
+            .wrap(),
+        );
+    } else {
+        let summary: Vec<String> =
+            matching_faces.iter().map(|f| if f.inferred { format!("{} (inferred)", f.face_name) } else { f.face_name.clone() }).collect();
+        ui.add(egui::Label::new(RichText::new(format!("Selected: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
+    }
+
+    let face_names: Vec<String> = matching_faces.iter().map(|f| f.face_name.clone()).collect();
+    let has_picks = !face_names.is_empty();
+
+    // Quick binding actions
+    ui.horizontal(|ui| {
+        if ui.add_enabled(has_picks, egui::Button::new("+ Fixed Support")).backing_on_hover_text("Fix XYZ displacement on selected faces").clicked() {
+            let mut next = study.constraints.clone();
+            next.push(WireConstraint::Fixed { name: format!("Fixed {}", next.len() + 1), face_names: face_names.clone() });
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+        }
+        let has_gravity = study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. }));
+        let grav_label = if has_gravity { "- Gravity" } else { "+ Gravity" };
+        if ui.button(grav_label).backing_on_hover_text("Toggle -9.80665 m/s² Z gravity load").clicked() {
+            let mut next = study.loads.clone();
+            if has_gravity {
+                next.retain(|l| !matches!(l, WireLoad::Gravity { .. }));
+            } else {
+                next.push(WireLoad::Gravity { name: "Gravity".to_owned(), acceleration_m_s2: [0.0, 0.0, -9.80665] });
+            }
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+        }
+    });
+
+    // Force input row
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("F (N):").size(t.font_small).color(t.text_dim));
+        ui.add(egui::DragValue::new(&mut st.draft_force_n[0]).speed(10.0).prefix("X:"));
+        ui.add(egui::DragValue::new(&mut st.draft_force_n[1]).speed(10.0).prefix("Y:"));
+        ui.add(egui::DragValue::new(&mut st.draft_force_n[2]).speed(10.0).prefix("Z:"));
+        if ui
+            .add_enabled(has_picks, egui::Button::new("+ Force"))
+            .backing_on_hover_text("Apply total force vector distributed across selected faces")
+            .clicked()
+        {
+            let mut next = study.loads.clone();
+            next.push(WireLoad::ForceOnFaces {
+                name: format!("Force {}", next.len() + 1),
+                face_names: face_names.clone(),
+                force_n: st.draft_force_n,
+            });
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+        }
+    });
+
+    // Pressure input row
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("P (MPa):").size(t.font_small).color(t.text_dim));
+        ui.add(egui::DragValue::new(&mut st.draft_pressure_mpa).speed(0.5));
+        if ui
+            .add_enabled(has_picks, egui::Button::new("+ Pressure"))
+            .backing_on_hover_text("Apply uniform normal pressure on selected faces")
+            .clicked()
+        {
+            let mut next = study.loads.clone();
+            next.push(WireLoad::Pressure { name: format!("Pressure {}", next.len() + 1), face_names, pressure_pa: st.draft_pressure_mpa * 1e6 });
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+        }
+    });
+
+    // Existing constraints list
+    if !study.constraints.is_empty() {
+        ui.add_space(t.space_4);
+        let mut remove_idx: Option<usize> = None;
+        for (i, c) in study.constraints.iter().enumerate() {
+            let desc = match c {
+                WireConstraint::Fixed { name, face_names } => format!("Fixed `{name}`: {}", face_names.join(", ")),
+                WireConstraint::Displacement { name, face_names, .. } => format!("Disp `{name}`: {}", face_names.join(", ")),
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").clicked() {
+                        remove_idx = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(idx) = remove_idx {
+            let mut next = study.constraints.clone();
+            if idx < next.len() {
+                next.remove(idx);
+                actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
+            }
+        }
+    }
+
+    // Existing loads list
+    if !study.loads.is_empty() {
+        let mut remove_idx: Option<usize> = None;
+        for (i, load) in study.loads.iter().enumerate() {
+            let desc = match load {
+                WireLoad::ForceOnFaces { name, face_names, force_n } => {
+                    format!("Force `{name}` [{:.0},{:.0},{:.0}] N: {}", force_n[0], force_n[1], force_n[2], face_names.join(", "))
+                }
+                WireLoad::Pressure { name, face_names, pressure_pa } => {
+                    format!("Pressure `{name}` {:.2} MPa: {}", pressure_pa * 1e-6, face_names.join(", "))
+                }
+                WireLoad::Gravity { name, .. } => format!("Gravity `{name}`"),
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(desc).size(t.font_small).color(t.text)).wrap());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").clicked() {
+                        remove_idx = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(idx) = remove_idx {
+            let mut next = study.loads.clone();
+            if idx < next.len() {
+                next.remove(idx);
+                actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
+            }
+        }
+    }
+}
+
+fn show_solve_bar(st: &State, study: &FeaStudy, ui: &mut egui::Ui, start_solve_study: &mut Option<FeaStudy>, cancel_solve: &mut bool) {
+    let t = Tokens::get();
+    ui.separator();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (st, study, start_solve_study, cancel_solve);
+        ui.label(RichText::new("Native fea-worker is required to solve (browser solve not yet available).").size(t.font_small).color(t.text_dim));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if st.is_running() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Solving in fea-worker…").color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        *cancel_solve = true;
+                    }
+                });
+            });
+        } else {
+            let ready = !study.constraints.is_empty() && !study.loads.is_empty();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Solve Study"))
+                    .backing_on_hover_text("Mesh and run linear static FEA in fea-worker")
+                    .clicked()
+                {
+                    *start_solve_study = Some(study.clone());
+                }
+                if !ready {
+                    ui.label(RichText::new("Add >=1 support & >=1 load").size(t.font_small).color(t.text_dim));
+                }
+            });
+        }
+    }
+}
+
+fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_needed: &mut bool) {
+    let t = Tokens::get();
+
+    if let Some(err) = &st.last_error {
+        ui.add_space(t.space_4);
+        ui.add(egui::Label::new(RichText::new(err).size(t.font_small).color(t.error)).wrap());
+    }
+
+    let Some(res) = st.last_result.clone() else {
+        return;
+    };
+
+    ui.add_space(t.space_4);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Results").strong().size(t.font_small).color(t.text_dim));
+        if res.cached {
+            ui.label(RichText::new("(cached)").size(t.font_small).color(t.text_dim));
+        }
+    });
+
+    if !res.inferred_face_warnings.is_empty() {
+        for warn in &res.inferred_face_warnings {
+            ui.add(egui::Label::new(RichText::new(format!("Warning: {warn}")).size(t.font_small).color(t.warning)).wrap());
+        }
+    }
+
+    let sum = &res.summary;
+    ui.label(
+        RichText::new(format!(
+            "Max von Mises: {:.3} MPa{}",
+            sum.max_von_mises_pa * 1e-6,
+            sum.min_safety_factor.map(|sf| format!("  (SF {:.2})", sf)).unwrap_or_default()
+        ))
+        .size(t.font_small)
+        .color(t.text),
+    );
+    ui.label(RichText::new(format!("Max Displacement: {:.6} mm", sum.max_displacement_m * 1e3)).size(t.font_small).color(t.text));
+    ui.label(
+        RichText::new(format!(
+            "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
+            sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+        ))
+        .size(t.font_small)
+        .color(t.text_dim),
+    );
+    ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
+
+    if res.surface_field.is_some() {
+        ui.add_space(t.space_4);
+        if ui.checkbox(&mut st.show_overlay, "Show 3D Contour Overlay").changed() {
+            st.bump_revision();
+        }
+        if st.show_overlay {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(st.quantity == ResultQuantity::VonMisesMpa, "von Mises").clicked() {
+                    st.quantity = ResultQuantity::VonMisesMpa;
+                    *rebuild_overlay_needed = true;
+                }
+                if ui.selectable_label(st.quantity == ResultQuantity::DisplacementMm, "Displacement").clicked() {
+                    st.quantity = ResultQuantity::DisplacementMm;
+                    *rebuild_overlay_needed = true;
+                }
+            });
+
+            // Deformation scale slider
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Deform:").size(t.font_small).color(t.text_dim));
+                if let Some(sf) = &res.surface_field
+                    && ui.small_button("Auto").clicked()
+                {
+                    st.deform_scale = auto_deform_scale(sf);
+                    *rebuild_overlay_needed = true;
+                }
+                if ui.small_button("0x").clicked() {
+                    st.deform_scale = 0.0;
+                    *rebuild_overlay_needed = true;
+                }
+            });
+            let max_slider = st.deform_scale.max(500.0);
+            let mut scale_f64 = f64::from(st.deform_scale);
+            let slider_opts = Slider { format: format_scale, ..Default::default() };
+            if solidcraft_ui_kit::slider(ui, &mut scale_f64, 0.0..=f64::from(max_slider), slider_opts).changed() {
+                st.deform_scale = scale_f64 as f32;
+                *rebuild_overlay_needed = true;
+            }
+
+            // Theme-token continuous color ramp legend bar
+            if let Some(overlay) = &st.cached_overlay {
+                draw_legend_bar(ui, overlay.low, overlay.high, overlay.quantity);
+            }
+        }
+    }
+}
+
+fn draw_legend_bar(ui: &mut egui::Ui, low: f32, high: f32, qty: ResultQuantity) {
+    let t = Tokens::get();
+    let ramp = t.analysis.curvature;
+    let bar_size = Vec2::new(ui.available_width().max(120.0), 12.0);
+    let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+    let painter = ui.painter();
+    let steps = 24usize;
+    let step_w = rect.width() / steps as f32;
+    for i in 0..steps {
+        let u = (i as f32 + 0.5) / steps as f32;
+        let rgb = if u < 0.5 { lerp_rgb(ramp[0], ramp[1], u * 2.0) } else { lerp_rgb(ramp[1], ramp[2], (u - 0.5) * 2.0) };
+        let seg = Rect::from_min_max(pos2(rect.left() + i as f32 * step_w, rect.top()), pos2(rect.left() + (i + 1) as f32 * step_w, rect.bottom()));
+        painter.rect_filled(seg, 0.0, color32_from_rgb_f32(rgb));
+    }
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{low:.3} {}", qty.unit())).size(t.font_small).color(t.text_dim));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("{high:.3} {}", qty.unit())).size(t.font_small).color(t.text_dim));
+        });
+    });
+}

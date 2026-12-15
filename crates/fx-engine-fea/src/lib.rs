@@ -25,10 +25,12 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimPingParams, SimPingResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams,
-    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
+    SimPanelParams, SimPanelResult, SimPingParams, SimPingResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult,
+    SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult,
 };
+use crate::worker::{CancelHandle, CompletedSolve};
 
+const PANEL_CMD: &str = "sim.panel";
 const PING_CMD: &str = "sim.ping";
 const LIST_CMD: &str = "sim.study.list";
 const CREATE_CMD: &str = "sim.study.create";
@@ -36,6 +38,7 @@ const UPDATE_CMD: &str = "sim.study.update";
 const DELETE_CMD: &str = "sim.study.delete";
 const SOLVE_CMD: &str = "sim.solve";
 
+const PANEL_CONTRACT: TypedContract<SimPanelParams> = TypedContract::new();
 const PING_CONTRACT: TypedContract<SimPingParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<SimStudyListParams> = TypedContract::new();
 const CREATE_CONTRACT: TypedContract<SimStudyCreateParams> = TypedContract::new();
@@ -49,6 +52,15 @@ const MAX_THREADS_LIMIT: usize = 256;
 
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new(PANEL_CMD, "Simulation Panel", solidcraft_engine::checked!("sim.panel", run_panel))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .any_part()
+        .contract(&PANEL_CONTRACT)
+        .output(output_schema_for::<SimPanelResult>)
+        .params("visible? (true|false; omit to toggle) -> visible?"),
     CommandSpec::new(PING_CMD, "Simulation Ping", solidcraft_engine::checked!("sim.ping", run_ping))
         .icon("settings")
         .read_only()
@@ -290,6 +302,11 @@ fn slugify_id(name: &str) -> String {
     if trimmed.is_empty() { "study".to_owned() } else { trimmed.to_owned() }
 }
 
+fn run_panel(_s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimPanelParams = parse_params(PANEL_CMD, p)?;
+    reply(PANEL_CMD, SimPanelResult { visible: params.visible, param_warnings: Vec::new() })
+}
+
 fn run_ping(_s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimPingParams = parse_params(PING_CMD, p)?;
     let (worker_available, worker_path, cache_dir) = worker::probe_runtime(params.worker_bin.as_deref());
@@ -446,6 +463,50 @@ fn check_face_bindings(study: &FeaStudy, face_inferred: &BTreeMap<&str, bool>) -
     Ok(inferred_warnings)
 }
 
+/// Read stored FEA studies from a document's `com.jtn0123.fea` metadata (defaults to empty if absent or invalid).
+#[must_use]
+pub fn load_studies(doc: &solidcraft_doc::Document) -> FeaDocumentData {
+    doc.metadata.get(FEA_METADATA_KEY).and_then(|raw| serde_json::from_value(raw.clone()).ok()).unwrap_or_default()
+}
+
+/// Core study pipeline (safe to call off the window thread via [`worker::FeaSolveJob`]).
+pub fn run_study_pipeline(
+    doc_json: &str,
+    study: &FeaStudy,
+    tolerance: Tolerance,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    bypass_cache: bool,
+    cancel: Option<&CancelHandle>,
+) -> std::result::Result<CompletedSolve, String> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err("simulation cancelled".into());
+    }
+    let opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]).with_tolerance(tolerance);
+    let snapshot = solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| format!("exchange snapshot failed: {e}"))?;
+    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| format!("exchange adaptation failed: {e}"))?;
+
+    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
+    let inferred_face_warnings = check_face_bindings(study, &face_inferred)?;
+
+    let staleness = compute_staleness_keys(&adapted.geometry_hash, study);
+    let job = WireJob {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: staleness.solve_hash.clone(),
+        study_id: study.id.clone(),
+        geometry: adapted.geometry,
+        material: study.material.clone(),
+        mesh: study.mesh.clone(),
+        constraints: study.constraints.clone(),
+        loads: study.loads.clone(),
+        limits: study.limits.clone(),
+    };
+
+    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel)?;
+
+    Ok(CompletedSolve { study_id: study.id.clone(), body: adapted.body_name, cached, staleness, inferred_face_warnings, summary, surface_field })
+}
+
 fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimSolveParams = parse_params(SOLVE_CMD, p)?;
     validate_non_empty_text(SOLVE_CMD, "study_id", &params.study_id)?;
@@ -467,49 +528,28 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
         study.limits.max_threads = Some(t);
     }
 
-    // Export through solidcraft-exchange with mass properties enabled and record disabled (Phase 1 rule).
-    let mut opts = Options::default().with_mass(true).with_bodies(vec![BodyName(study.body.clone())]);
-    if let Some(rel) = params.tolerance_relative {
-        opts = opts.with_tolerance(Tolerance::Relative(rel));
+    let tolerance = if let Some(rel) = params.tolerance_relative {
+        Tolerance::Relative(rel)
     } else if let Some(abs_mm) = params.tolerance_absolute_mm {
-        opts = opts.with_tolerance(Tolerance::Absolute(abs_mm));
-    }
-
-    let doc_json = s.doc.to_json();
-    let snapshot =
-        solidcraft_exchange::snapshot(doc_json.as_bytes(), &opts).map_err(|e| EngineError::Other(format!("exchange snapshot failed: {e}")))?;
-
-    let adapted = adapt_snapshot_body(&snapshot, Some(&study.body)).map_err(|e| EngineError::Other(format!("exchange adaptation failed: {e}")))?;
-
-    let face_inferred: BTreeMap<&str, bool> = adapted.geometry.faces.iter().map(|f| (f.persistent_name.as_str(), f.inferred)).collect();
-    let inferred_face_warnings = check_face_bindings(&study, &face_inferred).map_err(|msg| bad(SOLVE_CMD, msg))?;
-
-    let staleness = compute_staleness_keys(&adapted.geometry_hash, &study);
-    let job = WireJob {
-        protocol_version: PROTOCOL_VERSION,
-        job_id: staleness.solve_hash.clone(),
-        study_id: study.id.clone(),
-        geometry: adapted.geometry,
-        material: study.material.clone(),
-        mesh: study.mesh.clone(),
-        constraints: study.constraints.clone(),
-        loads: study.loads.clone(),
-        limits: study.limits.clone(),
+        Tolerance::Absolute(abs_mm)
+    } else {
+        Tolerance::default()
     };
 
-    let (summary, cached) =
-        worker::execute_job(&job, &staleness.solve_hash, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache)
-            .map_err(EngineError::Other)?;
+    let doc_json = s.doc.to_json();
+    let completed =
+        run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None)
+            .map_err(|msg| if msg.contains("never auto-repaired") { bad(SOLVE_CMD, msg) } else { EngineError::Other(msg) })?;
 
     reply(
         SOLVE_CMD,
         SimSolveResult {
-            study_id: study.id,
-            body: adapted.body_name,
-            cached,
-            staleness,
-            inferred_face_warnings,
-            summary,
+            study_id: completed.study_id,
+            body: completed.body,
+            cached: completed.cached,
+            staleness: completed.staleness,
+            inferred_face_warnings: completed.inferred_face_warnings,
+            summary: completed.summary,
             param_warnings: Vec::new(),
         },
     )

@@ -1,0 +1,33 @@
+[package]
+include = ["**"]
+name = "fx-ui-fea"
+description = "SolidCraft FEA Simulation workspace card, shared face binding, and 3D contour overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship; off in the kernel stub build (`cargo xtask kernel-stub`).
+solidcore = [
+    "fx-engine-fea/solidcore",
+    "solidcraft-engine/solidcore",
+    "solidcraft-exchange/solidcore",
+]
+
+[dependencies]
+cad-values = { workspace = true }
+egui = { workspace = true }
+fx-engine-fea = { workspace = true }
+fx-fea-types = { workspace = true }
+serde_json = { workspace = true }
+solidcraft-engine = { workspace = true }
+solidcraft-exchange = { workspace = true }
+solidcraft-theme = { workspace = true }
+solidcraft-ui-kit = { workspace = true }
+solidcraft-ui-registry = { workspace = true }
+solidcraft-viewport = { workspace = true }
+solidcraft-viewport-gpu = { workspace = true }

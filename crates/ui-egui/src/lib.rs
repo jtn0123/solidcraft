@@ -144,6 +144,7 @@ pub mod fonts;
 pub mod forms_prototype;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
+pub(crate) mod fx_fea_hook;
 pub mod gizmo;
 pub mod gpu;
 pub mod help;
@@ -2781,6 +2782,8 @@ impl SolveApp {
                     }
                 }
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
+                "sim.panel" => fx_fea_hook::set_open(self, v.get("visible").and_then(Value::as_bool)),
+                "sim.solve" => fx_fea_hook::load_command_result(self, v),
                 "view.next_tab" | "view.previous_tab" => {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
@@ -5910,6 +5913,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        fx_fea_hook::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);

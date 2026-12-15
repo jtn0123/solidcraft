@@ -80,6 +80,7 @@ solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 fx-fea-types = { path = "crates/fx-fea-types" }
 fx-fea-exchange = { path = "crates/fx-fea-exchange", default-features = false }
 fx-engine-fea = { path = "crates/fx-engine-fea", default-features = false }
+fx-ui-fea = { path = "crates/fx-ui-fea", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
