@@ -1,20 +1,30 @@
 name: SolidCraft FEA Checks
 
 # The fork's own CI, in parallel jobs so a one-line FEA mistake surfaces in minutes, not after an
-# hour of upstream-wide guardrails:
-#   checks     seam ledger (against tangency-labs/solidcraft main), scripts, skills, layers, lists,
-#              translations (catalogs only)                                   ~5 min
-#   shared     `cargo xtask shared`, the shared crates in scratch workspaces   ~25-30 min cold
-#   wasm       `cargo xtask wasm`                                              ~10 min cold
-#   clippy     FEA crates and every upstream crate that carries the seam       ~15-20 min cold
-#   fea        FEA unit tests and the end-to-end tests against the pinned fea-worker, one build
-#   ui         viewport/viewport-gpu tests on lavapipe+llvmpipe                ~5 min
-# The ui-egui seam tests and the command-label check build the whole app (crates/ui-egui is over
-# 600k lines, and rust-cache never keeps workspace crates), which takes well over an hour on a
-# 4-core runner, so they have their own workflow, fx-fea-ui.yml, that runs only when they could fail.
-# Every job's cache is saved even when the job fails (cache-on-failure), so a red run still warms
-# the next one. Only runs on `sim` save caches; pull requests into `sim` restore them read-only,
-# which keeps the fork inside GitHub's 10 GB cache budget.
+# hour of upstream-wide guardrails. `changes` looks at what a push or pull request touched and the
+# other jobs run only when they could fail ("FEA" below means crates/fx-* and the fork's own files;
+# "upstream" means any other code, which is what an upstream merge or a seam edit changes):
+#   checks     seam ledger (against tangency-labs/solidcraft main), scripts, skills, layers,
+#              lists, translations (catalogs only)                       always       ~5 min
+#   fea        every FEA crate and engine-app in one build, then the     any code
+#              end-to-end tests against the pinned fea-worker
+#   clippy     FEA crates and every upstream crate that carries the seam any code     ~11 min
+#   wasm       `cargo xtask wasm`                                        any code     ~6 min
+#   shared     `cargo xtask shared`, shared crates in scratch workspaces upstream     ~22 min
+#   viewport   viewport/viewport-gpu tests on lavapipe+llvmpipe          upstream     ~6 min
+#   ui-egui    the ui-egui seam tests (Simulate tab, hook, tab tables)   upstream, fx-ui-fea
+#   labels     every command label has an English catalog entry; builds  upstream, FEA commands,
+#              solidcraft-cli                                            locales
+# A change to Cargo.toml, Cargo.lock, the toolchain or this file counts as upstream. Scheduled and
+# manual runs run everything; so does a push whose previous commit cannot be fetched.
+#
+# Compiler caches. rust-cache keeps only third-party crates, never workspace crates, so the jobs
+# that build the app (fea, ui-egui, labels) would recompile all of SolidCraft on every run. Those
+# three use sccache, which caches every crate it can (not test binaries, build scripts or proc
+# macros), so a push that changes only crates/fx-* reuses upstream's compiled crates. Each keeps
+# its sccache folder in the Actions cache under `fx-sccache-<job>-<run>` and deletes its older
+# entries after saving, so the fork stays inside GitHub's 10 GB per repository; rust-cache keeps
+# only their cargo registry. Only runs on `sim` save caches; pull requests restore them read-only.
 # Upstream merges are rehearsed weekly by fx-upstream-merge.yml (docs/fork-merge-runbook.md).
 
 on:
@@ -22,6 +32,8 @@ on:
     branches: [sim]
   pull_request:
     branches: [sim]
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -38,8 +50,65 @@ env:
   RUST_MIN_STACK: "8388608"
   UPSTREAM_URL: https://github.com/tangency-labs/solidcraft
   WORKER_URL: https://github.com/jtn0123/fea-worker
+  SCCACHE_DIR: /home/runner/.cache/sccache
+  SCCACHE_CACHE_SIZE: 3G
+  # sccache's server stops after 10 idle minutes by default; the statistics step needs it alive.
+  SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      upstream: ${{ steps.diff.outputs.upstream }}
+      uiegui: ${{ steps.diff.outputs.uiegui }}
+      labels: ${{ steps.diff.outputs.labels }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Classify the changed files
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          everything() {
+            for k in code upstream uiegui labels; do echo "$k=true" >> "$GITHUB_OUTPUT"; done
+            echo "Running every job: $1"
+            exit 0
+          }
+          case "$EVENT" in
+            push) base="$BEFORE" ;;
+            pull_request) base="$PR_BASE" ;;
+            *) everything "a $EVENT run" ;;
+          esac
+          if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || [[ "$base" =~ ^0+$ ]]; then everything "no previous commit"; fi
+          # Two trees are all a diff needs, so one shallow fetch of the base is enough.
+          git fetch -q --no-tags --depth=1 origin "$base" || everything "previous commit $base cannot be fetched"
+          git diff --name-only "$base" HEAD > "$RUNNER_TEMP/changed.txt" || everything "the diff failed"
+          echo "$(wc -l < "$RUNNER_TEMP/changed.txt") file(s) changed since ${base:0:10}"
+
+          any() { grep -Eq "$1" "$RUNNER_TEMP/changed.txt" && echo true || echo false; }
+          # A file outside $1 changed.
+          other() { grep -Evq "$1" "$RUNNER_TEMP/changed.txt" && echo true || echo false; }
+          docs='\.md$|^docs/|^skills/|^\.agents/|^LICENSE'
+          fork='^crates/fx-|^\.github/workflows/fx-|^scripts/(check-seam-ledger|run-fea-dev|bundle-fea-macos)\.sh$|^assets/locales/pending/fx-|^attribution/pending/fx-'
+          global='^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/fx-fea\.yml)$|^\.cargo/'
+
+          code=$(other "$docs")
+          upstream=$(other "$docs|$fork")
+          [ "$(any "$global")" = true ] && upstream=true
+          uiegui=$upstream; [ "$(any '^crates/fx-ui-fea/')" = true ] && uiegui=true
+          labels=$upstream; [ "$(any '^crates/fx-engine-fea/src/(lib|jobs)\.rs$|^assets/locales/')" = true ] && labels=true
+          [ "$upstream" = true ] && code=true
+          {
+            echo "code=$code"; echo "upstream=$upstream"; echo "uiegui=$uiegui"; echo "labels=$labels"
+          } | tee -a "$GITHUB_OUTPUT"
+
   checks:
     name: Seam ledger and repository checks
     runs-on: ubuntu-latest
@@ -98,12 +167,14 @@ jobs:
         run: cargo xtask lists
 
       # Catalog coverage only, as upstream's repository checks run it. The command labels need
-      # the app's command table: the `ui` job builds solidcraft-cli and checks them there.
+      # the app's command table: the `labels` job builds solidcraft-cli and checks them there.
       - name: Translations in the complete catalogs
         run: cargo xtask i18n --check --no-registry
 
   shared:
     name: Shared crates build on their own (xtask shared)
+    needs: changes
+    if: needs.changes.outputs.upstream == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -124,12 +195,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/sim' }}
 
       # Builds and tests each shared crate in a scratch workspace under target/ (ci profile), so a
-      # fork change that makes a shared crate depend on the rest of the workspace fails here.
+      # change that makes a shared crate depend on the rest of the workspace fails here. No shared
+      # crate depends on crates/fx-*, so a change only there cannot fail this job.
       - name: Shared crates build on their own
         run: cargo xtask shared
 
   wasm:
     name: Web build (wasm32)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -151,6 +225,8 @@ jobs:
 
   clippy:
     name: Clippy (FEA crates and the seam crates)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -172,6 +248,8 @@ jobs:
 
       # The `ci` profile, as upstream's Native Linux Clippy runs it, so upstream code in the seam
       # crates (ui-egui, engine-app, viewport, viewport-gpu) is linted exactly as upstream lints it.
+      # --all-targets also compiles ui-egui's tests, so a fx-* change that breaks the hook's build
+      # fails here even when the ui-egui job is skipped.
       - name: Clippy on FEA crates and the seam crates
         run: >
           cargo clippy --locked --profile ci
@@ -181,19 +259,25 @@ jobs:
           --all-targets -- -D warnings
 
   fea:
-    name: FEA unit and cross-repo end-to-end tests
+    name: FEA, engine-app and cross-repo end-to-end tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write # deletes this job's older compiler caches
     env:
       WORKER_DIR: ${{ github.workspace }}/../fea-worker
+      RUSTC_WRAPPER: sccache
+      SCCACHE_KEY: fx-sccache-fea-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       # The worker revision is pinned in crates/fx-engine-fea/fea-worker.rev, so an old sim commit
       # re-runs against the worker it was tested with, and a worker push cannot turn sim red.
-      # Cloned outside the workspace so no SolidCraft check ever sees its files. Before the cache
-      # step: the cache restores the worker's target/ into this folder.
+      # Cloned outside the workspace so no SolidCraft check ever sees its files.
       - name: Check out the pinned fea-worker
         run: |
           rev="$(grep -Ev '^[[:space:]]*(#|$)' crates/fx-engine-fea/fea-worker.rev | head -n 1 | tr -d '[:space:]')"
@@ -223,15 +307,31 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cd "$WORKER_DIR" && (rustup show active-toolchain || rustup toolchain install)
 
-      - name: Cache cargo build
+      - name: Cache the cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: fx-fea
-          cache-on-failure: true
+          cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/sim' }}
-          workspaces: |
-            . -> target
-            ${{ github.workspace }}/../fea-worker -> target
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+          restore-keys: fx-sccache-fea-
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        # A failed download of sccache must not fail the build.
+        continue-on-error: true
+
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       - name: Build fea-worker (release)
         run: |
@@ -239,27 +339,46 @@ jobs:
           cargo build --locked --release
           echo "FX_FEA_WORKER_BIN=$WORKER_DIR/target/release/fea-worker" >> "$GITHUB_ENV"
 
-      # One cargo invocation for every FEA crate, so the shared code (the kernel, the engine,
-      # engine-app with fx-ui-fea's `test-support` feature) compiles once with one feature set.
-      # Three separate invocations rebuilt it three times (25 + 19 + 16 minutes cold); the tests
-      # themselves take seconds. Covers Phases 0-4 (wire protocol and FXSF goldens, exchange, study
-      # CRUD, assemblies and ties, thermal, nonlinear, transient and harmonic contracts, mesh
-      # convergence, reports, VTU export, the Simulation panel) and `fx-engine-fea`'s
-      # `tests/end_to_end.rs`, which drives the real `fea-worker` binary built above.
-      - name: FEA unit and cross-repo end-to-end tests
-        run: cargo test --locked -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
+      # One cargo invocation for every FEA crate and engine-app, so the shared code (the kernel,
+      # the engine, engine-app with fx-ui-fea's `test-support` feature) compiles once with one
+      # feature set; separate invocations rebuilt it three times. Covers Phases 0-4 (wire protocol
+      # and FXSF goldens, exchange, study CRUD, assemblies and ties, thermal, nonlinear, transient
+      # and harmonic contracts, mesh convergence, reports, VTU export, the Simulation panel),
+      # engine-app's "fea" family install, and `fx-engine-fea`'s `tests/end_to_end.rs`, which
+      # drives the real `fea-worker` binary built above.
+      - name: FEA, engine-app and cross-repo end-to-end tests
+        run: cargo test --locked -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app
 
-  ui:
+      - name: Compiler cache statistics
+        if: always()
+        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
+
+      - name: Save the compiler cache
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+
+      - name: Delete this job's older compiler caches
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key fx-sccache-fea- --limit 100 --json id,key \
+            -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+
+  viewport:
     name: Viewport shader and analysis tests
+    needs: changes
+    if: needs.changes.outputs.upstream == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # viewport-gpu's offscreen tests (and any ui-egui test that draws) run on Mesa's lavapipe
-      # (software Vulkan); a test that would skip for want of an adapter fails instead.
+      # viewport-gpu's offscreen tests run on Mesa's lavapipe (software Vulkan); a test that would
+      # skip for want of an adapter fails instead.
       VIEWPORT_TEST_GPU: software
       VIEWPORT_TEST_REQUIRE_GPU: "1"
-      SOLIDCRAFT_GPU: software
-      SOLIDCRAFT_REQUIRE_GPU: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -286,8 +405,166 @@ jobs:
 
       # Built with the `ci` profile, as upstream's test job does. The scalar-field (contour,
       # isoline, safety factor, ghost) shader and its uniform layout: naga validation, the OpenGL
-      # fragment-shader rules and the offscreen draws.
+      # fragment-shader rules and the offscreen draws. Neither crate depends on crates/fx-*.
       - name: Viewport shader and analysis tests
         run: |
           cargo test --locked --profile ci -p solidcraft-viewport --lib
           cargo test --locked --profile ci -p solidcraft-viewport-gpu --lib
+
+  ui-egui:
+    name: ui-egui seam tests
+    needs: changes
+    if: needs.changes.outputs.uiegui == 'true'
+    runs-on: ubuntu-latest
+    # A cold build of ui-egui's tests (over 600k lines) has needed more than 90 minutes.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: write # deletes this job's older compiler caches
+    env:
+      # Any ui-egui test that draws runs on Mesa's lavapipe (software Vulkan); a test that would
+      # skip for want of an adapter fails instead.
+      SOLIDCRAFT_GPU: software
+      SOLIDCRAFT_REQUIRE_GPU: "1"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_KEY: fx-sccache-ui-egui-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install software Vulkan and OpenGL drivers (lavapipe, llvmpipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache the cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-ui-egui
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+          restore-keys: fx-sccache-ui-egui-
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        continue-on-error: true
+
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      # Compiling and running are separate steps so the step times show which one is slow. The
+      # tests cover crates/ui-egui/src/fx_fea_hook.rs and workspace.rs's tests: the Simulate tab,
+      # the edited tab table and the contextual-tab expectations, where a hand-resolved upstream
+      # merge breaks first.
+      - name: Build the ui-egui tests
+        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib --no-run
+
+      - name: ui-egui seam tests
+        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
+
+      - name: Compiler cache statistics
+        if: always()
+        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
+
+      - name: Save the compiler cache
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+
+      - name: Delete this job's older compiler caches
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key fx-sccache-ui-egui- --limit 100 --json id,key \
+            -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+
+  labels:
+    name: Command labels are translatable
+    needs: changes
+    if: needs.changes.outputs.labels == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: write # deletes this job's older compiler caches
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_KEY: fx-sccache-labels-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache the cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-labels
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+          restore-keys: fx-sccache-labels-
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        continue-on-error: true
+
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      # Every command label (the FEA commands included) has an English catalog entry. Builds
+      # solidcraft-cli (ci profile) to read the command table. The FEA commands are declared in
+      # crates/fx-engine-fea/src/lib.rs and jobs.rs, which is why only those files start this job.
+      - name: Command labels are translatable
+        run: cargo xtask i18n --check
+
+      - name: Compiler cache statistics
+        if: always()
+        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
+
+      - name: Save the compiler cache
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+
+      - name: Delete this job's older compiler caches
+        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key fx-sccache-labels- --limit 100 --json id,key \
+            -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
