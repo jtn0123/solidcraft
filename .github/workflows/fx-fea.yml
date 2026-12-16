@@ -46,10 +46,12 @@ jobs:
           bash -n scripts/run-fea-dev.sh
           bash -n scripts/bundle-fea-macos.sh
 
-      - name: Install a software Vulkan driver (lavapipe)
+      - name: Install software Vulkan and OpenGL drivers (lavapipe, llvmpipe)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          # Vulkan (lavapipe) plus Mesa's software OpenGL through EGL (llvmpipe): viewport-gpu's
+          # OpenGL tests need a GL adapter, and GitHub's ubuntu image ships neither driver.
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
 
       - name: Install Rust toolchain & wasm32 target
         uses: dtolnay/rust-toolchain@stable
