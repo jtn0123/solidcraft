@@ -296,7 +296,7 @@ mod native {
     };
 
     use super::{
-        APP_SUPPORT_DIR_NAME, CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure,
+        CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure,
         WORKER_BIN_ENV,
     };
 
@@ -320,7 +320,7 @@ mod native {
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed).join("Library").join("Application Support").join(APP_SUPPORT_DIR_NAME).join("cache"));
+                return Ok(PathBuf::from(trimmed).join("Library").join("Application Support").join(super::APP_SUPPORT_DIR_NAME).join("cache"));
             }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -342,7 +342,7 @@ mod native {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let trimmed = local.trim();
             if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed).join(APP_SUPPORT_DIR_NAME).join("cache"));
+                return Ok(PathBuf::from(trimmed).join(super::APP_SUPPORT_DIR_NAME).join("cache"));
             }
         }
         Ok(std::env::temp_dir().join("solidcraft-fea-cache"))
