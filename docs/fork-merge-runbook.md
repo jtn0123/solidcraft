@@ -35,8 +35,9 @@ git config rerere.autoupdate true
    ./scripts/check-seam-ledger.sh upstream/main
    cargo xtask skills && cargo xtask layers --base upstream/main && cargo xtask lists
    cargo clippy --profile ci --all-targets -p fx-engine-fea -p fx-ui-fea -p solidcraft-ui-egui -- -D warnings
-   cargo test -p fx-fea-types -p fx-fea-exchange -p fx-ui-fea
-   cargo test -p fx-engine-fea --lib
+   # One invocation, so the shared code builds once. end_to_end needs a release fea-worker:
+   # FX_FEA_WORKER_BIN=<fea-worker>/target/release/fea-worker
+   cargo test -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
    cargo test -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
    ```
 5. **Push.** Run `git push origin sim`, then watch `.github/workflows/fx-fea.yml` and `.github/workflows/fx-fea-ui.yml` (the app build, over an hour) go green. Never push to `upstream`; its push URL is disabled.

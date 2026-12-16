@@ -4,7 +4,8 @@ name: SolidCraft FEA app seam tests
 # tab, the edited tab table, the contextual-tab expectations), the "fea" family install in
 # engine-app, and the command-label translation check (builds solidcraft-cli).
 #
-# These build the whole app. crates/ui-egui alone is over 600k lines, and rust-cache keeps only
+# Two parallel jobs: ui-egui's tests, and engine-app plus the command-label check (solidcraft-cli
+# does not use ui-egui). These build most of the app. crates/ui-egui alone is over 600k lines, and rust-cache keeps only
 # dependencies, never workspace crates, so every run compiles it again: well over an hour on
 # GitHub's 4-core runners. That is why they live apart from fx-fea.yml's quick jobs and run only
 # when something they test changes (an upstream merge touches crates/ui-egui), weekly, or by hand.
@@ -53,8 +54,8 @@ env:
   RUST_MIN_STACK: "8388608"
 
 jobs:
-  seam:
-    name: ui-egui seam, engine-app and command-label tests
+  ui-egui:
+    name: ui-egui seam tests
     runs-on: ubuntu-latest
     # GitHub-hosted runners allow 360 minutes; a cold build has needed more than 90.
     timeout-minutes: 300
@@ -81,20 +82,42 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fx-ui-seam
+          shared-key: fx-ui-egui
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/sim' }}
 
       # Compiling and running are separate steps so the step times show which one is slow.
-      - name: Build the ui-egui and engine-app tests
-        run: |
-          cargo test --locked --profile ci -p solidcraft-ui-egui --lib --no-run
-          cargo test --locked --profile ci -p solidcraft-engine-app --no-run
+      - name: Build the ui-egui tests
+        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib --no-run
 
-      - name: ui-egui seam tests and engine-app
-        run: |
-          cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
-          cargo test --locked --profile ci -p solidcraft-engine-app
+      - name: ui-egui seam tests
+        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
+
+  engine-app:
+    name: engine-app and command-label tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-engine-app
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      # engine-app installs the "fea" family. The command-label check builds solidcraft-cli (ci
+      # profile), which uses engine-app but not ui-egui, so this job runs beside the one above.
+      - name: engine-app tests
+        run: cargo test --locked --profile ci -p solidcraft-engine-app
 
       - name: Command labels are translatable
         run: cargo xtask i18n --check
