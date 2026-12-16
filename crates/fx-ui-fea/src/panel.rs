@@ -222,14 +222,14 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 let gap = crate::material_gap(active, material.density_kg_m3, material.conductivity_w_m_k);
                                 let fix = SolveFix { gap, material: &material };
                                 show_solve_bar(st, active, &readiness, fix, ui, &mut actions, &mut start_solve_study, &mut cancel_solve);
-                                show_results_section(st, ui, &mut rebuild_overlay_needed);
+                                show_results_section(st, Some(active), ui, &mut rebuild_overlay_needed);
                                 show_trust_section(st, active, ui, &mut trust);
                                 show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
                                 show_optimizer_section(st, session, active, ui, &mut actions, &mut optimize);
                                 ui.add_space(t.space_4);
                                 show_study_editor(st, session, active, &picked, ui, &mut actions);
                             } else {
-                                show_results_section(st, ui, &mut rebuild_overlay_needed);
+                                show_results_section(st, None, ui, &mut rebuild_overlay_needed);
                             }
                         });
                     })
@@ -291,9 +291,32 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     actions
 }
 
+/// Whether the new-study creator (name, type and body) is shown: always while the design has no
+/// study, otherwise only after `+ New` opened it (the ribbon's New Study opens it too).
+#[must_use]
+pub fn new_study_creator_open(st: &State, study_count: usize) -> bool {
+    study_count == 0 || st.creating_study || st.focus_new_study
+}
+
+/// The short physics badge drawn beside a study's name (e.g. `CFD Airflow`, `Topology`).
+#[must_use]
+pub fn study_kind_badge(kind: StudyKind) -> &'static str {
+    STUDY_TYPES.get(kind.index()).copied().unwrap_or("Study")
+}
+
 fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    ui.label(RichText::new("Studies").strong().size(t.font_small).color(t.text_dim));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Studies").strong().size(t.font_small).color(t.text_dim));
+        if !studies.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (text, tip) = if st.creating_study { ("Cancel", "Close the new-study form") } else { ("+ New", "Create another study") };
+                if ui.small_button(text).backing_on_hover_text(tip).clicked() {
+                    st.creating_study = !st.creating_study;
+                }
+            });
+        }
+    });
 
     if studies.is_empty() {
         ui.label(RichText::new("No studies yet. Create one below.").size(t.font_small).color(t.text_dim));
@@ -305,6 +328,9 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
                 if ui.selectable_label(selected, text).clicked() {
                     st.selected_study_id = Some(study.id.clone());
                 }
+                let badge = study_kind_badge(StudyKind::of(&study.analysis));
+                ui.label(RichText::new(badge).size(t.font_small).color(if selected { t.accent } else { t.text_dim }))
+                    .backing_on_hover_text("The study's physics");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").backing_on_hover_text("Delete study").clicked() {
                         actions.push(("sim.study.delete".to_owned(), json!({"id": study.id})));
@@ -314,6 +340,14 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
         }
     }
 
+    if !new_study_creator_open(st, studies.len()) {
+        show_template_bar(st, studies, ui, actions);
+        return;
+    }
+    // The ribbon's New Study asks for the form open as well as focused.
+    if st.focus_new_study {
+        st.creating_study = true;
+    }
     ui.add_space(t.space_4);
     ui.horizontal(|ui| {
         let name = ui.add(egui::TextEdit::singleline(&mut st.draft_study_name).desired_width(120.0).hint_text("Study name"));
@@ -321,7 +355,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             name.request_focus();
             name.scroll_to_me(Some(egui::Align::TOP));
         }
-        let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
+    let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
         let tip = match st.draft_kind {
             StudyKind::Static => "Create a static FEA study on the body, using its CAD material",
             StudyKind::Modal => "Create a modal (natural frequency) study on the body, using its CAD material",
@@ -336,7 +370,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::RandomPsd => "Create a random vibration study (RMS response to a base PSD) on the body, using its CAD material",
             StudyKind::Cfd => "Create a CFD airflow study (flow around or through the body, optionally heating the air)",
         };
-        if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
+        if ui.add_enabled(can_create, egui::Button::new("Create")).backing_on_hover_text(tip).clicked() {
+            st.creating_study = false;
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
             let mut params = json!({
                 "name": st.draft_study_name.trim(),
@@ -3455,7 +3490,7 @@ fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]
 /// The kept volume fraction the panel's slider offers (10% to 90%).
 pub const TOPOLOGY_PANEL_VOLUME_RANGE: std::ops::RangeInclusive<f64> = 0.10..=0.90;
 /// The iteration limits the panel offers.
-pub const TOPOLOGY_PANEL_ITERATIONS: std::ops::RangeInclusive<u32> = 5..=60;
+pub const TOPOLOGY_PANEL_ITERATIONS: std::ops::RangeInclusive<u32> = 5..=fx_engine_fea::MAX_TOPOLOGY_ITERATIONS;
 /// The penalty exponents the panel offers.
 pub const TOPOLOGY_PANEL_PENALTY: std::ops::RangeInclusive<f64> = 1.0..=5.0;
 /// A newly typed filter radius (mm) when Auto is turned off.
@@ -4044,7 +4079,34 @@ fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&W
     );
 }
 
-fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_needed: &mut bool) {
+/// The element type a study's mesh uses, as the results footer names it: `Tri3` for a shell
+/// section, `Tet4` for a drop test (the explicit solver always meshes linear tetrahedra) or a
+/// linear mesh, else `Tet10`.
+#[must_use]
+pub fn mesh_element_label(study: &FeaStudy) -> &'static str {
+    if study.shell.is_some() {
+        return "Tri3";
+    }
+    if matches!(study.analysis, WireAnalysisType::DropTest { .. }) {
+        return "Tet4";
+    }
+    let quadratic = if study.bodies.is_empty() {
+        study.mesh.quadratic
+    } else {
+        study.bodies.iter().all(|b| b.mesh.as_ref().map_or(study.mesh.quadratic, |m| m.quadratic))
+    };
+    if quadratic { "Tet10" } else { "Tet4" }
+}
+
+/// The results footer's mesh line, naming `element` (from [`mesh_element_label`]).
+fn mesh_line(sum: &fx_fea_types::WireResultSummary, element: &str) -> String {
+    format!(
+        "Mesh: {} nodes, {} {element} (min SJ {:.3})  |  {}+{} ms",
+        sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+    )
+}
+
+fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui::Ui, rebuild_overlay_needed: &mut bool) {
     let t = Tokens::get();
 
     match &st.status {
@@ -4129,14 +4191,16 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
 
     let sum = &res.summary;
+    let element = match study {
+        Some(study) => mesh_element_label(study),
+        None if sum.drop_test.is_some() => "Tet4",
+        None => "Tet10",
+    };
     let scrub_field = if is_up_to_date { res.surface_field.as_ref() } else { None };
     if let Some(topo) = &sum.topology {
         show_topology_results(st, ui, topo, value_color, scrub_field);
         ui.label(
-            RichText::new(format!(
-                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-            ))
+            RichText::new(mesh_line(sum, element))
             .size(t.font_small)
             .color(t.text_dim),
         );
@@ -4180,10 +4244,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             show_psd_results(st, ui, p, value_color, scrub_field.is_some());
         }
         ui.label(
-            RichText::new(format!(
-                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-            ))
+            RichText::new(mesh_line(sum, element))
             .size(t.font_small)
             .color(t.text_dim),
         );
@@ -4201,10 +4262,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     if let Some(h) = &sum.harmonic {
         show_harmonic_results(st, ui, h, value_color, scrub_field);
         ui.label(
-            RichText::new(format!(
-                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-            ))
+            RichText::new(mesh_line(sum, element))
             .size(t.font_small)
             .color(t.text_dim),
         );
@@ -4221,10 +4279,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             show_modal_results(st, ui, modal, value_color);
         }
         ui.label(
-            RichText::new(format!(
-                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-            ))
+            RichText::new(mesh_line(sum, element))
             .size(t.font_small)
             .color(t.text_dim),
         );
@@ -4242,10 +4297,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
     if thermal_only {
         ui.label(
-            RichText::new(format!(
-                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-            ))
+            RichText::new(mesh_line(sum, element))
             .size(t.font_small)
             .color(t.text_dim),
         );
@@ -4292,10 +4344,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
     }
     ui.label(RichText::new(format!("Max Displacement: {:.6} mm", sum.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
     ui.label(
-        RichText::new(format!(
-            "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
-            sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
-        ))
+        RichText::new(mesh_line(sum, element))
         .size(t.font_small)
         .color(t.text_dim),
     );
@@ -4347,14 +4396,24 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
 #[must_use]
 pub fn result_warnings(res: &fx_engine_fea::worker::CompletedSolve) -> Vec<String> {
     let buckling_note = res.summary.buckling.as_ref().map(|b| b.conservative_warning.trim()).filter(|w| !w.is_empty());
+    let topology = res.summary.topology.is_some();
     let mut all: Vec<String> = Vec::new();
     for w in res.inferred_face_warnings.iter().chain(res.summary.warnings.iter()) {
         let is_note = buckling_note.is_some_and(|n| w.trim() == n) || (res.summary.buckling.is_some() && w.trim() == BUCKLING_CONSERVATIVE_NOTE);
-        if !is_note && !all.iter().any(|existing| existing == w) {
+        // A topology layout's 0/1 density steps jump the stress between void and solid
+        // elements by design: the mesh-refinement warning is noise there.
+        let topology_noise = topology && is_stress_jump_warning(w);
+        if !is_note && !topology_noise && !all.iter().any(|existing| existing == w) {
             all.push(w.clone());
         }
     }
     all
+}
+
+/// Whether `warning` is the worker's element-to-element stress-jump (mesh refinement) warning.
+#[must_use]
+pub fn is_stress_jump_warning(warning: &str) -> bool {
+    warning.to_ascii_lowercase().contains("element-to-element stress jump")
 }
 
 /// Heat balance error above which the thermal results warn (5%).
@@ -4927,13 +4986,29 @@ pub fn sweep_label(kind: SweepKind, idx: usize, frames: usize, value: Option<f64
     match kind {
         SweepKind::Time => format!("Frame {}/{frames}  t = {v} s", idx + 1),
         SweepKind::Frequency => format!("Frame {}/{frames}  f = {v} Hz", idx + 1),
-        SweepKind::Iteration if idx == 0 => format!("Frame 1/{frames}  uniform start"),
-        SweepKind::Iteration => {
-            let it = value.filter(|v| v.is_finite() && *v >= 0.0).map_or(idx, |v| v.round() as usize);
-            format!("Frame {}/{frames}  iteration {it}", idx + 1)
-        }
+        SweepKind::Iteration => match value.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u64) {
+            Some(0) => format!("Frame {}/{frames}  uniform start", idx + 1),
+            Some(it) => format!("Frame {}/{frames}  (iter {it})", idx + 1),
+            // Without its iteration the frame index is not one: say only which frame it is.
+            None if idx == 0 => format!("Frame 1/{frames}  uniform start"),
+            None => format!("Frame {}/{frames}", idx + 1),
+        },
         SweepKind::DropTime => format!("Frame {}/{frames}  t = {v} ms", idx + 1),
     }
+}
+
+/// A topology frame's scrubber label from the worker's own frame label (`"iter 24"`,
+/// `"iter = 24"` or `"final"`): `Frame 5/9  (iter 24)`, `Frame 9/9  (final)`, and the first
+/// layout `Frame 1/9  uniform start`.
+#[must_use]
+pub fn iteration_label(idx: usize, frames: usize, label: Option<&str>) -> String {
+    let label = label.map(str::trim).unwrap_or_default();
+    if label.eq_ignore_ascii_case("final") {
+        return format!("Frame {}/{frames}  (final)", idx + 1);
+    }
+    let number = label.strip_prefix("iter").map(|rest| rest.trim_start().trim_start_matches('=').trim());
+    let value = number.and_then(|n| n.parse::<f64>().ok());
+    sweep_label(SweepKind::Iteration, idx, frames, value)
 }
 
 /// The transient results card's lines: the simulated span and step count, the start
@@ -5386,13 +5461,17 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
             }
         }
     });
-    let value = if kind == SweepKind::DropTime {
+    let text = match kind {
         // A drop test's frame k is its history point k; the label shows milliseconds.
-        st.last_result.as_ref().and_then(|r| r.summary.drop_test.as_ref()).and_then(|d| d.history.get(idx)).map(|p| p.time_s * 1e3)
-    } else {
-        frame_value(sf, idx)
+        SweepKind::DropTime => {
+            let ms = st.last_result.as_ref().and_then(|r| r.summary.drop_test.as_ref()).and_then(|d| d.history.get(idx)).map(|p| p.time_s * 1e3);
+            sweep_label(kind, idx, frames, ms)
+        }
+        // A topology frame names its own iteration (`iter 24`, `final`).
+        SweepKind::Iteration => iteration_label(idx, frames, sf.frames.get(idx).map(|f| f.label.as_str())),
+        SweepKind::Time | SweepKind::Frequency => sweep_label(kind, idx, frames, frame_value(sf, idx)),
     };
-    ui.label(RichText::new(sweep_label(kind, idx, frames, value)).size(t.font_small).color(t.text_dim));
+    ui.label(RichText::new(text).size(t.font_small).color(t.text_dim));
     if frames < 2 {
         return;
     }
@@ -6340,11 +6419,12 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
     if let Some(res) = current {
         // A mode shape, a harmonic response, an airflow and a pure thermal solve have no stress,
-        // so no stress-jump estimate.
+        // so no stress-jump estimate; a topology layout's 0/1 density steps make one meaningless.
         if res.summary.modal.is_none()
             && res.summary.buckling.is_none()
             && res.summary.harmonic.is_none()
             && res.summary.cfd.is_none()
+            && res.summary.topology.is_none()
             && !st.is_thermal_only_result()
         {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
@@ -7335,7 +7415,7 @@ mod tests {
         assert!(frame(&mut st, &s).is_empty());
 
         // The new-study row with the Modal type chosen.
-        let mut st = State { open: true, draft_kind: StudyKind::Modal, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Modal, creating_study: true, ..Default::default() };
         assert_eq!(st.draft_study_name, STATIC_STUDY_NAME);
         assert!(frame(&mut st, &s).is_empty());
     }
@@ -7385,7 +7465,7 @@ mod tests {
         assert!(frame(&mut st, &s).is_empty());
 
         // The new-study row with the Buckling type chosen, and its default name following the type.
-        let mut st = State { open: true, draft_kind: StudyKind::Buckling, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Buckling, creating_study: true, ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
         assert_eq!(default_study_name(StudyKind::Buckling), BUCKLING_STUDY_NAME);
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
@@ -7693,7 +7773,7 @@ mod tests {
         // The new-study row with the thermal types chosen.
         let s = bar_session();
         for kind in [StudyKind::Thermal, StudyKind::ThermalStress] {
-            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            let mut st = State { open: true, draft_kind: kind, creating_study: true, ..Default::default() };
             assert!(frame(&mut st, &s).is_empty());
         }
         assert_eq!(default_study_name(StudyKind::ThermalStress), THERMAL_STRESS_STUDY_NAME);
@@ -7787,7 +7867,7 @@ mod tests {
         assert_eq!(st.active_increment, Some(1), "drawing keeps the chosen increment");
 
         // The new-study row with Nonlinear chosen.
-        let mut st = State { open: true, draft_kind: StudyKind::Nonlinear, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Nonlinear, creating_study: true, ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
         assert_eq!(default_study_name(StudyKind::Nonlinear), NONLINEAR_STUDY_NAME);
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
@@ -8029,7 +8109,7 @@ mod tests {
 
         // The new-study row with each new kind chosen.
         for kind in [StudyKind::TransientThermal, StudyKind::Harmonic] {
-            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            let mut st = State { open: true, draft_kind: kind, creating_study: true, ..Default::default() };
             assert!(frame(&mut st, &s).is_empty());
         }
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
@@ -8325,8 +8405,8 @@ mod tests {
         assert!(sparkline_points(&[], rect).is_empty());
 
         assert_eq!(sweep_label(SweepKind::Iteration, 0, 4, Some(0.0)), "Frame 1/4  uniform start");
-        assert_eq!(sweep_label(SweepKind::Iteration, 2, 4, Some(5.0)), "Frame 3/4  iteration 5", "a thinned series reads its label");
-        assert_eq!(sweep_label(SweepKind::Iteration, 3, 4, None), "Frame 4/4  iteration 3");
+        assert_eq!(sweep_label(SweepKind::Iteration, 2, 4, Some(5.0)), "Frame 3/4  (iter 5)", "a thinned series reads its label");
+        assert_eq!(sweep_label(SweepKind::Iteration, 3, 4, None), "Frame 4/4", "no label: never the frame index as an iteration");
         assert_eq!(solid_threshold_label(0.45), "Solid Threshold (ρ >= 0.45)");
         assert_eq!(solid_threshold_label(f32::NAN), "Solid Threshold (ρ >= 0.45)");
 
@@ -8360,7 +8440,7 @@ mod tests {
                 volume_fraction: 0.1,
                 penalty: 1.0,
                 filter_radius_m: 0.0,
-                max_iterations: 60,
+                max_iterations: fx_engine_fea::MAX_TOPOLOGY_ITERATIONS,
                 preserve_bc_regions: true,
                 symmetry_plane: None
             }
@@ -8398,7 +8478,7 @@ mod tests {
         }
         let mut st = State { open: true, selected_study_id: Some("t".into()), ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
-        let mut st = State { open: true, draft_kind: StudyKind::Topology, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Topology, creating_study: true, ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
 
         // Results: the card, sparkline, scrubber and the density legend with its threshold (a
@@ -8421,7 +8501,7 @@ mod tests {
         };
         let (actions, texts) = draw(&mut st);
         assert!(actions.is_empty());
-        for want in ["Topology Optimization", "Converged after 3 iterations", "Frame 4/4  iteration 3", "Solid Threshold (ρ >= 0.45)", "Isolate"] {
+        for want in ["Topology Optimization", "Converged after 3 iterations", "Frame 4/4  (iter 3)", "Solid Threshold (ρ >= 0.45)", "Isolate"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(texts.iter().any(|t| t.starts_with("Material Density")), "{texts:?}");
@@ -8787,7 +8867,7 @@ mod tests {
             assert!(frame(&mut st, &s).is_empty());
         }
         for kind in [StudyKind::DropTest, StudyKind::RandomPsd] {
-            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            let mut st = State { open: true, draft_kind: kind, creating_study: true, ..Default::default() };
             assert!(frame(&mut st, &s).is_empty());
         }
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
@@ -9025,7 +9105,7 @@ mod tests {
             let mut st = State { open: true, selected_study_id: Some(id.into()), ..Default::default() };
             assert!(frame(&mut st, &s).is_empty());
         }
-        let mut st = State { open: true, draft_kind: StudyKind::Cfd, ..Default::default() };
+        let mut st = State { open: true, draft_kind: StudyKind::Cfd, creating_study: true, ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
         assert_eq!(STUDY_TYPES.get(StudyKind::Cfd.index()), Some(&"CFD Airflow"));
@@ -9060,5 +9140,136 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "Ghost" || t == "Vectors"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Play"), "Play glides the streamline arrows: {texts:?}");
         assert!(!texts.iter().any(|t| t.starts_with("von Mises")), "no stress in an airflow result: {texts:?}");
+    }
+
+    /// Two frames of the whole card (it sizes itself on the first): its actions and painted texts.
+    fn card_texts(st: &mut State, s: &Session) -> (Vec<(String, Value)>, Vec<String>) {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 1000.0));
+        let mut actions = Vec::new();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                actions.extend(show_card(st, s, ui, screen));
+            });
+            out.textures_delta.clear();
+            texts = painted_texts(&out).into_iter().map(|(t, _)| t).collect();
+        }
+        (actions, texts)
+    }
+
+    #[test]
+    fn the_new_study_form_stays_closed_beside_a_study_and_opens_on_new() {
+        // No study yet: the form shows by itself.
+        let mut s = bar_session();
+        let mut st = State { open: true, ..Default::default() };
+        assert!(new_study_creator_open(&st, 0));
+        let (_, texts) = card_texts(&mut st, &s);
+        assert!(texts.iter().any(|t| t == "Type:") && texts.iter().any(|t| t == "Create"), "{texts:?}");
+
+        // A CFD study exists: the Static default form is folded away, the study wears its badge.
+        s.execute("sim.study.create", &json!({"id": "c", "name": CFD_STUDY_NAME, "body": "Bar", "analysis": StudyKind::Cfd.default_analysis()}))
+            .unwrap();
+        let mut st = State { open: true, selected_study_id: Some("c".into()), ..Default::default() };
+        assert!(!new_study_creator_open(&st, 1));
+        let (actions, texts) = card_texts(&mut st, &s);
+        assert!(actions.is_empty());
+        assert!(!texts.iter().any(|t| t == "Type:" || t == "Create" || t == STATIC_STUDY_NAME), "collapsed: {texts:?}");
+        assert!(texts.iter().any(|t| t == "+ New"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "CFD Airflow"), "the active study's physics badge: {texts:?}");
+
+        // `+ New` opens it (and offers Cancel); creating a study folds it again.
+        st.creating_study = true;
+        assert!(new_study_creator_open(&st, 1));
+        let (_, texts) = card_texts(&mut st, &s);
+        assert!(texts.iter().any(|t| t == "Type:") && texts.iter().any(|t| t == "Cancel"), "{texts:?}");
+        // The ribbon's New Study opens it too.
+        let mut st = State { open: true, selected_study_id: Some("c".into()), ..Default::default() };
+        crate::request_new_study(&mut st);
+        let _ = card_texts(&mut st, &s);
+        assert!(st.creating_study && !st.focus_new_study);
+
+        for (kind, badge) in [(StudyKind::Cfd, "CFD Airflow"), (StudyKind::Topology, "Topology"), (StudyKind::DropTest, "Drop Test"), (StudyKind::Static, "Static")] {
+            assert_eq!(study_kind_badge(kind), badge);
+        }
+    }
+
+    #[test]
+    fn the_mesh_line_names_the_element_the_study_solves_with() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "m", "name": STATIC_STUDY_NAME, "body": "Bar"})).unwrap();
+        let mut study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert!(study.mesh.quadratic);
+        assert_eq!(mesh_element_label(&study), "Tet10");
+        study.mesh.quadratic = false;
+        assert_eq!(mesh_element_label(&study), "Tet4");
+        study.mesh.quadratic = true;
+        study.analysis = WireAnalysisType::drop_test_default();
+        assert_eq!(mesh_element_label(&study), "Tet4", "the explicit solver always meshes Tet4");
+        study.analysis = WireAnalysisType::Static;
+        study.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 1e-3, offset: 0.0 });
+        assert_eq!(mesh_element_label(&study), "Tri3");
+
+        let res = crate::tests_support::sample_completed_solve("m", "Bar");
+        let line = mesh_line(&res.summary, "Tet4");
+        assert!(line.contains(" Tet4 (min SJ") && !line.contains("Tet10"), "{line}");
+
+        // The drawn footer follows the study: a linear static study never reads Tet10.
+        s.execute("sim.study.update", &json!({"id": "m", "mesh": {"quadratic": false}})).unwrap();
+        let mut st = crate::tests_support::armed_state(&s, "m", "Bar");
+        let (_, texts) = card_texts(&mut st, &s);
+        assert!(texts.iter().any(|t| t.starts_with("Mesh: ") && t.contains(" Tet4 (min SJ")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("Mesh: ") && t.contains("Tet10")), "{texts:?}");
+    }
+
+    #[test]
+    fn topology_takes_up_to_100_iterations_names_its_frames_and_drops_stress_jump_noise() {
+        for n in [80, 100] {
+            let WireAnalysisType::TopologyOpt { max_iterations, .. } = fit_topology(0.4, 3.0, 0.0, n, true, None) else { panic!("topology") };
+            assert_eq!(max_iterations, n, "{n} iterations are never clamped to 60");
+        }
+        assert_eq!(*TOPOLOGY_PANEL_ITERATIONS.end(), 100);
+        assert!(TOPOLOGY_PANEL_ITERATIONS.contains(&80) && TOPOLOGY_PANEL_ITERATIONS.contains(&100));
+
+        // The worker's own labels, not the frame index.
+        assert_eq!(iteration_label(8, 9, Some("final")), "Frame 9/9  (final)");
+        assert_eq!(iteration_label(4, 9, Some("iter 24")), "Frame 5/9  (iter 24)");
+        assert_eq!(iteration_label(4, 9, Some("iter = 24")), "Frame 5/9  (iter 24)");
+        assert_eq!(iteration_label(0, 9, Some("iter 0")), "Frame 1/9  uniform start");
+        assert_eq!(iteration_label(3, 9, None), "Frame 4/9");
+
+        // Topology results drop the structural stress-jump warning; other warnings stay.
+        let jump = "Large element-to-element stress jump (48.0% of peak) near node 12 — refine the mesh or check for a sharp-corner singularity";
+        let mut res = crate::tests_support::sample_completed_topology("t", "Bar");
+        res.summary.warnings = vec![jump.into(), "Mesh is coarse".into()];
+        assert!(is_stress_jump_warning(jump));
+        assert_eq!(result_warnings(&res), vec!["Mesh is coarse".to_owned()]);
+        // A static result keeps it.
+        let mut res = crate::tests_support::sample_completed_solve("s", "Bar");
+        res.summary.warnings = vec![jump.into()];
+        assert_eq!(result_warnings(&res), vec![jump.to_owned()]);
+    }
+
+    #[test]
+    fn a_cfd_failure_never_carries_nonlinear_structural_advice() {
+        let err = WireError {
+            protocol_version: fx_fea_types::PROTOCOL_VERSION,
+            code: fx_fea_types::WireErrorCode::Internal,
+            message: "the flow solve did not converge".into(),
+            owner: None,
+            hint: Some("Try smaller initial_increment, enable line_search, or check contact/support constraints".into()),
+            free_motions: Vec::new(),
+        };
+        let cfd = fx_engine_fea::worker::scope_error_hint(err.clone(), &StudyKind::Cfd.default_analysis());
+        let text = fx_engine_fea::worker::SolveFailure::from_wire(cfd.clone()).to_string();
+        assert!(!text.contains("initial_increment") && !text.contains("line_search"), "{text}");
+        assert_eq!(cfd.hint.as_deref(), Some(fx_engine_fea::worker::CFD_NOT_CONVERGED_HINT));
+        let nl = fx_engine_fea::worker::scope_error_hint(err.clone(), &StudyKind::Nonlinear.default_analysis());
+        assert_eq!(nl.hint, err.hint, "a nonlinear study keeps its advice");
+
+        // The panel's error card draws the CFD hint.
+        let (_, texts) = body_frame(|ui, _| draw_structured_error(ui, &cfd.message, Some(&cfd)));
+        assert!(texts.iter().any(|t| t.contains("smaller cell size")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("line_search")), "{texts:?}");
     }
 }

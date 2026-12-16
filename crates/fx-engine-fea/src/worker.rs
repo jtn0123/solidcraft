@@ -9,8 +9,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use fx_fea_types::{
-    StalenessKeys, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion,
-    WireVolumeField, WireWorkerInfo,
+    StalenessKeys, WireAnalysisType, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField,
+    WireTieSuggestion, WireVolumeField, WireWorkerInfo,
 };
 
 /// Environment variable overriding the `fea-worker` binary path.
@@ -78,6 +78,29 @@ impl SolveFailure {
     pub fn is_cancelled(&self) -> bool {
         self.wire_error.as_deref().is_some_and(|e| e.code == WireErrorCode::Cancelled) || self.message == "simulation cancelled"
     }
+}
+
+/// What to try when a CFD airflow solve does not converge.
+pub const CFD_NOT_CONVERGED_HINT: &str = "Try a smaller cell size or lower inlet speed.";
+
+/// Settings only a nonlinear static study has: a hint naming them is the worker's generic
+/// "step did not converge" advice, which fits no other analysis.
+const NONLINEAR_SETTING_NAMES: [&str; 2] = ["initial_increment", "line_search"];
+
+/// `err` with its hint fitted to `analysis`: the worker attaches its nonlinear static advice
+/// (a smaller `initial_increment`, `line_search`) to every solver that does not converge, so on
+/// any other analysis that advice goes; a CFD airflow solve gets its own hint instead. Any other
+/// hint (the worker's own CFD advice among them) stays.
+#[must_use]
+pub fn scope_error_hint(mut err: WireError, analysis: &WireAnalysisType) -> WireError {
+    if matches!(analysis, WireAnalysisType::NonlinearStatic { .. }) {
+        return err;
+    }
+    let structural = err.hint.as_deref().is_some_and(|h| NONLINEAR_SETTING_NAMES.iter().any(|name| h.contains(name)));
+    if structural {
+        err.hint = matches!(analysis, WireAnalysisType::CfdFlow { .. }).then(|| CFD_NOT_CONVERGED_HINT.to_owned());
+    }
+    err
 }
 
 impl fmt::Display for SolveFailure {
@@ -675,7 +698,7 @@ mod native {
                 && let Ok(wire_err) = serde_json::from_slice::<WireError>(&err_bytes)
             {
                 let _ = std::fs::remove_dir_all(&job_dir);
-                return Err(SolveFailure::from_wire(wire_err));
+                return Err(SolveFailure::from_wire(super::scope_error_hint(wire_err, &job.analysis)));
             }
             let _ = std::fs::remove_dir_all(&job_dir);
             let detail = if !stderr_text.trim().is_empty() { stderr_text.trim().to_owned() } else { stdout_fallback.join("\n") };
@@ -1382,5 +1405,33 @@ mod tests {
         assert!(text.contains("Tx, Rz"));
         assert!(text.contains("Fix all 6 rigid-body modes"));
         assert!(!fail.is_cancelled());
+    }
+
+    #[test]
+    fn nonlinear_not_converged_advice_stays_on_nonlinear_studies_only() {
+        let nonlinear_hint = "Try smaller initial_increment, enable line_search, or check contact/support constraints";
+        let err = |hint: &str| WireError {
+            protocol_version: fx_fea_types::PROTOCOL_VERSION,
+            code: WireErrorCode::Internal,
+            message: "the solve did not converge".into(),
+            owner: None,
+            hint: Some(hint.into()),
+            free_motions: Vec::new(),
+        };
+        // Nonlinear static: the advice fits and stays.
+        let nl = scope_error_hint(err(nonlinear_hint), &WireAnalysisType::nonlinear_default());
+        assert_eq!(nl.hint.as_deref(), Some(nonlinear_hint));
+        // CFD: its own hint instead, never the structural settings.
+        let cfd = SolveFailure::from_wire(scope_error_hint(err(nonlinear_hint), &WireAnalysisType::cfd_default()));
+        let text = cfd.to_string();
+        assert!(!text.contains("initial_increment") && !text.contains("line_search"), "{text}");
+        assert!(text.contains(CFD_NOT_CONVERGED_HINT), "{text}");
+        // The worker's own CFD advice is kept as it is.
+        let own = scope_error_hint(err("Reduce the inlet speed"), &WireAnalysisType::cfd_default());
+        assert_eq!(own.hint.as_deref(), Some("Reduce the inlet speed"));
+        // Another analysis just loses the nonlinear advice.
+        for analysis in [WireAnalysisType::Static, WireAnalysisType::topology_default(), WireAnalysisType::drop_test_default()] {
+            assert!(scope_error_hint(err(nonlinear_hint), &analysis).hint.is_none(), "{analysis:?}");
+        }
     }
 }

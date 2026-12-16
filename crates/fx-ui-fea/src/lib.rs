@@ -320,6 +320,8 @@ pub struct State {
     pub editing: Option<SetupEdit>,
     /// Focus the new-study name field on the next frame (the ribbon's New Study).
     pub focus_new_study: bool,
+    /// The new-study form is open (`+ New`); with no study at all it shows regardless.
+    pub creating_study: bool,
     pub show_overlay: bool,
     pub quantity: ResultQuantity,
     pub deform_scale: f32,
@@ -877,6 +879,7 @@ impl Default for State {
             draft_local_size_mm: 1.0,
             editing: None,
             focus_new_study: false,
+            creating_study: false,
             show_overlay: true,
             quantity: ResultQuantity::VonMisesAvgMpa,
             deform_scale: 0.0,
@@ -1881,6 +1884,22 @@ impl State {
         self.bump_revision();
     }
 
+    /// Drop the view state that belongs to one document (on a design-tab switch): the section
+    /// plane, the probe and path pickers, and the hovered setup rows. The next document starts
+    /// uncut, so an old plane never clips its geometry.
+    fn reset_document_view(&mut self) {
+        self.set_section(SectionCut::default());
+        self.probe_mode = false;
+        self.path_mode = false;
+        self.probe = None;
+        self.clear_path();
+        self.hovered_bc_idx = None;
+        self.hovered_load_idx = None;
+        self.glyphs = None;
+        self.glyph_key = None;
+        self.bump_revision();
+    }
+
     /// Cut the results open with `cut` (a changed plane redraws the scene).
     pub fn set_section(&mut self, cut: SectionCut) {
         if self.section != cut {
@@ -2857,6 +2876,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.clear_optimize();
         st.selected_study_id = None;
         st.clear_results();
+        st.reset_document_view();
         st.last_seen_session_uid = Some(cur_uid);
         st.last_seen_doc_revision = Some(cur_rev);
         let active_study = find_selected_study(st, session);
@@ -4694,6 +4714,28 @@ mod tests {
         assert!(st.last_result.is_none());
         assert!(st.cached_overlay.is_none());
         assert!(!hides_body(&st, "Bar"));
+    }
+
+    #[test]
+    fn switching_design_tabs_drops_the_section_plane_and_pickers() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        let s1 = Session::new(solidcraft_engine::doc::Document::new("Part1"));
+        let mut st = armed_state(&s1, "study-1", "Bar");
+        let ctx = egui::Context::default();
+        st.set_section(SectionCut { axis: SectionAxis::Y, fraction: 0.5, flip: true });
+        st.set_probe_mode(true);
+        st.path_start = Some(1);
+        st.hovered_bc_idx = Some(0);
+        tick(&mut st, &s1, &ctx);
+        assert_eq!(st.section.axis, SectionAxis::Y, "the same tab keeps its plane");
+
+        let s2 = Session::new(solidcraft_engine::doc::Document::new("Part2"));
+        tick(&mut st, &s2, &ctx);
+        assert_eq!(st.section, SectionCut::default());
+        assert_eq!(st.section.axis, SectionAxis::Off, "another tab never inherits the old cut");
+        assert!(!st.probe_mode && !st.path_mode && st.probe.is_none());
+        assert!(st.path_start.is_none() && st.path_samples.is_empty());
+        assert!(st.hovered_bc_idx.is_none());
     }
 
     fn report(study_id: &str, verdict: fx_fea_types::ConvergenceVerdict, withheld: bool) -> ConvergenceReport {
