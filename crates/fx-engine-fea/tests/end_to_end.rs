@@ -17,6 +17,23 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// The volume a binary STL encloses (divergence theorem), in its units cubed.
+fn stl_volume_mm3(stl: &[u8]) -> f64 {
+    let corner = |rec: &[u8], c: usize| -> [f64; 3] {
+        let f = |at: usize| f64::from(f32::from_le_bytes(rec[at..at + 4].try_into().unwrap()));
+        [f(12 + 12 * c), f(16 + 12 * c), f(20 + 12 * c)]
+    };
+    stl[84..]
+        .as_chunks::<50>()
+        .0
+        .iter()
+        .map(|rec| {
+            let (a, b, c) = (corner(rec, 0), corner(rec, 1), corner(rec, 2));
+            (a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+        })
+        .sum()
+}
+
 fn temp_cache_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fx-fea-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2280,6 +2297,54 @@ fn phase5d_solidcraft_topology_opt_gate() {
     assert!(tri_count >= 100, "sculpted topology STL too few triangles: {tri_count}");
     assert_eq!(stl_bytes.len(), 84 + 50 * tri_count, "binary STL length mismatch");
     eprintln!("Phase 6 Polish Topology STL Export: {tri_count} triangles, {} bytes", stl_bytes.len());
+
+    // Crisp edges (the default) leave little grey material, and the exported solid is cut from
+    // the filtered density, so the threshold barely moves it; the grey-edged result's does.
+    let grey = topo["grey_measure"].as_f64().expect("grey measure");
+    assert!(grey <= 0.10, "crisp layout still grey: {grey}");
+    assert!(vol.field(fx_fea_types::FIELD_DENSITY_FILTERED).is_some(), "crisp FXVF carries the filtered density");
+    let cuts = |s: &mut Session, tag: &str| {
+        [0.3, 0.5, 0.7].map(|t| {
+            let path = cache_dir.join(format!("cant_topo_{tag}_{t}.stl"));
+            let r = run(
+                s,
+                "sim.export.stl",
+                json!({"study_id": "cant-topo", "out_path": path.to_string_lossy(), "threshold": t, "worker_bin": wb, "cache_dir": cd}),
+            );
+            let bytes = std::fs::read(&path).expect("STL written");
+            (stl_volume_mm3(&bytes), r["triangle_count"].as_u64().unwrap_or(0))
+        })
+    };
+    let spread = |v: &[(f64, u64); 3]| {
+        let (lo, hi) = v.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), (x, _)| (lo.min(*x), hi.max(*x)));
+        (hi - lo) / hi
+    };
+    let crisp = cuts(&mut s, "crisp");
+    let solid_mm3 = 100.0 * 30.0 * 10.0;
+    assert!(crisp.iter().all(|(v, _)| *v > 0.3 * solid_mm3 && *v < 0.6 * solid_mm3), "crisp volumes {crisp:?}");
+    // t = 0.3 → 0.7 moves the cut 2·atanh(0.4)/β_max = 0.013 in ρ̃, whose ramp spans about two
+    // filter radii (≈ 22 mm on this 6 mm mesh): ≈ 0.3 mm of a ≈ 4000 mm² surface, a few percent
+    // of the ≈ 14000 mm³ solid (4.4% measured). The grey-edged result moves ≈ 70%.
+    assert!(spread(&crisp) < 0.08, "crisp STL volume moves with the threshold: {crisp:?}");
+    let (fewest, most) = crisp.iter().fold((u64::MAX, 0), |(lo, hi), (_, c)| (lo.min(*c), hi.max(*c)));
+    assert!((most - fewest) as f64 <= 0.10 * most as f64, "crisp triangle counts {crisp:?}");
+    run(
+        &mut s,
+        "sim.study.update",
+        json!({"id": "cant-topo", "analysis": {"kind": "topology_opt", "volume_fraction": 0.45, "max_iterations": 20, "crisp_edges": false}}),
+    );
+    let grey_res = run(&mut s, "sim.solve", json!({"study_id": "cant-topo", "worker_bin": wb, "cache_dir": cd}));
+    let grey_topo = &grey_res["summary"]["topology"];
+    let grey_ratio = grey_topo["compliance_final_j"].as_f64().unwrap() / grey_topo["compliance_initial_j"].as_f64().unwrap();
+    let stepped = cuts(&mut s, "grey");
+    eprintln!(
+        "Crisp edges: C ratio {ratio:.4} vs {grey_ratio:.4} grey-edged; grey measure {grey:.4} vs {:.4}; STL mm³/triangles at ρ >= 0.3/0.5/0.7: crisp {crisp:?}, grey-edged {stepped:?}",
+        grey_topo["grey_measure"].as_f64().unwrap_or(f64::NAN)
+    );
+    assert!(ratio <= 1.10 * grey_ratio, "crisp edges cost stiffness: {ratio} vs {grey_ratio}");
+    assert!(spread(&stepped) > 5.0 * spread(&crisp), "grey-edged {stepped:?} vs crisp {crisp:?}");
+    run(&mut s, "sim.study.update", json!({"id": "cant-topo", "analysis": {"kind": "topology_opt", "volume_fraction": 0.45, "max_iterations": 20}}));
+    run(&mut s, "sim.solve", json!({"study_id": "cant-topo", "worker_bin": wb, "cache_dir": cd}));
 
     // HTML report includes Topology Optimization summary & SVG compliance chart.
     let html_path = cache_dir.join("cant_topo.html");

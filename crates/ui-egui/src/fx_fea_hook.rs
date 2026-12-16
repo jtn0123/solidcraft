@@ -108,3 +108,41 @@ pub(crate) fn scene_key(app: &SolveApp) -> Option<u64> {
 pub(crate) fn hides_body(app: &SolveApp, name: &str) -> bool {
     fx_ui_fea::hides_body(&app.plugins.fea, name)
 }
+
+/// Hovering `name` lights only its edges while an FEA contour colours its faces.
+pub(crate) fn hover_outline_only(app: &SolveApp, name: &str) -> bool {
+    fx_ui_fea::hover_outline_only(&app.plugins.fea, name)
+}
+
+/// The Simulation card and colour bar, as obstacles the toasts keep clear of.
+pub(crate) fn covered_rects(app: &SolveApp) -> Vec<Rect> {
+    fx_ui_fea::covered_rects(&app.plugins.fea)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A toast in the view's bottom-right corner used to sit under the Simulation card, peeking
+    /// out from behind it: the card is an obstacle the toasts now keep clear of, in both places.
+    #[test]
+    fn toasts_keep_clear_of_the_simulation_card() {
+        for place in [crate::viewport::ToastPlace::Corner, crate::viewport::ToastPlace::Centre] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.toast_place = place;
+            set_open(&mut h.app, Some(true));
+            h.frames(2);
+            let card = h.app.plugins.fea.panel_rect.expect("the Simulation card is drawn");
+            h.app.set_status("Solved", false);
+            h.frames(2);
+            let toast = crate::scenario::rect_of("toast").expect("the status toast");
+            assert!(!toast.intersects(card), "{place:?}: the toast {toast:?} sits under the Simulation card {card:?}");
+            assert_eq!(covered_rects(&h.app), vec![card]);
+            // Closed, the card no longer moves the toasts.
+            set_open(&mut h.app, Some(false));
+            h.frames(2);
+            assert!(covered_rects(&h.app).is_empty());
+        }
+    }
+}

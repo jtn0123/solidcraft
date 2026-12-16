@@ -10,6 +10,14 @@
 //! - **the clipped boundary**: every exterior face of the mesh (a face of one tetrahedron only)
 //!   clipped to `ρ >= t`, oriented away from its tetrahedron.
 //!
+//! A crisp-edged result ([`FIELD_DENSITY_FILTERED`] present) is exported from the smooth
+//! filtered density `ρ̃` instead: its projected density is `ρ = H_β(ρ̃)`, a steep step at
+//! `ρ̃ = η`, so the solid `ρ >= t` is the region `ρ̃ >= H_β⁻¹(t)` with `β` at its final value
+//! ([`TOPOLOGY_PROJECTION_BETA_MAX`]). Iso-surfacing the linear `ρ̃` there gives a smooth surface
+//! that barely moves with `t` (every `t` in [`STL_THRESHOLD_RANGE`] maps within about `0.03` of
+//! `η`), where the projected nodal density, near 0 or 1 at almost every node, would give a
+//! staircase whose volume jumps with `t`.
+//!
 //! Every edge crossing is computed from the edge's two node indices in one fixed order, so the
 //! tetrahedra and faces sharing an edge agree on its crossing point bit for bit and the two parts
 //! join into one watertight, consistently oriented surface. Triangles that collapse onto a point
@@ -20,7 +28,9 @@
 
 use std::collections::BTreeMap;
 
-use fx_fea_types::{FIELD_DENSITY, WireVolumeField};
+use cad_geom::det;
+
+use fx_fea_types::{FIELD_DENSITY, FIELD_DENSITY_FILTERED, TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA, WireVolumeField};
 
 /// Default solid threshold `t`: a node is solid when `ρ >= 0.5`.
 pub const DEFAULT_STL_THRESHOLD: f32 = 0.5;
@@ -211,8 +221,25 @@ fn gather_nodes(vol: &WireVolumeField, field_name: &str, threshold: f32, scale: 
 /// mis-sized field, an out-of-range tetrahedron corner, a non-finite position, no solid region at
 /// the threshold, or more than [`MAX_STL_TRIANGLES`] triangles.
 pub fn extract_isosurface_triangles(vol: &WireVolumeField, field_name: &str, threshold: f32, scale: f64) -> Result<Vec<StlTriangle>, String> {
+    surface_at(vol, field_name, threshold, f64::from(threshold), scale)
+}
+
+/// The filtered density `ρ̃` whose projection `H_β(ρ̃)` (`β` = [`TOPOLOGY_PROJECTION_BETA_MAX`],
+/// `η` = [`TOPOLOGY_PROJECTION_ETA`]) equals `threshold`: the inverse of the smoothed Heaviside
+/// `H_β(ρ̃) = (tanh βη + tanh β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`.
+#[must_use]
+pub fn filtered_level(threshold: f32) -> f64 {
+    let (beta, eta) = (TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA);
+    let (lo, hi) = (det::tanh(beta * eta), det::tanh(beta * (1.0 - eta)));
+    let y = (f64::from(threshold) * (lo + hi) - lo).clamp(-1.0 + 1e-12, 1.0 - 1e-12);
+    eta + det::atanh(y) / beta
+}
+
+/// [`extract_isosurface_triangles`] of `field_name` at `level`, with `threshold` the solid
+/// threshold the caller asked for (checked and named in messages).
+fn surface_at(vol: &WireVolumeField, field_name: &str, threshold: f32, level: f64, scale: f64) -> Result<Vec<StlTriangle>, String> {
     let nodes = gather_nodes(vol, field_name, threshold, scale)?;
-    let t = f64::from(threshold);
+    let t = level;
     let mut out: Vec<StlTriangle> = Vec::new();
     // Sorted corner triple -> (tetrahedra sharing the face, the face oriented away from the
     // first one's fourth corner).
@@ -324,12 +351,17 @@ pub struct StlExport {
 }
 
 /// The STL bytes of the solid `ρ >= threshold` of a topology result, in millimetres, and its
-/// triangle count.
+/// triangle count. A crisp-edged result is cut from its filtered density at
+/// [`filtered_level`]`(threshold)`; an older or grey-edged one from [`FIELD_DENSITY`].
 ///
 /// # Errors
 /// As [`extract_isosurface_triangles`] and [`write_binary_stl`].
 pub fn topology_stl_bytes(vol: &WireVolumeField, threshold: f32, label: &str) -> Result<(Vec<u8>, usize), String> {
-    let tris = extract_isosurface_triangles(vol, FIELD_DENSITY, threshold, STL_SCALE_MM)?;
+    let tris = if vol.field(FIELD_DENSITY_FILTERED).is_some() {
+        surface_at(vol, FIELD_DENSITY_FILTERED, threshold, filtered_level(threshold), STL_SCALE_MM)?
+    } else {
+        extract_isosurface_triangles(vol, FIELD_DENSITY, threshold, STL_SCALE_MM)?
+    };
     let header = format!("FEA topology {label} rho>={threshold:.2} mm");
     let bytes = write_binary_stl(&tris, &header)?;
     Ok((bytes, tris.len()))
@@ -489,6 +521,57 @@ mod tests {
         let exact = 4.0 / 3.0 * std::f64::consts::PI * 0.4 * 0.4 * 0.4;
         let v = enclosed_volume(&tris);
         assert!((v - exact).abs() / exact < 0.05, "volume {v} vs {exact}");
+    }
+
+    #[test]
+    fn crisp_results_export_from_the_filtered_density_whatever_the_threshold() {
+        // A crisp-edged result: a ball of radius 0.3 whose filtered density ρ̃ ramps from 1 to 0
+        // over three cells (as a density filter leaves it), and the projected nodal density
+        // H_β(ρ̃) the worker writes beside it, nearly 0 or 1 at every node.
+        let (n, h) = (16, 1.0 / 16.0);
+        let filtered = move |p: [f32; 3]| {
+            let d = [p[0] - 0.5, p[1] - 0.5, p[2] - 0.5];
+            let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            (0.5 + (0.3 - r) / (3.0 * h)).clamp(0.0, 1.0)
+        };
+        let (beta, eta) = (TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA);
+        let project = |x: f64| (det::tanh(beta * eta) + det::tanh(beta * (x - eta))) / (det::tanh(beta * eta) + det::tanh(beta * (1.0 - eta)));
+        let mut vol = kuhn_grid(n, h, |p| project(f64::from(filtered(p))) as f32);
+        let projected = vol.fields.clone();
+        vol.fields.push(WireVolumeScalar { name: FIELD_DENSITY_FILTERED.into(), values: kuhn_grid(n, h, filtered).fields[0].values.clone() });
+        for t in [0.05_f32, 0.3, 0.5, 0.7, 0.95] {
+            let level = filtered_level(t);
+            assert!((project(level) - f64::from(t)).abs() < 1e-9, "H_β(H_β⁻¹({t})) = {}", project(level));
+            assert!((level - 0.5).abs() < 0.03, "every threshold maps close to η: {t} -> {level}");
+        }
+        let exact = 4.0 / 3.0 * std::f64::consts::PI * 0.3 * 0.3 * 0.3;
+        let cut = |vol: &WireVolumeField, t: f32| {
+            let (bytes, count) = topology_stl_bytes(vol, t, "ball").unwrap();
+            assert_eq!(bytes.len(), 84 + 50 * count);
+            let tris = if vol.field(FIELD_DENSITY_FILTERED).is_some() {
+                surface_at(vol, FIELD_DENSITY_FILTERED, t, filtered_level(t), 1.0).unwrap()
+            } else {
+                extract_isosurface_triangles(vol, FIELD_DENSITY, t, 1.0).unwrap()
+            };
+            assert_eq!(tris.len(), count, "the export cuts the field this test measures");
+            assert_watertight(&tris);
+            (enclosed_volume(&tris), count)
+        };
+        let crisp: Vec<_> = [0.3, 0.5, 0.7].map(|t| cut(&vol, t)).into();
+        let spread = |v: &[(f64, usize)]| {
+            let (lo, hi) = v.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), (x, _)| (lo.min(*x), hi.max(*x)));
+            (hi - lo) / hi
+        };
+        // From t = 0.3 to 0.7 the level moves 2·atanh(0.4)/β = 0.0132 in ρ̃, which falls 1 per
+        // 3h = 0.1875 of radius: the radius moves 0.0025 and the volume 3 · 0.0025 / 0.3 = 2.5%.
+        assert!(spread(&crisp) < 0.03, "crisp volumes move with the threshold: {crisp:?}");
+        assert!(crisp.iter().all(|(v, _)| (v - exact).abs() / exact < 0.05), "crisp volumes {crisp:?} vs {exact}");
+        let (fewest, most) = crisp.iter().fold((usize::MAX, 0), |(lo, hi), (_, c)| (lo.min(*c), hi.max(*c)));
+        assert!((most - fewest) as f64 <= 0.05 * most as f64, "crisp triangle counts {crisp:?}");
+        // Cutting the projected density directly (as before) gives a volume that jumps with t.
+        vol.fields = projected;
+        let stepped: Vec<_> = [0.3, 0.5, 0.7].map(|t| cut(&vol, t)).into();
+        assert!(spread(&stepped) > 5.0 * spread(&crisp), "stepped {stepped:?} vs crisp {crisp:?}");
     }
 
     #[test]

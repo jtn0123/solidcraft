@@ -2676,6 +2676,7 @@ dependencies = [
 name = "fx-engine-fea"
 version = "0.65.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "fx-fea-exchange",
  "fx-fea-types",

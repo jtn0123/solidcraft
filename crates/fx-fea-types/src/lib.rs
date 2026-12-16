@@ -231,6 +231,17 @@ pub enum WireAnalysisType {
         /// normal to this axis (`None`: no symmetry).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         symmetry_plane: Option<WireSymmetryAxis>,
+        /// Crisp solid/void edges: a density filter and a smoothed Heaviside projection with
+        /// β-continuation drive the stiffness and volume (default `true`, also for studies saved
+        /// before the field existed; `false` runs the earlier grey-edged SIMP). Left out of the
+        /// wire when `true`.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        crisp_edges: bool,
+        /// Thinnest wall or strut wanted, in metres (`0.0`: no minimum, the default): the filter
+        /// radius becomes at least [`TOPOLOGY_THICKNESS_TO_RADIUS`] times this. Left out of the
+        /// wire when `0.0`.
+        #[serde(default, skip_serializing_if = "is_zero_f64")]
+        min_member_thickness_m: f64,
     },
     /// Explicit-dynamics drop test (Phase 5B): the part falls freely onto a rigid floor plane
     /// and the impact is integrated with central differences. Surface frame `k` is the state at
@@ -662,6 +673,8 @@ impl WireAnalysisType {
             max_iterations: default_topo_max_iterations(),
             preserve_bc_regions: true,
             symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         }
     }
 
@@ -953,6 +966,10 @@ fn default_true() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 fn default_max_tets() -> usize {
@@ -1635,6 +1652,57 @@ pub struct WireCfdSummary {
     pub max_solid_temperature_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streamlines: Vec<WireStreamline>,
+    /// How the run to a steady state went: why it stopped and each monitored quantity's final
+    /// residual. Absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence: Option<WireCfdConvergence>,
+}
+
+/// Why a CFD run stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireCfdStopReason {
+    /// Every monitored quantity settled below the tolerance: the flow is steady.
+    Steady,
+    /// The step limit came first: the result is a snapshot of a flow still changing.
+    StepLimit,
+}
+
+/// One monitored quantity's final residual: its relative change over the last window (the
+/// spread of its values over the window over its largest magnitude so far).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCfdResidual {
+    /// `velocity`, `temperature` (with heat), `drag` (external flow) or `wall force` (internal).
+    pub quantity: String,
+    pub value: f64,
+}
+
+/// The convergence record of a CFD run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCfdConvergence {
+    pub stop_reason: WireCfdStopReason,
+    /// The relative change every residual must stay below, two windows running, for the flow
+    /// to count as steady.
+    pub tolerance: f64,
+    /// Lattice time steps per residual window.
+    pub window_steps: u64,
+    /// `true` when the residuals are those of running means (a turbulent flow that never stops
+    /// fluctuating is steady once its means settle).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub averaged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residuals: Vec<WireCfdResidual>,
+}
+
+impl WireCfdConvergence {
+    /// The residual furthest from settling (the largest; a non-finite one first).
+    #[must_use]
+    pub fn largest_residual(&self) -> Option<&WireCfdResidual> {
+        self.residuals.iter().fold(None, |best: Option<&WireCfdResidual>, r| match best {
+            Some(b) if !(r.value > b.value || (r.value.is_nan() && !b.value.is_nan())) => Some(b),
+            _ => Some(r),
+        })
+    }
 }
 
 /// The state of a drop test at one stored output time (Phase 5B).
@@ -1733,6 +1801,13 @@ pub struct WireTopologySummary {
     /// Compliance after each iteration (J), first to last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_history_j: Vec<f64>,
+    /// Grey measure `M_n = 4 Σ V ρ (1 − ρ) / Σ V` of the final layout over its optimized (not
+    /// preserved) elements: `0` all solid or void, `1` all half-dense. Absent from older results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grey_measure: Option<f64>,
+    /// Final Heaviside projection sharpness `β` of a crisp-edged layout; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_beta: Option<f64>,
 }
 
 impl WireTopologySummary {
@@ -2003,6 +2078,18 @@ pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 /// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
 pub const FIELD_DENSITY: &str = "density";
+/// Filtered design density `ρ̃` at the nodes of a crisp-edged topology result (`FXVF` only): the
+/// layout is `ρ̄ = H(ρ̃)`, the smoothed Heaviside projection with threshold
+/// [`TOPOLOGY_PROJECTION_ETA`], so `ρ̄ ≥ t` is `ρ̃ ≥ H⁻¹(t)` with `ρ̃` interpolated smoothly.
+pub const FIELD_DENSITY_FILTERED: &str = "density_filtered";
+/// Threshold `η` of a crisp-edged topology optimization's Heaviside projection.
+pub const TOPOLOGY_PROJECTION_ETA: f64 = 0.5;
+/// Final sharpness `β` of a crisp-edged topology optimization's Heaviside projection (its
+/// continuation doubles `β` from `1` up to this; runs under ten iterations end below it).
+pub const TOPOLOGY_PROJECTION_BETA_MAX: f64 = 64.0;
+/// A topology optimization's filter radius is at least this multiple of its minimum member
+/// thickness.
+pub const TOPOLOGY_THICKNESS_TO_RADIUS: f64 = 1.0;
 /// Fluid speed magnitude in m/s (Phase 5A CFD).
 pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
 /// Fluid gauge pressure in Pa (Phase 5A CFD).
@@ -4912,6 +4999,8 @@ mod phase5d_tests {
             iterations: 18,
             converged: true,
             compliance_history_j: vec![2.0, 1.4, 1.0, 0.8],
+            grey_measure: Some(0.04),
+            projection_beta: Some(64.0),
         }
     }
 
@@ -4926,7 +5015,9 @@ mod phase5d_tests {
                 filter_radius_m: 0.0,
                 max_iterations: 25,
                 preserve_bc_regions: true,
-                symmetry_plane: None
+                symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0
             }
         );
         assert_eq!(bare, WireAnalysisType::topology_default());
@@ -4938,6 +5029,8 @@ mod phase5d_tests {
             max_iterations: 60,
             preserve_bc_regions: true,
             symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         };
         let text = serde_json::to_value(&custom).unwrap();
         assert_eq!(
@@ -4988,6 +5081,8 @@ mod phase5d_tests {
             max_iterations: 25,
             preserve_bc_regions: false,
             symmetry_plane: Some(WireSymmetryAxis::Y),
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         };
         let value = serde_json::to_value(&custom).unwrap();
         assert_eq!((value["preserve_bc_regions"].clone(), value["symmetry_plane"].clone()), (serde_json::json!(false), serde_json::json!("y")));
@@ -5016,12 +5111,77 @@ mod phase5d_tests {
                 max_iterations: 25,
                 preserve_bc_regions: preserve,
                 symmetry_plane: plane,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             };
             let k = compute_staleness_keys("geo", &st, fp);
             assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
             assert!(!seen.contains(&k.solve_hash), "({preserve}, {plane:?}) must re-solve");
             seen.push(k.solve_hash);
         }
+    }
+
+    /// Crisp edges and the minimum member thickness: their defaults stay out of the wire (so
+    /// older studies write and hash as before), a study saved before them parses with crisp
+    /// edges on and no minimum, a changed value re-solves, and an older summary without the
+    /// grey measure or projection sharpness still parses.
+    #[test]
+    fn topology_crisp_edges_and_min_thickness_default_omit_and_rehash_only_the_solve() {
+        let old: WireAnalysisType = serde_json::from_str(
+            r#"{"kind":"topology_opt","volume_fraction":0.45,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":20,"preserve_bc_regions":false}"#,
+        )
+        .unwrap();
+        let WireAnalysisType::TopologyOpt { crisp_edges, min_member_thickness_m, preserve_bc_regions, .. } = old else { panic!("{old:?}") };
+        assert!(crisp_edges && !preserve_bc_regions);
+        assert_eq!(min_member_thickness_m, 0.0);
+        let text = serde_json::to_string(&WireAnalysisType::topology_default()).unwrap();
+        assert!(!text.contains("crisp_edges") && !text.contains("min_member_thickness_m"), "{text}");
+
+        let custom = WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 25,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+            crisp_edges: false,
+            min_member_thickness_m: 0.004,
+        };
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!((value["crisp_edges"].clone(), value["min_member_thickness_m"].clone()), (serde_json::json!(false), serde_json::json!(0.004)));
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+
+        let fp = "fp";
+        let mut study = bare_study();
+        study.analysis = WireAnalysisType::topology_default();
+        let base = compute_staleness_keys("geo", &study, fp);
+        let mut seen = vec![base.solve_hash.clone()];
+        for (crisp_edges, min_member_thickness_m) in [(false, 0.0), (true, 0.003), (false, 0.003)] {
+            let mut st = study.clone();
+            st.analysis = WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 25,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+                crisp_edges,
+                min_member_thickness_m,
+            };
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&k.solve_hash), "({crisp_edges}, {min_member_thickness_m}) must re-solve");
+            seen.push(k.solve_hash);
+        }
+
+        let mut older = serde_json::to_value(topo_summary()).unwrap();
+        for key in ["grey_measure", "projection_beta"] {
+            assert!(older.as_object_mut().unwrap().remove(key).is_some(), "{key} is written when known");
+        }
+        let parsed: WireTopologySummary = serde_json::from_value(older).unwrap();
+        assert_eq!((parsed.grey_measure, parsed.projection_beta), (None, None));
+        assert_eq!(FIELD_DENSITY_FILTERED, "density_filtered");
+        assert_eq!(TOPOLOGY_PROJECTION_ETA, 0.5);
     }
 
     #[test]
@@ -5090,6 +5250,8 @@ mod phase5d_tests {
                 max_iterations: 25,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             },
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.4,
@@ -5098,6 +5260,8 @@ mod phase5d_tests {
                 max_iterations: 25,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             },
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.4,
@@ -5106,6 +5270,8 @@ mod phase5d_tests {
                 max_iterations: 25,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             },
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.4,
@@ -5114,6 +5280,8 @@ mod phase5d_tests {
                 max_iterations: 40,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             },
         ];
         let mut seen = vec![k.solve_hash.clone()];
@@ -5515,6 +5683,7 @@ mod phase5a_tests {
             max_temperature_c: Some(31.5),
             max_solid_temperature_c: Some(48.2),
             streamlines: vec![WireStreamline { points_m: vec![[0.0, 0.0, 0.0], [0.01, 0.001, 0.0]], speed_m_s: vec![1.0, 1.2] }],
+            convergence: None,
         }
     }
 
@@ -5618,6 +5787,51 @@ mod phase5a_tests {
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value, serde_json::json!({"points_m": [[1.0, 2.0, 3.0]], "speed_m_s": [0.5]}));
         assert_eq!(serde_json::from_value::<WireStreamline>(value).unwrap(), line);
+    }
+
+    #[test]
+    fn cfd_convergence_record_roundtrips_and_older_summaries_parse() {
+        // An older worker's summary has no convergence record and still parses.
+        let mut old = serde_json::to_value(cfd_summary()).unwrap();
+        assert!(old.get("convergence").is_none(), "an absent record must not be written");
+        old.as_object_mut().unwrap().remove("streamlines");
+        assert_eq!(serde_json::from_value::<WireCfdSummary>(old).unwrap().convergence, None);
+
+        let record = WireCfdConvergence {
+            stop_reason: WireCfdStopReason::StepLimit,
+            tolerance: 1e-3,
+            window_steps: 412,
+            averaged: true,
+            residuals: vec![
+                WireCfdResidual { quantity: "velocity".into(), value: 4.2e-3 },
+                WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2 },
+                WireCfdResidual { quantity: "drag".into(), value: 9.0e-3 },
+            ],
+        };
+        assert_eq!(record.largest_residual().map(|r| r.quantity.as_str()), Some("temperature"));
+        let with = WireCfdSummary { steady_converged: false, convergence: Some(record), ..cfd_summary() };
+        let value = serde_json::to_value(&with).unwrap();
+        assert_eq!(value["convergence"]["stop_reason"], "step_limit");
+        assert_eq!(value["convergence"]["window_steps"], 412);
+        assert_eq!(value["convergence"]["averaged"], true);
+        assert_eq!(value["convergence"]["residuals"][2]["quantity"], "drag");
+        assert_eq!(serde_json::from_value::<WireCfdSummary>(value).unwrap(), with);
+
+        // The worker's JSON for a steady run: no averaging flag, no residuals left out.
+        let steady: WireCfdConvergence =
+            serde_json::from_value(serde_json::json!({"stop_reason": "steady", "tolerance": 1e-3, "window_steps": 904})).unwrap();
+        assert_eq!(steady.stop_reason, WireCfdStopReason::Steady);
+        assert!(!steady.averaged && steady.largest_residual().is_none());
+        let text = serde_json::to_string(&steady).unwrap();
+        assert!(!text.contains("averaged") && !text.contains("residuals"), "{text}");
+        let nan = WireCfdConvergence {
+            residuals: vec![
+                WireCfdResidual { quantity: "velocity".into(), value: 0.5 },
+                WireCfdResidual { quantity: "drag".into(), value: f64::NAN },
+            ],
+            ..steady
+        };
+        assert_eq!(nan.largest_residual().map(|r| r.quantity.as_str()), Some("drag"), "a residual that is not a number is the worst");
     }
 
     #[test]

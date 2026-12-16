@@ -1,0 +1,34 @@
+{
+  "en": {
+    "Not converged": "Not converged",
+    "Steady": "Steady"
+  },
+  "ar": {
+    "Not converged": "لم يتقارب",
+    "Steady": "مستقر"
+  },
+  "de": {
+    "Not converged": "Nicht konvergiert",
+    "Steady": "Stationär"
+  },
+  "he": {
+    "Not converged": "לא התכנס",
+    "Steady": "יציב"
+  },
+  "ja": {
+    "Not converged": "未収束",
+    "Steady": "定常"
+  },
+  "ko": {
+    "Not converged": "수렴하지 않음",
+    "Steady": "정상 상태"
+  },
+  "vi": {
+    "Not converged": "Chưa hội tụ",
+    "Steady": "Ổn định"
+  },
+  "zh": {
+    "Not converged": "未收敛",
+    "Steady": "稳态"
+  }
+}

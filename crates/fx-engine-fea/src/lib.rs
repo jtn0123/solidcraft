@@ -290,7 +290,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
@@ -770,9 +770,9 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, .. } => {
             return validate_harmonic(cmd, *start_hz, *stop_hz, *points, *damping_ratio);
         }
-        // `preserve_bc_regions` and `symmetry_plane` take every value their types allow.
-        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, .. } => {
-            return validate_topology(cmd, *volume_fraction, *penalty, *filter_radius_m, *max_iterations);
+        // `preserve_bc_regions`, `symmetry_plane` and `crisp_edges` take every value their types allow.
+        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, min_member_thickness_m, .. } => {
+            return validate_topology(cmd, *volume_fraction, *penalty, *filter_radius_m, *max_iterations, *min_member_thickness_m);
         }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
@@ -1089,9 +1089,18 @@ fn validate_harmonic(cmd: &str, start_hz: f64, stop_hz: f64, points: u32, dampin
 
 /// Topology optimization settings: a kept volume fraction in `(0.05, 0.95]`, a penalty in
 /// `[1, 5]`, a filter radius in `[0, 10]` m (`0` picks one from the mesh) and
-/// `1..=`[`MAX_TOPOLOGY_ITERATIONS`] iterations. Loads and supports may still be empty here;
-/// [`check_analysis_ready`] refuses an unloaded or unsupported solve.
-fn validate_topology(cmd: &str, volume_fraction: f64, penalty: f64, filter_radius_m: f64, max_iterations: u32) -> Result<()> {
+/// `1..=`[`MAX_TOPOLOGY_ITERATIONS`] iterations and a minimum member thickness in `[0, 10]` m
+/// (`0` sets none). Loads and supports may still be empty here; [`check_analysis_ready`]
+/// refuses an unloaded or unsupported solve, and the worker refuses a minimum thickness as
+/// large as the part it is given.
+fn validate_topology(
+    cmd: &str,
+    volume_fraction: f64,
+    penalty: f64,
+    filter_radius_m: f64,
+    max_iterations: u32,
+    min_member_thickness_m: f64,
+) -> Result<()> {
     let (lo, hi) = TOPOLOGY_VOLUME_FRACTION_RANGE;
     if !volume_fraction.is_finite() || volume_fraction <= lo || volume_fraction > hi {
         return Err(bad(cmd, format!("`analysis.volume_fraction` must be finite and in ({lo}, {hi}]")));
@@ -1108,6 +1117,12 @@ fn validate_topology(cmd: &str, volume_fraction: f64, penalty: f64, filter_radiu
     }
     if !(1..=MAX_TOPOLOGY_ITERATIONS).contains(&max_iterations) {
         return Err(bad(cmd, format!("`analysis.max_iterations` must be in 1..={MAX_TOPOLOGY_ITERATIONS}")));
+    }
+    if !min_member_thickness_m.is_finite() || !(0.0..=MAX_TOPOLOGY_FILTER_RADIUS_M).contains(&min_member_thickness_m) {
+        return Err(bad(
+            cmd,
+            format!("`analysis.min_member_thickness_m` must be finite and in [0, {MAX_TOPOLOGY_FILTER_RADIUS_M}] m (0 sets no minimum thickness)"),
+        ));
     }
     Ok(())
 }
@@ -3916,9 +3931,20 @@ mod tests {
                 filter_radius_m: 0.003,
                 max_iterations: 100,
                 preserve_bc_regions: true,
-                symmetry_plane: None
+                symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             }
         );
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "topo", "analysis": {"kind": "topology_opt", "crisp_edges": false, "min_member_thickness_m": 0.004}}),
+        )
+        .unwrap();
+        let WireAnalysisType::TopologyOpt { crisp_edges, min_member_thickness_m, .. } = studies(&s)[0].analysis else {
+            panic!("topology study expected")
+        };
+        assert!(!crisp_edges && (min_member_thickness_m - 0.004).abs() < 1e-15);
         s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "topology_opt", "penalty": 1.0, "max_iterations": 1}})).unwrap();
         let before = studies(&s);
         let topo = |extra: Value| {
@@ -3941,6 +3967,10 @@ mod tests {
             topo(json!({"max_iterations": 0})),
             topo(json!({"max_iterations": 101})),
             topo(json!({"max_iterations": -1})),
+            topo(json!({"min_member_thickness_m": -0.001})),
+            topo(json!({"min_member_thickness_m": 11.0})),
+            topo(json!({"min_member_thickness_m": "thick"})),
+            topo(json!({"crisp_edges": "yes"})),
             json!({"shell": {"thickness_m": 0.002}}),
         ];
         for patch in hostile {
@@ -3948,7 +3978,19 @@ mod tests {
             params["id"] = json!("topo");
             assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
         }
-        let nan_cases: [fn(&mut FeaStudy); 4] = [
+        let nan_cases: [fn(&mut FeaStudy); 5] = [
+            |st| {
+                st.analysis = WireAnalysisType::TopologyOpt {
+                    volume_fraction: 0.4,
+                    penalty: 3.0,
+                    filter_radius_m: 0.0,
+                    max_iterations: 25,
+                    preserve_bc_regions: true,
+                    symmetry_plane: None,
+                    crisp_edges: true,
+                    min_member_thickness_m: f64::NAN,
+                }
+            },
             |st| {
                 st.analysis = WireAnalysisType::TopologyOpt {
                     volume_fraction: f64::NAN,
@@ -3957,6 +3999,8 @@ mod tests {
                     max_iterations: 25,
                     preserve_bc_regions: true,
                     symmetry_plane: None,
+                    crisp_edges: true,
+                    min_member_thickness_m: 0.0,
                 }
             },
             |st| {
@@ -3967,6 +4011,8 @@ mod tests {
                     max_iterations: 25,
                     preserve_bc_regions: true,
                     symmetry_plane: None,
+                    crisp_edges: true,
+                    min_member_thickness_m: 0.0,
                 }
             },
             |st| {
@@ -3977,6 +4023,8 @@ mod tests {
                     max_iterations: 25,
                     preserve_bc_regions: true,
                     symmetry_plane: None,
+                    crisp_edges: true,
+                    min_member_thickness_m: 0.0,
                 }
             },
             |st| {

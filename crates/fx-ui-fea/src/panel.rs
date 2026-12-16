@@ -427,6 +427,12 @@ pub enum StudyTemplate {
     BoltPreload,
 }
 
+/// The heatsink template's step limit. Its wind tunnel past a part a few centimetres across runs
+/// the subgrid model, so the steady rule judges running means; a 20 mm heated cube's settle near
+/// 9400 steps (the general default of 1500 stops long before), and this leaves room to spare.
+/// A strongly shedding fin array may still stop at the limit, and its results then say so.
+pub const HEATSINK_TEMPLATE_STEPS: u32 = 12_000;
+
 impl StudyTemplate {
     /// Every template, in the dropdown's order.
     pub const ALL: [StudyTemplate; 5] =
@@ -468,11 +474,21 @@ impl StudyTemplate {
             }
             (
                 WireAnalysisType::CfdFlow {
-                    mode, flow_axis, inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w, inlet_faces, outlet_faces, ..
+                    mode,
+                    flow_axis,
+                    inlet_velocity_m_s,
+                    max_steps,
+                    thermal_coupling,
+                    inlet_temp_c,
+                    solid_heat_power_w,
+                    inlet_faces,
+                    outlet_faces,
+                    ..
                 },
                 StudyTemplate::HeatsinkCht,
             ) => {
                 *mode = WireFlowMode::External;
+                *max_steps = HEATSINK_TEMPLATE_STEPS;
                 *flow_axis = WireFlowAxis::PlusX;
                 *inlet_velocity_m_s = 2.0;
                 *thermal_coupling = true;
@@ -3496,11 +3512,25 @@ pub const TOPOLOGY_PANEL_PENALTY: std::ops::RangeInclusive<f64> = 1.0..=5.0;
 /// A newly typed filter radius (mm) when Auto is turned off.
 pub const DEFAULT_TOPOLOGY_FILTER_MM: f64 = 2.0;
 
+/// How a topology layout's edges come out: `crisp` sharpens the solid/void boundary by
+/// projection, and `min_member_thickness_m` (0 = none) is the thinnest member it may keep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopologyEdges {
+    pub crisp: bool,
+    pub min_member_thickness_m: f64,
+}
+
+impl TopologyEdges {
+    /// A new study's edges: crisp, with no minimum thickness.
+    pub const DEFAULT: Self = Self { crisp: true, min_member_thickness_m: 0.0 };
+}
+
 /// The topology optimization analysis `(volume_fraction, penalty, filter_radius_m,
 /// max_iterations)` the engine accepts: a value it accepts stays (one stored over MCP outside the
 /// panel's ranges too), any other is brought into the panel's range, and a non-positive or
 /// non-finite radius is Auto. `preserve_bc_regions` keeps the supports' and loads' faces solid;
-/// `symmetry_plane` mirrors the layout across the part's mid-plane normal to that axis.
+/// `symmetry_plane` mirrors the layout across the part's mid-plane normal to that axis; `edges`
+/// pass through, a non-positive or non-finite minimum thickness meaning none.
 #[must_use]
 pub fn fit_topology(
     volume_fraction: f64,
@@ -3509,6 +3539,7 @@ pub fn fit_topology(
     max_iterations: u32,
     preserve_bc_regions: bool,
     symmetry_plane: Option<WireSymmetryAxis>,
+    edges: TopologyEdges,
 ) -> WireAnalysisType {
     let fit = |v: f64, r: &std::ops::RangeInclusive<f64>, fallback: f64| if v.is_finite() { v.clamp(*r.start(), *r.end()) } else { fallback };
     let (vf_lo, vf_hi) = fx_engine_fea::TOPOLOGY_VOLUME_FRACTION_RANGE;
@@ -3531,7 +3562,14 @@ pub fn fit_topology(
         max_iterations,
         preserve_bc_regions,
         symmetry_plane,
+        crisp_edges: edges.crisp,
+        min_member_thickness_m: positive_or_zero(edges.min_member_thickness_m).min(fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M),
     }
+}
+
+/// `v` when finite and positive, else 0.
+fn positive_or_zero(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 /// The topology settings' mirror-symmetry choices, `None` first.
@@ -3542,12 +3580,20 @@ const SYMMETRY_CHOICES: [(&str, Option<WireSymmetryAxis>); 4] =
 /// millimetres) and the iteration limit, then what the study still lacks.
 fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } =
-        study.analysis
+    let WireAnalysisType::TopologyOpt {
+        volume_fraction,
+        penalty,
+        filter_radius_m,
+        max_iterations,
+        preserve_bc_regions,
+        symmetry_plane,
+        crisp_edges,
+        min_member_thickness_m,
+    } = study.analysis
     else {
         return;
     };
-    let now = (volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane);
+    let now = (volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane, crisp_edges, min_member_thickness_m);
     let mut next = now;
     ui.push_id(("fx_fea_topology", &study.id), |ui| {
         ui.horizontal(|ui| {
@@ -3599,9 +3645,22 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let mut crisp = crisp_edges;
+            let tip = "Sharpen the layout to solid or void, so the exported shape is the one that was optimized";
+            if ui.checkbox(&mut crisp, RichText::new("Crisp edges").size(t.font_small)).backing_on_hover_text(tip).changed() {
+                next.6 = crisp;
+            }
+            let tip = "Thinnest member the layout may keep (0 = no limit); widens the filter to match";
+            let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
+            if let Some(v) = settings_value(ui, "Min thickness:", tip, positive_or_zero(min_member_thickness_m) * 1e3, 0.05, 0.0..=top, " mm") {
+                next.7 = v * 1e-3;
+            }
+        });
     });
     if next != now {
-        let analysis = fit_topology(next.0, next.1, next.2, next.3, next.4, next.5);
+        let edges = TopologyEdges { crisp: next.6, min_member_thickness_m: next.7 };
+        let analysis = fit_topology(next.0, next.1, next.2, next.3, next.4, next.5, edges);
         if analysis != study.analysis {
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
         }
@@ -5066,8 +5125,21 @@ pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> 
         "auto".to_owned()
     };
     lines.push((format!("Penalty p = {}, filter {filter}", fmt_num(topo.penalty)), false));
+    if let Some(grey) = topo.grey_measure.filter(|g| g.is_finite()) {
+        match topo.projection_beta.filter(|b| b.is_finite()) {
+            Some(beta) if grey > TOPOLOGY_GREY_WARN => {
+                lines.push((format!("Grey material: {} (crisp edges, β = {}): allow more iterations", pct(grey), fmt_num(beta)), true))
+            }
+            Some(beta) => lines.push((format!("Grey material: {} (crisp edges, β = {})", pct(grey), fmt_num(beta)), false)),
+            None => lines.push((format!("Grey material: {}", pct(grey)), false)),
+        }
+    }
     lines
 }
+
+/// Grey measure above which a crisp-edged layout's card warns (10%): a finished projection
+/// leaves a few percent.
+pub const TOPOLOGY_GREY_WARN: f64 = 0.10;
 
 /// Size of the compliance sparkline (points).
 pub const SPARKLINE_SIZE: Vec2 = Vec2::new(240.0, 48.0);
@@ -5299,27 +5371,41 @@ pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, yield_mpa: Option<f64>
     lines
 }
 
-/// The CFD results card's lines, each with whether it warns: the steady status, drag F_D, lift
-/// F_L, pressure drop ΔP, peak speed, Reynolds number, the grid, and with conjugate heat transfer
-/// the fluid's temperature range and the solid's peak temperature.
+/// The CFD results card's badge and whether it warns: a quiet `Steady` once every monitored
+/// quantity settled, `Not converged` when the step limit came first (the results are a snapshot
+/// of a flow still changing).
+#[must_use]
+pub const fn cfd_steady_badge(c: &WireCfdSummary) -> (&'static str, bool) {
+    if c.steady_converged { ("Steady", false) } else { ("Not converged", true) }
+}
+
+/// The CFD results card's lines, each with whether it warns: the steady status, the largest
+/// residual (when the worker reports one), drag F_D, lift F_L, pressure drop ΔP, peak speed,
+/// Reynolds number, the grid, and with conjugate heat transfer the fluid's temperature range and
+/// the solid's peak temperature.
 #[must_use]
 pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
-    let status = if c.steady_converged {
-        (format!("Steady: converged after {} steps", c.steps_run), false)
+    let sci = |v: f64| if v.is_finite() { format!("{v:.1e}") } else { "—".to_owned() };
+    let mut lines = vec![if c.steady_converged {
+        (format!("Converged after {} steps", c.steps_run), false)
     } else {
-        (format!("Not steady after {} steps: raise Max Steps or use a coarser cell", c.steps_run), true)
-    };
+        (format!("Stopped at the step limit ({} steps): raise Max Steps or use a coarser cell", c.steps_run), true)
+    }];
+    if let Some((record, worst)) = c.convergence.as_ref().and_then(|r| r.largest_residual().map(|x| (r, x))) {
+        let mean = if record.averaged { "time-averaged " } else { "" };
+        let tolerance = if record.tolerance.is_finite() { format!("{:.0e}", record.tolerance) } else { "—".to_owned() };
+        lines.push((format!("Largest Residual: {} in the {mean}{} (tolerance {tolerance})", sci(worst.value), worst.quantity), !c.steady_converged));
+    }
     let [nx, ny, nz] = c.grid_dims;
-    let mut lines = vec![
-        status,
+    lines.extend([
         (format!("Drag F_D: {} N", num(c.drag_force_n)), false),
         (format!("Lift F_L: {} N", num(c.lift_force_n)), false),
         (format!("Pressure Drop ΔP: {} Pa", num(c.pressure_drop_pa)), false),
         (format!("Max Speed: {} m/s", num(c.max_velocity_m_s)), false),
         (format!("Reynolds Re: {}", num(c.reynolds_number)), false),
         (format!("Grid: {nx} × {ny} × {nz} cells ({} mm, {} in the fluid)", num(c.cell_size_m * 1e3), c.fluid_cells), false),
-    ];
+    ]);
     if let (Some(lo), Some(hi)) = (c.min_temperature_c, c.max_temperature_c) {
         lines.push((format!("Fluid T: {} – {} °C", num(lo), num(hi)), false));
     }
@@ -5329,12 +5415,26 @@ pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     lines
 }
 
-/// The CFD results summary card: the flow mode, then [`cfd_result_lines`].
+/// The CFD results summary card: the flow mode and [`cfd_steady_badge`], then
+/// [`cfd_result_lines`].
 fn show_cfd_results(ui: &mut egui::Ui, c: &WireCfdSummary, value_color: Color32) {
     let t = Tokens::get();
     ui.add_space(t.space_2);
     let (mode, _) = flow_mode_text(c.mode);
-    ui.label(RichText::new(format!("CFD Airflow · {mode}")).strong().size(t.font_small).color(t.text));
+    let (badge, warn) = cfd_steady_badge(c);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("CFD Airflow · {mode}")).strong().size(t.font_small).color(t.text));
+        let (fg, bg, tip) = if warn {
+            (
+                t.warning,
+                t.warning.gamma_multiply(0.18),
+                "The step limit came before the flow settled: the results are a snapshot of a flow still changing",
+            )
+        } else {
+            (t.text_dim, t.panel_header, "Every monitored quantity changed less than the tolerance over two windows running")
+        };
+        draw_pill(ui, badge, fg, bg).backing_on_hover_text(tip);
+    });
     for (text, warn) in cfd_result_lines(c) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
     }
@@ -7055,10 +7155,13 @@ mod tests {
         let WireAnalysisType::DropTest { drop_height_m, floor_normal, duration_s, .. } = a else { panic!("{a:?}") };
         assert_eq!((drop_height_m, floor_normal, duration_s), (1.0, [0.0, 0.0, 1.0], 0.002));
         let a = StudyTemplate::HeatsinkCht.analysis();
-        let WireAnalysisType::CfdFlow { mode, flow_axis, inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w, .. } = a else {
+        let WireAnalysisType::CfdFlow { mode, flow_axis, inlet_velocity_m_s, max_steps, thermal_coupling, inlet_temp_c, solid_heat_power_w, .. } = a
+        else {
             panic!("{a:?}")
         };
         assert_eq!((mode, flow_axis), (WireFlowMode::External, WireFlowAxis::PlusX));
+        assert_eq!(max_steps, HEATSINK_TEMPLATE_STEPS, "room for the running means to settle, not the general default");
+        assert!(max_steps > fx_fea_types::default_cfd_max_steps());
         assert_eq!((inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w), (2.0, true, 20.0, 10.0));
         let m: WireMaterial = serde_json::from_value(template_params(&study, StudyTemplate::HeatsinkCht)["material"].clone()).unwrap();
         assert_eq!((m.density_kg_m3, m.conductivity_w_m_k, m.specific_heat_j_kg_k), (Some(2700.0), Some(167.0), Some(896.0)));
@@ -8384,6 +8487,14 @@ mod tests {
         assert_eq!(lines[1], ("Compliance: 2.000e-3 J → 8.000e-4 J (stiffness +150%)".to_owned(), false));
         assert_eq!(lines[2], ("Converged after 3 iterations".to_owned(), false));
         assert_eq!(lines[3], ("Penalty p = 3, filter 2.4 mm".to_owned(), false));
+        assert_eq!(lines[4], ("Grey material: 4.0% (crisp edges, β = 64)".to_owned(), false));
+        let mut grey = topo.clone();
+        grey.grey_measure = Some(0.2);
+        assert!(topology_result_lines(&grey)[4].1, "a grey crisp layout warns");
+        (grey.grey_measure, grey.projection_beta) = (Some(0.45), None);
+        assert_eq!(topology_result_lines(&grey)[4], ("Grey material: 45.0%".to_owned(), false), "crisp edges off: the choice, no warning");
+        (grey.grey_measure, grey.projection_beta) = (None, None);
+        assert_eq!(topology_result_lines(&grey).len(), 4, "an older result has no grey line");
         let mut stalled = topo.clone();
         stalled.converged = false;
         stalled.volume_fraction_achieved = f64::NAN;
@@ -8411,44 +8522,52 @@ mod tests {
         assert_eq!(solid_threshold_label(f32::NAN), "Solid Threshold (ρ >= 0.45)");
 
         // Settings: valid values stay, others land in the panel's ranges; radius ≤ 0 is Auto.
-        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25, true, None), WireAnalysisType::topology_default());
+        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25, true, None, TopologyEdges::DEFAULT), WireAnalysisType::topology_default());
         assert_eq!(
-            fit_topology(0.07, 3.0, -1.0, 80, true, None),
+            fit_topology(0.07, 3.0, -1.0, 80, true, None, TopologyEdges { crisp: false, min_member_thickness_m: -1.0 }),
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.07,
                 penalty: 3.0,
                 filter_radius_m: 0.0,
                 max_iterations: 80,
                 preserve_bc_regions: true,
-                symmetry_plane: None
+                symmetry_plane: None,
+                crisp_edges: false,
+                min_member_thickness_m: 0.0,
             }
         );
         assert_eq!(
-            fit_topology(f64::NAN, 9.0, 99.0, 0, true, None),
+            fit_topology(f64::NAN, 9.0, 99.0, 0, true, None, TopologyEdges { crisp: true, min_member_thickness_m: 99.0 }),
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.4,
                 penalty: 5.0,
                 filter_radius_m: fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M,
                 max_iterations: 5,
                 preserve_bc_regions: true,
-                symmetry_plane: None
+                symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M,
             }
         );
         assert_eq!(
-            fit_topology(0.01, 0.5, f64::INFINITY, 500, true, None),
+            fit_topology(0.01, 0.5, f64::INFINITY, 500, true, None, TopologyEdges { crisp: true, min_member_thickness_m: f64::NAN }),
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.1,
                 penalty: 1.0,
                 filter_radius_m: 0.0,
                 max_iterations: fx_engine_fea::MAX_TOPOLOGY_ITERATIONS,
                 preserve_bc_regions: true,
-                symmetry_plane: None
+                symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             }
         );
         // Preserve BC/Load Faces and Mirror Symmetry pass through as chosen.
         for (_, axis) in SYMMETRY_CHOICES {
             for keep in [false, true] {
-                let WireAnalysisType::TopologyOpt { preserve_bc_regions, symmetry_plane, .. } = fit_topology(0.4, 3.0, 0.0, 25, keep, axis) else {
+                let WireAnalysisType::TopologyOpt { preserve_bc_regions, symmetry_plane, .. } =
+                    fit_topology(0.4, 3.0, 0.0, 25, keep, axis, TopologyEdges::DEFAULT)
+                else {
                     panic!("topology")
                 };
                 assert_eq!((preserve_bc_regions, symmetry_plane), (keep, axis));
@@ -8473,7 +8592,7 @@ mod tests {
         assert_eq!(StudyKind::of(&study.analysis), StudyKind::Topology);
         let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&study, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
-        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%"] {
+        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "Min thickness:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         let mut st = State { open: true, selected_study_id: Some("t".into()), ..Default::default() };
@@ -9037,7 +9156,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "Steady: converged after 940 steps",
+                "Converged after 940 steps",
                 "Drag F_D: 0.01 N",
                 "Lift F_L: -4.00e-4 N",
                 "Pressure Drop ΔP: 0.71 Pa",
@@ -9049,13 +9168,49 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|(_, warn)| !warn));
+        assert_eq!(cfd_steady_badge(&c), ("Steady", false), "a settled flow wears a quiet badge");
         // Without conjugate heat transfer: no temperatures; an unsteady flow warns; NaN reads as a dash.
         let cold = crate::tests_support::sample_cfd_summary(false);
         assert_eq!(cfd_result_lines(&cold).len(), 7);
         let unsteady = fx_fea_types::WireCfdSummary { steady_converged: false, drag_force_n: f64::NAN, ..cold };
+        assert_eq!(cfd_steady_badge(&unsteady), ("Not converged", true));
         let lines = cfd_result_lines(&unsteady);
-        assert!(lines.first().is_some_and(|(t, w)| t.starts_with("Not steady after 940 steps") && *w));
+        assert_eq!(lines.first(), Some(&("Stopped at the step limit (940 steps): raise Max Steps or use a coarser cell".to_owned(), true)));
         assert!(lines.iter().any(|(t, _)| t == "Drag F_D: — N"));
+        assert_eq!(lines.len(), 7, "an older worker reports no residuals, so no residual line");
+
+        // The worker's convergence record adds the residual furthest from settling, a warning
+        // while the flow has not settled.
+        let record = |stop_reason, averaged| fx_fea_types::WireCfdConvergence {
+            stop_reason,
+            tolerance: 1e-3,
+            window_steps: 408,
+            averaged,
+            residuals: vec![
+                fx_fea_types::WireCfdResidual { quantity: "velocity".into(), value: 2.6e-3 },
+                fx_fea_types::WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2 },
+                fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: 9.0e-3 },
+            ],
+        };
+        let stopped = fx_fea_types::WireCfdSummary { convergence: Some(record(fx_fea_types::WireCfdStopReason::StepLimit, true)), ..unsteady };
+        let lines = cfd_result_lines(&stopped);
+        assert_eq!(lines.get(1), Some(&("Largest Residual: 1.7e-2 in the time-averaged temperature (tolerance 1e-3)".to_owned(), true)));
+        let mut settled = fx_fea_types::WireCfdSummary {
+            steady_converged: true,
+            convergence: Some(record(fx_fea_types::WireCfdStopReason::Steady, false)),
+            ..stopped
+        };
+        if let Some(r) = settled.convergence.as_mut() {
+            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "wall force".into(), value: 4.4e-4 }];
+        }
+        let lines = cfd_result_lines(&settled);
+        assert_eq!(lines.get(1), Some(&("Largest Residual: 4.4e-4 in the wall force (tolerance 1e-3)".to_owned(), false)));
+        assert_eq!(cfd_steady_badge(&settled), ("Steady", false));
+        // A residual that is not a number reads as a dash, never "NaN".
+        if let Some(r) = settled.convergence.as_mut() {
+            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: f64::NAN }];
+        }
+        assert_eq!(cfd_result_lines(&settled).get(1).map(|(t, _)| t.as_str()), Some("Largest Residual: — in the drag (tolerance 1e-3)"));
     }
 
     #[test]
@@ -9225,7 +9380,9 @@ mod tests {
     #[test]
     fn topology_takes_up_to_100_iterations_names_its_frames_and_drops_stress_jump_noise() {
         for n in [80, 100] {
-            let WireAnalysisType::TopologyOpt { max_iterations, .. } = fit_topology(0.4, 3.0, 0.0, n, true, None) else { panic!("topology") };
+            let WireAnalysisType::TopologyOpt { max_iterations, .. } = fit_topology(0.4, 3.0, 0.0, n, true, None, TopologyEdges::DEFAULT) else {
+                panic!("topology")
+            };
             assert_eq!(max_iterations, n, "{n} iterations are never clamped to 60");
         }
         assert_eq!(*TOPOLOGY_PANEL_ITERATIONS.end(), 100);

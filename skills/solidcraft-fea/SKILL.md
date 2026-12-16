@@ -19,7 +19,7 @@ Studies live in the design; the `fea-worker` process solves them. Call `sim.*` w
 - `transient_thermal`; `harmonic` (`start_hz`, `stop_hz`, `damping_ratio`).
 - `drop_test`: `drop_height_m`, `floor_normal`, `duration_s`.
 - `random_vibration`: `psd_table` `[[hz, g²/Hz]]`, `direction`; 1σ and 3σ frames.
-- `topology_opt`: `volume_fraction`, `penalty`, `preserve_bc_regions` (default true keeps support/load faces solid), `symmetry_plane` (`x`/`y`/`z`). Single solid only.
+- `topology_opt`: `volume_fraction`, `penalty`, `preserve_bc_regions` (default true keeps support/load faces solid), `symmetry_plane` (`x`/`y`/`z`), `crisp_edges` (default true: projects the layout to solid/void so the STL matches it; false gives the older grey-edged result), `min_member_thickness_m` (0 = none; widens the filter to at least this). Single solid only.
 - `cfd_flow`: `mode` `external` (drag, lift) or `internal` (pressure drop; `inlet_faces`/`outlet_faces`, internal only), `flow_axis`, `inlet_velocity_m_s`; `thermal_coupling` + `solid_heat_power_w` for conjugate heat transfer. Needs no supports or loads.
 
 Study extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`) gives S–N life; `shell` (`thickness_m`) idealizes a thin wall.

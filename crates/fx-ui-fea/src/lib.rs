@@ -3361,6 +3361,22 @@ pub fn hides_body(st: &State, name: &str) -> bool {
     st.is_overlay_valid() && st.cached_overlay.as_ref().is_some_and(|o| o.bodies.iter().any(|b| b == name))
 }
 
+/// Whether hovering body `name` lights only its edges, not a fill: its faces show an FEA result
+/// contour, and the body-coloured hover fill drawn over them would wash the colour map out.
+#[must_use]
+pub fn hover_outline_only(st: &State, name: &str) -> bool {
+    hides_body(st, name)
+}
+
+/// The viewport areas the Simulation card and the colour bar cover (last frame's), so the host
+/// places its own notices (toasts) clear of them.
+#[must_use]
+pub fn covered_rects(st: &State) -> Vec<egui::Rect> {
+    let card = st.panel_rect.filter(|_| st.open);
+    let legend = st.legend_rect.filter(|_| st.is_overlay_valid());
+    card.into_iter().chain(legend).filter(|r| r.is_finite() && r.is_positive()).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
@@ -3833,6 +3849,8 @@ pub(crate) mod tests_support {
             iterations: 3,
             converged: true,
             compliance_history_j: vec![1.4e-3, 1.0e-3, 0.8e-3],
+            grey_measure: Some(0.04),
+            projection_beta: Some(64.0),
         }
     }
 
@@ -4017,6 +4035,7 @@ pub(crate) mod tests_support {
                     speed_m_s: vec![1.0, 0.4, 0.9],
                 },
             ],
+            convergence: None,
         }
     }
 
@@ -4610,6 +4629,42 @@ mod tests {
         st.rebuild_overlay();
         assert!(hides_body(&st, "Block"));
         assert!(!hides_body(&st, "Block (Part:2)"));
+    }
+
+    /// Hovering a body under a result contour lights only its edges (the body-coloured hover
+    /// fill washed the colour map out); without a shown result the usual fill returns.
+    #[test]
+    fn hover_keeps_the_contour_colours_of_a_result_body() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        assert!(hover_outline_only(&st, "Bar"), "the contour keeps its colours under the pointer");
+        assert!(!hover_outline_only(&st, "Other"), "a body without results is lit as usual");
+        st.show_overlay = false;
+        assert!(!hover_outline_only(&st, "Bar"), "with the overlay off the CAD body is shown and lit as usual");
+        st.show_overlay = true;
+        st.status = ResultStatus::Stale { reason: "Edited".into() };
+        assert!(!hover_outline_only(&st, "Bar"), "stale results show the CAD body, lit as usual");
+    }
+
+    /// The toasts keep clear of the Simulation card and the colour bar while they are shown, and
+    /// of nothing once they close.
+    #[test]
+    fn covered_rects_are_the_open_card_and_the_shown_colour_bar() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        let card = egui::Rect::from_min_max(egui::pos2(900.0, 40.0), egui::pos2(1200.0, 780.0));
+        let legend = egui::Rect::from_min_max(egui::pos2(20.0, 560.0), egui::pos2(110.0, 760.0));
+        st.panel_rect = Some(card);
+        st.legend_rect = Some(legend);
+        assert_eq!(covered_rects(&st), vec![card, legend]);
+        st.open = false;
+        assert_eq!(covered_rects(&st), vec![legend], "a closed card covers nothing");
+        st.show_overlay = false;
+        assert!(covered_rects(&st).is_empty(), "no colour bar without a shown result");
+        // Hostile rectangles are never obstacles.
+        st.open = true;
+        st.panel_rect = Some(egui::Rect::from_min_max(egui::pos2(f32::NAN, 0.0), egui::pos2(10.0, 10.0)));
+        assert!(covered_rects(&st).is_empty());
     }
 
     #[test]

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "Crisp edges": "Crisp edges",
+    "Min thickness:": "Min thickness:"
+  },
+  "ar": {
+    "Crisp edges": "حواف حادة",
+    "Min thickness:": "أدنى سماكة:"
+  },
+  "he": {
+    "Crisp edges": "קצוות חדים",
+    "Min thickness:": "עובי מינימלי:"
+  },
+  "ja": {
+    "Crisp edges": "シャープなエッジ",
+    "Min thickness:": "最小厚さ:"
+  },
+  "vi": {
+    "Crisp edges": "Cạnh sắc nét",
+    "Min thickness:": "Độ dày tối thiểu:"
+  },
+  "zh": {
+    "Crisp edges": "清晰边缘",
+    "Min thickness:": "最小厚度:"
+  }
+}

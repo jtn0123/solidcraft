@@ -562,8 +562,16 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Damping ratio ζ", &pct(*damping_ratio));
         out.push_str("</table>\n");
     }
-    if let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } =
-        &study.analysis
+    if let WireAnalysisType::TopologyOpt {
+        volume_fraction,
+        penalty,
+        filter_radius_m,
+        max_iterations,
+        preserve_bc_regions,
+        symmetry_plane,
+        crisp_edges,
+        min_member_thickness_m,
+    } = &study.analysis
     {
         out.push_str("<h2>Topology settings</h2>\n<table id=\"topology-settings\">\n");
         row(&mut out, "Target volume fraction", &pct(*volume_fraction));
@@ -576,6 +584,8 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
             if *preserve_bc_regions { "Kept solid (elements on support and load faces are never removed)" } else { "Free to optimize" },
         );
         row(&mut out, "Mirror symmetry", &symmetry_plane.map_or_else(|| "None".to_owned(), |axis| symmetry_label(axis).to_owned()));
+        row(&mut out, "Crisp edges", if *crisp_edges { "On (solid/void edges sharpened by projection)" } else { "Off (grey-edged result)" });
+        row(&mut out, "Minimum member thickness", &if *min_member_thickness_m > 0.0 { mm(*min_member_thickness_m) } else { "None".to_owned() });
         out.push_str("</table>\n");
         out.push_str(
             "<p class=\"sub\" id=\"topology-settings-note\">Kept support and load regions keep the part attached where it is held and \
@@ -873,6 +883,12 @@ fn topology_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, t: 
     row(out, "Convergence", if t.converged { "Converged (density change under tolerance)" } else { "Not converged (iteration limit reached)" });
     row(out, "SIMP penalization p", &fmt_sig(t.penalty));
     row(out, "Filter radius", &mm(t.filter_radius_m));
+    if let Some(grey) = t.grey_measure.filter(|g| g.is_finite()) {
+        row(out, "Grey measure (0 = all solid or void)", &pct(grey));
+    }
+    if let Some(beta) = t.projection_beta.filter(|b| b.is_finite()) {
+        row(out, "Edge sharpness β", &fmt_sig(beta));
+    }
     if sum.max_displacement_m.is_finite() {
         row(out, "Max displacement (final layout)", &mm(sum.max_displacement_m));
     }
@@ -1157,7 +1173,15 @@ fn cfd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResul
     row(out, "Grid dimensions", &format!("{} × {} × {} cells", c.grid_dims[0], c.grid_dims[1], c.grid_dims[2]));
     row(out, "Cell size", &mm(c.cell_size_m));
     row(out, "Fluid cells", &c.fluid_cells.to_string());
-    row(out, "Steady convergence", &format!("{} after {} steps", if c.steady_converged { "Converged" } else { "Not converged" }, c.steps_run));
+    let residual = c.convergence.as_ref().and_then(|r| r.largest_residual().map(|x| (r, x))).map_or_else(String::new, |(r, x)| {
+        let mean = if r.averaged { "time-averaged " } else { "" };
+        format!(", largest residual {:.1e} ({mean}{}; tolerance {:.0e})", x.value, x.quantity, r.tolerance)
+    });
+    row(
+        out,
+        "Steady convergence",
+        &format!("{} after {} steps{residual}", if c.steady_converged { "Converged" } else { "Not converged" }, c.steps_run),
+    );
     row(out, "Reynolds number Re", &fmt_sig(c.reynolds_number));
     row(out, "Max velocity", &format!("{} m/s", fmt_sig(c.max_velocity_m_s)));
     row(out, "Mean inlet / outlet pressure", &format!("{} Pa / {} Pa", fmt_sig(c.mean_inlet_pressure_pa), fmt_sig(c.mean_outlet_pressure_pa)));
@@ -3125,6 +3149,8 @@ mod tests {
             max_iterations: 30,
             preserve_bc_regions: true,
             symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         };
         let mut done = completed();
         done.summary.topology = Some(fx_fea_types::WireTopologySummary {
@@ -3137,6 +3163,8 @@ mod tests {
             iterations: 4,
             converged: true,
             compliance_history_j: vec![2.0, 1.4, 1.0, 0.8],
+            grey_measure: Some(0.035),
+            projection_beta: Some(64.0),
         });
         let info = info();
         let html = render_html_report(&input(&st, &done, None, &info));
@@ -3156,6 +3184,10 @@ mod tests {
             "4 (iteration)",
             "<h2>Topology settings</h2>",
             "Automatic (1.8 × mean edge length)",
+            "<tr><th>Crisp edges</th><td>On (solid/void edges sharpened by projection)</td></tr>",
+            "<tr><th>Minimum member thickness</th><td>None</td></tr>",
+            "<tr><th>Grey measure (0 = all solid or void)</th><td>3.5%</td></tr>",
+            "<tr><th>Edge sharpness β</th><td>64</td></tr>",
             "<h2>Supports</h2>",
             "<h2>Loads</h2>",
             "not a checked design",
@@ -3181,11 +3213,18 @@ mod tests {
             max_iterations: 30,
             preserve_bc_regions: false,
             symmetry_plane: Some(WireSymmetryAxis::Y),
+            crisp_edges: false,
+            min_member_thickness_m: 0.008,
         };
+        if let Some(t) = done.summary.topology.as_mut() {
+            (t.grey_measure, t.projection_beta) = (Some(0.4), None);
+        }
         let html = render_html_report(&input(&st, &done, None, &info));
         assert!(
             html.contains("Free to optimize") && html.contains("About the XZ plane (normal to Y)") && html.contains("id=\"topology-settings-note\"")
         );
+        assert!(html.contains("<td>Off (grey-edged result)</td>") && html.contains("<tr><th>Minimum member thickness</th><td>8 mm</td></tr>"));
+        assert!(html.contains("<tr><th>Grey measure (0 = all solid or void)</th><td>40.0%</td></tr>") && !html.contains("Edge sharpness β"));
         done.summary.topology = None;
         assert!(render_html_report(&input(&st, &done, None, &info)).contains("The worker reported no topology optimization results"));
         // A hostile history never panics and stays inside the chart.
@@ -3401,6 +3440,7 @@ mod tests {
             max_temperature_c: Some(31.5),
             max_solid_temperature_c: Some(48.2),
             streamlines: vec![line(-0.01), line(0.0), line(0.01)],
+            convergence: None,
         }
     }
 
@@ -3476,6 +3516,13 @@ mod tests {
         if let Some(c) = done.summary.cfd.as_mut() {
             c.mode = WireFlowMode::Internal;
             c.steady_converged = false;
+            c.convergence = Some(fx_fea_types::WireCfdConvergence {
+                stop_reason: fx_fea_types::WireCfdStopReason::StepLimit,
+                tolerance: 1e-3,
+                window_steps: 904,
+                averaged: false,
+                residuals: vec![fx_fea_types::WireCfdResidual { quantity: "wall force".into(), value: 4.6e-3 }],
+            });
             c.min_temperature_c = None;
             c.max_temperature_c = None;
             c.max_solid_temperature_c = None;
@@ -3488,6 +3535,7 @@ mod tests {
             "Pressure drop ΔP 0.8 Pa",
             "Internal Duct",
             "did not reach a steady state",
+            "Not converged after 900 steps, largest residual 4.6e-3 (wall force; tolerance 1e-3)",
             "Y–X plane",
             "Y–Z plane",
         ] {
