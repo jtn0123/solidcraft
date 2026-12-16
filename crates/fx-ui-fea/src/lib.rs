@@ -38,7 +38,7 @@ use solidcraft_engine::{Sel, Session};
 use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
 
-use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_result_vectors, draw_setup_glyphs};
+use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_result_vectors, draw_setup_glyphs, draw_streamlines};
 use crate::overlay::{
     BodyYields, ContourStyle, DrawOptions, FrameSel, OverlayMesh, OverlayRequest, PaletteChoice, ResolvedScale, ResultQuantity, ScaleMode,
     ScaleSettings, SectionCut, auto_deform_scale, auto_deform_scale_for_frame, build_overlay_with, draw_overlay, resolve_scale, scalar_field_mode,
@@ -104,6 +104,8 @@ pub enum StudyKind {
     DropTest,
     /// Random vibration: the 1σ (RMS) and 3σ response to a base acceleration PSD.
     RandomPsd,
+    /// Steady airflow through or around the part, with optional conjugate heat transfer.
+    Cfd,
 }
 
 impl StudyKind {
@@ -120,6 +122,7 @@ impl StudyKind {
         StudyKind::Topology,
         StudyKind::DropTest,
         StudyKind::RandomPsd,
+        StudyKind::Cfd,
     ];
 
     /// The kind of `analysis`.
@@ -137,6 +140,7 @@ impl StudyKind {
             WireAnalysisType::TopologyOpt { .. } => StudyKind::Topology,
             WireAnalysisType::DropTest { .. } => StudyKind::DropTest,
             WireAnalysisType::RandomVibration { .. } => StudyKind::RandomPsd,
+            WireAnalysisType::CfdFlow { .. } => StudyKind::Cfd,
         }
     }
 
@@ -155,6 +159,7 @@ impl StudyKind {
             StudyKind::Topology => 8,
             StudyKind::DropTest => 9,
             StudyKind::RandomPsd => 10,
+            StudyKind::Cfd => 11,
         }
     }
 
@@ -190,6 +195,7 @@ impl StudyKind {
             StudyKind::Topology => WireAnalysisType::topology_default(),
             StudyKind::DropTest => WireAnalysisType::drop_test_default(),
             StudyKind::RandomPsd => WireAnalysisType::random_vibration_default(DEFAULT_PSD_TABLE.to_vec()),
+            StudyKind::Cfd => WireAnalysisType::cfd_default(),
         }
     }
 
@@ -272,6 +278,8 @@ pub struct State {
     pub show_ghost: bool,
     /// Draw heat-flux or displacement arrows over the contour.
     pub show_vectors: bool,
+    /// Draw a CFD result's streamlines through the air around the part.
+    pub show_streamlines: bool,
     /// Yield strengths of the result's bodies, for the safety factor and the yield-capped scale.
     pub body_yields: BodyYields,
     /// What `body_yields` was read for: session, revision and study.
@@ -813,6 +821,7 @@ impl Default for State {
             show_isolines: true,
             show_ghost: true,
             show_vectors: false,
+            show_streamlines: true,
             body_yields: BodyYields::default(),
             yields_key: None,
             legend_rect: None,
@@ -1095,6 +1104,13 @@ impl State {
         self.last_result.as_ref().is_some_and(is_psd_solve)
     }
 
+    /// The results on screen are a CFD airflow solve: velocity and pressure at the walls (and,
+    /// with conjugate heat transfer, the solid's temperature), plus streamlines. Nothing moves.
+    #[must_use]
+    pub fn is_cfd_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_cfd_solve)
+    }
+
     /// The results on screen are a series of physical frames the scrubber steps through: a
     /// nonlinear solve's increments, a transient solve's times, a harmonic solve's frequencies,
     /// a topology optimization's iterations or a drop test's output times; also a random
@@ -1181,6 +1197,8 @@ impl State {
         if self.is_mode_result()
             || self.is_harmonic_result()
             || self.is_psd_result()
+            // The airflow is outside the solid: only a conjugate heat transfer temperature fills it.
+            || (self.is_cfd_result() && self.quantity != ResultQuantity::TemperatureC)
             || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available)
         {
             return None;
@@ -1194,7 +1212,9 @@ impl State {
     /// transient frame does not carry).
     #[must_use]
     pub fn drawn_quantity(&self) -> ResultQuantity {
-        let fallback = if self.quantity.is_field_gated() {
+        let fallback = if self.quantity.is_cfd() {
+            ResultQuantity::Velocity
+        } else if self.quantity.is_field_gated() {
             ResultQuantity::VonMisesAvgMpa
         } else if self.quantity.is_thermal() && self.is_transient_result() {
             // A transient solve writes the heat flux on its final time only.
@@ -1262,7 +1282,11 @@ impl State {
     /// frame-series solve steps through its real frames instead).
     #[must_use]
     pub fn is_load_ramp_result(&self) -> bool {
-        self.last_result.is_some() && !self.is_mode_result() && !self.is_thermal_only_result() && !self.is_frame_series_result()
+        self.last_result.is_some()
+            && !self.is_mode_result()
+            && !self.is_thermal_only_result()
+            && !self.is_frame_series_result()
+            && !self.is_cfd_result()
     }
 
     /// The animation applies to the results on screen (mode shapes, a load ramp, a frame
@@ -1278,6 +1302,10 @@ impl State {
     /// The automatic deformation scale of the results on screen's current frame.
     #[must_use]
     pub fn auto_deform_scale_now(&self) -> f32 {
+        if self.is_cfd_result() {
+            // The solid does not deform in a CFD solve.
+            return 0.0;
+        }
         let Some(sf) = self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()) else {
             return 1.0;
         };
@@ -1409,6 +1437,37 @@ impl State {
         let was_modal = self.is_mode_result();
         let was_thermal_only = self.is_thermal_only_result();
         let kind_changed = self.is_buckling_result() != completed.summary.buckling.is_some();
+        let was_cfd = self.is_cfd_result();
+        if is_cfd_solve(completed) {
+            // A CFD result opens on the airflow speed, undeformed, with no ghost (nothing moves)
+            // and nothing to animate; velocity, pressure and temperature stay switchable.
+            let keeps = matches!(self.quantity, ResultQuantity::Velocity | ResultQuantity::Pressure | ResultQuantity::TemperatureC);
+            if !was_cfd || !same_study || !keeps {
+                self.quantity = ResultQuantity::Velocity;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            if fresh || !same_study || !was_cfd || self.anim_was_reset {
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.harmonic_vibrate = false;
+                self.anim_phase = STATIC_REST_PHASE;
+            }
+            self.deform_scale = 0.0;
+            self.show_ghost = false;
+            self.iso_clip = false;
+            return;
+        }
+        if was_cfd {
+            // The ghost was off for the airflow: other results open with it, on their own field.
+            self.show_ghost = true;
+            if self.quantity.is_cfd() {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
+                self.scale_mode = ScaleMode::Auto;
+            }
+        }
         let Some(sf) = completed.surface_field.as_ref() else {
             if !same_study {
                 self.deform_scale = 0.0;
@@ -2315,6 +2374,13 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::CfdFlow { .. } => {
+            // The flow surrounds the solid: no supports, loads or density are needed.
+            if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) {
+                return Err(format!("CFD study `{}` needs a solid body for the air to flow around (no shells)", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
     if !has_structural_setup(study) {
@@ -2399,6 +2465,12 @@ fn is_drop_solve(completed: &CompletedSolve) -> bool {
 /// Whether `completed` is a random vibration solve (frame 0 the 1σ response, frame 1 the 3σ).
 fn is_psd_solve(completed: &CompletedSolve) -> bool {
     completed.summary.psd.is_some()
+}
+
+/// Whether `completed` is a CFD airflow solve (its fields are velocity and pressure, and, with
+/// conjugate heat transfer, temperature).
+fn is_cfd_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.cfd.is_some()
 }
 
 /// The deformation scale a drop test opens with: true scale.
@@ -2977,6 +3049,11 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
         {
             draw_result_vectors(sc, field, overlay, solidcraft_theme::Tokens::get());
         }
+        if st.show_streamlines
+            && let Some(cfd) = st.last_result.as_ref().and_then(|r| r.summary.cfd.as_ref())
+        {
+            draw_streamlines(sc, &cfd.streamlines, solidcraft_theme::Tokens::get());
+        }
     }
     if st.glyphs_wanted()
         && let Some(g) = &st.glyphs
@@ -3075,6 +3152,7 @@ pub(crate) mod tests_support {
                 topology: None,
                 drop_test: None,
                 psd: None,
+                cfd: None,
                 nonlinear: None,
                 transient_thermal: None,
                 harmonic: None,
@@ -3626,6 +3704,78 @@ pub(crate) mod tests_support {
         let mut st = armed_state(session, study_id, body);
         st.last_result = None;
         let done = sample_completed_psd(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A CFD field of the sample bar: the airflow speed and pressure at its walls, and with
+    /// conjugate heat transfer (`thermal`) its temperature; the solid does not move.
+    pub(crate) fn sample_cfd_field(thermal: bool) -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let mut fields = vec![
+            node_field(fx_fea_types::FIELD_VELOCITY_MAG, "m/s", vec![0.2, 1.4, 0.6, 1.1]),
+            node_field(fx_fea_types::FIELD_PRESSURE, "Pa", vec![0.6, -0.4, 0.3, -0.1]),
+        ];
+        if thermal {
+            fields.push(node_field(fx_fea_types::FIELD_TEMPERATURE, "degC", vec![31.0, 46.0, 35.0, 42.0]));
+        }
+        sf.frames = vec![SurfaceFrame { label: "CFD".into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }];
+        sf
+    }
+
+    /// An external CFD summary: 1 m/s air past the bar along +X, two streamlines.
+    pub(crate) fn sample_cfd_summary(thermal: bool) -> fx_fea_types::WireCfdSummary {
+        fx_fea_types::WireCfdSummary {
+            mode: fx_fea_types::WireFlowMode::External,
+            grid_dims: [60, 24, 24],
+            cell_size_m: 0.005,
+            fluid_cells: 33_900,
+            steps_run: 940,
+            steady_converged: true,
+            max_velocity_m_s: 1.42,
+            mean_inlet_pressure_pa: 0.71,
+            mean_outlet_pressure_pa: 0.0,
+            pressure_drop_pa: 0.71,
+            drag_force_n: 0.0123,
+            lift_force_n: -0.0004,
+            total_force_n: [0.0123, -0.0004, 0.0],
+            reynolds_number: 660.0,
+            min_temperature_c: thermal.then_some(20.0),
+            max_temperature_c: thermal.then_some(27.5),
+            max_solid_temperature_c: thermal.then_some(46.0),
+            streamlines: vec![
+                fx_fea_types::WireStreamline {
+                    points_m: vec![[-0.05, 0.02, 0.0], [0.0, 0.021, 0.0], [0.05, 0.022, 0.0], [0.15, 0.02, 0.0]],
+                    speed_m_s: vec![1.0, 1.2, 1.42, 1.0],
+                },
+                fx_fea_types::WireStreamline {
+                    points_m: vec![[-0.05, -0.02, 0.0], [0.05, -0.021, 0.0], [0.15, -0.02, 0.0]],
+                    speed_m_s: vec![1.0, 0.4, 0.9],
+                },
+            ],
+        }
+    }
+
+    pub(crate) fn sample_completed_cfd(study_id: &str, body: &str, thermal: bool) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.cfd = Some(sample_cfd_summary(thermal));
+        done.summary.max_von_mises_pa = 0.0;
+        done.summary.surface_max_von_mises_pa = 0.0;
+        done.summary.max_displacement_m = 0.0;
+        done.summary.min_safety_factor = None;
+        done.summary.applied_force_n = [0.0; 3];
+        done.summary.reaction_force_n = [0.0; 3];
+        done.summary.strain_energy_j = 0.0;
+        done.surface_field = Some(sample_cfd_field(thermal));
+        done
+    }
+
+    pub(crate) fn armed_cfd_state(session: &Session, study_id: &str, body: &str, thermal: bool) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_cfd(study_id, body, thermal);
         st.adopt_display_defaults(&done, true);
         st.last_result = Some(done);
         st.rebuild_overlay();
@@ -4547,8 +4697,8 @@ mod tests {
 
     #[test]
     fn study_kinds_include_nonlinear_and_its_readiness_needs_supports_and_loads() {
-        // Nonlinear joined as the sixth of what is now eleven kinds (random PSD is the eleventh).
-        assert_eq!(StudyKind::ALL.len(), 11);
+        // Nonlinear joined as the sixth of what is now twelve kinds (CFD is the twelfth).
+        assert_eq!(StudyKind::ALL.len(), 12);
         for (i, &k) in StudyKind::ALL.iter().enumerate() {
             assert_eq!((k.index(), StudyKind::from_index(i)), (i, k));
             assert_eq!(StudyKind::of(&k.default_analysis()), k);
@@ -5014,7 +5164,7 @@ mod tests {
         let analysis = WireAnalysisType::topology_default();
         assert_eq!(StudyKind::of(&analysis), StudyKind::Topology);
         assert_eq!((StudyKind::Topology.index(), StudyKind::from_index(8)), (8, StudyKind::Topology));
-        assert_eq!(StudyKind::ALL.len(), 11, "drop test and random PSD follow topology");
+        assert_eq!(StudyKind::ALL.len(), 12, "drop test, random PSD and CFD follow topology");
         assert!(StudyKind::ALL.iter().enumerate().all(|(i, k)| k.index() == i));
         assert_eq!(StudyKind::Topology.default_analysis(), analysis);
         assert!(!StudyKind::Topology.uses_thermal());
@@ -5255,5 +5405,94 @@ mod tests {
         assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm, "a chosen structural quantity stays on the same study");
         st.last_result = Some(psd);
         assert_eq!(st.deform_scale, st.auto_deform_scale_now(), "the 3σ peak's automatic scale, not the drop's true scale");
+    }
+
+    // ----- Phase 5A: CFD airflow and conjugate heat transfer -----
+
+    #[test]
+    fn cfd_is_a_study_kind_needing_only_a_solid_body() {
+        let cfd = WireAnalysisType::cfd_default();
+        assert_eq!((StudyKind::Cfd.index(), StudyKind::from_index(11)), (11, StudyKind::Cfd));
+        assert_eq!((StudyKind::of(&cfd), StudyKind::Cfd.default_analysis()), (StudyKind::Cfd, cfd.clone()));
+        assert!(!StudyKind::Cfd.uses_thermal() && !cfd.uses_structural());
+        assert_eq!(panel::default_study_name(StudyKind::Cfd), "CFD Airflow Study");
+
+        // No supports, loads or density: the flow domain is the boundary condition.
+        let mut study = study_of(cfd);
+        assert!(study.constraints.is_empty() && study.loads.is_empty());
+        assert!(study_readiness(&study, None).is_ok());
+        assert!(study_readiness(&study, Some(0.0)).is_ok());
+        // Conjugate heat transfer needs no thermal condition either: the inlet and the heat power set it.
+        study.analysis = serde_json::from_value(serde_json::json!({"kind": "cfd_flow", "thermal_coupling": true, "solid_heat_power_w": 5.0})).unwrap();
+        assert!(study.analysis.is_cfd_thermal());
+        assert!(study_readiness(&study, None).is_ok());
+        // Shells have no inside for the air to flow around.
+        study.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        assert!(study_readiness(&study, None).unwrap_err().contains("solid"));
+    }
+
+    #[test]
+    fn a_cfd_result_opens_on_velocity_undeformed_without_ghost_and_switches_to_pressure_and_temperature() {
+        use crate::tests_support::{armed_cfd_state, sample_completed_cfd};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_cfd_state(&session, "c", "Bar", true);
+        assert!(st.is_cfd_result() && !st.is_frame_series_result() && !st.is_mode_result() && !st.is_thermal_only_result());
+        assert!(!st.is_load_ramp_result() && !st.is_animatable_result(), "nothing moves in an airflow result");
+        assert_eq!((st.quantity, st.deform_scale, st.auto_deform_scale_now()), (ResultQuantity::Velocity, 0.0, 0.0));
+        assert!(!st.show_ghost && !st.iso_clip && st.show_streamlines);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!(ov.field_available && ov.quantity == ResultQuantity::Velocity);
+        assert!((ov.field_max - 1.4).abs() < 1e-6 && (ov.field_min - 0.2).abs() < 1e-6, "m/s as written");
+        assert_eq!(panel::offered_quantities(&st), [ResultQuantity::TemperatureC, ResultQuantity::Velocity, ResultQuantity::Pressure]);
+
+        // Pressure and temperature switch freely and survive a re-solve of the same study.
+        st.set_quantity(ResultQuantity::Pressure);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::Pressure);
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!((ov.field_min + 0.4).abs() < 1e-6 && (ov.field_max - 0.6).abs() < 1e-6, "signed Pa");
+        st.adopt_display_defaults(&sample_completed_cfd("c", "Bar", true), true);
+        assert_eq!(st.quantity, ResultQuantity::Pressure);
+        st.set_quantity(ResultQuantity::TemperatureC);
+        st.adopt_display_defaults(&sample_completed_cfd("c", "Bar", true), false);
+        assert_eq!(st.quantity, ResultQuantity::TemperatureC);
+        assert!(st.section_cap_field().is_none(), "no volume field in the sample");
+
+        // Without conjugate heat transfer: no temperature chip, and a stale CFD pick falls back to velocity.
+        let mut st = armed_cfd_state(&session, "c", "Bar", false);
+        assert_eq!(panel::offered_quantities(&st), [ResultQuantity::Velocity, ResultQuantity::Pressure]);
+        let mut gone = sample_completed_cfd("c", "Bar", false);
+        if let Some(sf) = gone.surface_field.as_mut() {
+            sf.frames[0].fields.retain(|f| f.name != fx_fea_types::FIELD_PRESSURE);
+        }
+        st.quantity = ResultQuantity::Pressure;
+        st.last_result = Some(gone);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::Velocity);
+
+        // A static result after it opens on von Mises with the ghost back on.
+        let done = crate::tests_support::sample_completed_solve("c", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!((st.quantity, st.show_ghost), (ResultQuantity::VonMisesAvgMpa, true));
+        assert!(!st.is_cfd_result() && !panel::offered_quantities(&st).iter().any(|q| q.is_cfd()));
+        // A static result's quantity gives way to velocity when a CFD result opens.
+        st.adopt_display_defaults(&sample_completed_cfd("c", "Bar", false), false);
+        assert_eq!((st.quantity, st.deform_scale, st.show_ghost), (ResultQuantity::Velocity, 0.0, false));
+    }
+
+    #[test]
+    fn a_cfd_result_draws_its_streamlines_only_while_they_are_on() {
+        use crate::tests_support::armed_cfd_state;
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_cfd_state(&session, "c", "Bar", false);
+        let lines = |st: &State| {
+            let mut sc = GpuScene::default();
+            draw(st, &mut sc);
+            sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE
+        };
+        let with = lines(&st);
+        st.show_streamlines = false;
+        let without = lines(&st);
+        // Two streamlines: 3 + 2 segments.
+        assert_eq!(with - without, 5, "{with} vs {without}");
     }
 }

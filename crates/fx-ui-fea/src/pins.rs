@@ -47,6 +47,10 @@ pub struct ProbeReadout {
     pub fatigue_damage: Option<f32>,
     /// Fatigue safety factor at the design life of a fatigue (S–N) evaluation.
     pub fatigue_sf: Option<f32>,
+    /// Airflow speed (m/s) next to the wall, of a CFD result.
+    pub velocity_m_s: Option<f32>,
+    /// Air pressure (Pa) at the wall, of a CFD result.
+    pub pressure_pa: Option<f32>,
 }
 
 /// A probed surface node.
@@ -122,6 +126,8 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
         fatigue_log_life: at(ResultQuantity::FatigueLogLife),
         fatigue_damage: at(ResultQuantity::FatigueDamage),
         fatigue_sf: at(ResultQuantity::FatigueSf),
+        velocity_m_s: at(ResultQuantity::Velocity),
+        pressure_pa: at(ResultQuantity::Pressure),
     }
 }
 

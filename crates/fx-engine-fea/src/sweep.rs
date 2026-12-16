@@ -187,7 +187,11 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
             point.max_displacement_m = summary.psd.as_ref().and_then(|p| finite(p.max_disp_3sigma_m));
             point.max_von_mises_pa = summary.psd.as_ref().and_then(|p| finite(p.max_von_mises_3sigma_pa));
         }
-        WireAnalysisType::Modal { .. } | WireAnalysisType::Buckle { .. } | WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => {}
+        WireAnalysisType::Modal { .. }
+        | WireAnalysisType::Buckle { .. }
+        | WireAnalysisType::Thermal
+        | WireAnalysisType::TransientThermal { .. }
+        | WireAnalysisType::CfdFlow { .. } => {}
     }
     point.first_freq_hz = summary
         .modal
@@ -200,6 +204,8 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         .as_ref()
         .map(|t| t.max_temperature_c)
         .or_else(|| summary.transient_thermal.as_ref().map(|t| t.max_temperature_c))
+        // A conjugate heat transfer study's hottest point is in the solid.
+        .or_else(|| summary.cfd.as_ref().and_then(|c| c.max_solid_temperature_c))
         .and_then(finite);
 }
 

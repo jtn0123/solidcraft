@@ -10,6 +10,7 @@ use fx_fea_types::{
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
+use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode};
 use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
@@ -330,6 +331,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::Topology => "Create a topology optimization study (where material carries the load) on the body, using its CAD material",
             StudyKind::DropTest => "Create a drop test study (the part falls onto a rigid floor) on the body, using its CAD material",
             StudyKind::RandomPsd => "Create a random vibration study (RMS response to a base PSD) on the body, using its CAD material",
+            StudyKind::Cfd => "Create a CFD airflow study (flow around or through the body, optionally heating the air)",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -387,7 +389,7 @@ fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
 const STUDY_TYPES: &[&str] =
-    &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology", "Drop Test", "Random PSD"];
+    &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology", "Drop Test", "Random PSD", "CFD Airflow"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
@@ -400,6 +402,7 @@ pub const HARMONIC_STUDY_NAME: &str = "Harmonic Study";
 pub const TOPOLOGY_STUDY_NAME: &str = "Topology Study";
 pub const DROP_TEST_STUDY_NAME: &str = "Drop Test";
 pub const RANDOM_PSD_STUDY_NAME: &str = "Random Vibration Study";
+pub const CFD_STUDY_NAME: &str = "CFD Airflow Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -416,6 +419,7 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::Topology => TOPOLOGY_STUDY_NAME,
         StudyKind::DropTest => DROP_TEST_STUDY_NAME,
         StudyKind::RandomPsd => RANDOM_PSD_STUDY_NAME,
+        StudyKind::Cfd => CFD_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -931,7 +935,7 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         };
         let colour = if info.material.is_some() { t.text } else { t.warning };
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(colour)).wrap());
-        if study.analysis.uses_thermal() {
+        if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
             let m = info.material.as_ref().unwrap_or(&study.material);
             show_thermal_material(ui, m, study.analysis.is_thermal_stress(), study.analysis.is_transient_thermal());
         }
@@ -948,7 +952,7 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
                 }
             }
         });
-        if study.analysis.uses_thermal() {
+        if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
             edit_thermal_material(study, ui, actions);
         }
         if study.analysis.is_nonlinear() {
@@ -1237,7 +1241,7 @@ fn show_study_editor(
     ui.add_space(t.space_4);
     ui.separator();
     ui.horizontal(|ui| {
-        let title = if structural { "Supports & Loads" } else { "Thermal BCs & Loads" };
+        let title = if structural || study.analysis.is_cfd() { "Supports & Loads" } else { "Thermal BCs & Loads" };
         ui.label(RichText::new(title).strong().size(t.font_small).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.checkbox(&mut st.show_glyphs, "Show").backing_on_hover_text("Show supports and loads in the 3D view").changed() {
@@ -1245,6 +1249,14 @@ fn show_study_editor(
             }
         });
     });
+    if study.analysis.is_cfd() {
+        hint(ui, "Not used: a CFD study needs no supports or loads (the inlet, the outlet and the heat power are its boundary conditions).");
+        let kept = study.constraints.len() + study.loads.len();
+        if kept > 0 {
+            hint(ui, &format!("{kept} support(s) or load(s) are kept but not used by the airflow."));
+        }
+        return;
+    }
     if picks.is_empty() {
         let on = if study.is_multibody() { "the study's bodies".to_owned() } else { format!("`{}`", study.body) };
         let what = if structural { "supports or loads" } else { "temperatures, heat flux or convection" };
@@ -1965,6 +1977,10 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
     }
     if study.analysis.is_random_vibration() {
         show_psd_settings(session, study, ui, actions);
+        return;
+    }
+    if study.analysis.is_cfd() {
+        show_cfd_settings(session, study, ui, actions);
         return;
     }
     if study.analysis.uses_thermal() {
@@ -2757,6 +2773,266 @@ fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, ac
     }
 }
 
+/// Fluid presets for a CFD study: a label, a tip and `[density kg/m³, viscosity Pa·s,
+/// conductivity W/(m·K), specific heat J/(kg·K)]`.
+pub const FLUID_PRESETS: [(&str, &str, [f64; 4]); 2] = [
+    ("Air 20°C", "Dry air at 20 °C and 1 atm", [1.204, 1.825e-5, 0.0257, 1007.0]),
+    ("Water 20°C", "Liquid water at 20 °C", [998.2, 1.002e-3, 0.598, 4182.0]),
+];
+/// Slowest inlet speed the panel offers (m/s); the engine needs a positive one.
+pub const MIN_PANEL_INLET_VELOCITY_M_S: f64 = 0.001;
+/// The cell size a CFD study starts from when Auto is switched off (mm).
+pub const DEFAULT_PANEL_CFD_CELL_MM: f64 = 5.0;
+/// Largest grid cell the panel offers (mm).
+pub const MAX_PANEL_CFD_CELL_MM: f64 = 1000.0;
+/// Smallest grid cell the panel offers when not Auto (mm).
+pub const MIN_PANEL_CFD_CELL_MM: f64 = 0.01;
+/// Upper limits of the fluid properties the panel offers: density, viscosity, conductivity and
+/// specific heat (the same order as [`FLUID_PRESETS`]).
+pub const MAX_PANEL_FLUID: [f64; 4] = [1e5, 1e3, 1e4, 1e6];
+/// Smallest fluid property the panel offers (each must be positive).
+pub const MIN_PANEL_FLUID: f64 = 1e-9;
+/// Largest solid heat power the panel offers (W).
+pub const MAX_PANEL_HEAT_POWER_W: f64 = 1e9;
+
+/// The CFD settings the panel edits (see [`fit_cfd`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CfdEdit {
+    pub mode: WireFlowMode,
+    pub flow_axis: WireFlowAxis,
+    pub inlet_velocity_m_s: f64,
+    pub outlet_pressure_pa: f64,
+    /// `[density, viscosity, conductivity, specific heat]`, as in [`FLUID_PRESETS`].
+    pub fluid: [f64; 4],
+    /// `0` picks a cell size automatically.
+    pub cell_size_m: f64,
+    pub max_steps: u32,
+    pub thermal_coupling: bool,
+    pub inlet_temp_c: f64,
+    pub solid_heat_power_w: f64,
+    pub turbulence: bool,
+}
+
+impl CfdEdit {
+    /// The editable settings of a CFD `analysis` (`None` for another kind).
+    #[must_use]
+    pub fn of(analysis: &WireAnalysisType) -> Option<Self> {
+        let WireAnalysisType::CfdFlow {
+            mode,
+            flow_axis,
+            inlet_velocity_m_s,
+            outlet_pressure_pa,
+            fluid_density_kg_m3,
+            fluid_viscosity_pa_s,
+            fluid_conductivity_w_m_k,
+            fluid_specific_heat_j_kg_k,
+            cell_size_m,
+            max_steps,
+            thermal_coupling,
+            inlet_temp_c,
+            solid_heat_power_w,
+            turbulence,
+        } = *analysis
+        else {
+            return None;
+        };
+        Some(Self {
+            mode,
+            flow_axis,
+            inlet_velocity_m_s,
+            outlet_pressure_pa,
+            fluid: [fluid_density_kg_m3, fluid_viscosity_pa_s, fluid_conductivity_w_m_k, fluid_specific_heat_j_kg_k],
+            cell_size_m,
+            max_steps,
+            thermal_coupling,
+            inlet_temp_c,
+            solid_heat_power_w,
+            turbulence,
+        })
+    }
+}
+
+/// The CFD analysis of `next`, every value brought to the nearest one the engine accepts: the
+/// inlet speed into `[0.001, 200]` m/s, the outlet pressure into `±1e7` Pa, each fluid property
+/// positive (a non-finite or non-positive one takes air's), the cell size `0` (Auto) or up to
+/// 1 m, the steps into the engine's range, the inlet temperature into `[-273.15, 5000]` °C and
+/// the heat power into `[0, 1e9]` W. A non-finite value takes the new-study default.
+#[must_use]
+pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
+    let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let air = FLUID_PRESETS[0].2;
+    let fluid: [f64; 4] =
+        std::array::from_fn(|k| match (next.fluid.get(k), air.get(k), MAX_PANEL_FLUID.get(k)) {
+            (Some(&v), _, Some(&hi)) if v.is_finite() && v > 0.0 => v.clamp(MIN_PANEL_FLUID, hi),
+            (_, Some(&d), _) => d,
+            _ => 1.0,
+        });
+    let cell = or(next.cell_size_m, 0.0);
+    let cell = if cell <= 0.0 { 0.0 } else { cell.clamp(MIN_PANEL_CFD_CELL_MM * 1e-3, MAX_PANEL_CFD_CELL_MM * 1e-3) };
+    let (s_lo, s_hi) = fx_engine_fea::CFD_STEPS_RANGE;
+    let power = or(next.solid_heat_power_w, 0.0).clamp(0.0, MAX_PANEL_HEAT_POWER_W);
+    let [fluid_density_kg_m3, fluid_viscosity_pa_s, fluid_conductivity_w_m_k, fluid_specific_heat_j_kg_k] = fluid;
+    WireAnalysisType::CfdFlow {
+        mode: next.mode,
+        flow_axis: next.flow_axis,
+        inlet_velocity_m_s: or(next.inlet_velocity_m_s, fx_fea_types::default_cfd_inlet_velocity())
+            .clamp(MIN_PANEL_INLET_VELOCITY_M_S, fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S),
+        outlet_pressure_pa: or(next.outlet_pressure_pa, 0.0).clamp(-fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA, fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA),
+        fluid_density_kg_m3,
+        fluid_viscosity_pa_s,
+        fluid_conductivity_w_m_k,
+        fluid_specific_heat_j_kg_k,
+        cell_size_m: cell,
+        max_steps: next.max_steps.clamp(s_lo, s_hi),
+        thermal_coupling: next.thermal_coupling,
+        inlet_temp_c: or(next.inlet_temp_c, fx_fea_types::default_cfd_inlet_temp_c()).clamp(fx_engine_fea::MIN_TEMPERATURE_C, fx_engine_fea::MAX_CFD_INLET_TEMP_C),
+        solid_heat_power_w: power,
+        turbulence: next.turbulence,
+    }
+}
+
+/// The fluid preset `fluid` is (its label), else `None` (Custom). Conductivity and specific heat
+/// count only with thermal coupling (`thermal`), as only it uses them.
+#[must_use]
+pub fn fluid_preset(fluid: [f64; 4], thermal: bool) -> Option<&'static str> {
+    let used = if thermal { 4 } else { 2 };
+    FLUID_PRESETS.iter().find(|(_, _, p)| p.iter().zip(fluid.iter()).take(used).all(|(a, b)| a == b)).map(|(label, _, _)| *label)
+}
+
+/// The flow mode's chip label and tip.
+#[must_use]
+pub const fn flow_mode_text(mode: WireFlowMode) -> (&'static str, &'static str) {
+    match mode {
+        WireFlowMode::External => ("External Wind Tunnel", "Air flows around the part inside a box several times its size: drag and lift"),
+        WireFlowMode::Internal => ("Internal Duct", "Air flows through the part's passages from one end to the other: pressure drop"),
+    }
+}
+
+/// The CFD settings: flow mode and direction, the fluid (presets or custom properties), the
+/// inlet speed and outlet pressure, the grid cell (Auto or a size), the step limit, the
+/// turbulence model and conjugate heat transfer (inlet temperature and solid heat power).
+fn show_cfd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let Some(now) = CfdEdit::of(&study.analysis) else { return };
+    let mut next = now;
+    ui.push_id(("fx_fea_cfd", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Flow:").size(t.font_small).color(t.text_dim));
+            for mode in [WireFlowMode::External, WireFlowMode::Internal] {
+                let (label, tip) = flow_mode_text(mode);
+                if ui.selectable_label(now.mode == mode, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    next.mode = mode;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Direction:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("The direction the air flows in (model axes)");
+            for axis in WireFlowAxis::ALL {
+                if ui.selectable_label(now.flow_axis == axis, RichText::new(axis.label()).size(t.font_small)).clicked() {
+                    next.flow_axis = axis;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Fluid:").size(t.font_small).color(t.text_dim));
+            let preset = fluid_preset(now.fluid, now.thermal_coupling);
+            for (label, tip, props) in FLUID_PRESETS {
+                if ui.selectable_label(preset == Some(label), RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    next.fluid = props;
+                }
+            }
+            let tip = "Type the fluid's own properties below";
+            let _ = ui.selectable_label(preset.is_none(), RichText::new("Custom").size(t.font_small)).backing_on_hover_text(tip);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let [rho, mu, k, cp] = now.fluid;
+            if let Some(v) = settings_value(ui, "ρ:", "Fluid density", rho, 0.01, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[0], " kg/m³") {
+                next.fluid[0] = v;
+            }
+            if let Some(v) = settings_value(ui, "μ:", "Fluid dynamic viscosity", mu, 1e-6, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[1], " Pa·s") {
+                next.fluid[1] = v;
+            }
+            if now.thermal_coupling {
+                if let Some(v) = settings_value(ui, "k:", "Fluid thermal conductivity", k, 0.001, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[2], " W/(m·K)") {
+                    next.fluid[2] = v;
+                }
+                if let Some(v) = settings_value(ui, "c_p:", "Fluid specific heat", cp, 1.0, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[3], " J/(kg·K)") {
+                    next.fluid[3] = v;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let top = fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S;
+            let tip = "Uniform speed of the air entering the domain";
+            if let Some(v) = settings_value(ui, "Inlet:", tip, now.inlet_velocity_m_s, 0.05, MIN_PANEL_INLET_VELOCITY_M_S..=top, " m/s") {
+                next.inlet_velocity_m_s = v;
+            }
+            let p = fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA;
+            let tip = "Gauge pressure held at the outlet (0 is ambient)";
+            if let Some(v) = settings_value(ui, "Outlet:", tip, now.outlet_pressure_pa, 1.0, -p..=p, " Pa") {
+                next.outlet_pressure_pa = v;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Cell:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Grid cell size: smaller resolves the flow better and takes longer");
+            let mut auto = now.cell_size_m <= 0.0;
+            if ui.checkbox(&mut auto, "Auto").backing_on_hover_text("Pick a cell size from the part's size").changed() {
+                next.cell_size_m = if auto { 0.0 } else { DEFAULT_PANEL_CFD_CELL_MM * 1e-3 };
+            }
+            if !auto
+                && let Some(v) = settings_value(ui, "", "Grid cell size", now.cell_size_m * 1e3, 0.1, MIN_PANEL_CFD_CELL_MM..=MAX_PANEL_CFD_CELL_MM, " mm")
+            {
+                next.cell_size_m = v * 1e-3;
+            }
+            ui.label(RichText::new("Max Steps:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Most pseudo-time steps toward the steady flow");
+            let (lo, hi) = fx_engine_fea::CFD_STEPS_RANGE;
+            let mut n = now.max_steps;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(10.0).range(lo..=hi));
+            if edit_done(&resp) && n != now.max_steps {
+                next.max_steps = n;
+            }
+        });
+        ui.checkbox(&mut next.turbulence, "Turbulence (Smagorinsky)")
+            .backing_on_hover_text("Model the small eddies of fast, turbulent flow (off: laminar flow)");
+        ui.checkbox(&mut next.thermal_coupling, "Conjugate Heat Transfer")
+            .backing_on_hover_text("Also solve the heat carried by the air and conducted through the part");
+        if now.thermal_coupling {
+            ui.horizontal_wrapped(|ui| {
+                let tip = "Temperature of the air entering the domain";
+                let top = fx_engine_fea::MAX_CFD_INLET_TEMP_C;
+                if let Some(v) = settings_value(ui, "Inlet T:", tip, now.inlet_temp_c, 0.5, fx_engine_fea::MIN_TEMPERATURE_C..=top, " °C") {
+                    next.inlet_temp_c = v;
+                }
+                let tip = "Heat generated evenly through the part (electronics, a motor)";
+                if let Some(v) = settings_value(ui, "Heat Power:", tip, now.solid_heat_power_w, 0.1, 0.0..=MAX_PANEL_HEAT_POWER_W, " W") {
+                    next.solid_heat_power_w = v;
+                }
+            });
+        }
+    });
+    if next != now {
+        let analysis = fit_cfd(next);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    hint(ui, "No supports or loads needed: the inlet, the outlet and the part's walls bound the flow.");
+    if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) {
+        ui.label(RichText::new("A CFD study needs a solid body: turn the shell idealization off.").size(t.font_small).color(t.warning));
+    }
+    if now.thermal_coupling {
+        let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+        let solved = fx_engine_fea::solved_material(study, cad).0;
+        if !solved.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
+            let text = "The material has no thermal conductivity: set one to conduct heat through the part.";
+            ui.label(RichText::new(text).size(t.font_small).color(t.warning));
+        }
+    }
+}
+
 /// Input PSD presets: a label, a tip and the breakpoints `[Hz, g²/Hz]`.
 pub const PSD_PRESETS: &[(&str, &str, &[[f64; 2]])] = &[
     ("Flat 0.01", "Flat 0.01 g²/Hz from 20 to 2000 Hz (4.4 g RMS)", &crate::DEFAULT_PSD_TABLE),
@@ -3354,6 +3630,7 @@ fn show_solve_bar(
                 StudyKind::Topology => "Mesh and iterate SIMP topology optimization (material density per element) in fea-worker",
                 StudyKind::DropTest => "Mesh and simulate the impact on the floor in small explicit time steps in fea-worker",
                 StudyKind::RandomPsd => "Mesh, extract the modes and combine their response to the input PSD (1σ and 3σ) in fea-worker",
+                StudyKind::Cfd => "Grid the air around the body and solve steady airflow (and, with coupling, heat transfer) in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -3377,6 +3654,7 @@ fn show_solve_bar(
                         StudyKind::DropTest => "Needs a material density",
                         StudyKind::RandomPsd if !study.constraints.iter().any(|c| !c.is_thermal()) => "Add >=1 support",
                         StudyKind::RandomPsd => "Needs a material density",
+                        StudyKind::Cfd => "Needs a solid body",
                     };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
@@ -3518,6 +3796,26 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
             ))
             .size(t.font_small)
             .color(t.text_dim),
+        );
+        if let Some(sf) = scrub_field {
+            ui.add_space(t.space_4);
+            show_view_toggles(st, ui);
+            if st.show_overlay && !sf.frames.is_empty() {
+                show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
+                if let Some(overlay) = st.cached_overlay.clone() {
+                    show_legend(st, ui, &overlay);
+                }
+            }
+            show_inspect_tools(st, ui, !sf.frames.is_empty());
+        }
+        return;
+    }
+    if let Some(cfd) = &sum.cfd {
+        show_cfd_results(ui, cfd, value_color);
+        ui.label(
+            RichText::new(format!("Solid surface: {} nodes  |  {}+{} ms", sum.node_count, sum.mesh_elapsed_ms, sum.solve_elapsed_ms))
+                .size(t.font_small)
+                .color(t.text_dim),
         );
         if let Some(sf) = scrub_field {
             ui.add_space(t.space_4);
@@ -3833,6 +4131,11 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
             if frame.is_mode || st.is_harmonic_result() {
                 // Mode shapes and harmonic responses carry displacements only.
                 q.is_displacement()
+            } else if st.is_cfd_result() {
+                // Airflow: velocity and pressure, and the temperature with conjugate heat
+                // transfer; only the fields the solve wrote.
+                (q.is_cfd() || *q == ResultQuantity::TemperatureC)
+                    && field.is_some_and(|sf| quantity_available(sf, crate::overlay::FrameSel::STATIC, *q))
             } else if q.is_field_gated() {
                 // Plastic strain, contact pressure and the fatigue fields: only when the solve
                 // wrote their field (in any increment; a frame without it disables the chip).
@@ -4567,6 +4870,47 @@ pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, yield_mpa: Option<f64>
         lines.push(("No mode lies in the PSD's band: widen the table or ask for more modes".to_owned(), true));
     }
     lines
+}
+
+/// The CFD results card's lines, each with whether it warns: the steady status, drag F_D, lift
+/// F_L, pressure drop ΔP, peak speed, Reynolds number, the grid, and with conjugate heat transfer
+/// the fluid's temperature range and the solid's peak temperature.
+#[must_use]
+pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
+    let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+    let status = if c.steady_converged {
+        (format!("Steady: converged after {} steps", c.steps_run), false)
+    } else {
+        (format!("Not steady after {} steps: raise Max Steps or use a coarser cell", c.steps_run), true)
+    };
+    let [nx, ny, nz] = c.grid_dims;
+    let mut lines = vec![
+        status,
+        (format!("Drag F_D: {} N", num(c.drag_force_n)), false),
+        (format!("Lift F_L: {} N", num(c.lift_force_n)), false),
+        (format!("Pressure Drop ΔP: {} Pa", num(c.pressure_drop_pa)), false),
+        (format!("Max Speed: {} m/s", num(c.max_velocity_m_s)), false),
+        (format!("Reynolds Re: {}", num(c.reynolds_number)), false),
+        (format!("Grid: {nx} × {ny} × {nz} cells ({} mm, {} in the fluid)", num(c.cell_size_m * 1e3), c.fluid_cells), false),
+    ];
+    if let (Some(lo), Some(hi)) = (c.min_temperature_c, c.max_temperature_c) {
+        lines.push((format!("Fluid T: {} – {} °C", num(lo), num(hi)), false));
+    }
+    if let Some(t) = c.max_solid_temperature_c {
+        lines.push((format!("Max Solid T: {} °C", num(t)), false));
+    }
+    lines
+}
+
+/// The CFD results summary card: the flow mode, then [`cfd_result_lines`].
+fn show_cfd_results(ui: &mut egui::Ui, c: &WireCfdSummary, value_color: Color32) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    let (mode, _) = flow_mode_text(c.mode);
+    ui.label(RichText::new(format!("CFD Airflow · {mode}")).strong().size(t.font_small).color(t.text));
+    for (text, warn) in cfd_result_lines(c) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
 }
 
 /// The random vibration results card: its lines, the 1σ RMS / 3σ Peak toggle (when `toggle`, the
@@ -5643,9 +5987,14 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.separator();
     ui.label(RichText::new("Trust & Diagnostics").strong().size(t.font_small).color(t.text_dim));
     if let Some(res) = current {
-        // A mode shape, a harmonic response and a pure thermal solve have no stress, so no
-        // stress-jump estimate.
-        if res.summary.modal.is_none() && res.summary.buckling.is_none() && res.summary.harmonic.is_none() && !st.is_thermal_only_result() {
+        // A mode shape, a harmonic response, an airflow and a pure thermal solve have no stress,
+        // so no stress-jump estimate.
+        if res.summary.modal.is_none()
+            && res.summary.buckling.is_none()
+            && res.summary.harmonic.is_none()
+            && res.summary.cfd.is_none()
+            && !st.is_thermal_only_result()
+        {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
         }
         show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
@@ -5704,9 +6053,14 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
     let mut changed = false;
     let thermal_only = st.is_thermal_only_result();
     let mode = st.is_mode_result();
+    let cfd = st.is_cfd_result();
     ui.horizontal_wrapped(|ui| {
         changed |= ui.toggle_value(&mut st.show_overlay, "Overlay").backing_on_hover_text("Show the result contour on the model").changed();
-        if !thermal_only {
+        if cfd {
+            let tip = "Show the paths the air takes around the part, coloured by speed";
+            changed |= ui.toggle_value(&mut st.show_streamlines, "Streamlines").backing_on_hover_text(tip).changed();
+        }
+        if !thermal_only && !cfd {
             changed |= ui.toggle_value(&mut st.show_ghost, "Ghost").backing_on_hover_text("Show the undeformed shape as glass").changed();
         }
         changed |= ui.toggle_value(&mut st.show_isolines, "Isolines").backing_on_hover_text("Draw lines of equal value over the colours").changed();
@@ -5716,7 +6070,7 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
             changed = true;
         }
         changed |= ui.toggle_value(&mut st.show_mesh_edges, "Mesh").backing_on_hover_text("Show the element edges").changed();
-        if !mode {
+        if !mode && !cfd {
             let tip = if thermal_only { "Show heat flux arrows" } else { "Show heat flux or displacement arrows for the field shown" };
             changed |= ui.toggle_value(&mut st.show_vectors, "Vectors").backing_on_hover_text(tip).changed();
         }
@@ -6085,6 +6439,16 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
             line(ui, "Heat flux", r.heat_flux_w_m2.map_or_else(|| "—".to_owned(), fmt_heat_flux));
         };
         line(ui, hit.quantity.label_for(modal), fmt_quantity(hit.quantity, modal, hit.value));
+        if st.is_cfd_result() {
+            // A CFD result carries the airflow at the wall (and the solid's temperature with
+            // conjugate heat transfer), no stress.
+            line(ui, "Velocity", opt(r.velocity_m_s, "m/s"));
+            line(ui, "Pressure", opt(r.pressure_pa, "Pa"));
+            if r.temperature_c.is_some() {
+                line(ui, "Temperature", r.temperature_c.map_or_else(|| "—".to_owned(), fmt_temperature));
+            }
+            return;
+        }
         if thermal_only {
             thermal_line(ui);
             return;
@@ -7476,10 +7840,11 @@ mod tests {
         let mut st = State { open: true, draft_kind: StudyKind::Topology, ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
 
-        // Results: the card, sparkline, scrubber and the density legend with its threshold.
+        // Results: the card, sparkline, scrubber and the density legend with its threshold (a
+        // screen tall enough that the scrolling card shows the threshold below the type chips).
         let mut st = crate::tests_support::armed_topology_state(&s, "t", "Bar");
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 1000.0));
         // Two frames: the floating card sizes itself on the first and paints on the second.
         let draw = |st: &mut State| {
             let mut actions = Vec::new();
@@ -7913,5 +8278,187 @@ mod tests {
         let (actions, _) = draw(&mut st);
         assert!(actions.is_empty());
         assert_eq!(st.active_increment, Some(0), "drawing keeps the 1σ choice");
+    }
+
+    // ----- Phase 5A: CFD airflow and conjugate heat transfer -----
+
+    #[test]
+    fn cfd_settings_fit_into_the_engines_ranges_and_fluid_presets_are_recognised() {
+        let now = CfdEdit::of(&WireAnalysisType::cfd_default()).unwrap();
+        assert!(CfdEdit::of(&WireAnalysisType::Static).is_none());
+        assert_eq!(fit_cfd(now), WireAnalysisType::cfd_default(), "the defaults fit as they are");
+        assert_eq!(now.fluid, FLUID_PRESETS[0].2, "a new study flows air");
+        assert_eq!(fluid_preset(now.fluid, false), Some("Air 20°C"));
+        assert_eq!(fluid_preset(FLUID_PRESETS[1].2, true), Some("Water 20°C"));
+        // Conductivity and specific heat count only with thermal coupling.
+        let tweaked = [1.204, 1.825e-5, 0.03, 1000.0];
+        assert_eq!((fluid_preset(tweaked, false), fluid_preset(tweaked, true)), (Some("Air 20°C"), None));
+        assert_eq!(fluid_preset([1.0, 1e-3, 0.1, 2000.0], false), None);
+
+        // Every value the engine would refuse lands in range, and the engine accepts the result.
+        let hostile = CfdEdit {
+            mode: WireFlowMode::Internal,
+            flow_axis: WireFlowAxis::MinusZ,
+            inlet_velocity_m_s: 1e9,
+            outlet_pressure_pa: f64::NEG_INFINITY,
+            fluid: [f64::NAN, -1.0, 0.0, 1e300],
+            cell_size_m: -3.0,
+            max_steps: 0,
+            thermal_coupling: true,
+            inlet_temp_c: -1e6,
+            solid_heat_power_w: f64::NAN,
+            turbulence: true,
+        };
+        let fitted = fit_cfd(hostile);
+        let WireAnalysisType::CfdFlow {
+            mode,
+            flow_axis,
+            inlet_velocity_m_s,
+            outlet_pressure_pa,
+            fluid_density_kg_m3,
+            fluid_viscosity_pa_s,
+            fluid_conductivity_w_m_k,
+            fluid_specific_heat_j_kg_k,
+            cell_size_m,
+            max_steps,
+            thermal_coupling,
+            inlet_temp_c,
+            solid_heat_power_w,
+            turbulence,
+        } = fitted
+        else {
+            panic!("not a CFD analysis: {fitted:?}");
+        };
+        assert_eq!((mode, flow_axis, thermal_coupling, turbulence), (WireFlowMode::Internal, WireFlowAxis::MinusZ, true, true));
+        assert_eq!((inlet_velocity_m_s, outlet_pressure_pa), (fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S, 0.0));
+        assert_eq!([fluid_density_kg_m3, fluid_viscosity_pa_s, fluid_conductivity_w_m_k], [1.204, 1.825e-5, 0.0257], "air for the unusable ones");
+        assert_eq!(fluid_specific_heat_j_kg_k, MAX_PANEL_FLUID[3]);
+        assert_eq!((cell_size_m, max_steps), (0.0, fx_engine_fea::CFD_STEPS_RANGE.0));
+        assert_eq!((inlet_temp_c, solid_heat_power_w), (fx_engine_fea::MIN_TEMPERATURE_C, 0.0));
+        let tiny = fit_cfd(CfdEdit { inlet_velocity_m_s: 0.0, cell_size_m: 1e-9, max_steps: u32::MAX, ..now });
+        let WireAnalysisType::CfdFlow { inlet_velocity_m_s, cell_size_m, max_steps, .. } = tiny else { panic!("{tiny:?}") };
+        assert_eq!((inlet_velocity_m_s, max_steps), (MIN_PANEL_INLET_VELOCITY_M_S, fx_engine_fea::CFD_STEPS_RANGE.1));
+        assert!((cell_size_m - MIN_PANEL_CFD_CELL_MM * 1e-3).abs() < 1e-15);
+
+        // The engine takes every fitted analysis.
+        let mut s = bar_session();
+        for (i, analysis) in [fitted, tiny, fit_cfd(now)].into_iter().enumerate() {
+            let id = format!("c{i}");
+            s.execute("sim.study.create", &json!({"id": id, "name": CFD_STUDY_NAME, "body": "Bar", "analysis": analysis})).unwrap();
+        }
+        assert_eq!(flow_mode_text(WireFlowMode::External).0, "External Wind Tunnel");
+        assert_eq!(flow_mode_text(WireFlowMode::Internal).0, "Internal Duct");
+    }
+
+    #[test]
+    fn cfd_card_lines_show_forces_flow_grid_and_temperatures() {
+        let c = crate::tests_support::sample_cfd_summary(true);
+        let lines = cfd_result_lines(&c);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Steady: converged after 940 steps",
+                "Drag F_D: 0.01 N",
+                "Lift F_L: -4.00e-4 N",
+                "Pressure Drop ΔP: 0.71 Pa",
+                "Max Speed: 1.42 m/s",
+                "Reynolds Re: 660",
+                "Grid: 60 × 24 × 24 cells (5 mm, 33900 in the fluid)",
+                "Fluid T: 20 – 27.5 °C",
+                "Max Solid T: 46 °C",
+            ]
+        );
+        assert!(lines.iter().all(|(_, warn)| !warn));
+        // Without conjugate heat transfer: no temperatures; an unsteady flow warns; NaN reads as a dash.
+        let cold = crate::tests_support::sample_cfd_summary(false);
+        assert_eq!(cfd_result_lines(&cold).len(), 7);
+        let unsteady = fx_fea_types::WireCfdSummary { steady_converged: false, drag_force_n: f64::NAN, ..cold };
+        let lines = cfd_result_lines(&unsteady);
+        assert!(lines.first().is_some_and(|(t, w)| t.starts_with("Not steady after 940 steps") && *w));
+        assert!(lines.iter().any(|(t, _)| t == "Drag F_D: — N"));
+    }
+
+    #[test]
+    fn cfd_study_cards_render_settings_and_results_without_actions() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "c", "name": CFD_STUDY_NAME, "body": "Bar", "analysis": StudyKind::Cfd.default_analysis()}))
+            .unwrap();
+        let cht = json!({"kind": "cfd_flow", "thermal_coupling": true, "solid_heat_power_w": 5.0, "cell_size_m": 0.004});
+        s.execute("sim.study.create", &json!({"id": "h", "name": "Heated", "body": "Bar", "analysis": cht})).unwrap();
+        let studies = fx_engine_fea::load_studies(&s.doc).studies;
+        let cfd = studies.iter().find(|x| x.id == "c").cloned().unwrap();
+        let heated = studies.iter().find(|x| x.id == "h").cloned().unwrap();
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &cfd, ui, actions));
+        assert!(actions.is_empty(), "drawing alone sends nothing");
+        for want in [
+            "Flow:",
+            "External Wind Tunnel",
+            "Internal Duct",
+            "Direction:",
+            "+X",
+            "-Z",
+            "Fluid:",
+            "Air 20°C",
+            "Water 20°C",
+            "Custom",
+            "ρ:",
+            "μ:",
+            "Inlet:",
+            "Outlet:",
+            "Cell:",
+            "Auto",
+            "Max Steps:",
+            "Turbulence (Smagorinsky)",
+            "Conjugate Heat Transfer",
+        ] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Inlet T:" || t == "Heat Power:" || t == "k:"), "heat settings only with coupling: {texts:?}");
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &heated, ui, actions));
+        assert!(actions.is_empty());
+        for want in ["Inlet T:", "Heat Power:", "k:", "c_p:"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(texts.iter().any(|t| t.ends_with(" mm")), "a set cell size shows in mm: {texts:?}");
+        for id in ["c", "h"] {
+            let mut st = State { open: true, selected_study_id: Some(id.into()), ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+        }
+        let mut st = State { open: true, draft_kind: StudyKind::Cfd, ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+        assert_eq!(STUDY_TYPES.get(StudyKind::Cfd.index()), Some(&"CFD Airflow"));
+        // Switching to CFD drops a shell (the air needs a solid to flow around).
+        let mut shelled = cfd.clone();
+        shelled.analysis = WireAnalysisType::Static;
+        shelled.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let params = kind_switch_params(&shelled, StudyKind::Cfd);
+        assert_eq!((params["analysis"].clone(), params["clear_shell"].clone()), (json!(WireAnalysisType::cfd_default()), json!(true)));
+
+        // Results: the card, the view toggles with Streamlines (no Ghost or Vectors) and the chips.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 1000.0));
+        let draw = |st: &mut State| {
+            let mut actions = Vec::new();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    actions.extend(show_card(st, &s, ui, screen));
+                });
+                out.textures_delta.clear();
+                texts = painted_texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+            }
+            (actions, texts)
+        };
+        let mut st = crate::tests_support::armed_cfd_state(&s, "h", "Bar", true);
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty());
+        for want in ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.01 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Ghost" || t == "Vectors" || t == "Play"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("von Mises")), "no stress in an airflow result: {texts:?}");
     }
 }

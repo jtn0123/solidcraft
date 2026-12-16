@@ -16,8 +16,8 @@ use std::collections::hash_map::Entry;
 use cad_values::Vec3;
 use fx_fea_types::{
     FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE,
-    FIELD_FATIGUE_SF, FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
-    FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField, WireVolumeField,
+    FIELD_FATIGUE_SF, FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRESSURE, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE,
+    FIELD_VELOCITY_MAG, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField, WireVolumeField,
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{AnalysisMode, ScalarPalette};
@@ -80,6 +80,10 @@ pub enum ResultQuantity {
     FatigueSf,
     /// Material density `ρ` (unitless `0..1`), from a SIMP topology optimization.
     Density,
+    /// Airflow speed |v| (m/s), from a CFD solve.
+    Velocity,
+    /// Air (gauge) pressure (Pa), from a CFD solve.
+    Pressure,
 }
 
 impl ResultQuantity {
@@ -102,6 +106,8 @@ impl ResultQuantity {
         ResultQuantity::FatigueDamage,
         ResultQuantity::FatigueSf,
         ResultQuantity::Density,
+        ResultQuantity::Velocity,
+        ResultQuantity::Pressure,
     ];
 
     /// The frame-0 field name written by `fea-worker` (the safety factor derives from von Mises).
@@ -124,6 +130,8 @@ impl ResultQuantity {
             ResultQuantity::FatigueDamage => FIELD_FATIGUE_DAMAGE,
             ResultQuantity::FatigueSf => FIELD_FATIGUE_SF,
             ResultQuantity::Density => FIELD_DENSITY,
+            ResultQuantity::Velocity => FIELD_VELOCITY_MAG,
+            ResultQuantity::Pressure => FIELD_PRESSURE,
         }
     }
 
@@ -147,6 +155,8 @@ impl ResultQuantity {
             ResultQuantity::FatigueDamage => "Fatigue Damage",
             ResultQuantity::FatigueSf => "Fatigue SF",
             ResultQuantity::Density => "Material Density",
+            ResultQuantity::Velocity => "Velocity",
+            ResultQuantity::Pressure => "Pressure",
         }
     }
 
@@ -171,6 +181,8 @@ impl ResultQuantity {
             ResultQuantity::FatigueDamage => "Damage",
             ResultQuantity::FatigueSf => "Fatigue SF",
             ResultQuantity::Density => "Density",
+            ResultQuantity::Velocity => "Velocity",
+            ResultQuantity::Pressure => "Pressure",
         }
     }
 
@@ -187,12 +199,15 @@ impl ResultQuantity {
             ResultQuantity::PlasticStrain => "%",
             ResultQuantity::TemperatureC => "°C",
             ResultQuantity::HeatFluxWm2 => "W/m²",
+            ResultQuantity::Velocity => "m/s",
+            ResultQuantity::Pressure => "Pa",
             _ => "mm",
         }
     }
 
-    /// Multiplier from the wire unit (Pa, m, °C, W/m² or a strain) to the display unit (MPa, mm,
-    /// °C, W/m² or %); the safety factor is computed in its display form.
+    /// Multiplier from the wire unit (Pa, m, °C, W/m², m/s or a strain) to the display unit (MPa,
+    /// mm, °C, W/m², m/s or %; air pressure stays in Pa); the safety factor is computed in its
+    /// display form.
     #[must_use]
     pub const fn scale(self) -> f32 {
         match self {
@@ -207,7 +222,9 @@ impl ResultQuantity {
             | ResultQuantity::FatigueLogLife
             | ResultQuantity::FatigueDamage
             | ResultQuantity::FatigueSf
-            | ResultQuantity::Density => 1.0,
+            | ResultQuantity::Density
+            | ResultQuantity::Velocity
+            | ResultQuantity::Pressure => 1.0,
             ResultQuantity::PlasticStrain => 100.0,
             _ => 1e3,
         }
@@ -231,7 +248,14 @@ impl ResultQuantity {
     /// A structural quantity (stress, safety factor or displacement).
     #[must_use]
     pub const fn is_structural(self) -> bool {
-        !self.is_thermal()
+        !self.is_thermal() && !self.is_cfd()
+    }
+
+    /// An airflow quantity (velocity or pressure), from a CFD solve: offered only when the
+    /// result carries its field.
+    #[must_use]
+    pub const fn is_cfd(self) -> bool {
+        matches!(self, ResultQuantity::Velocity | ResultQuantity::Pressure)
     }
 
     /// A quantity only a nonlinear static solve writes (plastic strain, contact pressure): offered
@@ -255,11 +279,11 @@ impl ResultQuantity {
         matches!(self, ResultQuantity::Density)
     }
 
-    /// A quantity only some solves write (nonlinear, fatigue or topology): offered, and drawn,
-    /// only where the result carries its field.
+    /// A quantity only some solves write (nonlinear, fatigue, topology or CFD): offered, and
+    /// drawn, only where the result carries its field.
     #[must_use]
     pub const fn is_field_gated(self) -> bool {
-        self.is_nonlinear() || self.is_fatigue() || self.is_topology()
+        self.is_nonlinear() || self.is_fatigue() || self.is_topology() || self.is_cfd()
     }
 
     /// A quantity read on the safety-factor ramp (low is failing, high is safe).
@@ -291,7 +315,8 @@ impl ResultQuantity {
             ResultQuantity::VonMisesAvgMpa
             | ResultQuantity::VonMisesUnavgMpa
             | ResultQuantity::DisplacementMagMm
-            | ResultQuantity::ContactPressure => ScalarPalette::Turbo,
+            | ResultQuantity::ContactPressure
+            | ResultQuantity::Velocity => ScalarPalette::Turbo,
             // Yielded zones glow hot.
             ResultQuantity::TemperatureC | ResultQuantity::HeatFluxWm2 | ResultQuantity::PlasticStrain | ResultQuantity::FatigueDamage => {
                 ScalarPalette::Inferno
@@ -300,7 +325,9 @@ impl ResultQuantity {
             | ResultQuantity::DisplacementYMm
             | ResultQuantity::DisplacementZMm
             | ResultQuantity::PrincipalMaxMpa
-            | ResultQuantity::PrincipalMinMpa => ScalarPalette::Coolwarm,
+            | ResultQuantity::PrincipalMinMpa
+            // Pressure is signed about the outlet: suction blue, stagnation red.
+            | ResultQuantity::Pressure => ScalarPalette::Coolwarm,
             ResultQuantity::SafetyFactor | ResultQuantity::FatigueLogLife | ResultQuantity::FatigueSf => ScalarPalette::SafetyFactor,
             // Void reads dark, solid bright.
             ResultQuantity::Density => ScalarPalette::Viridis,
@@ -2359,5 +2386,31 @@ mod tests {
         let custom = ScaleSettings { mode: ScaleMode::Custom { low: 0.2, high: 0.9 }, ..iso };
         let s = resolve_scale(&ov, ScalarPalette::Viridis, custom, None);
         assert_eq!((s.low, s.high), (0.2, 0.9));
+    }
+
+    #[test]
+    fn velocity_and_pressure_are_field_gated_cfd_quantities_in_si_units() {
+        use ResultQuantity as Q;
+        for q in [Q::Velocity, Q::Pressure] {
+            assert!(Q::ALL.contains(&q) && q.is_cfd() && q.is_field_gated());
+            assert!(!q.is_structural() && !q.is_thermal() && !q.is_stress() && !q.is_displacement() && !q.uses_safety_ramp());
+            assert!(!q.supports_yield_cap() && !q.is_nonlinear() && !q.is_fatigue() && !q.is_topology());
+            assert_eq!(q.scale(), 1.0, "shown in the units the worker writes");
+        }
+        assert_eq!((Q::Velocity.label(), Q::Velocity.short_label(), Q::Velocity.unit()), ("Velocity", "Velocity", "m/s"));
+        assert_eq!((Q::Pressure.label(), Q::Pressure.short_label(), Q::Pressure.unit()), ("Pressure", "Pressure", "Pa"));
+        assert_eq!((Q::Velocity.field_name(), Q::Pressure.field_name()), (FIELD_VELOCITY_MAG, FIELD_PRESSURE));
+        assert_eq!((PaletteChoice::Auto.resolve(Q::Velocity), PaletteChoice::Auto.resolve(Q::Pressure)), (ScalarPalette::Turbo, ScalarPalette::Coolwarm));
+        assert!(Q::ALL.iter().filter(|q| q.is_cfd()).eq([Q::Velocity, Q::Pressure].iter()));
+        assert!(Q::ALL.iter().filter(|q| q.is_structural()).all(|q| !q.is_cfd()));
+
+        let mut field = corner_field();
+        assert!(!quantity_available(&field, FrameSel::STATIC, Q::Velocity), "a static result has no airflow");
+        field.frames.first_mut().unwrap().fields.push(node_field(FIELD_VELOCITY_MAG, vec![0.0, 0.5, 1.0, 2.0]));
+        field.frames.first_mut().unwrap().fields.push(node_field(FIELD_PRESSURE, vec![-3.0, 1.0, 2.0, 5.0]));
+        let ov = build_overlay(vec!["B".into()], &field, Q::Velocity, 0.0, None);
+        assert!(ov.field_available && ov.field_min == 0.0 && ov.field_max == 2.0);
+        let ov = build_overlay(vec!["B".into()], &field, Q::Pressure, 0.0, None);
+        assert!(ov.field_available && ov.field_min == -3.0 && ov.field_max == 5.0, "suction stays negative");
     }
 }

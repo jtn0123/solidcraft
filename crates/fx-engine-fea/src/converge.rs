@@ -341,6 +341,8 @@ fn refuse_modal(study: &FeaStudy) -> Result<(), SolveFailure> {
                 "Run the buckling study with Solve instead"
             } else if study.analysis.is_thermal() {
                 "Run the thermal study with Solve instead, or switch it to Thermal Stress to check stress convergence"
+            } else if study.analysis.is_cfd() {
+                "Run the CFD study with Solve instead, and refine its cell size to check the flow"
             } else if study.analysis.is_transient_thermal() {
                 "Run the transient thermal study with Solve instead"
             } else if study.analysis.is_harmonic() {

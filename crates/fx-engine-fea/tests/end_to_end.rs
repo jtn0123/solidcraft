@@ -2481,3 +2481,132 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase5a-cfd-cht");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let alu = json!({
+        "name": "Aluminium",
+        "young_pa": 70e9,
+        "poisson": 0.33,
+        "density_kg_m3": 2700.0,
+        "conductivity_w_m_k": 200.0,
+        "specific_heat_j_kg_k": 900.0
+    });
+
+    // --- Gate 1: Internal Laminar Square Duct Flow (Poiseuille developing flow, Re ~ 132) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Duct"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "square-duct",
+                "name": "Laminar Square Duct CFD",
+                "body": "Duct",
+                "analysis": {
+                    "kind": "cfd_flow",
+                    "mode": "internal",
+                    "flow_axis": "plus_x",
+                    "inlet_velocity_m_s": 0.1,
+                    "outlet_pressure_pa": 0.0,
+                    "fluid_density_kg_m3": 1.204,
+                    "fluid_viscosity_pa_s": 1.825e-5,
+                    "cell_size_m": 0.002,
+                    "max_steps": 2000,
+                    "thermal_coupling": false
+                },
+                "material": alu,
+                "constraints": [],
+                "loads": []
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "square-duct", "worker_bin": wb, "cache_dir": cd}));
+        let cfd = &res["summary"]["cfd"];
+        let dp = cfd["pressure_drop_pa"].as_f64().unwrap();
+        let vmax = cfd["max_velocity_m_s"].as_f64().unwrap();
+        let re = cfd["reynolds_number"].as_f64().unwrap();
+        let streamlines = cfd["streamlines"].as_array().expect("CFD streamlines");
+        eprintln!(
+            "Phase 5A Internal Duct CFD (SolidCraft -> fea-worker): dP={dp:.5} Pa, vmax/U={:.3}, Re={re:.1}, streamlines={}",
+            vmax / 0.1,
+            streamlines.len()
+        );
+        assert!(dp > 0.0, "internal duct must show positive pressure drop: {dp}");
+        assert!((1.4..=2.3).contains(&(vmax / 0.1)), "centerline acceleration ratio out of laminar range: {}", vmax / 0.1);
+        assert!(!streamlines.is_empty(), "expected traced 3D streamlines");
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("CFD FXSF v2");
+        assert!(surf.field(0, fx_fea_types::FIELD_VELOCITY_MAG).is_some(), "missing velocity_mag in FXSF");
+        assert!(surf.field(0, fx_fea_types::FIELD_PRESSURE).is_some(), "missing pressure in FXSF");
+    }
+
+    // --- Gate 2: External Wind Tunnel + Conjugate Heat Transfer (Heated 20 mm Al Cube in 2 m/s Air) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "HeatsinkCube"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "cube-cht",
+                "name": "External Airflow + CHT",
+                "body": "HeatsinkCube",
+                "analysis": {
+                    "kind": "cfd_flow",
+                    "mode": "external",
+                    "flow_axis": "plus_x",
+                    "inlet_velocity_m_s": 2.0,
+                    "outlet_pressure_pa": 0.0,
+                    "fluid_density_kg_m3": 1.204,
+                    "fluid_viscosity_pa_s": 1.825e-5,
+                    "fluid_conductivity_w_m_k": 0.0257,
+                    "fluid_specific_heat_j_kg_k": 1007.0,
+                    "cell_size_m": 0.0,
+                    "max_steps": 1500,
+                    "thermal_coupling": true,
+                    "inlet_temp_c": 20.0,
+                    "solid_heat_power_w": 5.0
+                },
+                "material": alu,
+                "constraints": [],
+                "loads": []
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cube-cht", "worker_bin": wb, "cache_dir": cd}));
+        let cfd = &res["summary"]["cfd"];
+        let drag = cfd["drag_force_n"].as_f64().unwrap();
+        let t_solid = cfd["max_solid_temperature_c"].as_f64().unwrap();
+        let t_fluid = cfd["max_temperature_c"].as_f64().unwrap();
+        let cd_coeff = drag / (0.5 * 1.204 * 4.0 * 0.02 * 0.02);
+        eprintln!(
+            "Phase 5A External CHT CFD (SolidCraft -> fea-worker): drag={drag:.4e} N (Cd={cd_coeff:.3}), T_solid={t_solid:.2} C, T_fluid_max={t_fluid:.2} C, streamlines={}",
+            cfd["streamlines"].as_array().unwrap().len()
+        );
+        assert!(drag > 0.0 && (0.3..=3.0).contains(&cd_coeff), "cube drag coefficient out of physical range: Cd={cd_coeff}");
+        assert!(t_solid > 20.5 && t_solid < 500.0, "heated solid temp out of range: {t_solid} C");
+        assert!(t_fluid > 20.0, "fluid should warm downstream: {t_fluid} C");
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("CHT FXSF v2");
+        assert!(surf.field(0, fx_fea_types::FIELD_VELOCITY_MAG).is_some());
+        assert!(surf.field(0, fx_fea_types::FIELD_PRESSURE).is_some());
+        assert!(surf.field(0, fx_fea_types::FIELD_TEMPERATURE).is_some(), "CHT FXSF missing temperature field");
+
+        let html_path = cache_dir.join("cube_cht.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cube-cht", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("CFD") && html.contains("<svg"), "CFD HTML report missing summary or streamline SVG");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

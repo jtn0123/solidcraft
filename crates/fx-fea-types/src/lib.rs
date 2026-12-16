@@ -276,6 +276,162 @@ pub enum WireAnalysisType {
         #[serde(default = "default_psd_max_modes")]
         max_modes: u32,
     },
+    /// Steady incompressible airflow around (external wind tunnel) or through (internal duct)
+    /// the part on a Cartesian grid, optionally coupled to conduction in the solid (conjugate
+    /// heat transfer, Phase 5A). Needs no supports or loads: the flow domain and the solid heat
+    /// power are the boundary conditions. Surface frame 0 carries [`FIELD_VELOCITY_MAG`],
+    /// [`FIELD_PRESSURE`] and, with thermal coupling, [`FIELD_TEMPERATURE`].
+    CfdFlow {
+        /// External wind tunnel around the part, or internal flow through its passages.
+        #[serde(default)]
+        mode: WireFlowMode,
+        /// Direction the fluid enters the domain along.
+        #[serde(default)]
+        flow_axis: WireFlowAxis,
+        /// Uniform inlet speed in metres per second.
+        #[serde(default = "default_cfd_inlet_velocity")]
+        inlet_velocity_m_s: f64,
+        /// Gauge pressure held at the outlet in pascals.
+        #[serde(default)]
+        outlet_pressure_pa: f64,
+        /// Fluid density in kg/m³ (air at 20 °C by default).
+        #[serde(default = "default_cfd_density")]
+        fluid_density_kg_m3: f64,
+        /// Fluid dynamic viscosity in Pa·s.
+        #[serde(default = "default_cfd_viscosity")]
+        fluid_viscosity_pa_s: f64,
+        /// Fluid thermal conductivity in W/(m·K) (used with thermal coupling).
+        #[serde(default = "default_cfd_conductivity")]
+        fluid_conductivity_w_m_k: f64,
+        /// Fluid specific heat in J/(kg·K) (used with thermal coupling).
+        #[serde(default = "default_cfd_specific_heat")]
+        fluid_specific_heat_j_kg_k: f64,
+        /// Grid cell size in metres (`<= 0.0` lets the worker pick one; default `0.0`).
+        #[serde(default)]
+        cell_size_m: f64,
+        /// Most pseudo-time steps toward the steady state.
+        #[serde(default = "default_cfd_max_steps")]
+        max_steps: u32,
+        /// Solve the energy equation in fluid and solid (conjugate heat transfer).
+        #[serde(default)]
+        thermal_coupling: bool,
+        /// Inlet fluid temperature in degrees Celsius (used with thermal coupling).
+        #[serde(default = "default_cfd_inlet_temp_c")]
+        inlet_temp_c: f64,
+        /// Heat generated uniformly in the solid in watts (used with thermal coupling).
+        #[serde(default)]
+        solid_heat_power_w: f64,
+        /// Smagorinsky large-eddy turbulence model.
+        #[serde(default)]
+        turbulence: bool,
+    },
+}
+
+/// Where the fluid of a CFD study flows (Phase 5A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFlowMode {
+    /// A wind tunnel around the part: drag and lift on the body.
+    #[default]
+    External,
+    /// Flow through the part's internal passages: pressure drop inlet to outlet.
+    Internal,
+}
+
+/// The axis direction a CFD study's fluid enters along (Phase 5A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFlowAxis {
+    #[default]
+    PlusX,
+    MinusX,
+    PlusY,
+    MinusY,
+    PlusZ,
+    MinusZ,
+}
+
+impl WireFlowAxis {
+    /// Every flow axis, in `+X, -X, +Y, -Y, +Z, -Z` order.
+    pub const ALL: [Self; 6] = [Self::PlusX, Self::MinusX, Self::PlusY, Self::MinusY, Self::PlusZ, Self::MinusZ];
+
+    /// The unit vector of the flow direction.
+    #[must_use]
+    pub fn unit(self) -> [f64; 3] {
+        match self {
+            Self::PlusX => [1.0, 0.0, 0.0],
+            Self::MinusX => [-1.0, 0.0, 0.0],
+            Self::PlusY => [0.0, 1.0, 0.0],
+            Self::MinusY => [0.0, -1.0, 0.0],
+            Self::PlusZ => [0.0, 0.0, 1.0],
+            Self::MinusZ => [0.0, 0.0, -1.0],
+        }
+    }
+
+    /// Short label (`+X`, `-Y`, …).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlusX => "+X",
+            Self::MinusX => "-X",
+            Self::PlusY => "+Y",
+            Self::MinusY => "-Y",
+            Self::PlusZ => "+Z",
+            Self::MinusZ => "-Z",
+        }
+    }
+
+    /// Index of the axis the flow runs along (`0` X, `1` Y, `2` Z).
+    #[must_use]
+    pub fn axis_index(self) -> usize {
+        match self {
+            Self::PlusX | Self::MinusX => 0,
+            Self::PlusY | Self::MinusY => 1,
+            Self::PlusZ | Self::MinusZ => 2,
+        }
+    }
+}
+
+/// Default CFD inlet speed in metres per second.
+#[must_use]
+pub fn default_cfd_inlet_velocity() -> f64 {
+    1.0
+}
+
+/// Default CFD fluid density: air at 20 °C, in kg/m³.
+#[must_use]
+pub fn default_cfd_density() -> f64 {
+    1.204
+}
+
+/// Default CFD fluid dynamic viscosity: air at 20 °C, in Pa·s.
+#[must_use]
+pub fn default_cfd_viscosity() -> f64 {
+    1.825e-5
+}
+
+/// Default CFD fluid thermal conductivity: air at 20 °C, in W/(m·K).
+#[must_use]
+pub fn default_cfd_conductivity() -> f64 {
+    0.0257
+}
+
+/// Default CFD fluid specific heat: air at 20 °C, in J/(kg·K).
+#[must_use]
+pub fn default_cfd_specific_heat() -> f64 {
+    1007.0
+}
+
+/// Default most pseudo-time steps of a CFD study.
+#[must_use]
+pub fn default_cfd_max_steps() -> u32 {
+    1500
+}
+
+/// Default CFD inlet temperature in degrees Celsius.
+#[must_use]
+pub fn default_cfd_inlet_temp_c() -> f64 {
+    20.0
 }
 
 /// Riks arc-length continuation settings of a nonlinear static study (Phase 5B).
@@ -548,11 +704,44 @@ impl WireAnalysisType {
         }
     }
 
+    /// `true` for [`WireAnalysisType::CfdFlow`] (Phase 5A).
+    #[must_use]
+    pub fn is_cfd(&self) -> bool {
+        matches!(self, Self::CfdFlow { .. })
+    }
+
+    /// `true` for a CFD study that solves conjugate heat transfer (Phase 5A).
+    #[must_use]
+    pub fn is_cfd_thermal(&self) -> bool {
+        matches!(self, Self::CfdFlow { thermal_coupling: true, .. })
+    }
+
+    /// An external-airflow CFD study with the default settings (air at 20 °C, 1 m/s along `+X`).
+    #[must_use]
+    pub fn cfd_default() -> Self {
+        Self::CfdFlow {
+            mode: WireFlowMode::External,
+            flow_axis: WireFlowAxis::PlusX,
+            inlet_velocity_m_s: default_cfd_inlet_velocity(),
+            outlet_pressure_pa: 0.0,
+            fluid_density_kg_m3: default_cfd_density(),
+            fluid_viscosity_pa_s: default_cfd_viscosity(),
+            fluid_conductivity_w_m_k: default_cfd_conductivity(),
+            fluid_specific_heat_j_kg_k: default_cfd_specific_heat(),
+            cell_size_m: 0.0,
+            max_steps: default_cfd_max_steps(),
+            thermal_coupling: false,
+            inlet_temp_c: default_cfd_inlet_temp_c(),
+            solid_heat_power_w: 0.0,
+            turbulence: false,
+        }
+    }
+
     /// `true` when the study solves displacements and stresses (every kind but steady and
-    /// transient pure thermal; harmonic included).
+    /// transient pure thermal and CFD; harmonic included).
     #[must_use]
     pub fn uses_structural(&self) -> bool {
-        !(self.is_thermal() || self.is_transient_thermal())
+        !(self.is_thermal() || self.is_transient_thermal() || self.is_cfd())
     }
 }
 
@@ -1361,6 +1550,58 @@ pub struct WireResultSummary {
     /// Random vibration (PSD) results (Phase 5B); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psd: Option<WirePsdSummary>,
+    /// CFD airflow and conjugate heat transfer results (Phase 5A); absent for every other
+    /// analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfd: Option<WireCfdSummary>,
+}
+
+/// One traced CFD streamline (Phase 5A): points in metres with the local fluid speed at each.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireStreamline {
+    pub points_m: Vec<[f64; 3]>,
+    /// Fluid speed at each point in metres per second (same length as `points_m`).
+    pub speed_m_s: Vec<f64>,
+}
+
+/// CFD airflow and conjugate heat transfer results block of [`WireResultSummary`] (Phase 5A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCfdSummary {
+    pub mode: WireFlowMode,
+    /// Cells of the Cartesian grid along X, Y and Z.
+    pub grid_dims: [usize; 3],
+    /// Grid cell size in metres.
+    pub cell_size_m: f64,
+    /// Grid cells holding fluid.
+    pub fluid_cells: usize,
+    /// Pseudo-time steps run.
+    pub steps_run: u64,
+    /// The residuals fell below the steady-state tolerance.
+    pub steady_converged: bool,
+    pub max_velocity_m_s: f64,
+    pub mean_inlet_pressure_pa: f64,
+    pub mean_outlet_pressure_pa: f64,
+    /// Mean inlet minus mean outlet pressure in pascals.
+    pub pressure_drop_pa: f64,
+    /// Fluid force on the part along the flow direction in newtons.
+    pub drag_force_n: f64,
+    /// Fluid force on the part across the flow direction in newtons.
+    pub lift_force_n: f64,
+    /// Total fluid force on the part in newtons.
+    pub total_force_n: [f64; 3],
+    /// Reynolds number of the flow based on the part's length along the flow.
+    pub reynolds_number: f64,
+    /// Coldest fluid temperature in degrees Celsius (thermal coupling only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_temperature_c: Option<f64>,
+    /// Hottest fluid temperature in degrees Celsius (thermal coupling only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_c: Option<f64>,
+    /// Hottest solid temperature in degrees Celsius (thermal coupling only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_solid_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streamlines: Vec<WireStreamline>,
 }
 
 /// The state of a drop test at one stored output time (Phase 5B).
@@ -1729,6 +1970,10 @@ pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 /// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
 pub const FIELD_DENSITY: &str = "density";
+/// Fluid speed magnitude in m/s (Phase 5A CFD).
+pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
+/// Fluid gauge pressure in Pa (Phase 5A CFD).
+pub const FIELD_PRESSURE: &str = "pressure";
 
 /// Where the values of a [`NamedScalarField`] live on the surface mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2439,8 +2684,8 @@ pub fn compute_multibody_staleness_keys(
 
 /// The `solve` stage: loads (and the analysis kind for non-static studies). The analysis is
 /// hashed through its JSON form, whose Phase 5B fields (`arc_length`, `preload_loads`) are left
-/// out when unset, so Phase 4A nonlinear keys are unchanged; drop tests and random vibration
-/// change only this stage. Contact pairs join the payload only when present, so studies without
+/// out when unset, so Phase 4A nonlinear keys are unchanged; drop tests, random vibration and
+/// CFD flow (Phase 5A) change only this stage. Contact pairs join the payload only when present, so studies without
 /// contacts keep their Phase 3 keys; a fatigue evaluation joins it only when present too (it
 /// changes the solve, never the mesh or stiffness).
 fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> String {
@@ -3082,6 +3327,7 @@ mod tests {
             topology: None,
             drop_test: None,
             psd: None,
+            cfd: None,
             nonlinear: None,
             transient_thermal: None,
             harmonic: None,
@@ -5048,5 +5294,226 @@ mod phase5b_tests {
         let hashes = vec!["geo".to_owned()];
         let mats = vec![nl.material.clone()];
         assert_eq!(compute_multibody_staleness_keys(&hashes, &mats, &nl, fp), k_nl);
+    }
+}
+
+#[cfg(test)]
+mod phase5a_tests {
+    use super::*;
+
+    fn bare_study() -> FeaStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "body": "Body1",
+            "material": {"name": "Aluminium", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 240e6,
+                "conductivity_w_m_k": 167.0},
+            "constraints": [{"kind": "fixed", "name": "Wall", "face_names": ["F1"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Push", "face_names": ["F2"], "force_n": [0.0, 0.0, -100.0]}]
+        }))
+        .unwrap()
+    }
+
+    fn summary_json() -> serde_json::Value {
+        serde_json::json!({"protocol_version": 2, "job_id": "j", "study_id": "s", "node_count": 4, "element_count": 1,
+            "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 1e-6, "cad_volume_error_rel": null,
+            "min_scaled_jacobian": 0.5, "straightened_edges": 0, "unsnapped_vertices": 0, "max_displacement_m": 0.0,
+            "max_von_mises_pa": 0.0, "min_safety_factor": null, "applied_force_n": [0.0, 0.0, 0.0], "reaction_force_n": [0.0, 0.0, 0.0],
+            "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1, "warnings": []})
+    }
+
+    fn cfd_summary() -> WireCfdSummary {
+        WireCfdSummary {
+            mode: WireFlowMode::External,
+            grid_dims: [48, 24, 24],
+            cell_size_m: 0.002,
+            fluid_cells: 26_000,
+            steps_run: 900,
+            steady_converged: true,
+            max_velocity_m_s: 1.42,
+            mean_inlet_pressure_pa: 0.8,
+            mean_outlet_pressure_pa: 0.0,
+            pressure_drop_pa: 0.8,
+            drag_force_n: 0.012,
+            lift_force_n: -0.001,
+            total_force_n: [0.012, 0.0, -0.001],
+            reynolds_number: 3300.0,
+            min_temperature_c: Some(20.0),
+            max_temperature_c: Some(31.5),
+            max_solid_temperature_c: Some(48.2),
+            streamlines: vec![WireStreamline { points_m: vec![[0.0, 0.0, 0.0], [0.01, 0.001, 0.0]], speed_m_s: vec![1.0, 1.2] }],
+        }
+    }
+
+    #[test]
+    fn cfd_flow_defaults_and_roundtrips() {
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "cfd_flow"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::cfd_default());
+        assert_eq!(
+            bare,
+            WireAnalysisType::CfdFlow {
+                mode: WireFlowMode::External,
+                flow_axis: WireFlowAxis::PlusX,
+                inlet_velocity_m_s: 1.0,
+                outlet_pressure_pa: 0.0,
+                fluid_density_kg_m3: 1.204,
+                fluid_viscosity_pa_s: 1.825e-5,
+                fluid_conductivity_w_m_k: 0.0257,
+                fluid_specific_heat_j_kg_k: 1007.0,
+                cell_size_m: 0.0,
+                max_steps: 1500,
+                thermal_coupling: false,
+                inlet_temp_c: 20.0,
+                solid_heat_power_w: 0.0,
+                turbulence: false,
+            }
+        );
+        assert!(bare.is_cfd() && !bare.is_cfd_thermal() && !bare.uses_structural() && !bare.uses_thermal() && !bare.is_static());
+
+        let custom = WireAnalysisType::CfdFlow {
+            mode: WireFlowMode::Internal,
+            flow_axis: WireFlowAxis::MinusZ,
+            inlet_velocity_m_s: 2.5,
+            outlet_pressure_pa: 100.0,
+            fluid_density_kg_m3: 998.2,
+            fluid_viscosity_pa_s: 1.002e-3,
+            fluid_conductivity_w_m_k: 0.598,
+            fluid_specific_heat_j_kg_k: 4182.0,
+            cell_size_m: 0.001,
+            max_steps: 3000,
+            thermal_coupling: true,
+            inlet_temp_c: 15.0,
+            solid_heat_power_w: 12.0,
+            turbulence: true,
+        };
+        assert!(custom.is_cfd_thermal());
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!(value["kind"], "cfd_flow");
+        assert_eq!(value["mode"], "internal");
+        assert_eq!(value["flow_axis"], "minus_z");
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+    }
+
+    #[test]
+    fn flow_enums_use_snake_case_names() {
+        let names: Vec<serde_json::Value> = WireFlowAxis::ALL.iter().map(|a| serde_json::to_value(a).unwrap()).collect();
+        assert_eq!(names, serde_json::json!(["plus_x", "minus_x", "plus_y", "minus_y", "plus_z", "minus_z"]).as_array().unwrap().clone());
+        assert_eq!(serde_json::to_value(WireFlowMode::External).unwrap(), "external");
+        assert_eq!(serde_json::to_value(WireFlowMode::Internal).unwrap(), "internal");
+        assert_eq!((WireFlowMode::default(), WireFlowAxis::default()), (WireFlowMode::External, WireFlowAxis::PlusX));
+        let labels: Vec<&str> = WireFlowAxis::ALL.iter().map(|a| a.label()).collect();
+        assert_eq!(labels, ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]);
+        let axes: Vec<usize> = WireFlowAxis::ALL.iter().map(|a| a.axis_index()).collect();
+        assert_eq!(axes, [0, 0, 1, 1, 2, 2]);
+        assert_eq!((WireFlowAxis::MinusY.unit(), WireFlowAxis::PlusZ.unit()), ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert!(serde_json::from_str::<WireFlowAxis>(r#""sideways""#).is_err());
+        assert_eq!((FIELD_VELOCITY_MAG, FIELD_PRESSURE), ("velocity_mag", "pressure"));
+    }
+
+    #[test]
+    fn cfd_summary_roundtrips_and_is_optional_on_the_result() {
+        let plain: WireResultSummary = serde_json::from_value(summary_json()).unwrap();
+        assert!(plain.cfd.is_none());
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("cfd").is_none(), "an absent CFD block must not be written");
+
+        let with = WireResultSummary { cfd: Some(cfd_summary()), ..plain };
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), with);
+
+        // Without thermal coupling or streamlines the optional fields are left out.
+        let isothermal = WireCfdSummary {
+            min_temperature_c: None,
+            max_temperature_c: None,
+            max_solid_temperature_c: None,
+            streamlines: Vec::new(),
+            ..cfd_summary()
+        };
+        let value = serde_json::to_value(&isothermal).unwrap();
+        for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines"] {
+            assert!(value.get(key).is_none(), "{key} must be left out");
+        }
+        assert_eq!(value["mode"], "external");
+        assert_eq!(value["grid_dims"], serde_json::json!([48, 24, 24]));
+        assert_eq!(serde_json::from_value::<WireCfdSummary>(value).unwrap(), isothermal);
+
+        let line = WireStreamline { points_m: vec![[1.0, 2.0, 3.0]], speed_m_s: vec![0.5] };
+        let value = serde_json::to_value(&line).unwrap();
+        assert_eq!(value, serde_json::json!({"points_m": [[1.0, 2.0, 3.0]], "speed_m_s": [0.5]}));
+        assert_eq!(serde_json::from_value::<WireStreamline>(value).unwrap(), line);
+    }
+
+    #[test]
+    fn cfd_flow_invalidates_only_the_solve_hash() {
+        let fp = "fp";
+        let study = bare_study();
+        let base = compute_staleness_keys("geo", &study, fp);
+        let cfd = |f: &dyn Fn(&mut WireAnalysisType)| {
+            let mut a = WireAnalysisType::cfd_default();
+            f(&mut a);
+            a
+        };
+        let variants = [
+            WireAnalysisType::cfd_default(),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { mode, .. } = a {
+                    *mode = WireFlowMode::Internal;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { flow_axis, .. } = a {
+                    *flow_axis = WireFlowAxis::MinusY;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { inlet_velocity_m_s, .. } = a {
+                    *inlet_velocity_m_s = 3.0;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { cell_size_m, .. } = a {
+                    *cell_size_m = 0.002;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { thermal_coupling, .. } = a {
+                    *thermal_coupling = true;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { solid_heat_power_w, .. } = a {
+                    *solid_heat_power_w = 5.0;
+                }
+            }),
+            cfd(&|a| {
+                if let WireAnalysisType::CfdFlow { turbulence, .. } = a {
+                    *turbulence = true;
+                }
+            }),
+        ];
+        let mut seen = vec![base.solve_hash.clone()];
+        for analysis in variants {
+            let mut st = study.clone();
+            st.analysis = analysis;
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&k.solve_hash), "every CFD setting must re-solve");
+            seen.push(k.solve_hash);
+        }
+    }
+
+    #[test]
+    fn earlier_analysis_kinds_keep_their_keys() {
+        // The Phase 3 static formula, bit for bit.
+        let fp = "fp";
+        let study = bare_study();
+        let k = compute_staleness_keys("geo", &study, fp);
+        let mesh = hash_stage("mesh", "geo", &study.mesh);
+        let stiffness = hash_stage("stiffness", &mesh, &(&study.material, &study.constraints));
+        let solve = hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &study.loads));
+        assert_eq!((k.mesh_hash, k.stiffness_hash, k.solve_hash), (mesh, stiffness.clone(), solve));
+        // A non-static kind still hashes its own JSON form.
+        let mut modal = study.clone();
+        modal.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        let km = compute_staleness_keys("geo", &modal, fp);
+        assert_eq!(km.solve_hash, hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &modal.loads, &modal.analysis)));
     }
 }

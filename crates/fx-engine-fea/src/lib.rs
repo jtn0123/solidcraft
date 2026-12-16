@@ -215,6 +215,20 @@ pub const MAX_ARC_LOAD_FACTOR: f64 = 100.0;
 pub const ARC_LENGTH_WITH_PRELOAD: &str =
     "arc-length (Riks) control traces one proportional load: turn off the bolt preload sequence or use load control";
 
+/// Message `sim.converge` returns for a CFD airflow / conjugate heat transfer study.
+pub const CONVERGE_CFD_REFUSAL: &str =
+    "3-level stress convergence applies to static studies; a CFD study computes airflow on its own grid (refine its cell size instead)";
+/// Fastest inlet speed a CFD study may name (m/s): the solver is incompressible.
+pub const MAX_CFD_INLET_VELOCITY_M_S: f64 = 200.0;
+/// Largest outlet gauge pressure magnitude of a CFD study (Pa).
+pub const MAX_CFD_OUTLET_PRESSURE_PA: f64 = 1e7;
+/// Fewest and most pseudo-time steps of a CFD study.
+pub const CFD_STEPS_RANGE: (u32, u32) = (50, 50_000);
+/// Highest inlet temperature of a conjugate heat transfer study (°C).
+pub const MAX_CFD_INLET_TEMP_C: f64 = 5000.0;
+/// Message a CFD study on a shell-idealized study returns.
+pub const CFD_NEEDS_SOLID: &str = "a CFD study needs a solid body for the fluid to flow around: remove the shell idealization";
+
 /// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
 /// thermal-stress study ends in a static stress solve, so it converges like a static one.
 #[must_use]
@@ -230,6 +244,7 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::TopologyOpt { .. } => Some(CONVERGE_TOPOLOGY_REFUSAL),
         WireAnalysisType::DropTest { .. } => Some(CONVERGE_DROP_REFUSAL),
         WireAnalysisType::RandomVibration { .. } => Some(CONVERGE_PSD_REFUSAL),
+        WireAnalysisType::CfdFlow { .. } => Some(CONVERGE_CFD_REFUSAL),
     }
 }
 
@@ -706,6 +721,35 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, max_modes, .. } => {
             return validate_random_vibration(cmd, direction, *damping_ratio, psd_table, *max_modes);
         }
+        WireAnalysisType::CfdFlow {
+            inlet_velocity_m_s,
+            outlet_pressure_pa,
+            fluid_density_kg_m3,
+            fluid_viscosity_pa_s,
+            fluid_conductivity_w_m_k,
+            fluid_specific_heat_j_kg_k,
+            cell_size_m,
+            max_steps,
+            thermal_coupling,
+            inlet_temp_c,
+            solid_heat_power_w,
+            ..
+        } => {
+            let cfd = CfdSettings {
+                inlet_velocity_m_s: *inlet_velocity_m_s,
+                outlet_pressure_pa: *outlet_pressure_pa,
+                fluid_density_kg_m3: *fluid_density_kg_m3,
+                fluid_viscosity_pa_s: *fluid_viscosity_pa_s,
+                fluid_conductivity_w_m_k: *fluid_conductivity_w_m_k,
+                fluid_specific_heat_j_kg_k: *fluid_specific_heat_j_kg_k,
+                cell_size_m: *cell_size_m,
+                max_steps: *max_steps,
+                thermal_coupling: *thermal_coupling,
+                inlet_temp_c: *inlet_temp_c,
+                solid_heat_power_w: *solid_heat_power_w,
+            };
+            return validate_cfd(cmd, &cfd);
+        }
         WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
             return validate_transient(cmd, *end_time_s, *dt_s, *initial_temp_c, *theta);
         }
@@ -864,6 +908,65 @@ fn validate_random_vibration(cmd: &str, direction: &[f64; 3], damping_ratio: f64
     Ok(())
 }
 
+/// The numeric settings of a CFD study, gathered for [`validate_cfd`].
+struct CfdSettings {
+    inlet_velocity_m_s: f64,
+    outlet_pressure_pa: f64,
+    fluid_density_kg_m3: f64,
+    fluid_viscosity_pa_s: f64,
+    fluid_conductivity_w_m_k: f64,
+    fluid_specific_heat_j_kg_k: f64,
+    cell_size_m: f64,
+    max_steps: u32,
+    thermal_coupling: bool,
+    inlet_temp_c: f64,
+    solid_heat_power_w: f64,
+}
+
+/// CFD settings: a finite inlet speed in `(0, 200]` m/s, a finite outlet gauge pressure in
+/// `[-1e7, 1e7]` Pa, a positive finite fluid density and viscosity, a finite cell size `>= 0`
+/// (`0` picks one automatically) and `50..=50000` steps. With thermal coupling the fluid's
+/// conductivity and specific heat must be positive and finite, the inlet temperature in
+/// `[-273.15, 5000]` °C and the solid heat power finite and `>= 0` W. A CFD study needs no
+/// supports or loads: the flow domain and the heat power are its boundary conditions.
+fn validate_cfd(cmd: &str, c: &CfdSettings) -> Result<()> {
+    if !c.inlet_velocity_m_s.is_finite() || c.inlet_velocity_m_s <= 0.0 || c.inlet_velocity_m_s > MAX_CFD_INLET_VELOCITY_M_S {
+        return Err(bad(cmd, format!("`analysis.inlet_velocity_m_s` must be finite and in (0, {MAX_CFD_INLET_VELOCITY_M_S}] m/s")));
+    }
+    if !c.outlet_pressure_pa.is_finite() || c.outlet_pressure_pa.abs() > MAX_CFD_OUTLET_PRESSURE_PA {
+        return Err(bad(cmd, format!("`analysis.outlet_pressure_pa` must be finite and in [-{MAX_CFD_OUTLET_PRESSURE_PA}, {MAX_CFD_OUTLET_PRESSURE_PA}] Pa")));
+    }
+    if !c.fluid_density_kg_m3.is_finite() || c.fluid_density_kg_m3 <= 0.0 {
+        return Err(bad(cmd, "`analysis.fluid_density_kg_m3` must be finite and > 0 kg/m^3"));
+    }
+    if !c.fluid_viscosity_pa_s.is_finite() || c.fluid_viscosity_pa_s <= 0.0 {
+        return Err(bad(cmd, "`analysis.fluid_viscosity_pa_s` must be finite and > 0 Pa*s"));
+    }
+    if !c.cell_size_m.is_finite() || c.cell_size_m < 0.0 {
+        return Err(bad(cmd, "`analysis.cell_size_m` must be finite and >= 0 m (0 picks one automatically)"));
+    }
+    let (lo, hi) = CFD_STEPS_RANGE;
+    if !(lo..=hi).contains(&c.max_steps) {
+        return Err(bad(cmd, format!("`analysis.max_steps` must be in {lo}..={hi}")));
+    }
+    if !c.thermal_coupling {
+        return Ok(());
+    }
+    if !c.fluid_conductivity_w_m_k.is_finite() || c.fluid_conductivity_w_m_k <= 0.0 {
+        return Err(bad(cmd, "`analysis.fluid_conductivity_w_m_k` must be finite and > 0 W/(m*K) with thermal coupling"));
+    }
+    if !c.fluid_specific_heat_j_kg_k.is_finite() || c.fluid_specific_heat_j_kg_k <= 0.0 {
+        return Err(bad(cmd, "`analysis.fluid_specific_heat_j_kg_k` must be finite and > 0 J/(kg*K) with thermal coupling"));
+    }
+    if !c.inlet_temp_c.is_finite() || !(MIN_TEMPERATURE_C..=MAX_CFD_INLET_TEMP_C).contains(&c.inlet_temp_c) {
+        return Err(bad(cmd, format!("`analysis.inlet_temp_c` must be finite and in [{MIN_TEMPERATURE_C}, {MAX_CFD_INLET_TEMP_C}] degC")));
+    }
+    if !c.solid_heat_power_w.is_finite() || c.solid_heat_power_w < 0.0 {
+        return Err(bad(cmd, "`analysis.solid_heat_power_w` must be finite and >= 0 W"));
+    }
+    Ok(())
+}
+
 /// Drop the bolt preload names of a nonlinear static study that no longer name one of its loads.
 fn prune_preload_loads(study: &mut FeaStudy) {
     let names: Vec<String> = study.loads.iter().map(|l| l.name().to_owned()).collect();
@@ -982,6 +1085,9 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     }
     if study.analysis.is_drop_test() && (study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())) {
         return Err(bad(cmd, DROP_NEEDS_SOLID));
+    }
+    if study.analysis.is_cfd() && (study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())) {
+        return Err(bad(cmd, CFD_NEEDS_SOLID));
     }
     validate_preload_loads(cmd, study)?;
     if let Some(fatigue) = &study.fatigue {
@@ -1762,6 +1868,18 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
                 TOPOLOGY_NEEDS_SUPPORTS,
                 Some(&study.name),
                 "Add a fixed support or another structural support, then solve again",
+            ));
+        }
+        return Ok(());
+    }
+    if study.analysis.is_cfd() {
+        // The flow domain and the solid heat power are the boundary conditions: no supports or
+        // loads. Conjugate heat transfer conducts through the solid, so it needs a conductivity.
+        if study.analysis.is_cfd_thermal() && !material.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
+            return Err(invalid_input(
+                format!("conjugate heat transfer needs the solid's thermal conductivity, and material `{}` has none", material.name),
+                Some(&study.name),
+                "Set the material's thermal conductivity (W/(m*K)) on the study, assign a CAD material that has one, or turn off thermal coupling",
             ));
         }
         return Ok(());
@@ -4001,5 +4119,142 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "nl", "loads": []})).unwrap();
         let stored = serde_json::to_value(&studies(&s)[0].analysis).unwrap();
         assert!(stored.get("preload_loads").is_none(), "an emptied sequence leaves no key: {stored}");
+    }
+
+    #[test]
+    fn cfd_studies_store_defaults_validate_and_need_no_supports_or_loads() {
+        let mut s = bar_session();
+        let created =
+            s.execute("sim.study.create", &json!({"id": "cfd", "name": "Airflow", "body": "Bar", "analysis": {"kind": "cfd_flow"}})).unwrap();
+        assert_eq!(created["study"]["analysis"]["kind"], json!("cfd_flow"));
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::cfd_default());
+        // Boundaries: the top inlet speed, both outlet pressure limits, 50 and 50 000 steps,
+        // absolute zero and 5000 degC at the inlet, no heat.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "cfd", "analysis": {"kind": "cfd_flow", "mode": "internal", "flow_axis": "minus_y", "inlet_velocity_m_s": 200.0,
+                "outlet_pressure_pa": -1e7, "fluid_density_kg_m3": 998.2, "fluid_viscosity_pa_s": 1.002e-3, "cell_size_m": 0.0,
+                "max_steps": 50, "thermal_coupling": true, "inlet_temp_c": -273.15, "solid_heat_power_w": 0.0, "turbulence": true}}),
+        )
+        .unwrap();
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "cfd", "analysis": {"kind": "cfd_flow", "outlet_pressure_pa": 1e7, "max_steps": 50000, "thermal_coupling": true,
+                "inlet_temp_c": 5000.0, "solid_heat_power_w": 25.0, "cell_size_m": 0.002}}),
+        )
+        .unwrap();
+        // Without thermal coupling the thermal fields are not checked.
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "cfd", "analysis": {"kind": "cfd_flow", "fluid_conductivity_w_m_k": 0.0, "fluid_specific_heat_j_kg_k": 0.0,
+                "inlet_temp_c": 9000.0, "solid_heat_power_w": -1.0}}),
+        )
+        .unwrap();
+        s.execute("sim.study.update", &json!({"id": "cfd", "analysis": {"kind": "cfd_flow"}})).unwrap();
+        let before = studies(&s);
+        let cfd = |extra: Value| {
+            let mut a = json!({"kind": "cfd_flow"});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let hostile = [
+            cfd(json!({"inlet_velocity_m_s": 0.0})),
+            cfd(json!({"inlet_velocity_m_s": -1.0})),
+            cfd(json!({"inlet_velocity_m_s": 200.5})),
+            cfd(json!({"inlet_velocity_m_s": "fast"})),
+            cfd(json!({"outlet_pressure_pa": 1.1e7})),
+            cfd(json!({"outlet_pressure_pa": -1.1e7})),
+            cfd(json!({"fluid_density_kg_m3": 0.0})),
+            cfd(json!({"fluid_viscosity_pa_s": -1e-5})),
+            cfd(json!({"cell_size_m": -0.001})),
+            cfd(json!({"max_steps": 49})),
+            cfd(json!({"max_steps": 50001})),
+            cfd(json!({"max_steps": -5})),
+            cfd(json!({"mode": "sideways"})),
+            cfd(json!({"flow_axis": "plus_w"})),
+            cfd(json!({"thermal_coupling": true, "fluid_conductivity_w_m_k": 0.0})),
+            cfd(json!({"thermal_coupling": true, "fluid_specific_heat_j_kg_k": -1.0})),
+            cfd(json!({"thermal_coupling": true, "inlet_temp_c": -274.0})),
+            cfd(json!({"thermal_coupling": true, "inlet_temp_c": 5000.5})),
+            cfd(json!({"thermal_coupling": true, "solid_heat_power_w": -0.1})),
+            json!({"shell": {"thickness_m": 0.002}}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("cfd");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        let nan_cases: [fn(&mut WireAnalysisType); 7] = [
+            |a| {
+                if let WireAnalysisType::CfdFlow { inlet_velocity_m_s, .. } = a {
+                    *inlet_velocity_m_s = f64::NAN;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { outlet_pressure_pa, .. } = a {
+                    *outlet_pressure_pa = f64::INFINITY;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { fluid_density_kg_m3, .. } = a {
+                    *fluid_density_kg_m3 = f64::INFINITY;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { fluid_viscosity_pa_s, .. } = a {
+                    *fluid_viscosity_pa_s = f64::NAN;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { cell_size_m, .. } = a {
+                    *cell_size_m = f64::INFINITY;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { thermal_coupling, inlet_temp_c, .. } = a {
+                    *thermal_coupling = true;
+                    *inlet_temp_c = f64::NAN;
+                }
+            },
+            |a| {
+                if let WireAnalysisType::CfdFlow { thermal_coupling, solid_heat_power_w, .. } = a {
+                    *thermal_coupling = true;
+                    *solid_heat_power_w = f64::INFINITY;
+                }
+            },
+        ];
+        for (i, case) in nan_cases.iter().enumerate() {
+            let mut st = before[0].clone();
+            st.analysis = WireAnalysisType::cfd_default();
+            case(&mut st.analysis);
+            assert!(validate_study("t", &st).is_err(), "case {i}");
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+
+        // No supports, loads or density needed.
+        let mut st = before[0].clone();
+        st.constraints.clear();
+        st.loads.clear();
+        st.material.density_kg_m3 = None;
+        st.material.conductivity_w_m_k = None;
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+        assert!(!st.analysis.uses_structural() && !st.analysis.uses_thermal());
+        // Conjugate heat transfer conducts through the solid: it needs a conductivity.
+        if let WireAnalysisType::CfdFlow { thermal_coupling, solid_heat_power_w, .. } = &mut st.analysis {
+            *thermal_coupling = true;
+            *solid_heat_power_w = 10.0;
+        }
+        let err = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert!(err.message.contains("conjugate heat transfer needs the solid's thermal conductivity"), "{}", err.message);
+        st.material.conductivity_w_m_k = Some(167.0);
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+
+        // Fatigue needs a stress result a CFD study does not compute.
+        assert!(!supports_fatigue(&WireAnalysisType::cfd_default()));
+        assert_eq!(converge_refusal(&WireAnalysisType::cfd_default()), Some(CONVERGE_CFD_REFUSAL));
+        let err = s.execute("sim.converge", &json!({"study_id": "cfd", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_CFD_REFUSAL), "{err}");
     }
 }

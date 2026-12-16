@@ -16,6 +16,9 @@
 //!
 //! Thermal studies (Phase 3D) add a thermometer for a prescribed temperature, a wavy arrow for a
 //! heat flux, drifting air waves for convection and a small sun for volumetric heat generation.
+//!
+//! A CFD result (Phase 5A) draws its streamlines as 3D polylines, each segment coloured by the
+//! local airflow speed on a slow-to-fast ramp of theme colours.
 
 use fx_fea_types::{FeaStudy, WireConstraint, WireFaceRef, WireLoad};
 use solidcraft_engine::doc::ModelState;
@@ -1309,6 +1312,90 @@ pub fn draw_result_vectors(sc: &mut GpuScene, field: &fx_fea_types::WireSurfaceF
     }
 }
 
+/// Most streamlines drawn (the worker's are spread over the inlet, so a stride keeps the spread).
+pub const MAX_DRAWN_STREAMLINES: usize = 300;
+/// Most points drawn along one streamline (a longer one is thinned by stride, keeping its end).
+pub const MAX_STREAMLINE_POINTS: usize = 400;
+/// Colour steps on the streamline speed ramp.
+pub const STREAMLINE_SPEED_STEPS: usize = 5;
+
+/// One streamline segment in display millimetres, with its speed step (`0` slowest, up to
+/// [`STREAMLINE_SPEED_STEPS`]` - 1` fastest).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamSegment {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub step: usize,
+}
+
+/// The point indices of a streamline of `n` points to draw: every one up to
+/// [`MAX_STREAMLINE_POINTS`], else an even stride that always keeps the last point.
+fn streamline_indices(n: usize) -> Vec<usize> {
+    if n <= MAX_STREAMLINE_POINTS {
+        return (0..n).collect();
+    }
+    let stride = n.div_ceil(MAX_STREAMLINE_POINTS - 1).max(1);
+    let mut idx: Vec<usize> = (0..n).step_by(stride).collect();
+    if idx.last().is_some_and(|&l| l + 1 < n) {
+        idx.push(n - 1);
+    }
+    idx
+}
+
+/// The segments of a CFD result's `streamlines` (metres on the wire) in display millimetres, each
+/// coloured by the mean speed of its two ends against the fastest speed on any streamline. At
+/// most [`MAX_DRAWN_STREAMLINES`] streamlines, spread by stride; a non-finite point breaks its
+/// streamline there, and a missing or non-finite speed reads as the slowest step.
+#[must_use]
+pub fn streamline_segments(streamlines: &[fx_fea_types::WireStreamline]) -> Vec<StreamSegment> {
+    let peak = streamlines.iter().flat_map(|s| s.speed_m_s.iter().copied()).filter(|v| v.is_finite()).fold(0.0f64, f64::max);
+    let step_of = |v: f64| -> usize {
+        if !(peak > 0.0 && v.is_finite()) {
+            return 0;
+        }
+        let frac = (v / peak).clamp(0.0, 1.0);
+        ((frac * (STREAMLINE_SPEED_STEPS - 1) as f64).round() as usize).min(STREAMLINE_SPEED_STEPS - 1)
+    };
+    let stride = streamlines.len().div_ceil(MAX_DRAWN_STREAMLINES).max(1);
+    let mut out = Vec::new();
+    for line in streamlines.iter().step_by(stride).take(MAX_DRAWN_STREAMLINES) {
+        let idx = streamline_indices(line.points_m.len());
+        let mut prev: Option<([f32; 3], f64)> = None;
+        for &i in &idx {
+            let Some(&p) = line.points_m.get(i) else { continue };
+            let mm = m_to_mm(p);
+            if !finite3(mm) {
+                prev = None;
+                continue;
+            }
+            let speed = line.speed_m_s.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            if let Some((a, sa)) = prev {
+                out.push(StreamSegment { a, b: mm, step: step_of(0.5 * (sa + speed)) });
+            }
+            prev = Some((mm, speed));
+        }
+    }
+    out
+}
+
+/// The streamline speed ramp, slowest first, from theme colours (cool to hot).
+fn streamline_ramp(tk: &Tokens) -> [egui::Color32; STREAMLINE_SPEED_STEPS] {
+    [tk.figure_accent, tk.accent, tk.form_success, tk.warning, tk.error]
+}
+
+/// Draw a CFD result's streamlines into `sc` as depth-tested 3D polylines coloured by speed.
+pub fn draw_streamlines(sc: &mut GpuScene, streamlines: &[fx_fea_types::WireStreamline], tk: Tokens) {
+    let segments = streamline_segments(streamlines);
+    if segments.is_empty() {
+        return;
+    }
+    let cols: Vec<_> = streamline_ramp(&tk).iter().map(|c| sc.color(c.to_srgba_unmultiplied())).collect();
+    for seg in &segments {
+        let Some(&col) = cols.get(seg.step).or_else(|| cols.first()) else { continue };
+        sc.line(seg.a, seg.b, col, 1.6, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,5 +1984,53 @@ mod tests {
         let mut sc = GpuScene::default();
         draw_result_vectors(&mut sc, &field, &ov, Tokens::get());
         assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 36 * 5, "a shaft and four fins per arrow");
+    }
+
+    #[test]
+    fn streamlines_become_millimetre_segments_coloured_by_speed_and_are_capped() {
+        use fx_fea_types::WireStreamline;
+        let line = |points_m: Vec<[f64; 3]>, speed_m_s: Vec<f64>| WireStreamline { points_m, speed_m_s };
+        let lines = vec![
+            line(vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.005, 0.0]], vec![0.0, 2.0, 4.0]),
+            line(vec![[0.0, 0.01, 0.0], [0.01, 0.01, 0.0]], vec![4.0, 4.0]),
+        ];
+        let segs = streamline_segments(&lines);
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].a, segs[0].b), ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]), "metres to millimetres");
+        assert_eq!(segs[1].b, [20.0, 5.0, 0.0]);
+        // Mean speeds 1, 3 and 4 of a 4 m/s peak: steps 1, 3 and the fastest.
+        assert_eq!(segs.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 3, STREAMLINE_SPEED_STEPS - 1]);
+
+        // Hostile input: a NaN point breaks the line there, missing or NaN speeds read slowest,
+        // a single point or an empty line draws nothing.
+        let hostile = vec![
+            line(vec![[0.0; 3], [f64::NAN, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]], vec![f64::NAN]),
+            line(vec![[0.0; 3]], vec![1.0]),
+            line(Vec::new(), Vec::new()),
+            line(vec![[f64::INFINITY, 0.0, 0.0], [1e300, 0.0, 0.0]], vec![1.0, 1.0]),
+        ];
+        let segs = streamline_segments(&hostile);
+        assert_eq!(segs.len(), 1, "{segs:?}");
+        assert_eq!((segs[0].a, segs[0].b, segs[0].step), ([10.0, 0.0, 0.0], [20.0, 0.0, 0.0], 0));
+        assert!(streamline_segments(&[]).is_empty());
+
+        // Caps: at most 300 streamlines and 400 points each (the last point kept).
+        let long: Vec<[f64; 3]> = (0..1001).map(|i| [f64::from(i) * 1e-3, 0.0, 0.0]).collect();
+        let segs = streamline_segments(&[line(long, vec![1.0; 1001])]);
+        assert!(segs.len() < MAX_STREAMLINE_POINTS, "{} segments", segs.len());
+        assert_eq!(segs.last().map(|s| s.b), Some([1000.0, 0.0, 0.0]));
+        assert_eq!(streamline_indices(3), [0, 1, 2]);
+        let many: Vec<WireStreamline> = (0..1000).map(|k| line(vec![[0.0, f64::from(k) * 1e-3, 0.0], [0.01, f64::from(k) * 1e-3, 0.0]], vec![1.0, 1.0])).collect();
+        let segs = streamline_segments(&many);
+        assert!(segs.len() <= MAX_DRAWN_STREAMLINES && segs.len() >= MAX_DRAWN_STREAMLINES / 2, "{} streamlines", segs.len());
+        assert!(segs.iter().any(|s| s.a[1] > 900.0), "spread over all of them by stride");
+
+        // Drawing: one line per segment, depth-tested; none for no streamlines.
+        let mut sc = GpuScene::default();
+        draw_streamlines(&mut sc, &lines, Tokens::get());
+        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 3);
+        let mut sc = GpuScene::default();
+        draw_streamlines(&mut sc, &[], Tokens::get());
+        assert!(sc.lines.is_empty());
     }
 }
