@@ -8,8 +8,10 @@ name: SolidCraft FEA Checks
 #   wasm       `cargo xtask wasm`                                              ~10 min cold
 #   clippy     FEA crates and every upstream crate that carries the seam       ~15-20 min cold
 #   fea        FEA unit tests, then the end-to-end tests against the pinned fea-worker
-#   ui         viewport/viewport-gpu tests on lavapipe+llvmpipe, the ui-egui seam tests and the
-#              command-label translation check (builds solidcraft-cli)
+#   ui         viewport/viewport-gpu tests on lavapipe+llvmpipe                ~5 min
+# The ui-egui seam tests and the command-label check build the whole app (crates/ui-egui is over
+# 600k lines, and rust-cache never keeps workspace crates), which takes well over an hour on a
+# 4-core runner, so they have their own workflow, fx-fea-ui.yml, that runs only when they could fail.
 # Every job's cache is saved even when the job fails (cache-on-failure), so a red run still warms
 # the next one. Only runs on `sim` save caches; pull requests into `sim` restore them read-only,
 # which keeps the fork inside GitHub's 10 GB cache budget.
@@ -251,9 +253,9 @@ jobs:
         run: cargo test --locked -p fx-engine-fea --test end_to_end
 
   ui:
-    name: Viewport, ui-egui seam and command-label tests
+    name: Viewport shader and analysis tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       # viewport-gpu's offscreen tests (and any ui-egui test that draws) run on Mesa's lavapipe
       # (software Vulkan); a test that would skip for want of an adapter fails instead.
@@ -285,25 +287,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/sim' }}
 
-      # Everything here builds with the `ci` profile, as upstream's test job does, so the three
-      # steps share their dependency builds with the solidcraft-cli build of the last one.
-
-      # The scalar-field (contour, isoline, safety factor, ghost) shader and its uniform layout:
-      # naga validation, the OpenGL fragment-shader rules and the offscreen draws.
+      # Built with the `ci` profile, as upstream's test job does. The scalar-field (contour,
+      # isoline, safety factor, ghost) shader and its uniform layout: naga validation, the OpenGL
+      # fragment-shader rules and the offscreen draws.
       - name: Viewport shader and analysis tests
         run: |
           cargo test --locked --profile ci -p solidcraft-viewport --lib
           cargo test --locked --profile ci -p solidcraft-viewport-gpu --lib
-
-      # The seam in crates/ui-egui: the fork's own tests (fx_fea_hook.rs) and workspace.rs's tests,
-      # which hold the Simulate tab, the edited tab table and the contextual-tab expectations. These
-      # are where a hand-resolved upstream merge breaks first. engine-app installs the "fea" family.
-      - name: ui-egui seam tests and engine-app
-        run: |
-          cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
-          cargo test --locked --profile ci -p solidcraft-engine-app
-
-      # Every command label (the FEA commands included) has an English catalog entry. Builds
-      # solidcraft-cli (ci profile) to read the command table.
-      - name: Command labels are translatable
-        run: cargo xtask i18n --check

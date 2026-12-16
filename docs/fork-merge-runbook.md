@@ -39,7 +39,7 @@ git config rerere.autoupdate true
    cargo test -p fx-engine-fea --lib
    cargo test -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
    ```
-5. **Push.** Run `git push origin sim`, then watch `.github/workflows/fx-fea.yml` go green. Never push to `upstream`; its push URL is disabled.
+5. **Push.** Run `git push origin sim`, then watch `.github/workflows/fx-fea.yml` and `.github/workflows/fx-fea-ui.yml` (the app build, over an hour) go green. Never push to `upstream`; its push URL is disabled.
 
 ## When the worker's protocol changes
 
