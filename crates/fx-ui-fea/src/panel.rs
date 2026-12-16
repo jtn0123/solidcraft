@@ -9,7 +9,7 @@ use fx_fea_types::{
     WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary,
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
-use fx_fea_types::{SweepPoint, SweepReport};
+use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
 use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
@@ -19,8 +19,8 @@ use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
 use crate::overlay::{
-    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, ScaleMode, SectionAxis, SectionCut, auto_deform_scale_for_frame, banded_rgb,
-    quantity_available, quantity_available_with, section_plane,
+    ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, SOLID_THRESHOLD_RANGE, ScaleMode, SectionAxis, SectionCut, auto_deform_scale_for_frame,
+    banded_rgb, quantity_available, quantity_available_with, section_plane, tidy_solid_threshold,
 };
 use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
 use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
@@ -181,6 +181,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let mut rebuild_overlay_needed = false;
     let mut trust = TrustActions::default();
     let mut sweep = SweepActions::default();
+    let mut optimize = OptimizeActions::default();
 
     let shown = container
         .area(Id::unique("fx_fea_simulation_panel"))
@@ -220,6 +221,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
                                 show_trust_section(st, active, ui, &mut trust);
                                 show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
+                                show_optimizer_section(st, session, active, ui, &mut actions, &mut optimize);
                                 ui.add_space(t.space_4);
                                 show_study_editor(st, session, active, &picked, ui, &mut actions);
                             } else {
@@ -262,6 +264,16 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     if sweep.run {
         if let Err(why) = crate::sweep_selected(st, session) {
             st.sweep_error = Some(why);
+        }
+        ctx.request_repaint();
+    }
+    if optimize.cancel {
+        st.cancel_optimize();
+        ctx.request_repaint();
+    }
+    if optimize.run {
+        if let Err(why) = crate::optimize_selected(st, session) {
+            st.optimize_error = Some(why);
         }
         ctx.request_repaint();
     }
@@ -315,6 +327,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::Nonlinear => "Create a nonlinear static study (large deformation, plasticity, contact) on the body, using its CAD material",
             StudyKind::TransientThermal => "Create a transient thermal study (temperatures over time) on the body, using its CAD material",
             StudyKind::Harmonic => "Create a harmonic study (vibration amplitude over a frequency sweep) on the body, using its CAD material",
+            StudyKind::Topology => "Create a topology optimization study (where material carries the load) on the body, using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -371,7 +384,7 @@ fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic"];
+const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
@@ -381,6 +394,7 @@ pub const THERMAL_STRESS_STUDY_NAME: &str = "Thermal Stress Study";
 pub const NONLINEAR_STUDY_NAME: &str = "Nonlinear Study";
 pub const TRANSIENT_THERMAL_STUDY_NAME: &str = "Transient Thermal Study";
 pub const HARMONIC_STUDY_NAME: &str = "Harmonic Study";
+pub const TOPOLOGY_STUDY_NAME: &str = "Topology Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -394,6 +408,7 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::Nonlinear => NONLINEAR_STUDY_NAME,
         StudyKind::TransientThermal => TRANSIENT_THERMAL_STUDY_NAME,
         StudyKind::Harmonic => HARMONIC_STUDY_NAME,
+        StudyKind::Topology => TOPOLOGY_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -1933,6 +1948,10 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         show_harmonic_settings(session, study, ui, actions);
         return;
     }
+    if study.analysis.is_topology() {
+        show_topology_settings(study, ui, actions);
+        return;
+    }
     if study.analysis.uses_thermal() {
         show_thermal_settings(study, ui, actions);
         return;
@@ -2475,6 +2494,101 @@ fn show_harmonic_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui
     }
 }
 
+/// The kept volume fraction the panel's slider offers (10% to 90%).
+pub const TOPOLOGY_PANEL_VOLUME_RANGE: std::ops::RangeInclusive<f64> = 0.10..=0.90;
+/// The iteration limits the panel offers.
+pub const TOPOLOGY_PANEL_ITERATIONS: std::ops::RangeInclusive<u32> = 5..=60;
+/// The penalty exponents the panel offers.
+pub const TOPOLOGY_PANEL_PENALTY: std::ops::RangeInclusive<f64> = 1.0..=5.0;
+/// A newly typed filter radius (mm) when Auto is turned off.
+pub const DEFAULT_TOPOLOGY_FILTER_MM: f64 = 2.0;
+
+/// The topology optimization analysis `(volume_fraction, penalty, filter_radius_m,
+/// max_iterations)` the engine accepts: a value it accepts stays (one stored over MCP outside the
+/// panel's ranges too), any other is brought into the panel's range, and a non-positive or
+/// non-finite radius is Auto.
+#[must_use]
+pub fn fit_topology(volume_fraction: f64, penalty: f64, filter_radius_m: f64, max_iterations: u32) -> WireAnalysisType {
+    let fit = |v: f64, r: &std::ops::RangeInclusive<f64>, fallback: f64| if v.is_finite() { v.clamp(*r.start(), *r.end()) } else { fallback };
+    let (vf_lo, vf_hi) = fx_engine_fea::TOPOLOGY_VOLUME_FRACTION_RANGE;
+    let volume_fraction = if volume_fraction > vf_lo && volume_fraction <= vf_hi {
+        volume_fraction
+    } else {
+        fit(volume_fraction, &TOPOLOGY_PANEL_VOLUME_RANGE, fx_fea_types::default_topo_volume_fraction())
+    };
+    let radius =
+        if filter_radius_m.is_finite() && filter_radius_m > 0.0 { filter_radius_m.min(fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M) } else { 0.0 };
+    let max_iterations = if (1..=fx_engine_fea::MAX_TOPOLOGY_ITERATIONS).contains(&max_iterations) {
+        max_iterations
+    } else {
+        max_iterations.clamp(*TOPOLOGY_PANEL_ITERATIONS.start(), *TOPOLOGY_PANEL_ITERATIONS.end())
+    };
+    WireAnalysisType::TopologyOpt {
+        volume_fraction,
+        penalty: fit(penalty, &TOPOLOGY_PANEL_PENALTY, fx_fea_types::default_topo_penalty()),
+        filter_radius_m: radius,
+        max_iterations,
+    }
+}
+
+/// The topology optimization settings: the kept volume, the penalty, the filter radius (Auto or
+/// millimetres) and the iteration limit, then what the study still lacks.
+fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } = study.analysis else {
+        return;
+    };
+    let mut next = (volume_fraction, penalty, filter_radius_m, max_iterations);
+    ui.push_id(("fx_fea_topology", &study.id), |ui| {
+        ui.horizontal(|ui| {
+            let tip = "Share of the part's volume the layout keeps";
+            ui.label(RichText::new("Keep:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+            let mut pct = if volume_fraction.is_finite() { volume_fraction * 100.0 } else { 40.0 };
+            let range = (*TOPOLOGY_PANEL_VOLUME_RANGE.start() * 100.0)..=(*TOPOLOGY_PANEL_VOLUME_RANGE.end() * 100.0);
+            let resp = solidcraft_ui_kit::slider(ui, &mut pct, range, Slider { format: format_pct, ..Default::default() });
+            if edit_done(&resp) && pct.is_finite() && (pct / 100.0 - volume_fraction).abs() > 1e-9 {
+                next.0 = pct.round() / 100.0;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let tip = "SIMP penalty p: higher pushes the layout to solid or void (3 is usual)";
+            if let Some(v) = settings_value(ui, "Penalty p:", tip, penalty, 0.05, TOPOLOGY_PANEL_PENALTY, "") {
+                next.1 = v;
+            }
+            ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Most optimization iterations");
+            let mut n = max_iterations;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(TOPOLOGY_PANEL_ITERATIONS));
+            if edit_done(&resp) && n != max_iterations {
+                next.3 = n;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut auto = !(filter_radius_m.is_finite() && filter_radius_m > 0.0);
+            let tip = "Smooth the layout over 1.8 × the mean element edge (avoids checkerboards)";
+            if ui.checkbox(&mut auto, RichText::new("Auto filter").size(t.font_small)).backing_on_hover_text(tip).changed() {
+                next.2 = if auto { 0.0 } else { DEFAULT_TOPOLOGY_FILTER_MM * 1e-3 };
+            }
+            if !auto {
+                let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
+                if let Some(v) = settings_value(ui, "Radius:", "Sensitivity filter radius", filter_radius_m * 1e3, 0.05, 0.01..=top, " mm") {
+                    next.2 = v * 1e-3;
+                }
+            }
+        });
+    });
+    if next != (volume_fraction, penalty, filter_radius_m, max_iterations) {
+        let analysis = fit_topology(next.0, next.1, next.2, next.3);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    if !crate::is_single_solid(study) {
+        ui.label(RichText::new("Needs a single solid body (no extra bodies, no shell).").size(t.font_small).color(t.warning));
+    } else if !study.loads.iter().any(|l| !l.is_thermal()) || !study.constraints.iter().any(|c| !c.is_thermal()) {
+        hint(ui, "Add a support and a load: the layout is made stiffest against them.");
+    }
+}
+
 /// A mode-count stepper (`−`, the count, `+`) over `1..=MAX_PANEL_MODES`; returns a new count.
 fn modes_stepper(ui: &mut egui::Ui, modes: u32) -> Option<u32> {
     let t = Tokens::get();
@@ -2796,6 +2910,7 @@ fn show_solve_bar(
                 }
                 StudyKind::TransientThermal => "Mesh and solve heat conduction over time (temperatures at each time step) in fea-worker",
                 StudyKind::Harmonic => "Mesh and solve the steady vibration amplitude at each frequency of the sweep in fea-worker",
+                StudyKind::Topology => "Mesh and iterate SIMP topology optimization (material density per element) in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -2813,6 +2928,8 @@ fn show_solve_bar(
                         StudyKind::TransientThermal => "Needs a material density",
                         StudyKind::Harmonic if !study.loads.iter().any(|l| !l.is_thermal()) => "Add >=1 load",
                         StudyKind::Harmonic => "Needs a material density",
+                        StudyKind::Topology if !crate::is_single_solid(study) => "Needs one solid body",
+                        StudyKind::Topology => "Add >=1 support & >=1 load",
                     };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
@@ -2945,6 +3062,29 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
 
     let sum = &res.summary;
     let scrub_field = if is_up_to_date { res.surface_field.as_ref() } else { None };
+    if let Some(topo) = &sum.topology {
+        show_topology_results(st, ui, topo, value_color, scrub_field);
+        ui.label(
+            RichText::new(format!(
+                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
+                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+            ))
+            .size(t.font_small)
+            .color(t.text_dim),
+        );
+        if let Some(sf) = scrub_field {
+            ui.add_space(t.space_4);
+            show_view_toggles(st, ui);
+            if st.show_overlay && !sf.frames.is_empty() {
+                show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
+                if let Some(overlay) = st.cached_overlay.clone() {
+                    show_legend(st, ui, &overlay);
+                }
+            }
+            show_inspect_tools(st, ui, !sf.frames.is_empty());
+        }
+        return;
+    }
     if let Some(h) = &sum.harmonic {
         show_harmonic_results(st, ui, h, value_color, scrub_field);
         ui.label(
@@ -3650,6 +3790,8 @@ pub enum SweepKind {
     Time,
     /// Frames labelled `… Hz`.
     Frequency,
+    /// Density layouts of a topology optimization, one per iteration (frame 0: the uniform start).
+    Iteration,
 }
 
 /// The time (s) or frequency (Hz) frame `idx` of `sf` stands for, read from its label.
@@ -3665,6 +3807,11 @@ pub fn sweep_label(kind: SweepKind, idx: usize, frames: usize, value: Option<f64
     match kind {
         SweepKind::Time => format!("Frame {}/{frames}  t = {v} s", idx + 1),
         SweepKind::Frequency => format!("Frame {}/{frames}  f = {v} Hz", idx + 1),
+        SweepKind::Iteration if idx == 0 => format!("Frame 1/{frames}  uniform start"),
+        SweepKind::Iteration => {
+            let it = value.filter(|v| v.is_finite() && *v >= 0.0).map_or(idx, |v| v.round() as usize);
+            format!("Frame {}/{frames}  iteration {it}", idx + 1)
+        }
     }
 }
 
@@ -3697,6 +3844,92 @@ fn show_transient_results(st: &mut State, ui: &mut egui::Ui, tr: &WireTransientT
         show_sweep_bar(st, ui, sf, SweepKind::Time);
     }
     ui.label(RichText::new("At the end time:").size(t.font_small).color(t.text_dim));
+}
+
+/// The topology results card's lines and whether each is a warning: the kept volume against
+/// its target, the compliance from the uniform start to the final layout (and the stiffness
+/// gained), whether the iterations converged, and the settings used.
+#[must_use]
+pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> {
+    let pct = |v: f64| if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "—".to_owned() };
+    let joules = |v: f64| if v.is_finite() { format!("{v:.3e} J") } else { "—".to_owned() };
+    let mut lines = vec![(
+        format!("Volume kept: {} (target {})", pct(topo.volume_fraction_achieved), pct(topo.volume_fraction_target)),
+        !(topo.volume_fraction_achieved.is_finite() && (topo.volume_fraction_achieved - topo.volume_fraction_target).abs() <= 0.02),
+    )];
+    let gain = topo.stiffness_gain_pct().map_or_else(String::new, |g| format!(" (stiffness {}{:.0}%)", if g >= 0.0 { "+" } else { "" }, g));
+    lines.push((format!("Compliance: {} → {}{gain}", joules(topo.compliance_initial_j), joules(topo.compliance_final_j)), false));
+    if topo.converged {
+        lines.push((format!("Converged after {} iterations", topo.iterations), false));
+    } else {
+        lines.push((format!("Stopped at {} iterations before converging: allow more iterations", topo.iterations), true));
+    }
+    let filter = if topo.filter_radius_m.is_finite() && topo.filter_radius_m > 0.0 {
+        format!("{} mm", fmt_num(topo.filter_radius_m * 1e3))
+    } else {
+        "auto".to_owned()
+    };
+    lines.push((format!("Penalty p = {}, filter {filter}", fmt_num(topo.penalty)), false));
+    lines
+}
+
+/// Size of the compliance sparkline (points).
+pub const SPARKLINE_SIZE: Vec2 = Vec2::new(240.0, 48.0);
+/// Inner margin of the sparkline's plot area (points).
+const SPARKLINE_PAD: f32 = 6.0;
+
+/// The compliance sparkline's points inside `rect`, one per finite history value (X = iteration,
+/// Y = compliance from its smallest to its largest, rising upwards).
+#[must_use]
+pub fn sparkline_points(history: &[f64], rect: Rect) -> Vec<egui::Pos2> {
+    let finite: Vec<(usize, f64)> = history.iter().copied().enumerate().filter(|(_, v)| v.is_finite()).collect();
+    let (lo, hi) = chart_range(finite.iter().map(|(_, v)| *v));
+    let plot = rect.shrink(SPARKLINE_PAD);
+    let last = history.len().saturating_sub(1).max(1) as f32;
+    finite
+        .iter()
+        .map(|(i, v)| {
+            let fx = if history.len() < 2 { 0.5 } else { *i as f32 / last };
+            let fy = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+            pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+        })
+        .collect()
+}
+
+/// The compliance sparkline (theme colours only), with a dot on the iteration of the frame shown.
+fn draw_compliance_sparkline(ui: &mut egui::Ui, history: &[f64], shown_iteration: Option<usize>) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(SPARKLINE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let points = sparkline_points(history, rect);
+    if points.len() > 1 {
+        painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, t.accent)));
+    }
+    let finite_before = |k: usize| history.iter().take(k).filter(|v| v.is_finite()).count();
+    if let Some(p) = shown_iteration.filter(|k| history.get(*k).is_some_and(|v| v.is_finite())).and_then(|k| points.get(finite_before(k))) {
+        painter.circle_filled(*p, 2.8, t.text);
+    }
+    resp.backing_on_hover_text("Compliance (lower is stiffer) at each iteration; the dot marks the layout shown");
+}
+
+/// The topology results card: its lines, the compliance sparkline and the iteration scrubber.
+fn show_topology_results(st: &mut State, ui: &mut egui::Ui, topo: &WireTopologySummary, value_color: Color32, sf: Option<&WireSurfaceField>) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Topology Optimization").strong().size(t.font_small).color(t.text));
+    for (text, warn) in topology_result_lines(topo) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    if !topo.compliance_history_j.is_empty() {
+        // Frame k is the layout after iteration k (frame 0 the uniform start): history point k - 1.
+        let shown = sf.map(|_| st.active_increment_idx()).and_then(|k| k.checked_sub(1));
+        draw_compliance_sparkline(ui, &topo.compliance_history_j, shown);
+    }
+    if let Some(sf) = sf {
+        show_sweep_bar(st, ui, sf, SweepKind::Iteration);
+    }
+    hint(ui, "A concept layout for redesign, not a checked part: model it in CAD and solve it.");
 }
 
 /// The harmonic results card's lines and whether each is a warning: the sweep, the resonance
@@ -3751,6 +3984,7 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
                 (SweepKind::Time, _) => "Step through the saved times",
                 (SweepKind::Frequency, false) => "Step through the swept frequencies",
                 (SweepKind::Frequency, true) => "Swing the response shape at this frequency",
+                (SweepKind::Iteration, _) => "Step through the layouts, iteration by iteration",
             };
             let (label, tip) = if st.anim_playing { ("Pause", "Hold the frame shown") } else { ("Play", tip) };
             if ui.button(label).backing_on_hover_text(tip).clicked() {
@@ -3783,7 +4017,11 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
     let mut step = (idx + 1) as f64;
     let slider_opts = Slider { format: format_increment, ..Default::default() };
     ui.horizontal(|ui| {
-        let label = if kind == SweepKind::Time { "Time:" } else { "Frequency:" };
+        let label = match kind {
+            SweepKind::Time => "Time:",
+            SweepKind::Frequency => "Frequency:",
+            SweepKind::Iteration => "Iteration:",
+        };
         ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
         if solidcraft_ui_kit::slider(ui, &mut step, 1.0..=frames as f64, slider_opts).changed() && step.is_finite() {
             if !vibrate {
@@ -4356,6 +4594,358 @@ fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui
     }
 }
 
+/// What the Design Optimizer section asked for this frame.
+#[derive(Debug, Default)]
+struct OptimizeActions {
+    run: bool,
+    cancel: bool,
+}
+
+/// Shown when the design has no user parameter for the optimizer to vary.
+pub const OPTIMIZE_NO_PARAMS_HINT: &str = "Add a user parameter (Parameters) for the optimizer to vary.";
+
+/// The objective's menu label.
+#[must_use]
+pub const fn objective_label(objective: OptimizeObjective) -> &'static str {
+    match objective {
+        OptimizeObjective::MinimizeMass => "Min Mass",
+        OptimizeObjective::MinimizeDisplacement => "Min Displacement",
+        OptimizeObjective::MinimizeStress => "Min Stress",
+        OptimizeObjective::MaximizeFirstFrequency => "Max 1st Frequency",
+    }
+}
+
+/// The objective's short name and display unit, for progress and table headings.
+#[must_use]
+pub const fn objective_metric(objective: OptimizeObjective) -> (&'static str, &'static str) {
+    match objective {
+        OptimizeObjective::MinimizeMass => ("mass", "g"),
+        OptimizeObjective::MinimizeDisplacement => ("displacement", "mm"),
+        OptimizeObjective::MinimizeStress => ("stress", "MPa"),
+        OptimizeObjective::MaximizeFirstFrequency => ("frequency", "Hz"),
+    }
+}
+
+/// An objective value (kg, m, Pa or Hz) in its display unit (g, mm, MPa or Hz).
+#[must_use]
+pub fn objective_display(objective: OptimizeObjective, value: f64) -> f64 {
+    match objective {
+        OptimizeObjective::MinimizeMass | OptimizeObjective::MinimizeDisplacement => value * 1e3,
+        OptimizeObjective::MinimizeStress => value * 1e-6,
+        OptimizeObjective::MaximizeFirstFrequency => value,
+    }
+}
+
+/// `12.3 g`, or a dash when `value` is not finite.
+fn objective_text(objective: OptimizeObjective, value: Option<f64>) -> String {
+    let (_, unit) = objective_metric(objective);
+    value.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| format!("{} {unit}", fmt_num(objective_display(objective, v))))
+}
+
+/// The running optimizer's line: `Eval 3/20 — best mass 12.3 g`.
+#[must_use]
+pub fn optimize_progress_label(objective: OptimizeObjective, progress: &crate::OptimizeProgress) -> String {
+    let (name, _) = objective_metric(objective);
+    format!("Eval {}/{} — best {name} {}", progress.done, progress.total, objective_text(objective, progress.best_objective))
+}
+
+/// The optimization's summary lines and whether each is a warning: how the search ended, the
+/// best design's objective against the start, and whether it meets every limit.
+#[must_use]
+pub fn optimize_summary_lines(report: &OptimizeReport) -> Vec<(String, bool)> {
+    let n = report.evaluations.len();
+    let mut lines = vec![if report.converged {
+        (format!("Converged after {n} designs"), false)
+    } else {
+        (format!("Used the budget ({n} designs): the optimum may lie further on"), true)
+    }];
+    let (name, _) = objective_metric(report.objective);
+    let change = match (report.initial_objective, report.best_objective) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a.abs() > 0.0 => format!(" ({:+.1}%)", (b / a - 1.0) * 100.0),
+        _ => String::new(),
+    };
+    lines.push((
+        format!(
+            "Best {name}: {} (start {}){change}",
+            objective_text(report.objective, report.best_objective),
+            objective_text(report.objective, report.initial_objective)
+        ),
+        false,
+    ));
+    match report.best() {
+        Some(best) if best.feasible => {}
+        Some(_) => lines.push(("No design met every limit: the best is the closest one".to_owned(), true)),
+        None => lines.push(("No design was solved".to_owned(), true)),
+    }
+    lines
+}
+
+/// The `parameters.change` commands that apply `point`'s values to the driven parameters.
+#[must_use]
+pub fn optimize_apply_actions(report: &OptimizeReport, point: &OptimizePoint) -> Vec<(String, Value)> {
+    report
+        .variables
+        .iter()
+        .zip(&point.expressions)
+        .map(|(var, expression)| ("parameters.change".to_owned(), json!({"name": var.name, "expression": expression})))
+        .collect()
+}
+
+/// The optimization history chart's points inside `rect`: every solved design's objective (X =
+/// evaluation, Y = objective in its own direction, better upwards) and the best so far.
+#[must_use]
+pub fn optimize_chart_points(report: &OptimizeReport, rect: Rect) -> (Vec<egui::Pos2>, Vec<egui::Pos2>) {
+    let values: Vec<Option<f64>> = report.evaluations.iter().map(|p| p.objective_value.filter(|v| v.is_finite() && p.error.is_none())).collect();
+    let (lo, hi) = chart_range(values.iter().flatten().copied());
+    let plot = rect.shrink(SWEEP_CHART_PAD);
+    let last = values.len().saturating_sub(1).max(1) as f32;
+    let maximize = report.objective.maximizes();
+    let at = |i: usize, v: f64| {
+        let fx = if values.len() < 2 { 0.5 } else { i as f32 / last };
+        let up = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+        let fy = if maximize { up } else { 1.0 - up };
+        pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+    };
+    let designs = values.iter().enumerate().filter_map(|(i, v)| v.map(|v| at(i, v))).collect();
+    let best = (0..report.evaluations.len())
+        .filter_map(|i| {
+            let k = fx_engine_fea::optimize::best_index(report.evaluations.get(..=i)?, maximize)?;
+            values.get(k).copied().flatten().map(|v| at(i, v))
+        })
+        .collect();
+    (designs, best)
+}
+
+/// The optimization history chart (theme colours only): a dot per design, the best so far as a
+/// line, better upwards.
+fn draw_optimize_chart(ui: &mut egui::Ui, report: &OptimizeReport) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(SWEEP_CHART_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(SWEEP_CHART_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    let (designs, best) = optimize_chart_points(report, rect);
+    if best.len() > 1 {
+        painter.add(egui::Shape::line(best, Stroke::new(1.5, t.accent)));
+    }
+    for p in &designs {
+        painter.circle_filled(*p, 2.0, t.text_dim);
+    }
+    let small = egui::FontId::proportional(t.font_small);
+    let (name, unit) = objective_metric(report.objective);
+    painter.text(plot.left_top(), egui::Align2::LEFT_BOTTOM, format!("{name} ({unit})"), small.clone(), t.text_dim);
+    painter.text(plot.right_bottom(), egui::Align2::RIGHT_TOP, format!("{} designs", report.evaluations.len()), small, t.text_dim);
+    resp.backing_on_hover_text("Each design's objective (dots) and the best so far (line), better upwards");
+}
+
+/// The optimization's results: the summary, the best design with Apply Optimal, the chart and
+/// the history table.
+fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    for (text, warn) in optimize_summary_lines(report) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { t.text })).wrap());
+    }
+    if let Some(best) = report.best().filter(|b| b.error.is_none()) {
+        let design: Vec<String> = report.variables.iter().zip(&best.expressions).map(|(v, e)| format!("{} = {e}", v.name)).collect();
+        ui.add(egui::Label::new(RichText::new(design.join(", ")).size(t.font_small).color(t.text)).wrap());
+        let tip = "Set the parameters to the best design (one undoable change each)";
+        if ui.button("Apply Optimal").backing_on_hover_text(tip).clicked() {
+            actions.extend(optimize_apply_actions(report, best));
+        }
+    }
+    ui.add_space(t.space_2);
+    draw_optimize_chart(ui, report);
+    egui::CollapsingHeader::new(RichText::new("History").size(t.font_small).color(t.text_dim))
+        .id_salt("fx_fea_optimize_history")
+        .default_open(false)
+        .show(ui, |ui| {
+            let (name, unit) = objective_metric(report.objective);
+            let head = |text: &str| RichText::new(text).size(t.font_small).strong().color(t.text_dim);
+            let cell = |text: String| RichText::new(text).size(t.font_small);
+            egui::Grid::new("fx_fea_optimize_table").num_columns(4).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+                ui.label(head("#"));
+                ui.label(head("Design"));
+                ui.label(head(&format!("{name} ({unit})")));
+                ui.label(head("Limits"));
+                ui.end_row();
+                for (i, point) in report.evaluations.iter().enumerate() {
+                    let marker = if report.best_index == Some(i) { "★" } else { "" };
+                    ui.label(cell(format!("{}{marker}", i + 1)));
+                    ui.label(cell(point.expressions.join(", ")));
+                    if let Some(why) = point.error.as_deref() {
+                        ui.label(RichText::new("failed").size(t.font_small).color(t.form_error)).backing_on_hover_text(why);
+                        ui.label("");
+                    } else {
+                        let v = point.objective_value.filter(|v| v.is_finite()).map(|v| fmt_num(objective_display(report.objective, v)));
+                        ui.label(cell(v.unwrap_or_else(|| "—".to_owned())));
+                        let (text, colour) = if point.feasible { ("met", t.text_dim) } else { ("broken", t.warning) };
+                        ui.label(RichText::new(text).size(t.font_small).color(colour));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+/// The Design Optimizer card: a collapsed section under the Parametric Design Sweep.
+fn show_optimizer_section(
+    st: &mut State,
+    session: &Session,
+    study: &FeaStudy,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+    out: &mut OptimizeActions,
+) {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    egui::CollapsingHeader::new(RichText::new("Design Optimizer").strong().size(t.font_small).color(t.text_dim))
+        .id_salt("fx_fea_optimizer_section")
+        .default_open(false)
+        .show(ui, |ui| optimizer_body(st, session, study, ui, actions, out));
+}
+
+/// An optional limit's row: a checkbox (ticking it sets `default`) and its value.
+fn limit_row(ui: &mut egui::Ui, label: &str, tip: &str, value: &mut Option<f64>, default: f64, suffix: &str) {
+    let t = Tokens::get();
+    let mut on = value.is_some();
+    if ui.checkbox(&mut on, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).changed() {
+        *value = on.then_some(default);
+    }
+    if let Some(v) = value.as_mut() {
+        let mut shown = *v;
+        if ui.add(egui::DragValue::new(&mut shown).speed(0.05).range(1e-6..=1e9).max_decimals(4).suffix(suffix)).changed() && shown.is_finite() {
+            *v = shown;
+        }
+    }
+}
+
+/// The optimizer card's body: the driven parameters with their bounds, the objective, the
+/// optional limits and the budget, Optimize (or Cancel with progress while it runs), why the
+/// last run failed, and the selected study's last report.
+fn optimizer_body(
+    st: &mut State,
+    session: &Session,
+    study: &FeaStudy,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+    out: &mut OptimizeActions,
+) {
+    let t = Tokens::get();
+    let params = fx_engine_fea::sweep::user_parameter_values(&session.doc);
+    if params.is_empty() {
+        ui.add(egui::Label::new(RichText::new(OPTIMIZE_NO_PARAMS_HINT).size(t.font_small).color(t.text_dim)).wrap());
+    } else {
+        let running = st.is_optimizing();
+        let named: Vec<(String, Option<f64>)> = params.iter().map(|(p, v)| (p.name.clone(), *v)).collect();
+        let options: Vec<String> = params.iter().map(|(p, _)| format!("{} = {}", p.name, p.expression)).collect();
+        let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+        // Drop parameters the design no longer has.
+        st.optimizer.variables.retain(|v| named.iter().any(|(n, _)| *n == v.name));
+        let mut remove = None;
+        ui.add_enabled_ui(!running, |ui| {
+            for (i, var) in st.optimizer.variables.iter_mut().enumerate() {
+                let mut idx = named.iter().position(|(n, _)| *n == var.name).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    if solidcraft_ui_kit::dropdown(ui, &format!("fx_fea_opt_param_{i}"), &mut idx, &option_refs).changed()
+                        && let Some((name, value)) = named.get(idx)
+                        && *name != var.name
+                    {
+                        let (min, max) = crate::default_bounds(value.unwrap_or(0.0));
+                        *var = fx_fea_types::OptimizeVariable { name: name.clone(), min, max, initial: None };
+                    }
+                    if ui.small_button("×").backing_on_hover_text("Stop varying this parameter").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                let unit = params.get(idx).map(|(p, _)| p.unit.trim().to_owned()).unwrap_or_default();
+                let suffix = if unit.is_empty() || unit.eq_ignore_ascii_case("none") { String::new() } else { format!(" {unit}") };
+                ui.horizontal(|ui| {
+                    for (label, value) in [("Min", &mut var.min), ("Max", &mut var.max)] {
+                        ui.label(RichText::new(label).size(t.font_small));
+                        let mut shown = *value;
+                        if ui.add(egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str())).changed() && shown.is_finite() {
+                            *value = shown;
+                        }
+                    }
+                });
+            }
+            if let Some(i) = remove.filter(|i| *i < st.optimizer.variables.len()) {
+                st.optimizer.variables.remove(i);
+            }
+            let can_add = st.optimizer.variables.len() < fx_fea_types::MAX_OPTIMIZE_VARS && st.optimizer.variables.len() < named.len();
+            let tip = format!("Vary another user parameter (up to {})", fx_fea_types::MAX_OPTIMIZE_VARS);
+            if ui.add_enabled(can_add, egui::Button::new("+ Parameter").small()).backing_on_hover_text(tip).clicked() {
+                st.optimizer.add_variable(&named);
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Objective").size(t.font_small));
+                let labels: Vec<&str> = OptimizeObjective::ALL.iter().map(|o| objective_label(*o)).collect();
+                let mut idx = OptimizeObjective::ALL.iter().position(|o| *o == st.optimizer.objective).unwrap_or(0);
+                if solidcraft_ui_kit::dropdown(ui, "fx_fea_opt_objective", &mut idx, &labels).changed()
+                    && let Some(o) = OptimizeObjective::ALL.get(idx)
+                {
+                    st.optimizer.objective = *o;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let draft = &mut st.optimizer;
+                limit_row(ui, "Min SF", "Lowest acceptable safety factor", &mut draft.min_safety_factor, crate::DEFAULT_OPTIMIZE_MIN_SF, "");
+                limit_row(
+                    ui,
+                    "Max Disp",
+                    "Largest acceptable displacement",
+                    &mut draft.max_displacement_mm,
+                    crate::DEFAULT_OPTIMIZE_MAX_DISP_MM,
+                    " mm",
+                );
+                limit_row(
+                    ui,
+                    "Min Freq",
+                    "Lowest acceptable first natural frequency (modal studies)",
+                    &mut draft.min_first_freq_hz,
+                    crate::DEFAULT_OPTIMIZE_MIN_FREQ_HZ,
+                    " Hz",
+                );
+            });
+            ui.horizontal(|ui| {
+                let range = crate::MIN_PANEL_OPTIMIZE_EVALS..=crate::MAX_PANEL_OPTIMIZE_EVALS;
+                ui.label(RichText::new(format!("Max designs ({}–{})", range.start(), range.end())).size(t.font_small));
+                ui.add(egui::DragValue::new(&mut st.optimizer.max_evaluations).range(range));
+            });
+        });
+        st.optimizer.max_evaluations = st.optimizer.max_evaluations.clamp(crate::MIN_PANEL_OPTIMIZE_EVALS, crate::MAX_PANEL_OPTIMIZE_EVALS);
+
+        ui.add_space(t.space_2);
+        if running {
+            let fallback = crate::OptimizeProgress { done: 0, total: st.optimizer.max_evaluations as usize, best_objective: None };
+            let progress = st.optimize_progress.unwrap_or(fallback);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Cancel").backing_on_hover_text("Stop the optimization").clicked() {
+                    out.cancel = true;
+                }
+                ui.label(RichText::new(optimize_progress_label(st.optimizer.objective, &progress)).size(t.font_small).color(t.text_dim));
+            });
+        } else {
+            let bounds_ok = !st.optimizer.variables.is_empty() && st.optimizer.variables.iter().all(|v| v.min < v.max);
+            let ready = crate::study_readiness(study, crate::solve_density(session, study)).is_ok() && bounds_ok;
+            let tip = "Search the parameters for the best design, rebuilding and solving each one; the design keeps its own values";
+            if ui.add_enabled(ready, egui::Button::new("Optimize")).backing_on_hover_text(tip).clicked() {
+                out.run = true;
+            }
+        }
+    }
+    if let Some(why) = st.optimize_error.as_ref() {
+        ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
+    }
+    if let Some(report) = st.optimize_report.as_ref().filter(|r| r.study_id == study.id) {
+        ui.add_space(t.space_2);
+        show_optimize_report(ui, report, actions);
+    }
+}
+
 /// Trust & Diagnostics: the stress-jump indicator, mesh quality, the 3-level mesh study, and the
 /// `.vtu` / HTML report exports.
 fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut TrustActions) {
@@ -4521,11 +5111,16 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
                 changed = true;
             }
         }
-        changed |= ui
-            .toggle_value(&mut st.iso_clip, RichText::new("Isolate").size(t.font_small))
-            .backing_on_hover_text("Dim the safe region so only the critical one stays coloured")
-            .changed();
+        let tip = if overlay.quantity == ResultQuantity::Density {
+            "Dim the material lighter than the solid threshold so only the solid layout stays coloured"
+        } else {
+            "Dim the safe region so only the critical one stays coloured"
+        };
+        changed |= ui.toggle_value(&mut st.iso_clip, RichText::new("Isolate").size(t.font_small)).backing_on_hover_text(tip).changed();
     });
+    if overlay.quantity == ResultQuantity::Density {
+        changed |= show_solid_threshold(st, ui);
+    }
     if let ScaleMode::Custom { mut low, mut high } = st.scale_mode {
         ui.horizontal_wrapped(|ui| {
             let speed = f64::from(((high - low).abs() * 0.01).max(1e-6));
@@ -4558,6 +5153,34 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     if changed {
         st.bump_revision();
     }
+}
+
+/// The label of the solid-threshold slider: `Solid Threshold (ρ >= 0.45)`.
+#[must_use]
+pub fn solid_threshold_label(threshold: f32) -> String {
+    format!("Solid Threshold (ρ >= {:.2})", tidy_solid_threshold(Some(threshold)))
+}
+
+/// The solid threshold of a density view (used while Isolate is on). Returns whether it changed.
+fn show_solid_threshold(st: &mut State, ui: &mut egui::Ui) -> bool {
+    let t = Tokens::get();
+    let mut changed = false;
+    ui.label(RichText::new(solid_threshold_label(st.solid_threshold)).size(t.font_small).color(t.text_dim));
+    ui.add_enabled_ui(st.iso_clip, |ui| {
+        let mut v = f64::from(tidy_solid_threshold(Some(st.solid_threshold)));
+        let range = f64::from(SOLID_THRESHOLD_RANGE.0)..=f64::from(SOLID_THRESHOLD_RANGE.1);
+        let resp = solidcraft_ui_kit::slider(ui, &mut v, range, Slider { format: format_density, ..Default::default() });
+        if resp.changed() && v.is_finite() {
+            st.solid_threshold = tidy_solid_threshold(Some(v as f32));
+            changed = true;
+        }
+        resp.backing_on_hover_text("Material at least this dense reads as solid; turn Isolate on to dim the rest");
+    });
+    changed
+}
+
+fn format_density(v: f64) -> String {
+    format!("{v:.2}")
 }
 
 /// Under every results view's legend: the section plane row, the probe readout and the path plot.
@@ -6083,5 +6706,261 @@ mod tests {
         let lines = fatigue_result_lines(&f);
         assert_eq!(lines[0], ("Min Life: Infinite (≥10⁹)".to_owned(), false));
         assert!(lines.iter().all(|(_, warn)| !warn), "{lines:?}");
+    }
+
+    // ----- Phase 5D: topology optimization and the design optimizer -----
+
+    #[test]
+    fn topology_card_lines_sparkline_scrubber_label_and_settings_fit() {
+        let topo = crate::tests_support::sample_topology_summary();
+        let lines = topology_result_lines(&topo);
+        assert_eq!(lines[0], ("Volume kept: 40.1% (target 40.0%)".to_owned(), false));
+        assert_eq!(lines[1], ("Compliance: 2.000e-3 J → 8.000e-4 J (stiffness +150%)".to_owned(), false));
+        assert_eq!(lines[2], ("Converged after 3 iterations".to_owned(), false));
+        assert_eq!(lines[3], ("Penalty p = 3, filter 2.4 mm".to_owned(), false));
+        let mut stalled = topo.clone();
+        stalled.converged = false;
+        stalled.volume_fraction_achieved = f64::NAN;
+        stalled.filter_radius_m = 0.0;
+        stalled.compliance_final_j = 0.0;
+        let lines = topology_result_lines(&stalled);
+        assert!(lines[0].1 && lines[0].0.contains('—'), "{lines:?}");
+        assert_eq!(lines[1].0, "Compliance: 2.000e-3 J → 0.000e0 J", "no gain without a positive compliance");
+        assert!(lines[2].1 && lines[2].0.contains("allow more iterations"));
+        assert!(lines[3].0.ends_with("filter auto"));
+
+        // The sparkline: left to right, the falling compliance downwards, inside the chart.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), SPARKLINE_SIZE);
+        let pts = sparkline_points(&topo.compliance_history_j, rect);
+        assert_eq!(pts.len(), 3);
+        assert!(pts[0].x < pts[1].x && pts[1].x < pts[2].x && pts[0].y < pts[2].y, "{pts:?}");
+        assert!(pts.iter().all(|p| rect.contains(*p)));
+        assert_eq!(sparkline_points(&[f64::NAN, 1.0], rect).len(), 1);
+        assert!(sparkline_points(&[], rect).is_empty());
+
+        assert_eq!(sweep_label(SweepKind::Iteration, 0, 4, Some(0.0)), "Frame 1/4  uniform start");
+        assert_eq!(sweep_label(SweepKind::Iteration, 2, 4, Some(5.0)), "Frame 3/4  iteration 5", "a thinned series reads its label");
+        assert_eq!(sweep_label(SweepKind::Iteration, 3, 4, None), "Frame 4/4  iteration 3");
+        assert_eq!(solid_threshold_label(0.45), "Solid Threshold (ρ >= 0.45)");
+        assert_eq!(solid_threshold_label(f32::NAN), "Solid Threshold (ρ >= 0.45)");
+
+        // Settings: valid values stay, others land in the panel's ranges; radius ≤ 0 is Auto.
+        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25), WireAnalysisType::topology_default());
+        assert_eq!(
+            fit_topology(0.07, 3.0, -1.0, 80),
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.07, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 80 }
+        );
+        assert_eq!(
+            fit_topology(f64::NAN, 9.0, 99.0, 0),
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 5.0,
+                filter_radius_m: fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M,
+                max_iterations: 5
+            }
+        );
+        assert_eq!(
+            fit_topology(0.01, 0.5, f64::INFINITY, 500),
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.1, penalty: 1.0, filter_radius_m: 0.0, max_iterations: 60 }
+        );
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+        assert_eq!(STUDY_TYPES.get(StudyKind::Topology.index()), Some(&"Topology"));
+        assert_eq!(default_study_name(StudyKind::Topology), TOPOLOGY_STUDY_NAME);
+    }
+
+    #[test]
+    fn topology_study_card_renders_its_settings_and_results_without_actions() {
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "t", "name": TOPOLOGY_STUDY_NAME, "body": "Bar", "analysis": StudyKind::Topology.default_analysis(),
+                "constraints": [named_bc(0, "F1:-x")], "loads": [named_load(0, "F1:+x")]}),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert_eq!(StudyKind::of(&study.analysis), StudyKind::Topology);
+        let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&study, ui, actions));
+        assert!(actions.is_empty(), "drawing alone sends nothing");
+        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        let mut st = State { open: true, selected_study_id: Some("t".into()), ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+        let mut st = State { open: true, draft_kind: StudyKind::Topology, ..Default::default() };
+        assert!(frame(&mut st, &s).is_empty());
+
+        // Results: the card, sparkline, scrubber and the density legend with its threshold.
+        let mut st = crate::tests_support::armed_topology_state(&s, "t", "Bar");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        // Two frames: the floating card sizes itself on the first and paints on the second.
+        let draw = |st: &mut State| {
+            let mut actions = Vec::new();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    actions.extend(show_card(st, &s, ui, screen));
+                });
+                out.textures_delta.clear();
+                texts = painted_texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+            }
+            (actions, texts)
+        };
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty());
+        for want in ["Topology Optimization", "Converged after 3 iterations", "Frame 4/4  iteration 3", "Solid Threshold (ρ >= 0.45)", "Isolate"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(texts.iter().any(|t| t.starts_with("Material Density")), "{texts:?}");
+        st.set_active_increment(0);
+        st.set_anim_playing(true);
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty() && texts.iter().any(|t| t == "Frame 1/4  uniform start"), "{texts:?}");
+    }
+
+    fn optimize_report() -> OptimizeReport {
+        let point = |i: u32, len: f64, mass: f64, sf: f64, feasible: bool| {
+            let mut p = OptimizePoint::new(i, vec![len], vec![format!("{len} mm")]);
+            p.mass_kg = Some(mass);
+            p.min_safety_factor = Some(sf);
+            p.objective_value = Some(mass);
+            p.feasible = feasible;
+            p.penalty = if feasible { 0.0 } else { 0.5 };
+            p
+        };
+        let mut failed = OptimizePoint::failed(3, vec![60.0], vec!["60 mm".into()], "rebuild failed");
+        failed.feasible = false;
+        OptimizeReport {
+            study_id: "bar".into(),
+            study_name: "Bar".into(),
+            variables: vec![fx_fea_types::OptimizeVariable { name: "len".into(), min: 50.0, max: 150.0, initial: None }],
+            units: vec!["mm".into()],
+            objective: OptimizeObjective::MinimizeMass,
+            constraints: fx_fea_types::OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() },
+            evaluations: vec![point(0, 100.0, 0.08, 3.0, true), point(1, 75.0, 0.06, 2.4, true), point(2, 55.0, 0.044, 1.5, false), failed],
+            best_index: Some(1),
+            converged: true,
+            initial_objective: Some(0.08),
+            best_objective: Some(0.06),
+        }
+    }
+
+    /// One headless frame of the optimizer card's body on `ctx` with `events`.
+    fn optimizer_frame(
+        ctx: &egui::Context,
+        st: &mut State,
+        session: &Session,
+        study: &FeaStudy,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, Value)>, OptimizeActions, Vec<(String, Rect)>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let mut actions = Vec::new();
+        let mut asked = OptimizeActions::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            optimizer_body(st, session, study, ui, &mut actions, &mut asked);
+        });
+        out.textures_delta.clear();
+        let texts = painted_texts(&out);
+        (actions, asked, texts)
+    }
+
+    /// Click the painted text `label` over three frames (move, press, release).
+    fn click_text(ctx: &egui::Context, st: &mut State, session: &Session, study: &FeaStudy, label: &str) -> (Vec<(String, Value)>, OptimizeActions) {
+        let (_, _, texts) = optimizer_frame(ctx, st, session, study, Vec::new());
+        let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+        let press =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        let _ = optimizer_frame(ctx, st, session, study, vec![egui::Event::PointerMoved(at)]);
+        let _ = optimizer_frame(ctx, st, session, study, vec![press(true)]);
+        let (actions, asked, _) = optimizer_frame(ctx, st, session, study, vec![press(false)]);
+        (actions, asked)
+    }
+
+    #[test]
+    fn optimizer_card_hints_without_parameters_then_adds_one_and_asks_to_optimize() {
+        let (s, study) = sweep_session(false);
+        let mut st = State { open: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let (actions, asked, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(actions.is_empty() && !asked.run && !asked.cancel);
+        assert!(texts.iter().any(|(t, _)| t == OPTIMIZE_NO_PARAMS_HINT), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Optimize"));
+        // The whole card draws its collapsed header without asking for anything.
+        assert!(frame(&mut st, &s).is_empty());
+
+        let (s, study) = sweep_session(true);
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        for want in ["+ Parameter", "Objective", "Min Mass", "Min SF", "Max Disp", "Min Freq", "Max designs (8–40)", "Optimize", "20"] {
+            assert!(texts.iter().any(|(t, _)| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(st.optimizer.variables.is_empty());
+        let (actions, _) = click_text(&ctx, &mut st, &s, &study, "+ Parameter");
+        assert!(actions.is_empty());
+        assert_eq!(st.optimizer.variables, vec![fx_fea_types::OptimizeVariable { name: "len".into(), min: 50.0, max: 150.0, initial: None }]);
+        let (actions, asked) = click_text(&ctx, &mut st, &s, &study, "Optimize");
+        assert!(actions.is_empty() && asked.run && !asked.cancel, "Optimize asks the panel to start the job");
+        // A ticked limit shows its value; the request carries it in SI.
+        let (_, _) = click_text(&ctx, &mut st, &s, &study, "Max Disp");
+        assert_eq!(st.optimizer.max_displacement_mm, Some(crate::DEFAULT_OPTIMIZE_MAX_DISP_MM));
+        assert_eq!(st.optimizer.request("bar").constraints.max_displacement_m, Some(1e-3));
+        // The engine checks the request before any job starts.
+        let request = st.optimizer.request("bar");
+        assert!(fx_engine_fea::optimize::check_request(&s.doc, &request).is_ok(), "{:?}", fx_engine_fea::optimize::check_request(&s.doc, &request));
+        let mut bad = request.clone();
+        bad.variables[0].name = "nope".into();
+        assert!(fx_engine_fea::optimize::check_request(&s.doc, &bad).unwrap_err().contains("nope"));
+    }
+
+    #[test]
+    fn optimizer_report_shows_summary_chart_and_history_and_applies_the_best_design() {
+        let report = optimize_report();
+        let lines = optimize_summary_lines(&report);
+        assert_eq!(lines, vec![("Converged after 4 designs".to_owned(), false), ("Best mass: 60 g (start 80 g) (-25.0%)".to_owned(), false)]);
+        let mut worst = report.clone();
+        worst.converged = false;
+        worst.best_index = Some(2);
+        let lines = optimize_summary_lines(&worst);
+        assert!(lines[0].1 && lines.last().is_some_and(|(t, warn)| *warn && t.contains("No design met every limit")), "{lines:?}");
+        worst.best_index = None;
+        assert!(optimize_summary_lines(&worst).last().is_some_and(|(t, _)| t == "No design was solved"));
+
+        let progress = crate::OptimizeProgress { done: 3, total: 20, best_objective: Some(0.0123) };
+        assert_eq!(optimize_progress_label(OptimizeObjective::MinimizeMass, &progress), "Eval 3/20 — best mass 12.3 g");
+        let none = crate::OptimizeProgress { best_objective: None, ..progress };
+        assert_eq!(optimize_progress_label(OptimizeObjective::MaximizeFirstFrequency, &none), "Eval 3/20 — best frequency —");
+        assert_eq!(objective_display(OptimizeObjective::MinimizeDisplacement, 2e-3), 2.0);
+        assert_eq!(objective_display(OptimizeObjective::MinimizeStress, 5e7), 50.0);
+        assert!(OptimizeObjective::ALL.iter().all(|o| !objective_label(*o).is_empty()));
+
+        let best = report.best().unwrap();
+        assert_eq!(optimize_apply_actions(&report, best), vec![("parameters.change".to_owned(), json!({"name": "len", "expression": "75 mm"}))]);
+
+        // The chart: a dot per solved design (the failed one has none), lighter mass higher up,
+        // and the best so far never falls.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), SWEEP_CHART_SIZE);
+        let (designs, best_line) = optimize_chart_points(&report, rect);
+        assert_eq!((designs.len(), best_line.len()), (3, 4));
+        assert!(designs[0].x < designs[1].x && designs[0].y > designs[1].y && designs[1].y > designs[2].y, "{designs:?}");
+        assert!(best_line.windows(2).all(|w| w[1].y <= w[0].y + 1e-3), "{best_line:?}");
+        assert!(designs.iter().chain(&best_line).all(|p| rect.contains(*p)));
+
+        // The card: the best design, Apply Optimal, the chart; clicking applies it.
+        let (s, study) = sweep_session(true);
+        let mut st = State { open: true, optimize_report: Some(report.clone()), ..Default::default() };
+        let ctx = egui::Context::default();
+        let (actions, asked, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(actions.is_empty() && !asked.run);
+        for want in ["Converged after 4 designs", "len = 75 mm", "Apply Optimal", "mass (g)", "4 designs", "History"] {
+            assert!(texts.iter().any(|(t, _)| t == want), "`{want}` shows: {texts:?}");
+        }
+        let (actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert_eq!(actions, vec![("parameters.change".to_owned(), json!({"name": "len", "expression": "75 mm"}))]);
+
+        // Another study's report is not shown; an error is.
+        st.optimize_report = Some(OptimizeReport { study_id: "other".into(), ..report });
+        st.optimize_error = Some("no study".into());
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == "Apply Optimal") && texts.iter().any(|(t, _)| t == "no study"));
     }
 }

@@ -25,12 +25,13 @@ pub mod pins;
 
 use std::path::PathBuf;
 
+use fx_engine_fea::optimize::OptimizeRequest;
 use fx_engine_fea::sweep::SweepRequest;
 use fx_engine_fea::worker::{CancelHandle, CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
 use fx_fea_types::{
-    ConvergenceReport, FeaBodyKey, FeaStudy, SweepReport, WireAnalysisType, WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial,
-    WireProgress, WireTieSuggestion, default_buckle_modes, default_damping_ratio, default_harmonic_points, default_modal_modes,
-    default_reference_temp_c, default_theta,
+    ConvergenceReport, FeaBodyKey, FeaStudy, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, SweepReport, WireAnalysisType,
+    WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress, WireTieSuggestion, default_buckle_modes,
+    default_damping_ratio, default_harmonic_points, default_modal_modes, default_reference_temp_c, default_theta,
 };
 use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
@@ -97,6 +98,8 @@ pub enum StudyKind {
     TransientThermal,
     /// Steady-state vibration amplitude over a frequency sweep (frequency response).
     Harmonic,
+    /// SIMP topology optimization: where material carries the load, at a kept volume fraction.
+    Topology,
 }
 
 impl StudyKind {
@@ -110,6 +113,7 @@ impl StudyKind {
         StudyKind::Nonlinear,
         StudyKind::TransientThermal,
         StudyKind::Harmonic,
+        StudyKind::Topology,
     ];
 
     /// The kind of `analysis`.
@@ -124,6 +128,7 @@ impl StudyKind {
             WireAnalysisType::NonlinearStatic { .. } => StudyKind::Nonlinear,
             WireAnalysisType::TransientThermal { .. } => StudyKind::TransientThermal,
             WireAnalysisType::Harmonic { .. } => StudyKind::Harmonic,
+            WireAnalysisType::TopologyOpt { .. } => StudyKind::Topology,
         }
     }
 
@@ -139,6 +144,7 @@ impl StudyKind {
             StudyKind::Nonlinear => 5,
             StudyKind::TransientThermal => 6,
             StudyKind::Harmonic => 7,
+            StudyKind::Topology => 8,
         }
     }
 
@@ -171,6 +177,7 @@ impl StudyKind {
                 damping_ratio: default_damping_ratio(),
                 log_spacing: false,
             },
+            StudyKind::Topology => WireAnalysisType::topology_default(),
         }
     }
 
@@ -241,6 +248,8 @@ pub struct State {
     pub custom_highlight: bool,
     /// Iso-Clip: dim the safe region so only the critical one stays coloured.
     pub iso_clip: bool,
+    /// Topology results with Isolate: the density from which material reads as solid.
+    pub solid_threshold: f32,
     /// The colour palette (Auto follows the quantity).
     pub palette_choice: PaletteChoice,
     /// Draw isolines over the contour.
@@ -352,6 +361,206 @@ pub struct State {
     pub sweep_error: Option<String>,
     /// Points finished and points in all of the running sweep.
     pub sweep_progress: Option<(usize, usize)>,
+    /// The Design Optimizer's settings.
+    pub optimizer: OptimizerDraft,
+    optimize_job: Option<FeaOptimizeJob>,
+    /// The last finished optimization (kept across parameter edits, so its best design can be applied).
+    pub optimize_report: Option<OptimizeReport>,
+    /// Why the last optimization could not start or stopped.
+    pub optimize_error: Option<String>,
+    /// How far the running optimization is.
+    pub optimize_progress: Option<OptimizeProgress>,
+}
+
+/// Fewest designs the panel's optimizer evaluates.
+pub const MIN_PANEL_OPTIMIZE_EVALS: u32 = 8;
+/// Most designs the panel's optimizer evaluates.
+pub const MAX_PANEL_OPTIMIZE_EVALS: u32 = 40;
+/// Designs the panel's optimizer evaluates by default.
+pub const DEFAULT_PANEL_OPTIMIZE_EVALS: u32 = 20;
+const _: () = assert!(MAX_PANEL_OPTIMIZE_EVALS as usize <= fx_fea_types::MAX_OPTIMIZE_EVALS);
+/// A newly ticked Min SF limit.
+pub const DEFAULT_OPTIMIZE_MIN_SF: f64 = 2.0;
+/// A newly ticked Max Disp limit (mm).
+pub const DEFAULT_OPTIMIZE_MAX_DISP_MM: f64 = 1.0;
+/// A newly ticked Min Freq limit (Hz).
+pub const DEFAULT_OPTIMIZE_MIN_FREQ_HZ: f64 = 100.0;
+
+/// The Design Optimizer card's settings: the driven parameters and their bounds, the objective,
+/// the optional limits (in display units) and the evaluation budget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptimizerDraft {
+    /// 1 to [`fx_fea_types::MAX_OPTIMIZE_VARS`] user parameters, each with its bounds.
+    pub variables: Vec<OptimizeVariable>,
+    pub objective: OptimizeObjective,
+    pub min_safety_factor: Option<f64>,
+    pub max_displacement_mm: Option<f64>,
+    pub min_first_freq_hz: Option<f64>,
+    /// Most designs to evaluate, in [`MIN_PANEL_OPTIMIZE_EVALS`]`..=`[`MAX_PANEL_OPTIMIZE_EVALS`].
+    pub max_evaluations: u32,
+}
+
+impl Default for OptimizerDraft {
+    fn default() -> Self {
+        Self {
+            variables: Vec::new(),
+            objective: OptimizeObjective::MinimizeMass,
+            min_safety_factor: None,
+            max_displacement_mm: None,
+            min_first_freq_hz: None,
+            max_evaluations: DEFAULT_PANEL_OPTIMIZE_EVALS,
+        }
+    }
+}
+
+impl OptimizerDraft {
+    /// The limits in the engine's SI units (millimetres to metres).
+    #[must_use]
+    pub fn constraints(&self) -> OptimizeConstraints {
+        OptimizeConstraints {
+            min_safety_factor: self.min_safety_factor,
+            max_displacement_m: self.max_displacement_mm.map(|mm| mm * 1e-3),
+            max_von_mises_pa: None,
+            min_first_freq_hz: self.min_first_freq_hz,
+        }
+    }
+
+    /// The optimization of study `study_id` these settings ask for.
+    #[must_use]
+    pub fn request(&self, study_id: &str) -> OptimizeRequest {
+        OptimizeRequest {
+            study_id: study_id.to_owned(),
+            variables: self.variables.clone(),
+            objective: self.objective,
+            constraints: self.constraints(),
+            max_evaluations: Some(self.max_evaluations.clamp(MIN_PANEL_OPTIMIZE_EVALS, MAX_PANEL_OPTIMIZE_EVALS)),
+            ..OptimizeRequest::default()
+        }
+    }
+
+    /// Add the first of `params` (`(name, current value)`) not yet driven, bounded at half and one
+    /// and a half times its value (±1 around zero). Returns whether one was added.
+    pub fn add_variable(&mut self, params: &[(String, Option<f64>)]) -> bool {
+        if self.variables.len() >= fx_fea_types::MAX_OPTIMIZE_VARS {
+            return false;
+        }
+        let Some((name, value)) = params.iter().find(|(name, _)| !self.variables.iter().any(|v| v.name == *name)) else {
+            return false;
+        };
+        let (min, max) = default_bounds(value.unwrap_or(0.0));
+        self.variables.push(OptimizeVariable { name: name.clone(), min, max, initial: None });
+        true
+    }
+}
+
+/// Default optimizer bounds around `value`: half to one and a half times it (±1 around zero).
+#[must_use]
+pub fn default_bounds(value: f64) -> (f64, f64) {
+    if !value.is_finite() || value.abs() < 1e-9 {
+        return (-1.0, 1.0);
+    }
+    let (a, b) = (0.5 * value, 1.5 * value);
+    (a.min(b), a.max(b))
+}
+
+/// How far a running optimization is: designs finished, the budget, and the best objective so far
+/// (in the engine's unit: kg, m, Pa or Hz).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OptimizeProgress {
+    pub done: usize,
+    pub total: usize,
+    pub best_objective: Option<f64>,
+}
+
+/// A design optimization's outcome: its report, or why it stopped.
+type OptimizeOutcome = Result<OptimizeReport, String>;
+
+/// Why the browser build cannot optimize.
+pub const OPTIMIZE_BROWSER_REFUSAL: &str = "The design optimizer needs the native FEA worker and is not available in the browser yet";
+
+/// Non-blocking background design optimization (the panel's form of `sim.optimize`): every design
+/// is rebuilt and solved from a snapshot of the document, so the open design is never touched.
+pub struct FeaOptimizeJob {
+    pub study_id: String,
+    pub session_uid: u64,
+    pub doc_revision: u64,
+    total: usize,
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The best objective so far as `f64` bits (NaN: none yet).
+    best_bits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancel: CancelHandle,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<OptimizeOutcome>,
+    #[cfg(target_arch = "wasm32")]
+    immediate: Option<OptimizeOutcome>,
+}
+
+impl FeaOptimizeJob {
+    /// Spawn a background optimization of `request` over the design `doc_json`, tagged with
+    /// `(session_uid, doc_revision)`.
+    #[must_use]
+    pub fn start(doc_json: String, request: OptimizeRequest, doc_revision: u64, session_uid: u64) -> Self {
+        let study_id = request.study_id.clone();
+        let total = request.max_evaluations.map_or(fx_fea_types::DEFAULT_OPTIMIZE_EVALS, |n| n as usize);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let best_bits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()));
+        let cancel = CancelHandle::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel_bg = cancel.clone();
+            let (done_bg, best_bg) = (std::sync::Arc::clone(&done), std::sync::Arc::clone(&best_bits));
+            // A failed spawn drops `tx`, which the poll reports as a stopped optimization.
+            let _ = std::thread::Builder::new().name("fx-fea-optimize".into()).spawn(move || {
+                let mut on_point = |index: usize, _: &fx_fea_types::OptimizePoint, best: Option<&fx_fea_types::OptimizePoint>| {
+                    done_bg.store(index.saturating_add(1), std::sync::atomic::Ordering::SeqCst);
+                    if let Some(v) = best.and_then(|b| b.objective_value).filter(|v| v.is_finite()) {
+                        best_bg.store(v.to_bits(), std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                let outcome = fx_engine_fea::optimize::optimize_from_json(&doc_json, &request, Some(&cancel_bg), Some(&mut on_point));
+                let _ = tx.send(outcome);
+            });
+            Self { study_id, session_uid, doc_revision, total, done, best_bits, cancel, rx }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (doc_json, request);
+            Self { study_id, session_uid, doc_revision, total, done, best_bits, cancel, immediate: Some(Err(OPTIMIZE_BROWSER_REFUSAL.to_owned())) }
+        }
+    }
+
+    /// Designs finished, the budget and the best objective so far.
+    #[must_use]
+    pub fn progress(&self) -> OptimizeProgress {
+        let best = f64::from_bits(self.best_bits.load(std::sync::atomic::Ordering::SeqCst));
+        OptimizeProgress {
+            done: self.done.load(std::sync::atomic::Ordering::SeqCst).min(self.total),
+            total: self.total,
+            best_objective: best.is_finite().then_some(best),
+        }
+    }
+
+    /// Cancel the running optimization (closing the current worker's stdin).
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Non-blocking poll for completion.
+    pub fn try_poll(&mut self) -> Option<OptimizeOutcome> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match self.rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The design optimization stopped unexpectedly".to_owned())),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.immediate.take()
+        }
+    }
 }
 
 /// A parametric design sweep's outcome: its report, or why it stopped.
@@ -585,6 +794,7 @@ impl Default for State {
             scale_mode: ScaleMode::Auto,
             custom_highlight: true,
             iso_clip: false,
+            solid_threshold: overlay::DEFAULT_SOLID_THRESHOLD,
             palette_choice: PaletteChoice::Auto,
             show_isolines: true,
             show_ghost: true,
@@ -649,6 +859,11 @@ impl Default for State {
             sweep_report: None,
             sweep_error: None,
             sweep_progress: None,
+            optimizer: OptimizerDraft::default(),
+            optimize_job: None,
+            optimize_report: None,
+            optimize_error: None,
+            optimize_progress: None,
         }
     }
 }
@@ -690,6 +905,43 @@ impl State {
         self.cancel_sweep();
         self.sweep_report = None;
         self.sweep_error = None;
+    }
+
+    /// A design optimization is running.
+    #[must_use]
+    pub fn is_optimizing(&self) -> bool {
+        self.optimize_job.is_some()
+    }
+
+    /// Cancel a running design optimization, returning `true` if one was running. The last
+    /// finished report stays.
+    pub fn cancel_optimize(&mut self) -> bool {
+        self.optimize_progress = None;
+        match self.optimize_job.take() {
+            Some(job) => {
+                job.cancel();
+                self.bump_revision();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancel any running optimization and forget its report and error (the design changed tab).
+    fn clear_optimize(&mut self) {
+        self.cancel_optimize();
+        self.optimize_report = None;
+        self.optimize_error = None;
+    }
+
+    /// Launch the non-blocking design optimization `request`.
+    pub fn start_optimize(&mut self, session: &Session, request: OptimizeRequest) {
+        self.cancel_optimize();
+        self.optimize_error = None;
+        let total = request.max_evaluations.map_or(fx_fea_types::DEFAULT_OPTIMIZE_EVALS, |n| n as usize);
+        self.optimize_progress = Some(OptimizeProgress { done: 0, total, best_objective: None });
+        self.optimize_job = Some(FeaOptimizeJob::start(session.doc.to_json(), request, session.doc_revision(), session.uid));
+        self.bump_revision();
     }
 
     /// Launch the non-blocking design sweep of `study_id` over `values` of `parameter`.
@@ -810,11 +1062,18 @@ impl State {
         self.last_result.as_ref().is_some_and(is_harmonic_solve)
     }
 
+    /// The results on screen are a SIMP topology optimization (one density frame per iteration).
+    #[must_use]
+    pub fn is_topology_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_topology_solve)
+    }
+
     /// The results on screen are a series of physical frames the scrubber steps through: a
-    /// nonlinear solve's increments, a transient solve's times or a harmonic solve's frequencies.
+    /// nonlinear solve's increments, a transient solve's times, a harmonic solve's frequencies
+    /// or a topology optimization's iterations.
     #[must_use]
     pub fn is_frame_series_result(&self) -> bool {
-        self.is_nonlinear_result() || self.is_transient_result() || self.is_harmonic_result()
+        self.is_nonlinear_result() || self.is_transient_result() || self.is_harmonic_result() || self.is_topology_result()
     }
 
     /// How many frames a frame-series result on screen carries (0 otherwise): converged
@@ -982,7 +1241,12 @@ impl State {
     /// The scale choices the panel holds.
     #[must_use]
     pub fn scale_settings(&self) -> ScaleSettings {
-        ScaleSettings { mode: self.scale_mode, iso_clip: self.iso_clip, custom_highlight: self.custom_highlight }
+        ScaleSettings {
+            mode: self.scale_mode,
+            iso_clip: self.iso_clip,
+            custom_highlight: self.custom_highlight,
+            solid_threshold: Some(self.solid_threshold),
+        }
     }
 
     /// The colour scale in effect for the overlay on screen.
@@ -1085,7 +1349,36 @@ impl State {
         };
         let was_nonlinear = self.is_nonlinear_result();
         let (was_transient, was_harmonic) = (self.is_transient_result(), self.is_harmonic_result());
-        let was_series = was_nonlinear || was_transient || was_harmonic;
+        let was_topology = self.is_topology_result();
+        let was_series = was_nonlinear || was_transient || was_harmonic || was_topology;
+        if is_topology_solve(completed) {
+            // A topology result opens on its final layout, paused, coloured by density with
+            // Isolate on (only the material past the solid threshold keeps its colour), undeformed.
+            if fresh || !same_study || !was_topology || self.anim_was_reset {
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.harmonic_vibrate = false;
+                self.anim_phase = STATIC_REST_PHASE;
+            }
+            if !was_topology || !same_study {
+                self.quantity = ResultQuantity::Density;
+                self.scale_mode = ScaleMode::Auto;
+                self.iso_clip = true;
+            }
+            self.deform_scale = 0.0;
+            return;
+        }
+        if was_topology {
+            // Isolate was the topology view's: other results open whole.
+            self.iso_clip = false;
+            if self.quantity.is_topology() {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
+                self.scale_mode = ScaleMode::Auto;
+            }
+        }
         if is_transient_solve(completed) {
             // A transient result opens on its end time, paused, coloured by temperature (the
             // part does not move).
@@ -1692,6 +1985,27 @@ pub fn sweep_selected(st: &mut State, session: &Session) -> Result<(), String> {
     Ok(())
 }
 
+/// Start a design optimization of the selected study with the Design Optimizer card's settings
+/// (the panel's Optimize). Does nothing while one runs.
+///
+/// # Errors
+/// Why nothing started: no study, an unready study, no parameter to drive, or settings the
+/// engine refuses (bounds, budget, limits, an objective the study does not report).
+pub fn optimize_selected(st: &mut State, session: &Session) -> Result<(), String> {
+    if st.is_optimizing() {
+        return Ok(());
+    }
+    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    study_readiness(&study, solve_density(session, &study))?;
+    if st.optimizer.variables.is_empty() {
+        return Err("Add a user parameter for the optimizer to vary".to_owned());
+    }
+    let request = st.optimizer.request(&study.id);
+    fx_engine_fea::optimize::check_request(&session.doc, &request)?;
+    st.start_optimize(session, request);
+    Ok(())
+}
+
 /// The results on screen, when they are current for the selected study.
 fn current_result(st: &State) -> Result<&CompletedSolve, String> {
     let res = st.last_result.as_ref().ok_or_else(|| "Solve the study first".to_owned())?;
@@ -1875,12 +2189,28 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::TopologyOpt { .. } => {
+            if !is_single_solid(study) {
+                return Err(format!("Topology study `{}` needs a single solid body (no shells)", study.name));
+            }
+            if !has_structural_setup(study) {
+                return Err(format!("Topology study `{}` needs at least one support and one load", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
     if !has_structural_setup(study) {
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
     Ok(())
+}
+
+/// Whether `study` is one solid body (no extra bodies, no shell idealization): what a topology
+/// optimization needs.
+#[must_use]
+pub fn is_single_solid(study: &FeaStudy) -> bool {
+    !study.is_multibody() && study.shell.is_none() && study.bodies.iter().all(|b| b.shell.is_none())
 }
 
 /// Whether `study` has a structural support and a structural load (thermal items do not count).
@@ -1934,6 +2264,11 @@ fn is_harmonic_solve(completed: &CompletedSolve) -> bool {
     completed.summary.harmonic.is_some()
 }
 
+/// Whether `completed` is a SIMP topology optimization (its frames are density iterations).
+fn is_topology_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.topology.is_some()
+}
+
 /// Whether `completed` is a nonlinear static solve (its frames are converged load increments).
 fn is_nonlinear_solve(completed: &CompletedSolve) -> bool {
     completed.summary.nonlinear.is_some()
@@ -1978,10 +2313,11 @@ pub fn history_index_of_frame(field: &fx_fea_types::WireSurfaceField, history: &
     Some(spread.min(last_point))
 }
 
-/// Cancel an active background FEA solve or design sweep (Escape key hook).
+/// Cancel an active background FEA solve, design sweep or design optimization (Escape key hook).
 pub fn cancel(st: &mut State) -> bool {
     let solving = st.cancel_job();
-    st.cancel_sweep() || solving
+    let sweeping = st.cancel_sweep();
+    st.cancel_optimize() || sweeping || solving
 }
 
 fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
@@ -2060,6 +2396,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.check_job = None;
         st.clear_tie_suggestions();
         st.clear_sweep();
+        st.clear_optimize();
         st.selected_study_id = None;
         st.clear_results();
         st.last_seen_session_uid = Some(cur_uid);
@@ -2315,6 +2652,36 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     // 7. Poll the design sweep. It solves a snapshot, so a later edit (such as applying one of
     //    its points) keeps its report; only a tab switch (step 1) drops it.
     tick_sweep(st, cur_uid, ctx);
+    // 8. Poll the design optimization (a snapshot too, like the sweep).
+    tick_optimize(st, cur_uid, ctx);
+}
+
+/// Poll the running design optimization: its progress while it runs, then its report or failure.
+fn tick_optimize(st: &mut State, cur_uid: u64, ctx: &egui::Context) {
+    let Some(progress) = st.optimize_job.as_ref().map(FeaOptimizeJob::progress) else {
+        return;
+    };
+    if st.optimize_progress != Some(progress) {
+        st.optimize_progress = Some(progress);
+        st.bump_revision();
+    }
+    let Some(outcome) = st.optimize_job.as_mut().and_then(FeaOptimizeJob::try_poll) else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    };
+    let done_job = st.optimize_job.take();
+    st.optimize_progress = None;
+    if done_job.is_some_and(|j| j.session_uid == cur_uid) {
+        match outcome {
+            Ok(report) => {
+                st.optimize_report = Some(report);
+                st.optimize_error = None;
+            }
+            Err(why) => st.optimize_error = Some(why),
+        }
+    }
+    st.bump_revision();
+    ctx.request_repaint();
 }
 
 /// Poll the running design sweep: its progress while it runs, then its report or failure.
@@ -2560,6 +2927,7 @@ pub(crate) mod tests_support {
             summary: WireResultSummary {
                 fatigue: None,
                 volume_field_file: None,
+                topology: None,
                 nonlinear: None,
                 transient_thermal: None,
                 harmonic: None,
@@ -2941,6 +3309,57 @@ pub(crate) mod tests_support {
         let mut st = armed_state(session, study_id, body);
         st.last_result = None;
         let done = sample_completed_harmonic(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A topology field of the sample bar: the uniform start and three iterations of density
+    /// (`iter = k`), the final layout also carrying its von Mises stress.
+    pub(crate) fn sample_topology_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |k: u32, rho: [f32; 4], last: bool| {
+            let mut fields = vec![node_field(fx_fea_types::FIELD_DENSITY, "", rho.to_vec())];
+            if last {
+                fields.push(node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![8e6, 12e6, 9e6, 10e6]));
+            }
+            SurfaceFrame { label: format!("iter = {k}"), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }
+        };
+        sf.frames = vec![
+            frame(0, [0.4; 4], false),
+            frame(1, [0.6, 0.3, 0.5, 0.35], false),
+            frame(2, [0.9, 0.1, 0.7, 0.2], false),
+            frame(3, [1.0, 0.001, 0.95, 0.05], true),
+        ];
+        sf
+    }
+
+    pub(crate) fn sample_topology_summary() -> fx_fea_types::WireTopologySummary {
+        fx_fea_types::WireTopologySummary {
+            volume_fraction_target: 0.4,
+            volume_fraction_achieved: 0.401,
+            penalty: 3.0,
+            filter_radius_m: 0.0024,
+            compliance_initial_j: 2.0e-3,
+            compliance_final_j: 0.8e-3,
+            iterations: 3,
+            converged: true,
+            compliance_history_j: vec![1.4e-3, 1.0e-3, 0.8e-3],
+        }
+    }
+
+    pub(crate) fn sample_completed_topology(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.topology = Some(sample_topology_summary());
+        done.surface_field = Some(sample_topology_field());
+        done
+    }
+
+    pub(crate) fn armed_topology_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_topology(study_id, body);
         st.adopt_display_defaults(&done, true);
         st.last_result = Some(done);
         st.rebuild_overlay();
@@ -3862,7 +4281,8 @@ mod tests {
 
     #[test]
     fn study_kinds_include_nonlinear_and_its_readiness_needs_supports_and_loads() {
-        assert_eq!(StudyKind::ALL.len(), 8);
+        // Nonlinear joined as the sixth of what is now nine kinds (topology is the ninth).
+        assert_eq!(StudyKind::ALL.len(), 9);
         for (i, &k) in StudyKind::ALL.iter().enumerate() {
             assert_eq!((k.index(), StudyKind::from_index(i)), (i, k));
             assert_eq!(StudyKind::of(&k.default_analysis()), k);
@@ -4319,5 +4739,141 @@ mod tests {
         st.rebuild_overlay();
         assert!(st.section_cap_field().is_none());
         assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()));
+    }
+
+    // ----- Phase 5D: topology optimization and the design optimizer -----
+
+    #[test]
+    fn topology_is_a_study_kind_needing_one_solid_a_support_and_a_load() {
+        let analysis = WireAnalysisType::topology_default();
+        assert_eq!(StudyKind::of(&analysis), StudyKind::Topology);
+        assert_eq!((StudyKind::Topology.index(), StudyKind::from_index(8)), (8, StudyKind::Topology));
+        assert_eq!(StudyKind::ALL.len(), 9);
+        assert!(StudyKind::ALL.iter().enumerate().all(|(i, k)| k.index() == i));
+        assert_eq!(StudyKind::Topology.default_analysis(), analysis);
+        assert!(!StudyKind::Topology.uses_thermal());
+        assert_eq!(panel::default_study_name(StudyKind::Topology), "Topology Study");
+
+        let mut study = study_of(analysis);
+        assert!(is_single_solid(&study));
+        assert!(study_readiness(&study, Some(2700.0)).unwrap_err().contains("support"));
+        study.constraints.push(WireConstraint::Fixed { face_refs: Vec::new(), name: "Base".into(), face_names: vec!["F1:-x".into()] });
+        study.loads = vec![WireLoad::HeatGeneration { name: "Coil".into(), body: None, power_w_m3: 1e6 }];
+        assert!(study_readiness(&study, Some(2700.0)).is_err(), "a thermal load is no mechanical load");
+        study.loads =
+            vec![WireLoad::ForceOnFaces { face_refs: Vec::new(), name: "Tip".into(), face_names: vec!["F2".into()], force_n: [0.0, 0.0, 5.0] }];
+        assert!(study_readiness(&study, None).is_ok(), "stiffness needs no density");
+        study.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        assert!(!is_single_solid(&study));
+        assert!(study_readiness(&study, Some(2700.0)).unwrap_err().contains("single solid"));
+    }
+
+    #[test]
+    fn a_topology_result_opens_on_its_final_layout_coloured_by_density_and_isolated() {
+        use crate::tests_support::{armed_topology_state, sample_completed_topology};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_topology_state(&session, "t", "Bar");
+        assert!(st.is_topology_result() && st.is_frame_series_result() && st.is_animatable_result());
+        assert!(!st.is_mode_result() && !st.is_harmonic_result() && !st.is_transient_result() && !st.is_nonlinear_result());
+        assert_eq!((st.quantity, st.drawn_quantity(), st.iso_clip), (ResultQuantity::Density, ResultQuantity::Density, true));
+        assert_eq!(st.deform_scale, 0.0, "the layout is shown undeformed");
+        assert_eq!((st.active_increment, st.increment_frame_count(), st.active_increment_idx()), (None, 4, 3));
+        assert_eq!(st.active_frame(), FrameSel::increment(3));
+        assert_eq!(st.palette(), solidcraft_viewport::ScalarPalette::Viridis);
+        assert!(panel::offered_quantities(&st).contains(&ResultQuantity::Density));
+
+        // Isolate keeps the material past the solid threshold; the slider moves it.
+        let scale = st.resolved_scale().unwrap();
+        assert_eq!((scale.low, scale.high, scale.iso_clip), (overlay::DEFAULT_SOLID_THRESHOLD, 1.0, true));
+        st.solid_threshold = 0.7;
+        assert_eq!(st.resolved_scale().unwrap().low, 0.7);
+        st.iso_clip = false;
+        let whole = st.resolved_scale().unwrap();
+        assert_eq!((whole.low, whole.high), (0.0, 1.0), "every iteration on one void-to-solid scale");
+
+        // Scrubbing back to the uniform start, then playback.
+        st.set_active_increment(0);
+        assert_eq!(st.active_increment, Some(0));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!((ov.frame, ov.quantity), (FrameSel::increment(0), ResultQuantity::Density));
+        assert!((ov.field_max - 0.4).abs() < 1e-6 && (ov.field_min - 0.4).abs() < 1e-6);
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 1);
+
+        // A re-solve keeps the chosen frame; a fresh solve opens on the final layout.
+        st.set_anim_playing(false);
+        st.adopt_display_defaults(&sample_completed_topology("t", "Bar"), false);
+        assert_eq!(st.active_increment, Some(1));
+        st.adopt_display_defaults(&sample_completed_topology("t", "Bar"), true);
+        assert_eq!(st.active_increment, None);
+
+        // Moving on to a static result drops the density view and Isolate.
+        let done = crate::tests_support::sample_completed_solve("t", "Bar");
+        st.adopt_display_defaults(&done, false);
+        st.last_result = Some(done);
+        assert_eq!((st.quantity, st.iso_clip, st.active_frame()), (ResultQuantity::VonMisesAvgMpa, false, FrameSel::STATIC));
+        assert!(!panel::offered_quantities(&st).contains(&ResultQuantity::Density), "no density field, no density chip");
+    }
+
+    #[test]
+    fn the_optimizer_draft_adds_parameters_with_bounds_and_builds_its_request() {
+        let mut draft = OptimizerDraft::default();
+        assert_eq!((draft.max_evaluations, draft.objective), (DEFAULT_PANEL_OPTIMIZE_EVALS, fx_fea_types::OptimizeObjective::MinimizeMass));
+        assert!(draft.constraints().is_empty());
+        let params: Vec<(String, Option<f64>)> = vec![
+            ("wall".into(), Some(4.0)),
+            ("rib".into(), Some(-2.0)),
+            ("gap".into(), Some(0.0)),
+            ("fillet".into(), None),
+            ("depth".into(), Some(10.0)),
+        ];
+        for _ in 0..6 {
+            draft.add_variable(&params);
+        }
+        let names: Vec<&str> = draft.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["wall", "rib", "gap", "fillet"], "at most four, never twice");
+        let bounds: Vec<(f64, f64)> = draft.variables.iter().map(|v| (v.min, v.max)).collect();
+        assert_eq!(bounds, [(2.0, 6.0), (-3.0, -1.0), (-1.0, 1.0), (-1.0, 1.0)]);
+        assert!(!draft.add_variable(&params));
+        assert_eq!(default_bounds(f64::NAN), (-1.0, 1.0));
+
+        draft.min_safety_factor = Some(2.0);
+        draft.max_displacement_mm = Some(0.5);
+        draft.min_first_freq_hz = Some(120.0);
+        draft.max_evaluations = 99;
+        let request = draft.request("s1");
+        assert_eq!(request.study_id, "s1");
+        assert_eq!(request.max_evaluations, Some(MAX_PANEL_OPTIMIZE_EVALS));
+        assert_eq!(request.constraints.max_displacement_m, Some(0.5e-3));
+        assert_eq!((request.constraints.min_safety_factor, request.constraints.min_first_freq_hz), (Some(2.0), Some(120.0)));
+        assert!(request.constraints.max_von_mises_pa.is_none() && request.variables.len() == 4);
+        draft.max_evaluations = 1;
+        assert_eq!(draft.request("s1").max_evaluations, Some(MIN_PANEL_OPTIMIZE_EVALS));
+    }
+
+    #[test]
+    fn the_optimizer_refuses_without_a_study_and_reports_a_bad_design_off_the_window_thread() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = State::default();
+        assert!(optimize_selected(&mut st, &session).unwrap_err().contains("study"));
+        assert!(!st.is_optimizing() && !cancel(&mut st));
+
+        let request = OptimizerDraft::default().request("s1");
+        let mut job = FeaOptimizeJob::start("not a design".into(), request, 1, 7);
+        let progress = job.progress();
+        assert_eq!((progress.total, progress.best_objective), (DEFAULT_PANEL_OPTIMIZE_EVALS as usize, None));
+        let outcome = (0..400).find_map(|_| {
+            let polled = job.try_poll();
+            if polled.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            polled
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(outcome.is_some_and(|o| o.is_err_and(|e| e.contains("could not be read"))));
+        #[cfg(target_arch = "wasm32")]
+        assert!(outcome.is_some_and(|o| o.is_err_and(|e| e == OPTIMIZE_BROWSER_REFUSAL)));
     }
 }

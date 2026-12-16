@@ -10,6 +10,7 @@ pub mod assembly;
 pub mod cad_material;
 pub mod converge;
 pub mod export_vtu;
+pub mod optimize;
 pub mod report_html;
 pub mod schema;
 pub mod sweep;
@@ -36,10 +37,10 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult,
-    SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams,
-    SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams, SimStudyUpdateResult, SimSweepParams, SimSweepResult,
-    SimTiesSuggestParams, SimTiesSuggestResult,
+    SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimOptimizeParams, SimOptimizeResult, SimPanelParams,
+    SimPanelResult, SimPingParams, SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams,
+    SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams,
+    SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -70,6 +71,7 @@ const EXPORT_VTU_CONTRACT: TypedContract<SimExportVtuParams> = TypedContract::ne
 const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::new();
 const SUGGEST_TIES_CONTRACT: TypedContract<SimTiesSuggestParams> = TypedContract::new();
 const SWEEP_CONTRACT: TypedContract<SimSweepParams> = TypedContract::new();
+const OPTIMIZE_CONTRACT: TypedContract<SimOptimizeParams> = TypedContract::new();
 /// Longest file path a command accepts.
 const MAX_PATH_LEN: usize = 4096;
 
@@ -163,6 +165,27 @@ pub const MAX_HARMONIC_POINTS: u32 = 200;
 pub const HARMONIC_NEEDS_LOADS: &str =
     "a harmonic study needs at least one mechanical load: the frequency response is the response to the applied loads";
 
+/// Message `sim.converge` returns for a topology optimization study.
+pub const CONVERGE_TOPOLOGY_REFUSAL: &str =
+    "3-level stress convergence applies to static studies; a topology optimization redistributes material (check its mesh with a Static study first)";
+/// Smallest (exclusive) and largest kept volume fraction of a topology optimization.
+pub const TOPOLOGY_VOLUME_FRACTION_RANGE: (f64, f64) = (0.05, 0.95);
+/// Smallest and largest SIMP penalization exponent.
+pub const TOPOLOGY_PENALTY_RANGE: (f64, f64) = (1.0, 5.0);
+/// Most optimality-criteria iterations a topology optimization may run.
+pub const MAX_TOPOLOGY_ITERATIONS: u32 = 100;
+/// Largest explicit sensitivity filter radius (m).
+pub const MAX_TOPOLOGY_FILTER_RADIUS_M: f64 = 10.0;
+/// Message a topology optimization on a multi-body or shell study returns.
+pub const TOPOLOGY_NEEDS_SINGLE_SOLID: &str =
+    "topology optimization needs a single-body solid study: remove the extra bodies and the shell idealization, or use a Static study";
+/// Message a topology optimization solve returns when the study has no mechanical load.
+pub const TOPOLOGY_NEEDS_LOADS: &str =
+    "topology optimization needs at least one mechanical load: the layout is made stiffest against the applied loads";
+/// Message a topology optimization solve returns when the study has no support.
+pub const TOPOLOGY_NEEDS_SUPPORTS: &str =
+    "topology optimization needs at least one support (fixed, displacement, frictionless, symmetry or cylindrical)";
+
 /// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
 /// thermal-stress study ends in a static stress solve, so it converges like a static one.
 #[must_use]
@@ -175,6 +198,7 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::NonlinearStatic { .. } => Some(CONVERGE_NONLINEAR_REFUSAL),
         WireAnalysisType::TransientThermal { .. } => Some(CONVERGE_TRANSIENT_REFUSAL),
         WireAnalysisType::Harmonic { .. } => Some(CONVERGE_HARMONIC_REFUSAL),
+        WireAnalysisType::TopologyOpt { .. } => Some(CONVERGE_TOPOLOGY_REFUSAL),
     }
 }
 
@@ -217,7 +241,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("settings")
         .doc_only()
@@ -272,6 +296,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SWEEP_CONTRACT)
         .output(output_schema_for::<SimSweepResult>)
         .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir? -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
+    CommandSpec::new(optimize::OPTIMIZE_CMD, "Design Optimizer", solidcraft_engine::checked!("sim.optimize", optimize::run_optimize))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&OPTIMIZE_CONTRACT)
+        .output(output_schema_for::<SimOptimizeResult>)
+        .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir? -> report {study_id, study_name, variables, units, objective, constraints, evaluations: [{iteration, values, expressions, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is rebuilt and solved in a copy of the design; the design itself is never changed: apply the best values with parameters.change)"),
 ];
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
@@ -623,6 +654,9 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, .. } => {
             return validate_harmonic(cmd, *start_hz, *stop_hz, *points, *damping_ratio);
         }
+        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+            return validate_topology(cmd, *volume_fraction, *penalty, *filter_radius_m, *max_iterations);
+        }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
     };
     if !(1..=MAX_MODAL_MODES).contains(modes) {
@@ -718,6 +752,31 @@ fn validate_harmonic(cmd: &str, start_hz: f64, stop_hz: f64, points: u32, dampin
     Ok(())
 }
 
+/// Topology optimization settings: a kept volume fraction in `(0.05, 0.95]`, a penalty in
+/// `[1, 5]`, a filter radius in `[0, 10]` m (`0` picks one from the mesh) and
+/// `1..=`[`MAX_TOPOLOGY_ITERATIONS`] iterations. Loads and supports may still be empty here;
+/// [`check_analysis_ready`] refuses an unloaded or unsupported solve.
+fn validate_topology(cmd: &str, volume_fraction: f64, penalty: f64, filter_radius_m: f64, max_iterations: u32) -> Result<()> {
+    let (lo, hi) = TOPOLOGY_VOLUME_FRACTION_RANGE;
+    if !volume_fraction.is_finite() || volume_fraction <= lo || volume_fraction > hi {
+        return Err(bad(cmd, format!("`analysis.volume_fraction` must be finite and in ({lo}, {hi}]")));
+    }
+    let (lo, hi) = TOPOLOGY_PENALTY_RANGE;
+    if !penalty.is_finite() || !(lo..=hi).contains(&penalty) {
+        return Err(bad(cmd, format!("`analysis.penalty` must be finite and in [{lo}, {hi}]")));
+    }
+    if !filter_radius_m.is_finite() || !(0.0..=MAX_TOPOLOGY_FILTER_RADIUS_M).contains(&filter_radius_m) {
+        return Err(bad(
+            cmd,
+            format!("`analysis.filter_radius_m` must be finite and in [0, {MAX_TOPOLOGY_FILTER_RADIUS_M}] m (0 picks one from the mesh)"),
+        ));
+    }
+    if !(1..=MAX_TOPOLOGY_ITERATIONS).contains(&max_iterations) {
+        return Err(bad(cmd, format!("`analysis.max_iterations` must be in 1..={MAX_TOPOLOGY_ITERATIONS}")));
+    }
+    Ok(())
+}
+
 fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_non_empty_text(cmd, "id", &study.id)?;
     validate_non_empty_text(cmd, "name", &study.name)?;
@@ -732,6 +791,9 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_study_bodies(cmd, &study.bodies)?;
     validate_ties(cmd, &study.ties, study.bodies.len())?;
     validate_contacts(cmd, &study.contacts, study.bodies.len(), &study.analysis)?;
+    if study.analysis.is_topology() && (study.is_multibody() || study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())) {
+        return Err(bad(cmd, TOPOLOGY_NEEDS_SINGLE_SOLID));
+    }
     if let Some(fatigue) = &study.fatigue {
         validate_fatigue(cmd, fatigue, &study.analysis)?;
     }
@@ -1495,6 +1557,19 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
     if study.analysis.is_transient_thermal() {
         return check_transient_ready(study, material);
+    }
+    if study.analysis.is_topology() {
+        if !study.loads.iter().any(|l| !l.is_thermal()) {
+            return Err(invalid_input(TOPOLOGY_NEEDS_LOADS, Some(&study.name), "Add a force, pressure or other load to the study, then solve again"));
+        }
+        if !study.constraints.iter().any(|c| !matches!(c, WireConstraint::Temperature { .. })) {
+            return Err(invalid_input(
+                TOPOLOGY_NEEDS_SUPPORTS,
+                Some(&study.name),
+                "Add a fixed support or another structural support, then solve again",
+            ));
+        }
+        return Ok(());
     }
     if study.analysis.is_harmonic() {
         if !study.loads.iter().any(|l| !l.is_thermal()) {
@@ -3362,5 +3437,99 @@ mod tests {
         let bad = json!([{"key": k1, "label": "Block", "shell": {"thickness_m": f64::INFINITY}}, {"key": k2}]);
         assert!(s.execute("sim.study.update", &json!({"id": "pair", "bodies": bad})).is_err());
         assert_eq!(studies(&s)[0], study);
+    }
+
+    #[test]
+    fn topology_studies_store_defaults_validate_and_need_loads_and_supports() {
+        let mut s = bar_session();
+        let created =
+            s.execute("sim.study.create", &json!({"id": "topo", "name": "Topo", "body": "Bar", "analysis": {"kind": "topology_opt"}})).unwrap();
+        assert_eq!(created["study"]["analysis"]["kind"], json!("topology_opt"));
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::topology_default());
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "topo", "analysis": {"kind": "topology_opt", "volume_fraction": 0.95, "penalty": 5.0, "filter_radius_m": 0.003, "max_iterations": 100}}),
+        )
+        .unwrap();
+        assert_eq!(
+            studies(&s)[0].analysis,
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.95, penalty: 5.0, filter_radius_m: 0.003, max_iterations: 100 }
+        );
+        s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "topology_opt", "penalty": 1.0, "max_iterations": 1}})).unwrap();
+        let before = studies(&s);
+        let topo = |extra: Value| {
+            let mut a = json!({"kind": "topology_opt"});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let hostile = [
+            topo(json!({"volume_fraction": 0.05})),
+            topo(json!({"volume_fraction": 0.0})),
+            topo(json!({"volume_fraction": -0.4})),
+            topo(json!({"volume_fraction": 0.96})),
+            topo(json!({"volume_fraction": "half"})),
+            topo(json!({"penalty": 0.99})),
+            topo(json!({"penalty": 5.01})),
+            topo(json!({"filter_radius_m": -0.001})),
+            topo(json!({"filter_radius_m": 11.0})),
+            topo(json!({"max_iterations": 0})),
+            topo(json!({"max_iterations": 101})),
+            topo(json!({"max_iterations": -1})),
+            json!({"shell": {"thickness_m": 0.002}}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("topo");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        let nan_cases: [fn(&mut FeaStudy); 4] = [
+            |st| st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: f64::NAN, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 },
+            |st| {
+                st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: f64::INFINITY, filter_radius_m: 0.0, max_iterations: 25 }
+            },
+            |st| st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: f64::NAN, max_iterations: 25 },
+            |st| {
+                st.bodies = vec![
+                    serde_json::from_value(json!({"key": {"definition": "a"}})).unwrap(),
+                    serde_json::from_value(json!({"key": {"definition": "b"}})).unwrap(),
+                ]
+            },
+        ];
+        for (i, case) in nan_cases.iter().enumerate() {
+            let mut st = before[0].clone();
+            case(&mut st);
+            assert!(validate_study("t", &st).is_err(), "case {i}");
+        }
+        let mut multi = before[0].clone();
+        multi.bodies = vec![serde_json::from_value(json!({"key": {"definition": "a"}})).unwrap()];
+        assert!(validate_study("t", &multi).unwrap_err().to_string().contains("single-body solid"));
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+
+        // Ready to solve only with a mechanical load and a structural support.
+        let mut st = before[0].clone();
+        assert_eq!(check_analysis_ready(&st, &st.material).unwrap_err().message, TOPOLOGY_NEEDS_LOADS);
+        let err = s.execute("sim.solve", &json!({"study_id": "topo", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("mechanical load"), "refused before the worker: {err}");
+        st.loads.push(WireLoad::ForceOnFaces {
+            name: "Push".into(),
+            face_names: vec!["F1:+x".into()],
+            face_refs: Vec::new(),
+            force_n: [0.0, 0.0, -10.0],
+        });
+        assert_eq!(check_analysis_ready(&st, &st.material).unwrap_err().message, TOPOLOGY_NEEDS_SUPPORTS);
+        st.constraints = serde_json::from_str(r#"[{"kind":"temperature","name":"Hot","face_names":["F1:-x"],"temperature_c":80.0}]"#).unwrap();
+        assert_eq!(check_analysis_ready(&st, &st.material).unwrap_err().message, TOPOLOGY_NEEDS_SUPPORTS, "a temperature is no support");
+        st.constraints = serde_json::from_str(BASE_BC).unwrap();
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+
+        // Mesh convergence refuses a topology study.
+        assert_eq!(converge_refusal(&WireAnalysisType::topology_default()), Some(CONVERGE_TOPOLOGY_REFUSAL));
+        let err = s.execute("sim.converge", &json!({"study_id": "topo", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("topology optimization"), "{err}");
+        // Switching back to static keeps working.
+        s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "static"}})).unwrap();
+        assert!(studies(&s)[0].analysis.is_static());
     }
 }

@@ -43,15 +43,22 @@ pub fn list_user_parameters(doc: &Document) -> Vec<(String, String, String)> {
 }
 
 fn user_parameters(doc: &Document) -> Vec<SweepParameter> {
+    user_parameter_values(doc).into_iter().map(|(p, _)| p).collect()
+}
+
+/// The design's numeric user parameters with each one's current value in its own unit (when it
+/// evaluates), in table order.
+#[must_use]
+pub fn user_parameter_values(doc: &Document) -> Vec<(SweepParameter, Option<f64>)> {
     doc.param_completion_rows_with(None)
         .into_iter()
         .filter(|r| r.source == "user" && !r.read_only && r.text.is_none() && r.unit != solidcraft_doc::text_params::TEXT_UNIT)
-        .map(|r| SweepParameter { name: r.name, expression: r.expression, unit: r.unit })
+        .map(|r| (SweepParameter { name: r.name, expression: r.expression, unit: r.unit }, r.display_value.filter(|v| v.is_finite())))
         .collect()
 }
 
 /// `value` rounded to [`SWEEP_DECIMALS`] places, `-0` read as `0`.
-fn tidy(value: f64) -> f64 {
+pub(crate) fn tidy(value: f64) -> f64 {
     let text = format!("{value:.SWEEP_DECIMALS$}");
     let tidied = text.parse::<f64>().unwrap_or(value);
     if tidied == 0.0 { 0.0 } else { tidied }
@@ -138,7 +145,7 @@ fn plan(doc: &Document, study_id: &str, parameter: &str) -> std::result::Result<
 
 /// The design's mass over the prepared bodies: each body's CAD volume (a single body's meshed
 /// volume when the kernel gave none) times its density. `None` when a density or volume is unknown.
-fn study_mass_kg(prepared: &PreparedStudy, summary: &WireResultSummary) -> Option<f64> {
+pub(crate) fn study_mass_kg(prepared: &PreparedStudy, summary: &WireResultSummary) -> Option<f64> {
     let single = prepared.rest.is_empty();
     let mut total = 0.0;
     for body in prepared.bodies() {
@@ -155,12 +162,15 @@ fn finite(v: f64) -> Option<f64> {
 }
 
 /// Fill `point`'s headline metrics from a completed solve of `study`.
-fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedStudy, completed: &CompletedSolve) {
+pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedStudy, completed: &CompletedSolve) {
     let summary = &completed.summary;
     point.solve_hash = Some(completed.staleness.solve_hash.clone());
     point.mass_kg = study_mass_kg(prepared, summary);
     match study.analysis {
-        WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::NonlinearStatic { .. } => {
+        WireAnalysisType::Static
+        | WireAnalysisType::ThermalStress { .. }
+        | WireAnalysisType::NonlinearStatic { .. }
+        | WireAnalysisType::TopologyOpt { .. } => {
             point.max_displacement_m = finite(summary.max_displacement_m);
             point.max_von_mises_pa = finite(summary.max_von_mises_pa);
             point.min_safety_factor = summary.min_safety_factor.and_then(finite);
@@ -185,7 +195,7 @@ fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedS
 }
 
 /// Why the features that failed a parameter change failed, if any did.
-fn rebuild_errors(reply: &Value) -> Option<String> {
+pub(crate) fn rebuild_errors(reply: &Value) -> Option<String> {
     let errors = reply.get("errors")?.as_array()?;
     let lines: Vec<String> = errors
         .iter()

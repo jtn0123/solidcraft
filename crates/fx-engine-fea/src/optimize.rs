@@ -1,0 +1,930 @@
+//! Design optimization (`sim.optimize`): search one to four user parameters within their bounds
+//! for the design that best meets an objective (least mass, displacement or stress, or the highest
+//! first natural frequency) while respecting optional limits (safety factor, displacement,
+//! stress, frequency).
+//!
+//! Like the parametric sweep ([`crate::sweep`]), every design is rebuilt and solved in a scratch
+//! copy of the design ([`Session::scratch`]): the open design, its parameters, its undo history
+//! and its saved state are never touched. The caller applies the winning values explicitly (the
+//! panel's Apply Optimal button runs undoable `parameters.change` commands).
+//!
+//! The search is deterministic and derivative-free, in box coordinates normalised to `[0, 1]`
+//! per variable:
+//! - one variable: a golden-section search over the whole range, which closes in on the best
+//!   design (often the edge of a constraint) in about ten evaluations, then checks the range end
+//!   it narrowed towards;
+//! - two to four variables: a Hooke–Jeeves pattern search from the starting design, probing
+//!   `±step` along each axis, accelerating along improving directions and halving the step
+//!   (`0.25 → 0.125 → … `) until it falls below [`MIN_STEP`] or the evaluation budget runs out.
+//!
+//! Designs are ranked lexicographically: a feasible design (every limit met) always beats an
+//! infeasible one; feasible designs rank by objective, infeasible ones by their relative
+//! constraint violation. [`optimize_from_json`] runs the same search from a document's JSON, so
+//! the panel can run it off the window thread.
+
+use fx_fea_types::{
+    DEFAULT_OPTIMIZE_EVALS, FeaStudy, MAX_OPTIMIZE_EVALS, MAX_OPTIMIZE_VARS, OptimizeConstraints, OptimizeObjective, OptimizePoint, OptimizeReport,
+    OptimizeVariable, SweepPoint, WireAnalysisType,
+};
+use serde_json::{Value, json};
+use solidcraft_doc::Document;
+use solidcraft_engine::params::bad;
+use solidcraft_engine::{Result, Session};
+
+use crate::schema::{SimOptimizeParams, SimOptimizeResult};
+use crate::sweep::{SweepParameter, rebuild_errors, record_metrics, sweep_expression, tidy, user_parameter_values};
+use crate::worker::{CancelHandle, SolveFailure};
+use crate::{default_exchange_tolerance, load_studies, prepare_study, solve_error, solve_prepared, validate_path_text, validate_study};
+
+/// The optimize command's id.
+pub(crate) const OPTIMIZE_CMD: &str = "sim.optimize";
+/// Largest magnitude a variable bound may have.
+const MAX_BOUND_MAGNITUDE: f64 = 1e9;
+/// Largest value a constraint limit may name.
+const MAX_LIMIT: f64 = 1e15;
+/// Fewest evaluations an optimization may be given.
+pub const MIN_OPTIMIZE_EVALS: usize = 2;
+/// First pattern-search step, as a share of each variable's range.
+pub const INITIAL_STEP: f64 = 0.25;
+/// The search has converged once its step (or golden-section bracket) is narrower than this
+/// share of each variable's range.
+pub const MIN_STEP: f64 = 0.02;
+/// Violation a design that could not be rebuilt or solved carries (finite, so reports serialise).
+pub const FAILED_PENALTY: f64 = 1e6;
+/// Violation added when the study gave no value for the objective or a constrained metric.
+const MISSING_METRIC_PENALTY: f64 = 1.0;
+/// `1 / φ`, the golden-section ratio.
+const INV_PHI: f64 = 0.618_033_988_749_894_9;
+/// Grid normalised coordinates are compared on, so a repeated design is not solved twice.
+const KEY_SCALE: f64 = 1e9;
+
+/// How one evaluated design ranks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Merit {
+    /// Every limit holds and the objective is known.
+    pub feasible: bool,
+    /// Relative constraint violation (`0` when feasible).
+    pub violation: f64,
+    /// The objective metric, if known.
+    pub objective: Option<f64>,
+}
+
+impl Merit {
+    /// The merit of a scored point.
+    #[must_use]
+    pub fn of(point: &OptimizePoint) -> Self {
+        Self { feasible: point.feasible, violation: point.penalty, objective: point.objective_value }
+    }
+}
+
+/// `true` when `a` ranks strictly better than `b`: feasible beats infeasible; among feasible
+/// designs the better objective wins (lower, or higher when `maximize`); among infeasible ones
+/// the smaller violation wins, then the better objective.
+#[must_use]
+pub fn ranks_better(a: &Merit, b: &Merit, maximize: bool) -> bool {
+    let objective_better = || match (a.objective, b.objective) {
+        (Some(x), Some(y)) => {
+            if maximize {
+                x > y
+            } else {
+                x < y
+            }
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
+    match (a.feasible, b.feasible) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => objective_better(),
+        (false, false) => a.violation < b.violation || (!(a.violation > b.violation) && objective_better()),
+    }
+}
+
+/// The relative violation of `constraints` by `point`'s metrics (`0` when every limit holds). A
+/// limit whose metric the study did not give counts as violated by [`MISSING_METRIC_PENALTY`].
+#[must_use]
+pub fn constraint_violation(point: &OptimizePoint, constraints: &OptimizeConstraints) -> f64 {
+    let below = |target: f64, value: Option<f64>| match value.filter(|v| v.is_finite()) {
+        Some(v) => ((target - v) / target.max(1e-6)).max(0.0),
+        None => MISSING_METRIC_PENALTY,
+    };
+    let above = |limit: f64, floor: f64, value: Option<f64>| match value.filter(|v| v.is_finite()) {
+        Some(v) => ((v - limit) / limit.max(floor)).max(0.0),
+        None => MISSING_METRIC_PENALTY,
+    };
+    let mut v = 0.0;
+    if let Some(target) = constraints.min_safety_factor {
+        v += below(target, point.min_safety_factor);
+    }
+    if let Some(limit) = constraints.max_displacement_m {
+        v += above(limit, 1e-12, point.max_displacement_m);
+    }
+    if let Some(limit) = constraints.max_von_mises_pa {
+        v += above(limit, 1e-6, point.max_von_mises_pa);
+    }
+    if let Some(target) = constraints.min_first_freq_hz {
+        v += below(target, point.first_freq_hz);
+    }
+    v
+}
+
+/// Fill `point`'s objective, violation and feasibility from its metrics.
+pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, constraints: &OptimizeConstraints) {
+    if point.error.is_some() {
+        point.objective_value = None;
+        point.penalty = FAILED_PENALTY;
+        point.feasible = false;
+        return;
+    }
+    point.objective_value = objective.metric(point);
+    let mut violation = constraint_violation(point, constraints);
+    if point.objective_value.is_none() {
+        violation += MISSING_METRIC_PENALTY;
+    }
+    point.penalty = violation;
+    point.feasible = violation <= 0.0;
+}
+
+/// Index of the best of `points`, if any.
+#[must_use]
+pub fn best_index(points: &[OptimizePoint], maximize: bool) -> Option<usize> {
+    let mut best: Option<(usize, Merit)> = None;
+    for (i, p) in points.iter().enumerate() {
+        let m = Merit::of(p);
+        if best.as_ref().is_none_or(|(_, b)| ranks_better(&m, b, maximize)) {
+            best = Some((i, m));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Why a search step stopped.
+enum Halt {
+    /// The evaluation budget is spent.
+    Budget,
+    /// The evaluation failed for good (cancelled).
+    Abort(SolveFailure),
+}
+
+/// The search's view of the designs: memoised, budgeted evaluation in normalised coordinates.
+struct Probe<'a> {
+    evaluate: &'a mut dyn FnMut(&[f64]) -> std::result::Result<Merit, SolveFailure>,
+    memo: Vec<(Vec<i64>, Merit)>,
+    budget: usize,
+    used: usize,
+    maximize: bool,
+}
+
+impl Probe<'_> {
+    /// The merit of the design at `u` (clamped to the box), evaluating it only the first time.
+    fn at(&mut self, u: &[f64]) -> std::result::Result<Merit, Halt> {
+        let u: Vec<f64> = u.iter().map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }).collect();
+        // Rounded to a fine grid: the cast saturates and is exact for values in [0, 1e9].
+        let key: Vec<i64> = u.iter().map(|v| (v * KEY_SCALE).round() as i64).collect();
+        if let Some((_, m)) = self.memo.iter().find(|(k, _)| *k == key) {
+            return Ok(*m);
+        }
+        if self.used >= self.budget {
+            return Err(Halt::Budget);
+        }
+        self.used += 1;
+        let m = (self.evaluate)(&u).map_err(Halt::Abort)?;
+        self.memo.push((key, m));
+        Ok(m)
+    }
+
+    fn better(&self, a: &Merit, b: &Merit) -> bool {
+        ranks_better(a, b, self.maximize)
+    }
+}
+
+/// Run the search over `dims` normalised variables from `start`, evaluating at most `budget`
+/// designs. `Ok(true)` when it converged (its step fell below [`MIN_STEP`]) before the budget ran
+/// out; `Err` only when an evaluation aborted (cancelled).
+///
+/// # Errors
+/// The first aborting evaluation's failure.
+pub fn search(
+    start: &[f64],
+    budget: usize,
+    maximize: bool,
+    evaluate: &mut dyn FnMut(&[f64]) -> std::result::Result<Merit, SolveFailure>,
+) -> std::result::Result<bool, SolveFailure> {
+    let mut probe = Probe { evaluate, memo: Vec::new(), budget, used: 0, maximize };
+    let outcome = if start.len() == 1 { golden_section(&mut probe, start) } else { pattern_search(&mut probe, start) };
+    match outcome {
+        Ok(converged) => Ok(converged),
+        Err(Halt::Budget) => Ok(false),
+        Err(Halt::Abort(fail)) => Err(fail),
+    }
+}
+
+/// One variable: evaluate the start, then golden-section search `[0, 1]` down to [`MIN_STEP`],
+/// then try the range end the bracket never left (the optimum may sit on a bound).
+fn golden_section(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool, Halt> {
+    p.at(start)?;
+    let (mut a, mut b) = (0.0_f64, 1.0_f64);
+    let (mut left_moved, mut right_moved) = (false, false);
+    let mut c = b - INV_PHI * (b - a);
+    let mut d = a + INV_PHI * (b - a);
+    let mut fc = p.at(&[c])?;
+    let mut fd = p.at(&[d])?;
+    while b - a > MIN_STEP {
+        if p.better(&fd, &fc) {
+            a = c;
+            left_moved = true;
+            c = d;
+            fc = fd;
+            d = a + INV_PHI * (b - a);
+            fd = p.at(&[d])?;
+        } else {
+            b = d;
+            right_moved = true;
+            d = c;
+            fd = fc;
+            c = b - INV_PHI * (b - a);
+            fc = p.at(&[c])?;
+        }
+    }
+    for (moved, end) in [(left_moved, 0.0), (right_moved, 1.0)] {
+        if !moved {
+            match p.at(&[end]) {
+                Ok(_) | Err(Halt::Budget) => {}
+                Err(abort) => return Err(abort),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Two to four variables: Hooke–Jeeves pattern search with step halving.
+fn pattern_search(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool, Halt> {
+    let mut base: Vec<f64> = start.iter().map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }).collect();
+    let mut f_base = p.at(&base)?;
+    let mut step = INITIAL_STEP;
+    while step >= MIN_STEP {
+        let (x, fx) = explore(p, &base, f_base, step)?;
+        if !p.better(&fx, &f_base) {
+            step *= 0.5;
+            continue;
+        }
+        // Pattern moves: keep stepping along the improving direction while it pays.
+        let (mut prev, mut cur, mut f_cur) = (base, x, fx);
+        loop {
+            let pattern: Vec<f64> = cur.iter().zip(&prev).map(|(c, b)| (2.0 * c - b).clamp(0.0, 1.0)).collect();
+            let f_pattern = p.at(&pattern)?;
+            let (next, f_next) = explore(p, &pattern, f_pattern, step)?;
+            if p.better(&f_next, &f_cur) {
+                prev = cur;
+                cur = next;
+                f_cur = f_next;
+            } else {
+                break;
+            }
+        }
+        base = cur;
+        f_base = f_cur;
+    }
+    Ok(true)
+}
+
+/// Exploratory moves around `start`: along each axis try `+step`, then `-step`, keeping the
+/// first that improves.
+fn explore(p: &mut Probe<'_>, start: &[f64], f_start: Merit, step: f64) -> std::result::Result<(Vec<f64>, Merit), Halt> {
+    let mut x = start.to_vec();
+    let mut fx = f_start;
+    for axis in 0..x.len() {
+        for dir in [1.0, -1.0] {
+            let mut trial = x.clone();
+            let Some(slot) = trial.get_mut(axis) else { continue };
+            let moved = (*slot + dir * step).clamp(0.0, 1.0);
+            if (moved - *slot).abs() < 1e-12 {
+                continue;
+            }
+            *slot = moved;
+            let f_trial = p.at(&trial)?;
+            if p.better(&f_trial, &fx) {
+                x = trial;
+                fx = f_trial;
+                break;
+            }
+        }
+    }
+    Ok((x, fx))
+}
+
+/// What an optimization runs: the study, the driven parameters and the search settings.
+struct OptimizePlan {
+    study: FeaStudy,
+    parameters: Vec<SweepParameter>,
+    variables: Vec<OptimizeVariable>,
+    /// The starting design in normalised coordinates.
+    start: Vec<f64>,
+    objective: OptimizeObjective,
+    constraints: OptimizeConstraints,
+    budget: usize,
+}
+
+/// The analyses whose solve reports displacement, stress and safety factor.
+fn reports_stress(analysis: &WireAnalysisType) -> bool {
+    matches!(analysis, WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::NonlinearStatic { .. })
+}
+
+/// Refuse an objective or limit the study's analysis never reports.
+fn check_fit(study: &FeaStudy, objective: OptimizeObjective, constraints: &OptimizeConstraints) -> std::result::Result<(), String> {
+    let analysis = &study.analysis;
+    if analysis.is_topology() {
+        return Err("a topology optimization study cannot be parameter-optimized: optimize a Static or Modal study".into());
+    }
+    let stress_wanted = matches!(objective, OptimizeObjective::MinimizeDisplacement | OptimizeObjective::MinimizeStress)
+        || constraints.min_safety_factor.is_some()
+        || constraints.max_displacement_m.is_some()
+        || constraints.max_von_mises_pa.is_some();
+    if stress_wanted && !reports_stress(analysis) {
+        return Err("displacement, stress and safety factor need a Static, Thermal Stress or Nonlinear Static study".into());
+    }
+    let frequency_wanted = objective == OptimizeObjective::MaximizeFirstFrequency || constraints.min_first_freq_hz.is_some();
+    if frequency_wanted && !analysis.is_modal() {
+        return Err("the first natural frequency needs a Modal study".into());
+    }
+    Ok(())
+}
+
+/// Every limit set is a finite positive number.
+fn check_constraints(constraints: &OptimizeConstraints) -> std::result::Result<(), String> {
+    let limits = [
+        ("min_safety_factor", constraints.min_safety_factor),
+        ("max_displacement_m", constraints.max_displacement_m),
+        ("max_von_mises_pa", constraints.max_von_mises_pa),
+        ("min_first_freq_hz", constraints.min_first_freq_hz),
+    ];
+    for (field, limit) in limits {
+        if let Some(v) = limit
+            && (!v.is_finite() || v <= 0.0 || v > MAX_LIMIT)
+        {
+            return Err(format!("`constraints.{field}` must be a finite positive number of at most {MAX_LIMIT:e}"));
+        }
+    }
+    Ok(())
+}
+
+/// The stored, valid study `study_id`, the driven user parameters and the starting design.
+fn plan(
+    doc: &Document,
+    study_id: &str,
+    variables: &[OptimizeVariable],
+    objective: OptimizeObjective,
+    constraints: &OptimizeConstraints,
+    max_evaluations: Option<u32>,
+) -> std::result::Result<OptimizePlan, String> {
+    if study_id.trim().is_empty() {
+        return Err("`study_id` must not be empty".into());
+    }
+    if variables.is_empty() || variables.len() > MAX_OPTIMIZE_VARS {
+        return Err(format!("`variables` must list 1 to {MAX_OPTIMIZE_VARS} parameters"));
+    }
+    let budget = match max_evaluations {
+        None => DEFAULT_OPTIMIZE_EVALS,
+        Some(n) => {
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            if !(MIN_OPTIMIZE_EVALS..=MAX_OPTIMIZE_EVALS).contains(&n) {
+                return Err(format!("`max_evaluations` must be in {MIN_OPTIMIZE_EVALS}..={MAX_OPTIMIZE_EVALS}"));
+            }
+            n
+        }
+    };
+    check_constraints(constraints)?;
+    let study = load_studies(doc).studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| format!("no study `{study_id}`"))?;
+    validate_study(OPTIMIZE_CMD, &study).map_err(|e| e.to_string())?;
+    check_fit(&study, objective, constraints)?;
+    let available = user_parameter_values(doc);
+    let mut parameters = Vec::with_capacity(variables.len());
+    let mut start = Vec::with_capacity(variables.len());
+    for (i, var) in variables.iter().enumerate() {
+        if var.name.trim().is_empty() {
+            return Err("every variable needs a parameter `name`".into());
+        }
+        if variables.iter().take(i).any(|other| other.name == var.name) {
+            return Err(format!("parameter `{}` is listed twice", var.name));
+        }
+        let finite = |v: f64| v.is_finite() && v.abs() <= MAX_BOUND_MAGNITUDE;
+        if !finite(var.min) || !finite(var.max) {
+            return Err(format!("`{}`: `min` and `max` must be finite numbers of at most {MAX_BOUND_MAGNITUDE:e} in magnitude", var.name));
+        }
+        if var.min >= var.max {
+            return Err(format!("`{}`: `min` must be less than `max`", var.name));
+        }
+        let Some((parameter, current)) = available.iter().find(|(p, _)| p.name == var.name) else {
+            return Err(format!("no numeric user parameter `{}` (parameters.list with filter `user`)", var.name));
+        };
+        let span = var.max - var.min;
+        let initial = match var.initial {
+            Some(v) if !v.is_finite() || v < var.min || v > var.max => {
+                return Err(format!("`{}`: `initial` must lie within [`min`, `max`]", var.name));
+            }
+            Some(v) => v,
+            None => current.filter(|v| (var.min..=var.max).contains(v)).unwrap_or(var.min + 0.5 * span),
+        };
+        start.push(((initial - var.min) / span).clamp(0.0, 1.0));
+        parameters.push(parameter.clone());
+    }
+    Ok(OptimizePlan { study, parameters, variables: variables.to_vec(), start, objective, constraints: constraints.clone(), budget })
+}
+
+/// The parameter values (each tidied, in its own unit) of normalised design `u`.
+fn values_at(variables: &[OptimizeVariable], u: &[f64]) -> Vec<f64> {
+    variables.iter().zip(u).map(|(var, t)| tidy((var.min + t.clamp(0.0, 1.0) * (var.max - var.min)).clamp(var.min, var.max))).collect()
+}
+
+/// One design, in a fresh scratch copy of `base`. `Ok` carries the scored point (perhaps
+/// failed); `Err` stops the whole optimization (cancelled).
+fn evaluate_design(
+    base: &Session,
+    plan: &OptimizePlan,
+    iteration: u32,
+    values: Vec<f64>,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    cancel: Option<&CancelHandle>,
+) -> std::result::Result<OptimizePoint, SolveFailure> {
+    let expressions: Vec<String> = plan.parameters.iter().zip(&values).map(|(p, v)| sweep_expression(*v, &p.unit)).collect();
+    let mut point = solve_design(base, plan, iteration, values, expressions, worker_bin, cache_dir, cancel)?;
+    score_point(&mut point, plan.objective, &plan.constraints);
+    Ok(point)
+}
+
+/// Rebuild the design with `expressions` and solve it; metrics unscored.
+fn solve_design(
+    base: &Session,
+    plan: &OptimizePlan,
+    iteration: u32,
+    values: Vec<f64>,
+    expressions: Vec<String>,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    cancel: Option<&CancelHandle>,
+) -> std::result::Result<OptimizePoint, SolveFailure> {
+    let mut trial = base.scratch();
+    let mut last_reply = Value::Null;
+    for (parameter, expression) in plan.parameters.iter().zip(&expressions) {
+        match trial.execute("parameters.change", &json!({"name": parameter.name, "expression": expression})) {
+            Ok(reply) => last_reply = reply,
+            Err(e) => return Ok(OptimizePoint::failed(iteration, values, expressions, e.to_string())),
+        }
+    }
+    // Only the final rebuild matters: an intermediate combination may fail on its own.
+    if let Some(why) = rebuild_errors(&last_reply) {
+        return Ok(OptimizePoint::failed(iteration, values, expressions, why));
+    }
+    let doc_json = trial.doc.to_json();
+    drop(trial);
+    let solved = prepare_study(&doc_json, &plan.study, default_exchange_tolerance(), worker_bin, cancel).and_then(|prepared| {
+        let completed = solve_prepared(&prepared, &plan.study, worker_bin, cache_dir, false, false, cancel, None)?;
+        Ok((prepared, completed))
+    });
+    match solved {
+        Ok((prepared, completed)) => {
+            let mut metrics = SweepPoint::new(0.0, "");
+            record_metrics(&mut metrics, &plan.study, &prepared, &completed);
+            let mut point = OptimizePoint::new(iteration, values, expressions);
+            point.mass_kg = metrics.mass_kg;
+            point.max_displacement_m = metrics.max_displacement_m;
+            point.max_von_mises_pa = metrics.max_von_mises_pa;
+            point.min_safety_factor = metrics.min_safety_factor;
+            point.first_freq_hz = metrics.first_freq_hz;
+            point.cached = completed.cached;
+            Ok(point)
+        }
+        Err(fail) if fail.is_cancelled() => Err(fail),
+        Err(fail) => Ok(OptimizePoint::failed(iteration, values, expressions, fail.to_string())),
+    }
+}
+
+/// Hears each finished design: its index, the design and the best design so far.
+pub type OnDesign<'a> = &'a mut dyn FnMut(usize, &OptimizePoint, Option<&OptimizePoint>);
+
+/// Optimize `plan` on copies of `base`. A missing worker stops before the first design; a design
+/// that fails to rebuild, mesh or solve is recorded (infeasible) and the search goes on.
+fn run_plan(
+    base: &Session,
+    plan: OptimizePlan,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    cancel: Option<&CancelHandle>,
+    mut on_point: Option<OnDesign<'_>>,
+) -> std::result::Result<OptimizeReport, SolveFailure> {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::worker::require_worker_info(worker_bin)?;
+    let maximize = plan.objective.maximizes();
+    let mut evaluations: Vec<OptimizePoint> = Vec::with_capacity(plan.budget);
+    let converged = {
+        let mut evaluate = |u: &[f64]| -> std::result::Result<Merit, SolveFailure> {
+            if cancel.is_some_and(CancelHandle::is_cancelled) {
+                return Err(SolveFailure::cancelled());
+            }
+            let index = evaluations.len();
+            let iteration = u32::try_from(index).unwrap_or(u32::MAX);
+            let point = evaluate_design(base, &plan, iteration, values_at(&plan.variables, u), worker_bin, cache_dir, cancel)?;
+            let merit = Merit::of(&point);
+            evaluations.push(point);
+            if let Some(report) = on_point.as_mut() {
+                let best = best_index(&evaluations, maximize).and_then(|i| evaluations.get(i));
+                if let Some(latest) = evaluations.last() {
+                    report(index, latest, best);
+                }
+            }
+            Ok(merit)
+        };
+        search(&plan.start, plan.budget, maximize, &mut evaluate)?
+    };
+    let best = best_index(&evaluations, maximize);
+    Ok(OptimizeReport {
+        study_id: plan.study.id,
+        study_name: plan.study.name,
+        units: plan.parameters.iter().map(|p| p.unit.clone()).collect(),
+        variables: plan.variables,
+        objective: plan.objective,
+        constraints: plan.constraints,
+        initial_objective: evaluations.first().and_then(|p| p.objective_value),
+        best_objective: best.and_then(|i| evaluations.get(i)).and_then(|p| p.objective_value),
+        best_index: best,
+        converged,
+        evaluations,
+    })
+}
+
+/// An optimization request: what to optimize and where the worker and cache are.
+#[derive(Debug, Clone, Default)]
+pub struct OptimizeRequest {
+    pub study_id: String,
+    pub variables: Vec<OptimizeVariable>,
+    pub objective: OptimizeObjective,
+    pub constraints: OptimizeConstraints,
+    /// Most designs to evaluate (`None`: [`DEFAULT_OPTIMIZE_EVALS`]).
+    pub max_evaluations: Option<u32>,
+    pub worker_bin: Option<String>,
+    pub cache_dir: Option<String>,
+}
+
+/// Check `request` against the open design `doc` without solving anything: the study, the
+/// parameters and their bounds, the budget, the limits and whether the study reports the
+/// objective (what [`optimize_from_json`] would refuse before its first design).
+///
+/// # Errors
+/// Why the optimization would not start.
+pub fn check_request(doc: &Document, request: &OptimizeRequest) -> std::result::Result<(), String> {
+    plan(doc, &request.study_id, &request.variables, request.objective, &request.constraints, request.max_evaluations).map(|_| ())
+}
+
+/// Run an optimization on the design `doc_json` (a [`Document::to_json`]), safe off the window
+/// thread. `on_point` hears each finished design with its index and the best design so far.
+///
+/// # Errors
+/// An unreadable design, an unknown study or parameter, bad bounds, limits or budget, an
+/// objective the study does not report, a missing worker, or cancellation. Failed designs are not
+/// errors: they carry `error` and rank last.
+pub fn optimize_from_json(
+    doc_json: &str,
+    request: &OptimizeRequest,
+    cancel: Option<&CancelHandle>,
+    on_point: Option<OnDesign<'_>>,
+) -> std::result::Result<OptimizeReport, String> {
+    let doc = Document::from_json(doc_json).map_err(|e| format!("the design could not be read: {e}"))?;
+    let plan = plan(&doc, &request.study_id, &request.variables, request.objective, &request.constraints, request.max_evaluations)?;
+    let base = Session::new(doc);
+    run_plan(&base, plan, request.worker_bin.as_deref(), request.cache_dir.as_deref(), cancel, on_point).map_err(|f| f.to_string())
+}
+
+/// `sim.optimize`: the open design is only read.
+pub(crate) fn run_optimize(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimOptimizeParams = crate::parse_params(OPTIMIZE_CMD, p)?;
+    for (field, path) in [("worker_bin", &params.worker_bin), ("cache_dir", &params.cache_dir)] {
+        if let Some(path) = path {
+            validate_path_text(OPTIMIZE_CMD, field, path)?;
+        }
+    }
+    let plan = plan(&s.doc, &params.study_id, &params.variables, params.objective, &params.constraints, params.max_evaluations)
+        .map_err(|e| bad(OPTIMIZE_CMD, e))?;
+    let report =
+        run_plan(s, plan, params.worker_bin.as_deref(), params.cache_dir.as_deref(), None, None).map_err(|fail| solve_error(OPTIMIZE_CMD, &fail))?;
+    crate::reply(OPTIMIZE_CMD, SimOptimizeResult { report, param_warnings: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_engine::schema::ParamCheck;
+
+    const NO_WORKER: &str = "/nonexistent/fx-fea-optimize-unit/fea-worker";
+
+    /// Score analytic metrics as a solved design would be scored.
+    fn analytic(objective: OptimizeObjective, constraints: &OptimizeConstraints, fill: impl Fn(&mut OptimizePoint)) -> (OptimizePoint, Merit) {
+        let mut point = OptimizePoint::new(0, Vec::new(), Vec::new());
+        fill(&mut point);
+        score_point(&mut point, objective, constraints);
+        let merit = Merit::of(&point);
+        (point, merit)
+    }
+
+    /// Run [`search`] on an analytic design function, returning every evaluated `u` and whether
+    /// it converged.
+    fn run_analytic(
+        start: &[f64],
+        budget: usize,
+        objective: OptimizeObjective,
+        constraints: &OptimizeConstraints,
+        fill: impl Fn(&[f64], &mut OptimizePoint),
+    ) -> (Vec<(Vec<f64>, OptimizePoint)>, bool) {
+        let mut seen: Vec<(Vec<f64>, OptimizePoint)> = Vec::new();
+        let converged = {
+            let mut evaluate = |u: &[f64]| {
+                let (point, merit) = analytic(objective, constraints, |p| fill(u, p));
+                seen.push((u.to_vec(), point));
+                Ok(merit)
+            };
+            search(start, budget, objective.maximizes(), &mut evaluate).unwrap()
+        };
+        (seen, converged)
+    }
+
+    fn best_of(seen: &[(Vec<f64>, OptimizePoint)], maximize: bool) -> &(Vec<f64>, OptimizePoint) {
+        let points: Vec<OptimizePoint> = seen.iter().map(|(_, p)| p.clone()).collect();
+        &seen[best_index(&points, maximize).unwrap()]
+    }
+
+    #[test]
+    fn feasible_always_ranks_above_infeasible() {
+        let feasible_heavy = Merit { feasible: true, violation: 0.0, objective: Some(100.0) };
+        let infeasible_light = Merit { feasible: false, violation: 0.01, objective: Some(0.1) };
+        let infeasible_worse = Merit { feasible: false, violation: 0.5, objective: Some(0.01) };
+        let feasible_light = Merit { feasible: true, violation: 0.0, objective: Some(1.0) };
+        assert!(ranks_better(&feasible_heavy, &infeasible_light, false));
+        assert!(!ranks_better(&infeasible_light, &feasible_heavy, false));
+        assert!(ranks_better(&feasible_light, &feasible_heavy, false));
+        assert!(ranks_better(&feasible_heavy, &feasible_light, true), "maximizing prefers the larger objective");
+        assert!(ranks_better(&infeasible_light, &infeasible_worse, false), "less violation wins among infeasible designs");
+        assert!(!ranks_better(&feasible_light, &feasible_light, false), "ranking is strict");
+        let tie_a = Merit { feasible: false, violation: 0.2, objective: Some(1.0) };
+        let tie_b = Merit { feasible: false, violation: 0.2, objective: Some(2.0) };
+        assert!(ranks_better(&tie_a, &tie_b, false));
+        let unknown = Merit { feasible: true, violation: 0.0, objective: None };
+        assert!(ranks_better(&feasible_heavy, &unknown, false) && !ranks_better(&unknown, &feasible_heavy, false));
+    }
+
+    #[test]
+    fn violations_follow_the_relative_formulae() {
+        let constraints = OptimizeConstraints {
+            min_safety_factor: Some(2.0),
+            max_displacement_m: Some(1e-4),
+            max_von_mises_pa: Some(1e8),
+            min_first_freq_hz: None,
+        };
+        let (p, m) = analytic(OptimizeObjective::MinimizeMass, &constraints, |p| {
+            p.mass_kg = Some(1.0);
+            p.min_safety_factor = Some(1.5);
+            p.max_displacement_m = Some(2e-4);
+            p.max_von_mises_pa = Some(5e7);
+        });
+        assert!((p.penalty - (0.25 + 1.0)).abs() < 1e-12, "{}", p.penalty);
+        assert!(!m.feasible && p.objective_value == Some(1.0));
+        let (p, m) = analytic(OptimizeObjective::MinimizeMass, &constraints, |p| {
+            p.mass_kg = Some(1.0);
+            p.min_safety_factor = Some(2.5);
+            p.max_displacement_m = Some(5e-5);
+            p.max_von_mises_pa = Some(9e7);
+        });
+        assert!(m.feasible && p.penalty == 0.0);
+        // A missing safety factor (no yield strength) counts as a full violation.
+        let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() }, |p| {
+            p.mass_kg = Some(1.0);
+        });
+        assert!((p.penalty - 1.0).abs() < 1e-12 && !p.feasible);
+        let freq = OptimizeConstraints { min_first_freq_hz: Some(100.0), ..Default::default() };
+        let (p, _) = analytic(OptimizeObjective::MaximizeFirstFrequency, &freq, |p| p.first_freq_hz = Some(80.0));
+        assert!((p.penalty - 0.2).abs() < 1e-12 && p.objective_value == Some(80.0));
+        // A missing objective is infeasible; a failed design carries the failure penalty.
+        let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |_| {});
+        assert!(!p.feasible && (p.penalty - 1.0).abs() < 1e-12);
+        let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |p| {
+            p.mass_kg = Some(1.0);
+            p.error = Some("rebuild failed".into());
+        });
+        assert!(!p.feasible && p.penalty == FAILED_PENALTY && p.objective_value.is_none());
+    }
+
+    #[test]
+    fn one_variable_golden_section_finds_the_constraint_edge_quickly() {
+        // A plate whose mass grows with thickness t and whose safety factor is 4 t: the lightest
+        // design with SF >= 2 is t = 0.5 (normalised).
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        let (seen, converged) = run_analytic(&[0.9], 24, OptimizeObjective::MinimizeMass, &constraints, |u, p| {
+            p.mass_kg = Some(1.0 + 3.0 * u[0]);
+            p.min_safety_factor = Some(4.0 * u[0]);
+        });
+        assert!(converged);
+        assert!((8..=13).contains(&seen.len()), "{} evaluations", seen.len());
+        let (u, best) = best_of(&seen, false);
+        assert!(best.feasible && (u[0] - 0.5).abs() < 0.03, "best at {u:?}");
+        assert!((seen[0].0[0] - 0.9).abs() < 1e-12, "the start is evaluated first");
+
+        // Unconstrained least mass sits on the lower bound: the end check finds it exactly.
+        let (seen, converged) = run_analytic(&[0.5], 24, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |u, p| {
+            p.mass_kg = Some(1.0 + u[0]);
+        });
+        assert!(converged);
+        assert_eq!(best_of(&seen, false).0, vec![0.0]);
+
+        // Highest frequency at the upper bound.
+        let (seen, _) = run_analytic(&[0.5], 24, OptimizeObjective::MaximizeFirstFrequency, &OptimizeConstraints::default(), |u, p| {
+            p.first_freq_hz = Some(100.0 + 50.0 * u[0]);
+        });
+        assert_eq!(best_of(&seen, true).0, vec![1.0]);
+    }
+
+    #[test]
+    fn pattern_search_converges_on_smooth_and_constrained_problems() {
+        // A bowl centred at (0.3, 0.7).
+        let (seen, converged) = run_analytic(&[0.5, 0.5], 60, OptimizeObjective::MinimizeStress, &OptimizeConstraints::default(), |u, p| {
+            let (a, b) = (u[0] - 0.3, u[1] - 0.7);
+            p.max_von_mises_pa = Some(1e6 * (1.0 + a * a + 2.0 * b * b));
+        });
+        assert!(converged, "{} evaluations", seen.len());
+        let (u, _) = best_of(&seen, false);
+        assert!((u[0] - 0.3).abs() < 0.04 && (u[1] - 0.7).abs() < 0.04, "best at {u:?}");
+
+        // Least mass of a 2-variable section (mass a + b) with SF = 2 (a + b): best on a + b = 1.
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        let (seen, _) = run_analytic(&[0.9, 0.9], 60, OptimizeObjective::MinimizeMass, &constraints, |u, p| {
+            p.mass_kg = Some(u[0] + u[1]);
+            p.min_safety_factor = Some(2.0 * (u[0] + u[1]));
+        });
+        let (u, best) = best_of(&seen, false);
+        assert!(best.feasible && (u[0] + u[1] - 1.0).abs() < 0.05, "best at {u:?}");
+
+        // Four variables stay inside the box and the budget.
+        let (seen, converged) = run_analytic(&[0.5; 4], 30, OptimizeObjective::MinimizeDisplacement, &OptimizeConstraints::default(), |u, p| {
+            p.max_displacement_m = Some(u.iter().map(|v| (v - 0.8) * (v - 0.8)).sum::<f64>() + 1e-3);
+        });
+        assert!(!converged && seen.len() == 30, "a spent budget stops the search unconverged");
+        assert!(seen.iter().all(|(u, _)| u.len() == 4 && u.iter().all(|v| (0.0..=1.0).contains(v))));
+    }
+
+    #[test]
+    fn the_search_never_solves_a_design_twice_and_stops_on_cancel() {
+        let mut keys: Vec<Vec<i64>> = Vec::new();
+        let mut evaluate = |u: &[f64]| {
+            keys.push(u.iter().map(|v| (v * KEY_SCALE).round() as i64).collect());
+            Ok(Merit { feasible: true, violation: 0.0, objective: Some(1.0) })
+        };
+        // A flat function: every probe ties, so the step halves to convergence.
+        assert!(search(&[0.5, 0.5], 60, false, &mut evaluate).unwrap());
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len(), "a repeated design is served from the memo");
+
+        let mut calls = 0;
+        let mut cancelled = |_: &[f64]| {
+            calls += 1;
+            if calls > 2 { Err(SolveFailure::cancelled()) } else { Ok(Merit { feasible: false, violation: 1.0, objective: None }) }
+        };
+        assert!(search(&[0.5], 24, false, &mut cancelled).unwrap_err().is_cancelled());
+        assert!(search(&[f64::NAN, f64::INFINITY], 5, false, &mut |_| Ok(Merit { feasible: true, violation: 0.0, objective: None })).is_ok());
+    }
+
+    #[test]
+    fn values_are_tidied_and_clamped_to_the_bounds() {
+        let vars = vec![
+            OptimizeVariable { name: "a".into(), min: 0.1, max: 0.3, initial: None },
+            OptimizeVariable { name: "b".into(), min: -5.0, max: 5.0, initial: None },
+        ];
+        assert_eq!(values_at(&vars, &[0.5, 1.0]), vec![0.2, 5.0]);
+        assert_eq!(values_at(&vars, &[-1.0, 2.0]), vec![0.1, 5.0]);
+    }
+
+    fn bar_session() -> Session {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("parameters.add", &json!({"name": "len", "expression": "100 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "width", "expression": "10 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "label", "expression": "ABC", "unit": "text"})).unwrap();
+        s.execute("solid.box", &json!({"length": "len", "width": "width", "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn optimize_refuses_hostile_params_without_touching_the_design() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "modal", "name": "Modal", "body": "Bar", "analysis": {"kind": "modal"}})).unwrap();
+        let (doc_before, undo_before, dirty_before) = (s.doc.to_json(), s.undo.len(), s.is_dirty());
+        let var = |name: &str, min: f64, max: f64| json!({"name": name, "min": min, "max": max});
+        let base = json!({"study_id": "bar", "variables": [var("width", 4.0, 20.0)], "worker_bin": NO_WORKER});
+        let with = |patch: Value| {
+            let mut p = base.clone();
+            if let (Some(p), Some(patch)) = (p.as_object_mut(), patch.as_object()) {
+                for (k, v) in patch {
+                    if v.is_null() {
+                        p.remove(k);
+                    } else {
+                        p.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            p
+        };
+        let hostile = [
+            json!({"variables": []}),
+            json!({"variables": [var("width", 1.0, 2.0), var("len", 1.0, 2.0), var("width", 3.0, 4.0)]}),
+            json!({"variables": [var("len", 1.0, 2.0), var("width", 1.0, 2.0), var("len", 3.0, 4.0), var("width", 5.0, 6.0), var("len", 1.0, 9.0)]}),
+            json!({"variables": [var("width", 5.0, 5.0)]}),
+            json!({"variables": [var("width", 6.0, 5.0)]}),
+            json!({"variables": [var("width", -1e300, 5.0)]}),
+            json!({"variables": [var("ghost", 1.0, 5.0)]}),
+            json!({"variables": [var("label", 1.0, 5.0)]}),
+            json!({"variables": [var("", 1.0, 5.0)]}),
+            json!({"variables": [{"name": "width", "min": 1.0, "max": 5.0, "initial": 9.0}]}),
+            json!({"variables": [{"name": "width", "min": 1.0}]}),
+            json!({"variables": "width"}),
+            json!({"variables": null}),
+            json!({"study_id": "ghost"}),
+            json!({"study_id": " "}),
+            json!({"study_id": null}),
+            json!({"max_evaluations": 0}),
+            json!({"max_evaluations": 1}),
+            json!({"max_evaluations": 61}),
+            json!({"max_evaluations": -3}),
+            json!({"objective": "maximize_profit"}),
+            json!({"objective": "maximize_first_frequency"}),
+            json!({"constraints": {"min_first_freq_hz": 100.0}}),
+            json!({"constraints": {"min_safety_factor": -2.0}}),
+            json!({"constraints": {"max_displacement_m": 0.0}}),
+            json!({"constraints": {"max_von_mises_pa": 1e300}}),
+            json!({"constraints": {"bogus": 1.0}}),
+            json!({"study_id": "modal", "objective": "minimize_stress"}),
+            json!({"study_id": "modal", "constraints": {"min_safety_factor": 2.0}}),
+            json!({"bogus": true}),
+            json!({"worker_bin": "bad\u{0}path"}),
+            json!({"cache_dir": "bad\u{0}path"}),
+        ];
+        for patch in hostile {
+            let params = with(patch.clone());
+            assert!(s.execute("sim.optimize", &params).is_err(), "accepted hostile optimization {patch}");
+        }
+        // Valid requests with no worker stop before the first design.
+        for patch in [
+            json!({}),
+            json!({"objective": "minimize_stress", "constraints": {"min_safety_factor": 2.0}, "max_evaluations": 8}),
+            json!({"study_id": "modal", "objective": "maximize_first_frequency", "constraints": {"min_first_freq_hz": 50.0}}),
+            json!({"variables": [var("width", 4.0, 20.0), {"name": "len", "min": 50.0, "max": 150.0, "initial": 100.0}]}),
+        ] {
+            let err = s.execute("sim.optimize", &with(patch)).unwrap_err().to_string();
+            assert!(err.contains("fea-worker"), "{err}");
+        }
+        assert_eq!(s.doc.to_json(), doc_before, "an optimization must never change the design");
+        assert_eq!((s.undo.len(), s.is_dirty()), (undo_before, dirty_before), "an optimization must never add undo steps or dirty the design");
+    }
+
+    #[test]
+    fn designs_rebuild_in_scratch_copies_and_the_plan_starts_at_the_current_value() {
+        let s = bar_session();
+        let doc_before = s.doc.to_json();
+        let vars = [OptimizeVariable { name: "width".into(), min: 4.0, max: 20.0, initial: None }];
+        let plan = plan(&s.doc, "bar", &vars, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), Some(10)).unwrap();
+        assert_eq!(plan.budget, 10);
+        assert!((plan.start[0] - 0.375).abs() < 1e-12, "10 mm in [4, 20] mm: {:?}", plan.start);
+        let outside = [OptimizeVariable { name: "width".into(), min: 12.0, max: 20.0, initial: None }];
+        let plan_mid = super::plan(&s.doc, "bar", &outside, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), None).unwrap();
+        assert_eq!((plan_mid.start.clone(), plan_mid.budget), (vec![0.5], DEFAULT_OPTIMIZE_EVALS));
+
+        // Without a worker each design records its failure; a width the box cannot take fails
+        // to rebuild. Neither touches the open design.
+        let point = evaluate_design(&s, &plan, 0, vec![8.0], Some(NO_WORKER), None, None).unwrap();
+        assert_eq!(point.expressions, vec!["8 mm".to_owned()]);
+        assert!(point.error.as_deref().is_some_and(|e| e.contains("fea-worker")) && !point.feasible && point.penalty == FAILED_PENALTY, "{point:?}");
+        let point = evaluate_design(&s, &plan, 1, vec![0.0], Some(NO_WORKER), None, None).unwrap();
+        assert!(point.error.as_deref().is_some_and(|e| e.starts_with("rebuild failed")), "{point:?}");
+        assert_eq!(s.doc.to_json(), doc_before);
+
+        // The off-thread entry point reads the same design and refuses the same inputs.
+        let request = OptimizeRequest {
+            study_id: "bar".into(),
+            variables: vars.to_vec(),
+            max_evaluations: Some(8),
+            worker_bin: Some(NO_WORKER.into()),
+            ..OptimizeRequest::default()
+        };
+        assert!(optimize_from_json(&doc_before, &request, None, None).unwrap_err().contains("fea-worker"));
+        let unknown =
+            OptimizeRequest { variables: vec![OptimizeVariable { name: "ghost".into(), min: 1.0, max: 2.0, initial: None }], ..request.clone() };
+        assert!(optimize_from_json(&doc_before, &unknown, None, None).unwrap_err().contains("ghost"));
+        assert!(optimize_from_json("{not json", &request, None, None).is_err());
+        let topo = {
+            let mut t = bar_session();
+            t.execute("sim.study.update", &json!({"id": "bar", "analysis": {"kind": "topology_opt"}})).unwrap();
+            t.doc.to_json()
+        };
+        assert!(optimize_from_json(&topo, &request, None, None).unwrap_err().contains("topology"));
+    }
+}

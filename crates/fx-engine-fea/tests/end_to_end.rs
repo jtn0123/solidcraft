@@ -2144,3 +2144,135 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase5d_solidcraft_design_optimizer_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase5d-optimize");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+
+    // Parametric cantilever: 100 mm long x beam_h mm tall x 10 mm thick, 100 N at the tip.
+    run(&mut s, "parameters.add", json!({"name": "beam_h", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BeamProfile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 100}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "beam_h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Beam"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "cantilever-opt",
+            "name": "Cantilever Lightest Height",
+            "body": "Beam",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F2:side:l4"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F2:side:l2"], "force_n": [0.0, -100.0, 0.0]}]
+        }),
+    );
+
+    // Lightest height keeping a safety factor of 2: beam theory puts the root stress at
+    // 6 M / (b h²) = 60 MPa at h = 10 mm (SF 4.2), so SF 2 is reached near h ≈ 6.9 mm.
+    let before_json = s.doc.to_json();
+    let res = run(
+        &mut s,
+        "sim.optimize",
+        json!({
+            "study_id": "cantilever-opt",
+            "variables": [{"name": "beam_h", "min": 5.0, "max": 15.0}],
+            "objective": "minimize_mass",
+            "constraints": {"min_safety_factor": 2.0},
+            "max_evaluations": 12,
+            "worker_bin": wb,
+            "cache_dir": cd
+        }),
+    );
+    assert_eq!(s.doc.to_json(), before_json, "sim.optimize must never mutate the live document");
+
+    let report = &res["report"];
+    let evals = report["evaluations"].as_array().expect("evaluations");
+    assert!(!evals.is_empty() && evals.len() <= 12, "within the budget: {}", evals.len());
+    assert!((evals[0]["values"][0].as_f64().unwrap() - 10.0).abs() < 1e-9, "the search starts at the current value");
+    let best = &evals[report["best_index"].as_u64().expect("a best design") as usize];
+    let h = best["values"][0].as_f64().unwrap();
+    let (m0, m) = (report["initial_objective"].as_f64().unwrap(), report["best_objective"].as_f64().unwrap());
+    let sf = best["min_safety_factor"].as_f64().unwrap();
+    eprintln!(
+        "Phase 5D Design Optimizer beam_h ∈ [5, 15] mm, min mass s.t. SF ≥ 2: best h = {h:.3} mm, mass {m0:.4} → {m:.4} kg, SF = {sf:.3}, {} designs, converged = {}",
+        evals.len(),
+        report["converged"]
+    );
+    assert!(best["feasible"].as_bool().unwrap() && sf >= 2.0, "the best design keeps SF ≥ 2: {best}");
+    assert!(h < 10.0 && h > 5.0, "lighter than the start but not the thinnest (that one breaks SF 2): h = {h}");
+    assert!(m < m0, "the optimum is lighter: {m} vs {m0}");
+    // Infeasible designs (too thin) were tried and rank below every feasible one.
+    assert!(evals.iter().all(|p| p["feasible"].as_bool().unwrap() || p["penalty"].as_f64().unwrap() > 0.0));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase5d_solidcraft_topology_opt_gate() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase5d-topology");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "CantBlock"}));
+
+    let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "cant-topo",
+            "name": "Cantilever SIMP Topology",
+            "body": "CantBlock",
+            "analysis": {"kind": "topology_opt", "volume_fraction": 0.45, "penalty": 3.0, "filter_radius_m": 0.0, "max_iterations": 20},
+            "material": steel,
+            "mesh": {"target_size_m": 0.006, "quadratic": false, "max_tets": 40000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, -1000.0, 0.0]}]
+        }),
+    );
+
+    let res = run(&mut s, "sim.solve", json!({"study_id": "cant-topo", "worker_bin": wb, "cache_dir": cd}));
+    let topo = &res["summary"]["topology"];
+    let vf = topo["volume_fraction_achieved"].as_f64().unwrap();
+    let c0 = topo["compliance_initial_j"].as_f64().unwrap();
+    let cf = topo["compliance_final_j"].as_f64().unwrap();
+    let ratio = cf / c0;
+    eprintln!(
+        "Phase 5D SIMP Topology (SolidCraft -> fea-worker): vf={vf:.4} (target 0.45), C={c0:.4} -> {cf:.4} J (ratio={ratio:.3}), iters={}",
+        topo["iterations"]
+    );
+    assert!((vf - 0.45).abs() < 0.02, "volume fraction drift: {vf}");
+    assert!(ratio < 0.70, "topology compliance did not drop >= 30%: ratio={ratio:.3}");
+
+    // Verify multi-frame FXSF v2 and FXVF v1 both decode cleanly with density in [0, 1].
+    let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("topology FXSF v2");
+    assert!(surf.frames.len() >= 2, "expected multi-frame topology history, got {}", surf.frames.len());
+    let last_frame = surf.frames.len() - 1;
+    let s_dens = surf.field(last_frame, fx_fea_types::FIELD_DENSITY).expect("FXSF missing density field");
+    assert!(s_dens.values.iter().all(|&v| v.is_finite() && (-1e-4..=1.0001).contains(&v)));
+
+    let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("topology FXVF v1");
+    let v_dens = vol.field(fx_fea_types::FIELD_DENSITY).expect("FXVF missing density field");
+    assert_eq!(v_dens.values.len(), vol.positions_m.len());
+
+    // HTML report includes Topology Optimization summary & SVG compliance chart.
+    let html_path = cache_dir.join("cant_topo.html");
+    run(&mut s, "sim.report.html", json!({"study_id": "cant-topo", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("Topology") && html.contains("<svg"), "topology HTML missing summary or SVG chart");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

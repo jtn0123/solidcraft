@@ -1,8 +1,9 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, FeaStudyBody, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig,
-    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, StalenessKeys, SweepReport,
+    WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary,
+    WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -414,6 +415,43 @@ pub struct SimSweepParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SimSweepResult {
     pub report: SweepReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.optimize`: search one to four user parameters within their bounds for the
+/// design that best meets `objective` while respecting `constraints`. Every design is rebuilt and
+/// solved in a copy of the design (the open design, its parameters and its undo history are never
+/// changed); apply the best values with `parameters.change`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimOptimizeParams {
+    /// Identifier of the study to solve for each design.
+    pub study_id: String,
+    /// One to four numeric user parameters with their `[min, max]` bounds (in each parameter's
+    /// own unit) and an optional starting value.
+    pub variables: Vec<OptimizeVariable>,
+    /// What to optimize (default `minimize_mass`).
+    #[serde(default)]
+    pub objective: OptimizeObjective,
+    /// Optional limits every acceptable design must meet.
+    #[serde(default)]
+    pub constraints: OptimizeConstraints,
+    /// Most designs to evaluate (2 to 60, default 24).
+    #[serde(default)]
+    pub max_evaluations: Option<u32>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.optimize`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimOptimizeResult {
+    pub report: OptimizeReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

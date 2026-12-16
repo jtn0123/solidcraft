@@ -15,8 +15,8 @@ use std::collections::hash_map::Entry;
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF,
-    FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
+    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE,
+    FIELD_FATIGUE_SF, FIELD_HEAT_FLUX_MAG, FIELD_PLASTIC_STRAIN, FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG,
     FIELD_VON_MISES_UNAVG, NamedScalarField, WireSurfaceField, WireVolumeField,
 };
 use solidcraft_theme::Tokens;
@@ -78,6 +78,8 @@ pub enum ResultQuantity {
     FatigueDamage,
     /// Fatigue safety factor at the design life, from a fatigue (S–N) evaluation.
     FatigueSf,
+    /// Material density `ρ` (unitless `0..1`), from a SIMP topology optimization.
+    Density,
 }
 
 impl ResultQuantity {
@@ -99,6 +101,7 @@ impl ResultQuantity {
         ResultQuantity::FatigueLogLife,
         ResultQuantity::FatigueDamage,
         ResultQuantity::FatigueSf,
+        ResultQuantity::Density,
     ];
 
     /// The frame-0 field name written by `fea-worker` (the safety factor derives from von Mises).
@@ -120,6 +123,7 @@ impl ResultQuantity {
             ResultQuantity::FatigueLogLife => FIELD_FATIGUE_LOG_LIFE,
             ResultQuantity::FatigueDamage => FIELD_FATIGUE_DAMAGE,
             ResultQuantity::FatigueSf => FIELD_FATIGUE_SF,
+            ResultQuantity::Density => FIELD_DENSITY,
         }
     }
 
@@ -142,6 +146,7 @@ impl ResultQuantity {
             ResultQuantity::FatigueLogLife => "Fatigue Life",
             ResultQuantity::FatigueDamage => "Fatigue Damage",
             ResultQuantity::FatigueSf => "Fatigue SF",
+            ResultQuantity::Density => "Material Density",
         }
     }
 
@@ -165,6 +170,7 @@ impl ResultQuantity {
             ResultQuantity::FatigueLogLife => "Fatigue Life",
             ResultQuantity::FatigueDamage => "Damage",
             ResultQuantity::FatigueSf => "Fatigue SF",
+            ResultQuantity::Density => "Density",
         }
     }
 
@@ -176,7 +182,7 @@ impl ResultQuantity {
             | ResultQuantity::PrincipalMaxMpa
             | ResultQuantity::PrincipalMinMpa
             | ResultQuantity::ContactPressure => "MPa",
-            ResultQuantity::SafetyFactor | ResultQuantity::FatigueDamage | ResultQuantity::FatigueSf => "",
+            ResultQuantity::SafetyFactor | ResultQuantity::FatigueDamage | ResultQuantity::FatigueSf | ResultQuantity::Density => "",
             ResultQuantity::FatigueLogLife => "log10(N)",
             ResultQuantity::PlasticStrain => "%",
             ResultQuantity::TemperatureC => "°C",
@@ -200,7 +206,8 @@ impl ResultQuantity {
             | ResultQuantity::SafetyFactor
             | ResultQuantity::FatigueLogLife
             | ResultQuantity::FatigueDamage
-            | ResultQuantity::FatigueSf => 1.0,
+            | ResultQuantity::FatigueSf
+            | ResultQuantity::Density => 1.0,
             ResultQuantity::PlasticStrain => 100.0,
             _ => 1e3,
         }
@@ -241,11 +248,18 @@ impl ResultQuantity {
         matches!(self, ResultQuantity::FatigueLogLife | ResultQuantity::FatigueDamage | ResultQuantity::FatigueSf)
     }
 
-    /// A quantity only some solves write (nonlinear or fatigue): offered, and drawn, only where
-    /// the result carries its field.
+    /// The material density of a topology optimization: offered only when the result carries
+    /// its field.
+    #[must_use]
+    pub const fn is_topology(self) -> bool {
+        matches!(self, ResultQuantity::Density)
+    }
+
+    /// A quantity only some solves write (nonlinear, fatigue or topology): offered, and drawn,
+    /// only where the result carries its field.
     #[must_use]
     pub const fn is_field_gated(self) -> bool {
-        self.is_nonlinear() || self.is_fatigue()
+        self.is_nonlinear() || self.is_fatigue() || self.is_topology()
     }
 
     /// A quantity read on the safety-factor ramp (low is failing, high is safe).
@@ -288,6 +302,8 @@ impl ResultQuantity {
             | ResultQuantity::PrincipalMaxMpa
             | ResultQuantity::PrincipalMinMpa => ScalarPalette::Coolwarm,
             ResultQuantity::SafetyFactor | ResultQuantity::FatigueLogLife | ResultQuantity::FatigueSf => ScalarPalette::SafetyFactor,
+            // Void reads dark, solid bright.
+            ResultQuantity::Density => ScalarPalette::Viridis,
         }
     }
 
@@ -421,6 +437,24 @@ pub struct ScaleSettings {
     pub iso_clip: bool,
     /// [`ScaleMode::Custom`]: highlight values past the scale.
     pub custom_highlight: bool,
+    /// [`ResultQuantity::Density`] with iso-clip: the density from which an element reads as
+    /// solid (`None`: [`DEFAULT_SOLID_THRESHOLD`]); lighter material is dimmed.
+    pub solid_threshold: Option<f32>,
+}
+
+/// The density from which a topology layout's material reads as solid by default.
+pub const DEFAULT_SOLID_THRESHOLD: f32 = 0.45;
+
+/// The solid-threshold slider's range.
+pub const SOLID_THRESHOLD_RANGE: (f32, f32) = (0.05, 0.95);
+
+/// `threshold` within [`SOLID_THRESHOLD_RANGE`] ([`DEFAULT_SOLID_THRESHOLD`] when not finite).
+#[must_use]
+pub fn tidy_solid_threshold(threshold: Option<f32>) -> f32 {
+    match threshold {
+        Some(t) if t.is_finite() => t.clamp(SOLID_THRESHOLD_RANGE.0, SOLID_THRESHOLD_RANGE.1),
+        _ => DEFAULT_SOLID_THRESHOLD,
+    }
 }
 
 /// The colour scale in effect: what the shader and the legends draw.
@@ -1055,8 +1089,12 @@ pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: Sc
         if overlay.field_min.is_finite() && overlay.field_max.is_finite() { (overlay.field_min, overlay.field_max) } else { (0.0, 1.0) };
     let sf = palette == ScalarPalette::SafetyFactor;
     let log_life = overlay.quantity == ResultQuantity::FatigueLogLife;
+    let density = overlay.quantity == ResultQuantity::Density;
     let auto = || {
-        if sf && log_life {
+        if density {
+            // Void to solid: the layouts of every iteration share one scale.
+            (0.0, 1.0, false, ScaleMode::Auto)
+        } else if sf && log_life {
             (LOG_LIFE_RANGE.0, LOG_LIFE_RANGE.1, true, ScaleMode::Auto)
         } else if sf {
             (SF_RANGE.0, SF_RANGE.1, true, ScaleMode::Auto)
@@ -1088,7 +1126,10 @@ pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: Sc
         _ => auto(),
     };
     if settings.iso_clip && !matches!(mode, ScaleMode::Custom { .. }) {
-        if sf && !log_life {
+        if density {
+            // Only material past the solid threshold keeps its colour.
+            low = tidy_solid_threshold(settings.solid_threshold).min(high);
+        } else if sf && !log_life {
             high = SF_ISO_HIGH.max(low);
         } else if sf {
             // Lives past the middle of the scale read as safe.
@@ -1928,7 +1969,8 @@ mod tests {
         }
 
         // Custom: typed range (ordered) and its own highlight; Iso-Clip keeps the typed range.
-        let custom = ScaleSettings { mode: ScaleMode::Custom { low: 500.0, high: 100.0 }, iso_clip: true, custom_highlight: true };
+        let custom =
+            ScaleSettings { mode: ScaleMode::Custom { low: 500.0, high: 100.0 }, iso_clip: true, custom_highlight: true, solid_threshold: None };
         let s = resolve_scale(&ov, ScalarPalette::Turbo, custom, None);
         assert_eq!((s.low, s.high, s.over_highlight, s.iso_clip), (100.0, 500.0, true, true));
         assert_eq!(s.tags(), vec!["Custom", "Iso-Clip"]);
@@ -2281,5 +2323,41 @@ mod tests {
         let ov = build_overlay(vec!["B".into()], &field, Q::FatigueDamage, 0.0, None);
         let s = resolve_scale(&ov, ScalarPalette::Inferno, settings, None);
         assert_eq!((s.low, s.high, s.over_highlight), (0.0, 0.5, false), "below 1 the scale is the field's own");
+    }
+
+    #[test]
+    fn density_is_a_unitless_field_gated_quantity_whose_isolate_keeps_the_solid_material() {
+        use ResultQuantity as Q;
+        assert!(Q::ALL.contains(&Q::Density) && Q::Density.is_topology() && Q::Density.is_field_gated() && Q::Density.is_structural());
+        assert!(!Q::Density.is_nonlinear() && !Q::Density.is_fatigue() && !Q::Density.uses_safety_ramp() && !Q::Density.supports_yield_cap());
+        assert_eq!((Q::Density.label(), Q::Density.short_label(), Q::Density.unit(), Q::Density.scale()), ("Material Density", "Density", "", 1.0));
+        assert_eq!(Q::Density.field_name(), FIELD_DENSITY);
+        assert_eq!(PaletteChoice::Auto.resolve(Q::Density), ScalarPalette::Viridis);
+        assert_eq!(PaletteChoice::Inferno.resolve(Q::Density), ScalarPalette::Inferno);
+        assert!(Q::ALL.iter().filter(|q| q.is_topology()).eq([Q::Density].iter()));
+
+        let mut field = corner_field();
+        assert!(!quantity_available(&field, FrameSel::STATIC, Q::Density), "a static result has no density");
+        field.frames.first_mut().unwrap().fields.push(node_field(FIELD_DENSITY, vec![0.001, 0.3, 0.6, 0.95]));
+        assert!(quantity_available(&field, FrameSel::STATIC, Q::Density));
+        let ov = build_overlay(vec!["B".into()], &field, Q::Density, 0.0, None);
+        assert!(ov.field_available);
+        let settings = ScaleSettings::default();
+        let s = resolve_scale(&ov, ScalarPalette::Viridis, settings, None);
+        assert_eq!((s.low, s.high, s.over_highlight, s.iso_clip), (0.0, 1.0, false, false), "void to solid, whatever the field's extremes");
+        let iso = ScaleSettings { iso_clip: true, ..settings };
+        let s = resolve_scale(&ov, ScalarPalette::Viridis, iso, None);
+        assert_eq!((s.low, s.high, s.iso_clip), (DEFAULT_SOLID_THRESHOLD, 1.0, true));
+        let s = resolve_scale(&ov, ScalarPalette::Viridis, ScaleSettings { solid_threshold: Some(0.8), ..iso }, None);
+        assert_eq!(s.low, 0.8);
+        // Hostile thresholds land in range.
+        for (t, want) in [(Some(f32::NAN), DEFAULT_SOLID_THRESHOLD), (Some(-3.0), 0.05), (Some(7.0), 0.95), (None, DEFAULT_SOLID_THRESHOLD)] {
+            assert_eq!(tidy_solid_threshold(t), want);
+            assert_eq!(resolve_scale(&ov, ScalarPalette::Viridis, ScaleSettings { solid_threshold: t, ..iso }, None).low, want);
+        }
+        // A typed range wins over the threshold.
+        let custom = ScaleSettings { mode: ScaleMode::Custom { low: 0.2, high: 0.9 }, ..iso };
+        let s = resolve_scale(&ov, ScalarPalette::Viridis, custom, None);
+        assert_eq!((s.low, s.high), (0.2, 0.9));
     }
 }

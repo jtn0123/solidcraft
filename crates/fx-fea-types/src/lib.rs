@@ -201,6 +201,39 @@ pub enum WireAnalysisType {
         #[serde(default)]
         log_spacing: bool,
     },
+    /// SIMP topology optimization (Phase 5D): maximizes stiffness at a target volume fraction.
+    TopologyOpt {
+        /// Target kept volume fraction in `(0.05, 0.95]` (default `0.40`).
+        #[serde(default = "default_topo_volume_fraction")]
+        volume_fraction: f64,
+        /// SIMP penalization exponent `p` in `[1.0, 5.0]` (default `3.0`).
+        #[serde(default = "default_topo_penalty")]
+        penalty: f64,
+        /// Sensitivity filter radius in metres (`<= 0.0` auto-picks `1.8 * avg_edge_len`; default `0.0`).
+        #[serde(default)]
+        filter_radius_m: f64,
+        /// Maximum optimality-criteria iterations in `1..=100` (default `25`).
+        #[serde(default = "default_topo_max_iterations")]
+        max_iterations: u32,
+    },
+}
+
+/// Default kept volume fraction of a topology optimization study.
+#[must_use]
+pub fn default_topo_volume_fraction() -> f64 {
+    0.40
+}
+
+/// Default SIMP penalization exponent of a topology optimization study.
+#[must_use]
+pub fn default_topo_penalty() -> f64 {
+    3.0
+}
+
+/// Default most optimality-criteria iterations of a topology optimization study.
+#[must_use]
+pub fn default_topo_max_iterations() -> u32 {
+    25
 }
 
 /// Default θ of a transient thermal study (backward Euler, unconditionally stable).
@@ -292,6 +325,23 @@ impl WireAnalysisType {
     #[must_use]
     pub fn is_harmonic(&self) -> bool {
         matches!(self, Self::Harmonic { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::TopologyOpt`] (Phase 5D).
+    #[must_use]
+    pub fn is_topology(&self) -> bool {
+        matches!(self, Self::TopologyOpt { .. })
+    }
+
+    /// A topology optimization study with the default settings.
+    #[must_use]
+    pub fn topology_default() -> Self {
+        Self::TopologyOpt {
+            volume_fraction: default_topo_volume_fraction(),
+            penalty: default_topo_penalty(),
+            filter_radius_m: 0.0,
+            max_iterations: default_topo_max_iterations(),
+        }
     }
 
     /// `true` when the study solves a temperature field (steady or transient thermal, or
@@ -1122,6 +1172,45 @@ pub struct WireResultSummary {
     /// filled section cuts (Phase 5C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_field_file: Option<String>,
+    /// SIMP topology optimization results (Phase 5D); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<WireTopologySummary>,
+}
+
+/// SIMP topology optimization results block of [`WireResultSummary`] (Phase 5D). Surface frame
+/// `k` carries the node-averaged [`FIELD_DENSITY`] after iteration `k` (frame 0 is the uniform
+/// start); the last frame is the final layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTopologySummary {
+    /// The kept volume fraction asked for.
+    pub volume_fraction_target: f64,
+    /// The kept volume fraction of the final layout.
+    pub volume_fraction_achieved: f64,
+    /// SIMP penalization exponent used.
+    pub penalty: f64,
+    /// Sensitivity filter radius used, in metres (the auto-picked one when the study asked for auto).
+    pub filter_radius_m: f64,
+    /// Compliance (twice the strain energy, J) of the uniform starting layout.
+    pub compliance_initial_j: f64,
+    /// Compliance of the final layout.
+    pub compliance_final_j: f64,
+    /// Optimality-criteria iterations run.
+    pub iterations: u32,
+    /// The density change fell under the tolerance before the iteration limit.
+    pub converged: bool,
+    /// Compliance after each iteration (J), first to last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compliance_history_j: Vec<f64>,
+}
+
+impl WireTopologySummary {
+    /// Stiffness gained over the uniform start, in percent (`(C0 / C - 1) * 100`), when both
+    /// compliances are finite and positive.
+    #[must_use]
+    pub fn stiffness_gain_pct(&self) -> Option<f64> {
+        let (c0, c) = (self.compliance_initial_j, self.compliance_final_j);
+        (c0.is_finite() && c.is_finite() && c0 > 0.0 && c > 0.0).then(|| (c0 / c - 1.0) * 100.0)
+    }
 }
 
 /// Temperature range of the part at one stored time of a transient thermal solve (Phase 4C).
@@ -1380,6 +1469,8 @@ pub const FIELD_FATIGUE_LOG_LIFE: &str = "fatigue_log_life";
 pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 /// Fatigue safety factor at the design life (Node).
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
+/// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
+pub const FIELD_DENSITY: &str = "density";
 
 /// Where the values of a [`NamedScalarField`] live on the surface mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2210,6 +2301,188 @@ pub struct SweepReport {
     pub points: Vec<SweepPoint>,
 }
 
+/// Most user parameters a design optimization (`sim.optimize`) may drive at once.
+pub const MAX_OPTIMIZE_VARS: usize = 4;
+/// Most design evaluations (rebuild + solve) one optimization may run.
+pub const MAX_OPTIMIZE_EVALS: usize = 60;
+/// Design evaluations an optimization runs when the request names no budget.
+pub const DEFAULT_OPTIMIZE_EVALS: usize = 24;
+
+/// One user parameter a design optimization drives, within `[min, max]` in the parameter's unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizeVariable {
+    /// Name of a numeric user parameter.
+    pub name: String,
+    /// Smallest value the optimizer may try, in the parameter's own unit.
+    pub min: f64,
+    /// Largest value the optimizer may try (greater than `min`).
+    pub max: f64,
+    /// Where the search starts (default: the parameter's current value when inside the bounds,
+    /// else the middle of the bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<f64>,
+}
+
+/// What a design optimization minimizes (or maximizes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizeObjective {
+    /// Lightest design (CAD volume × density of every analysed body).
+    #[default]
+    MinimizeMass,
+    /// Smallest peak displacement.
+    MinimizeDisplacement,
+    /// Smallest peak von Mises stress.
+    MinimizeStress,
+    /// Highest first non-rigid natural frequency (modal studies).
+    MaximizeFirstFrequency,
+}
+
+impl OptimizeObjective {
+    /// Every objective, in menu order.
+    pub const ALL: [Self; 4] = [Self::MinimizeMass, Self::MinimizeDisplacement, Self::MinimizeStress, Self::MaximizeFirstFrequency];
+
+    /// `true` when larger values of the objective are better.
+    #[must_use]
+    pub fn maximizes(self) -> bool {
+        matches!(self, Self::MaximizeFirstFrequency)
+    }
+
+    /// The raw objective metric of `point` (kg, m, Pa or Hz), if the point has it.
+    #[must_use]
+    pub fn metric(self, point: &OptimizePoint) -> Option<f64> {
+        let value = match self {
+            Self::MinimizeMass => point.mass_kg,
+            Self::MinimizeDisplacement => point.max_displacement_m,
+            Self::MinimizeStress => point.max_von_mises_pa,
+            Self::MaximizeFirstFrequency => point.first_freq_hz,
+        };
+        value.filter(|v| v.is_finite())
+    }
+}
+
+/// Optional design limits a design optimization must respect; a design breaking any of them is
+/// infeasible and always ranks below every feasible design.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizeConstraints {
+    /// Lowest acceptable minimum safety factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor: Option<f64>,
+    /// Largest acceptable peak displacement (m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_displacement_m: Option<f64>,
+    /// Largest acceptable peak von Mises stress (Pa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_von_mises_pa: Option<f64>,
+    /// Lowest acceptable first natural frequency (Hz).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_first_freq_hz: Option<f64>,
+}
+
+impl OptimizeConstraints {
+    /// `true` when no limit is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.min_safety_factor.is_none() && self.max_displacement_m.is_none() && self.max_von_mises_pa.is_none() && self.min_first_freq_hz.is_none()
+    }
+}
+
+/// One evaluated design of a design optimization (`sim.optimize`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizePoint {
+    /// Evaluation number, from 0.
+    pub iteration: u32,
+    /// Each variable's value, in variable order and the parameter's own unit.
+    pub values: Vec<f64>,
+    /// The expression each parameter was given (e.g. `12.5 mm`).
+    pub expressions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_kg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_displacement_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_von_mises_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_freq_hz: Option<f64>,
+    /// The objective metric of this design (kg, m, Pa or Hz).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_value: Option<f64>,
+    /// Every constraint holds.
+    pub feasible: bool,
+    /// Relative constraint violation (`0` when feasible).
+    pub penalty: f64,
+    /// Why this design has no result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The design repeated an earlier evaluation and reused its result.
+    #[serde(default)]
+    pub cached: bool,
+}
+
+impl OptimizePoint {
+    /// A design with no result yet.
+    #[must_use]
+    pub fn new(iteration: u32, values: Vec<f64>, expressions: Vec<String>) -> Self {
+        Self {
+            iteration,
+            values,
+            expressions,
+            mass_kg: None,
+            max_displacement_m: None,
+            max_von_mises_pa: None,
+            min_safety_factor: None,
+            first_freq_hz: None,
+            objective_value: None,
+            feasible: false,
+            penalty: 0.0,
+            error: None,
+            cached: false,
+        }
+    }
+
+    /// A design that failed with `error` (infeasible).
+    #[must_use]
+    pub fn failed(iteration: u32, values: Vec<f64>, expressions: Vec<String>, error: impl Into<String>) -> Self {
+        Self { error: Some(error.into()), ..Self::new(iteration, values, expressions) }
+    }
+}
+
+/// Complete report returned by `sim.optimize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizeReport {
+    pub study_id: String,
+    pub study_name: String,
+    /// The driven parameters and their bounds.
+    pub variables: Vec<OptimizeVariable>,
+    /// Each variable's unit (empty for a unitless parameter).
+    pub units: Vec<String>,
+    pub objective: OptimizeObjective,
+    pub constraints: OptimizeConstraints,
+    /// Every evaluated design, in evaluation order (the first is the starting design).
+    pub evaluations: Vec<OptimizePoint>,
+    /// Index into `evaluations` of the best design (feasible first, then best objective).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_index: Option<usize>,
+    /// The search narrowed its step below the tolerance before the evaluation budget ran out.
+    pub converged: bool,
+    /// Objective of the starting design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_objective: Option<f64>,
+    /// Objective of the best design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_objective: Option<f64>,
+}
+
+impl OptimizeReport {
+    /// The best design, if any was evaluated.
+    #[must_use]
+    pub fn best(&self) -> Option<&OptimizePoint> {
+        self.evaluations.get(self.best_index?)
+    }
+}
+
 #[cfg(test)]
 mod sweep_type_tests {
     use super::*;
@@ -2545,6 +2818,7 @@ mod tests {
         let summary = WireResultSummary {
             fatigue: None,
             volume_field_file: None,
+            topology: None,
             nonlinear: None,
             transient_thermal: None,
             harmonic: None,
@@ -4060,5 +4334,172 @@ mod phase5c_tests {
         assert!(vf.to_bytes().is_err());
         let vf = WireVolumeField { positions_m: vec![[0.0; 3]; MAX_VOLUME_NODES + 1], ..WireVolumeField::default() };
         assert!(vf.to_bytes().is_err());
+    }
+}
+
+#[cfg(test)]
+mod phase5d_tests {
+    use super::*;
+
+    fn bare_study() -> FeaStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "body": "Body1",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "yield_pa": 250e6},
+            "constraints": [{"kind": "fixed", "name": "Wall", "face_names": ["F1"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F2"], "force_n": [0.0, -1000.0, 0.0]}]
+        }))
+        .unwrap()
+    }
+
+    fn summary_json() -> serde_json::Value {
+        serde_json::json!({"protocol_version": 2, "job_id": "j", "study_id": "s", "node_count": 4, "element_count": 1,
+            "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 1e-6, "cad_volume_error_rel": null,
+            "min_scaled_jacobian": 0.5, "straightened_edges": 0, "unsnapped_vertices": 0, "max_displacement_m": 2e-5,
+            "max_von_mises_pa": 3e7, "min_safety_factor": 8.3, "applied_force_n": [0.0, 0.0, 0.0], "reaction_force_n": [0.0, 0.0, 0.0],
+            "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1, "warnings": []})
+    }
+
+    fn topo_summary() -> WireTopologySummary {
+        WireTopologySummary {
+            volume_fraction_target: 0.4,
+            volume_fraction_achieved: 0.401,
+            penalty: 3.0,
+            filter_radius_m: 0.0018,
+            compliance_initial_j: 2.0,
+            compliance_final_j: 0.8,
+            iterations: 18,
+            converged: true,
+            compliance_history_j: vec![2.0, 1.4, 1.0, 0.8],
+        }
+    }
+
+    #[test]
+    fn topology_analysis_defaults_and_roundtrips() {
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "topology_opt"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::TopologyOpt { volume_fraction: 0.40, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 });
+        assert_eq!(bare, WireAnalysisType::topology_default());
+        assert!(bare.is_topology() && bare.uses_structural() && !bare.is_static() && !bare.uses_thermal());
+        let custom = WireAnalysisType::TopologyOpt { volume_fraction: 0.3, penalty: 4.0, filter_radius_m: 0.002, max_iterations: 60 };
+        let text = serde_json::to_value(&custom).unwrap();
+        assert_eq!(
+            text,
+            serde_json::json!({"kind": "topology_opt", "volume_fraction": 0.3, "penalty": 4.0, "filter_radius_m": 0.002, "max_iterations": 60})
+        );
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(text).unwrap(), custom);
+        assert!(!WireAnalysisType::Static.is_topology());
+        assert_eq!(FIELD_DENSITY, "density");
+    }
+
+    #[test]
+    fn topology_summary_roundtrips_and_is_optional_on_the_result() {
+        let plain: WireResultSummary = serde_json::from_value(summary_json()).unwrap();
+        assert_eq!(plain.topology, None);
+        assert!(serde_json::to_value(&plain).unwrap().get("topology").is_none(), "absent topology must not be written");
+
+        let with = WireResultSummary { topology: Some(topo_summary()), ..plain };
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), with);
+
+        let no_history = WireTopologySummary { compliance_history_j: Vec::new(), ..topo_summary() };
+        let value = serde_json::to_value(&no_history).unwrap();
+        assert!(value.get("compliance_history_j").is_none());
+        assert_eq!(serde_json::from_value::<WireTopologySummary>(value).unwrap(), no_history);
+
+        let gain = topo_summary().stiffness_gain_pct().unwrap();
+        assert!((gain - 150.0).abs() < 1e-9, "{gain}");
+        assert_eq!(WireTopologySummary { compliance_final_j: 0.0, ..topo_summary() }.stiffness_gain_pct(), None);
+        assert_eq!(WireTopologySummary { compliance_initial_j: f64::NAN, ..topo_summary() }.stiffness_gain_pct(), None);
+    }
+
+    #[test]
+    fn topology_parameters_invalidate_only_the_solve_hash() {
+        let fp = "fp";
+        let study = bare_study();
+        let base = compute_staleness_keys("geo", &study, fp);
+        // The static key keeps its Phase 2 formula.
+        let expected = hash_stage("solve", &base.stiffness_hash, &(PROTOCOL_VERSION, fp, &study.loads));
+        assert_eq!(base.solve_hash, expected);
+
+        let mut topo = study.clone();
+        topo.analysis = WireAnalysisType::topology_default();
+        let k = compute_staleness_keys("geo", &topo, fp);
+        assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
+        assert_ne!(k.solve_hash, base.solve_hash, "static vs topology must not share a cache");
+
+        let variants = [
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.3, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 },
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 2.0, filter_radius_m: 0.0, max_iterations: 25 },
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.003, max_iterations: 25 },
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 40 },
+        ];
+        let mut seen = vec![k.solve_hash.clone()];
+        for analysis in variants {
+            let mut st = study.clone();
+            st.analysis = analysis;
+            let kv = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&kv.mesh_hash, &kv.stiffness_hash), (&base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&kv.solve_hash), "every topology setting must re-solve");
+            seen.push(kv.solve_hash);
+        }
+
+        // The modal key is untouched by the new variant.
+        let mut modal = study;
+        modal.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        let km = compute_staleness_keys("geo", &modal, fp);
+        assert_eq!(km.solve_hash, hash_stage("solve", &base.stiffness_hash, &(PROTOCOL_VERSION, fp, &modal.loads, &modal.analysis)));
+    }
+
+    #[test]
+    fn optimize_report_roundtrips_with_snake_case_objectives() {
+        assert_eq!(OptimizeObjective::default(), OptimizeObjective::MinimizeMass);
+        let names: Vec<serde_json::Value> = OptimizeObjective::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                serde_json::json!("minimize_mass"),
+                serde_json::json!("minimize_displacement"),
+                serde_json::json!("minimize_stress"),
+                serde_json::json!("maximize_first_frequency")
+            ]
+        );
+        assert!(OptimizeObjective::MaximizeFirstFrequency.maximizes() && !OptimizeObjective::MinimizeMass.maximizes());
+
+        let constraints: OptimizeConstraints = serde_json::from_str("{}").unwrap();
+        assert!(constraints.is_empty());
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..OptimizeConstraints::default() };
+        assert!(!constraints.is_empty());
+
+        let mut good = OptimizePoint::new(1, vec![6.5], vec!["6.5 mm".into()]);
+        good.mass_kg = Some(0.05);
+        good.min_safety_factor = Some(2.1);
+        good.objective_value = Some(0.05);
+        good.feasible = true;
+        assert_eq!(OptimizeObjective::MinimizeMass.metric(&good), Some(0.05));
+        assert_eq!(OptimizeObjective::MaximizeFirstFrequency.metric(&good), None);
+        let failed = OptimizePoint::failed(0, vec![1.0], vec!["1 mm".into()], "rebuild failed");
+        assert!(!failed.feasible && failed.error.is_some());
+        let report = OptimizeReport {
+            study_id: "bar".into(),
+            study_name: "Bar".into(),
+            variables: vec![OptimizeVariable { name: "width".into(), min: 2.0, max: 20.0, initial: Some(10.0) }],
+            units: vec!["mm".into()],
+            objective: OptimizeObjective::MinimizeMass,
+            constraints,
+            evaluations: vec![failed, good],
+            best_index: Some(1),
+            converged: true,
+            initial_objective: None,
+            best_objective: Some(0.05),
+        };
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<OptimizeReport>(&text).unwrap(), report);
+        assert_eq!(report.best().map(|p| p.iteration), Some(1));
+        assert_eq!(OptimizeReport { best_index: Some(9), ..report.clone() }.best(), None);
+        assert_eq!(OptimizeReport { best_index: None, ..report }.best(), None);
+
+        let bare: OptimizePoint =
+            serde_json::from_str(r#"{"iteration": 0, "values": [], "expressions": [], "feasible": false, "penalty": 0.0}"#).unwrap();
+        assert_eq!(bare, OptimizePoint::new(0, Vec::new(), Vec::new()));
+        const { assert!(MAX_OPTIMIZE_VARS == 4 && MAX_OPTIMIZE_EVALS == 60 && DEFAULT_OPTIMIZE_EVALS == 24) };
     }
 }
