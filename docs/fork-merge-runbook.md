@@ -1,9 +1,9 @@
-# Merging upstream SolidCraft into `sim`
+# Merging upstream SolidCraft into the fork's `main`
 
 This fork keeps its FEA work in `crates/fx-*` plus a small seam in upstream files. That seam is the list in `scripts/check-seam-ledger.sh`. Upstream (tangency-labs/solidcraft) lands hundreds of commits a day, so merge often: conflicts grow with the gap. A rough estimate is a handful of hunks after a day and well over ten after a week.
 
-The weekly rehearsal, `.github/workflows/fx-upstream-merge.yml`, shows in its job summary what a merge would conflict on today. Run it from Actions ("Run workflow" on `sim`) or with:
-`gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref sim`.
+The weekly rehearsal, `.github/workflows/fx-upstream-merge.yml`, shows in its job summary what a merge would conflict on today. It runs every Monday; run it by hand from Actions ("Run workflow") or with:
+`gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref main`.
 
 ## Once per clone
 
@@ -16,9 +16,9 @@ git config rerere.autoupdate true
 
 ## Each merge
 
-1. **Fetch.** Start from a clean `sim`:
+1. **Fetch.** Start from a clean `main` (the fork's, `origin/main`; upstream's is `upstream/main`):
    ```sh
-   git switch sim && git pull --ff-only origin sim
+   git switch main && git pull --ff-only origin main
    git fetch upstream main
    ```
 2. **Merge.** Run `git merge upstream/main`. Any conflict rerere has seen before is already resolved: check it with `git diff`.
@@ -40,7 +40,7 @@ git config rerere.autoupdate true
    cargo test -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
    cargo test -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
    ```
-5. **Push.** Run `git push origin sim`, then watch `.github/workflows/fx-fea.yml` go green. A merge changes upstream code, so every job runs, the ui-egui and command-label builds included (up to an hour). Never push to `upstream`; its push URL is disabled.
+5. **Push.** Run `git push origin main`, then watch `.github/workflows/fx-fea.yml` go green. A merge changes upstream code, so every job runs, the ui-egui and command-label builds included (up to an hour). Never push to `upstream`; its push URL is disabled.
 
 ## When the worker's protocol changes
 

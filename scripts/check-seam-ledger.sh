@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Enforce the thin-seam fork ledger: fail if any upstream SolidCraft file outside the approved
 # seam ledger has been modified compared to BASE_REF (default: upstream/main).
-# Judge against upstream itself, not this fork's main: once sim has merged upstream, the fork's
-# main is no longer sim's base and every upstream change would read as a violation. CI fetches
+# Judge against upstream itself (the `upstream` remote), never this fork's own `main`, which holds
+# the fork's work and would make the ledger compare the fork with itself. CI fetches
 # upstream (.github/workflows/fx-fea.yml); docs/fork-merge-runbook.md covers the local remote.
 set -euo pipefail
 

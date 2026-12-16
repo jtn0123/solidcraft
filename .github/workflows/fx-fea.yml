@@ -24,14 +24,14 @@ name: SolidCraft FEA Checks
 # macros), so a push that changes only crates/fx-* reuses upstream's compiled crates. Each keeps
 # its sccache folder in the Actions cache under `fx-sccache-<job>-<run>` and deletes its older
 # entries after saving, so the fork stays inside GitHub's 10 GB per repository; rust-cache keeps
-# only their cargo registry. Only runs on `sim` save caches; pull requests restore them read-only.
+# only their cargo registry. Only runs on `main` save caches; pull requests restore them read-only.
 # Upstream merges are rehearsed weekly by fx-upstream-merge.yml (docs/fork-merge-runbook.md).
 
 on:
   push:
-    branches: [sim]
+    branches: [main]
   pull_request:
-    branches: [sim]
+    branches: [main]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -120,14 +120,14 @@ jobs:
           # The ledger, `layers` and `app-geometry` take the merge base with upstream's main.
           fetch-depth: 0
 
-      # An Actions checkout has only `origin` (this fork). Its main can lag upstream or, after an
-      # upstream merge into sim, no longer be sim's base, so judge the seam against upstream itself.
+      # An Actions checkout has only `origin` (this fork), whose main is the fork's own work, so
+      # judge the seam against upstream itself.
       - name: Fetch upstream SolidCraft main
         run: |
           git remote add upstream "$UPSTREAM_URL"
           git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
           echo "upstream/main is $(git rev-parse --short upstream/main); merge base $(git merge-base HEAD upstream/main | cut -c1-10);" \
-            "sim is $(git rev-list --count "$(git merge-base HEAD upstream/main)"..upstream/main) upstream commit(s) behind"
+            "main is $(git rev-list --count "$(git merge-base HEAD upstream/main)"..upstream/main) upstream commit(s) behind"
 
       - name: Check thin-seam ledger
         run: ./scripts/check-seam-ledger.sh upstream/main
@@ -148,7 +148,7 @@ jobs:
         with:
           shared-key: fx-xtask
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Router and skills (AGENTS.md, skills/solidcraft-fea)
         run: cargo xtask skills
@@ -192,7 +192,7 @@ jobs:
         with:
           shared-key: fx-shared
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Builds and tests each shared crate in a scratch workspace under target/ (ci profile), so a
       # change that makes a shared crate depend on the rest of the workspace fails here. No shared
@@ -218,7 +218,7 @@ jobs:
         with:
           shared-key: fx-wasm
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Web build (wasm32)
         run: cargo xtask wasm
@@ -244,7 +244,7 @@ jobs:
         with:
           shared-key: fx-clippy
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The `ci` profile, as upstream's Native Linux Clippy runs it, so upstream code in the seam
       # crates (ui-egui, engine-app, viewport, viewport-gpu) is linted exactly as upstream lints it.
@@ -275,8 +275,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # The worker revision is pinned in crates/fx-engine-fea/fea-worker.rev, so an old sim commit
-      # re-runs against the worker it was tested with, and a worker push cannot turn sim red.
+      # The worker revision is pinned in crates/fx-engine-fea/fea-worker.rev, so an old main commit
+      # re-runs against the worker it was tested with, and a worker push cannot turn main red.
       # Cloned outside the workspace so no SolidCraft check ever sees its files.
       - name: Check out the pinned fea-worker
         run: |
@@ -312,7 +312,7 @@ jobs:
         with:
           shared-key: fx-fea
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the compiler cache
         uses: actions/cache/restore@v4
@@ -354,14 +354,14 @@ jobs:
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
 
       - name: Save the compiler cache
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SCCACHE_DIR }}
           key: ${{ env.SCCACHE_KEY }}
 
       - name: Delete this job's older compiler caches
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -401,7 +401,7 @@ jobs:
         with:
           shared-key: fx-ui
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Built with the `ci` profile, as upstream's test job does. The scalar-field (contour,
       # isoline, safety factor, ghost) shader and its uniform layout: naga validation, the OpenGL
@@ -448,7 +448,7 @@ jobs:
         with:
           shared-key: fx-ui-egui
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the compiler cache
         uses: actions/cache/restore@v4
@@ -483,14 +483,14 @@ jobs:
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
 
       - name: Save the compiler cache
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SCCACHE_DIR }}
           key: ${{ env.SCCACHE_KEY }}
 
       - name: Delete this job's older compiler caches
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -524,7 +524,7 @@ jobs:
         with:
           shared-key: fx-labels
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore the compiler cache
         uses: actions/cache/restore@v4
@@ -555,14 +555,14 @@ jobs:
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
 
       - name: Save the compiler cache
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SCCACHE_DIR }}
           key: ${{ env.SCCACHE_KEY }}
 
       - name: Delete this job's older compiler caches
-        if: always() && github.ref == 'refs/heads/sim' && steps.sccache.outcome == 'success'
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

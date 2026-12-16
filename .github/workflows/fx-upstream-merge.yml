@@ -1,14 +1,14 @@
 name: SolidCraft FEA upstream merge rehearsal
 
-# Weekly (and on demand): merge tangency-labs/solidcraft main into a scratch copy of `sim`, report
+# Weekly (and on demand): merge tangency-labs/solidcraft main into a scratch copy of the fork's `main`, report
 # every conflict (files and hunks) in the job summary, and, when the merge is clean, run the seam
 # ledger and the fast checks against the merged tree. It never pushes: the checkout keeps no
 # credentials and the token can only read. The real merge is done by hand: docs/fork-merge-runbook.md.
 #
-# GitHub fires `schedule` only from the repository's default branch. While the fork's default
-# branch is `main` (the upstream mirror), start it from Actions > "Run workflow" on `sim`, or
-# `gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref sim`; the push trigger below
-# registers the workflow and rehearses once whenever this file or the ledger script changes.
+# GitHub fires `schedule` only from the repository's default branch, which is the fork's `main`.
+# Start it by hand from Actions > "Run workflow", or
+# `gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref main`; the push trigger below
+# also rehearses once whenever this file or the ledger script changes.
 
 on:
   schedule:
@@ -20,7 +20,7 @@ on:
         type: string
         default: main
   push:
-    branches: [sim]
+    branches: [main]
     paths:
       - .github/workflows/fx-upstream-merge.yml
       - scripts/check-seam-ledger.sh
@@ -41,15 +41,15 @@ env:
 
 jobs:
   rehearse:
-    name: Rehearse merging upstream into sim
+    name: Rehearse merging upstream into main
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Checkout sim
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
           # A scheduled run checks out the default branch unless told otherwise.
-          ref: sim
+          ref: main
           fetch-depth: 0
           # Nothing in this job may push.
           persist-credentials: false
@@ -68,13 +68,13 @@ jobs:
           {
             echo "## Upstream merge rehearsal"
             echo
-            echo "- sim: \`$(git rev-parse --short HEAD)\` ($(git log -1 --format=%cs HEAD))"
+            echo "- main: \`$(git rev-parse --short HEAD)\` ($(git log -1 --format=%cs HEAD))"
             echo "- upstream $UPSTREAM_REF: \`$(git rev-parse --short upstream/main)\` ($(git log -1 --format=%cs upstream/main))"
             echo "- last merged upstream commit: \`$(git rev-parse --short "$base")\` ($(git log -1 --format=%cs "$base")), $behind upstream commit(s) behind"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Merge upstream into a scratch copy of sim
+      - name: Merge upstream into a scratch copy of main
         id: merge
         run: |
           git config user.name "fx-merge-rehearsal"
@@ -85,7 +85,7 @@ jobs:
             {
               echo "### Clean merge"
               echo
-              echo "Upstream merges into sim with no conflicts; the checks below ran on the merged tree."
+              echo "Upstream merges into main with no conflicts; the checks below ran on the merged tree."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -127,7 +127,7 @@ jobs:
       - name: Fail on conflicts
         if: steps.merge.outputs.clean != 'true'
         run: |
-          echo "::error::Merging upstream into sim conflicts; see the job summary and docs/fork-merge-runbook.md"
+          echo "::error::Merging upstream into main conflicts; see the job summary and docs/fork-merge-runbook.md"
           exit 1
 
       # Judged against the upstream commit just merged: only the fork's own changes remain.
