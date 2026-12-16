@@ -206,6 +206,69 @@ impl StudyKind {
     }
 }
 
+/// The study picker's four groups of study kinds, each a short row of chips: picking a group
+/// shows its kinds, so the picker never needs more width than its widest group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyCategory {
+    /// Static, nonlinear, buckling and topology: loads held still.
+    Structural,
+    /// Modal, harmonic, random vibration and drop test: motion and inertia.
+    Dynamics,
+    /// Steady thermal, thermal stress and transient thermal.
+    Thermal,
+    /// CFD airflow.
+    Fluids,
+}
+
+impl StudyCategory {
+    /// Every group, in the picker's order.
+    pub const ALL: [StudyCategory; 4] = [StudyCategory::Structural, StudyCategory::Dynamics, StudyCategory::Thermal, StudyCategory::Fluids];
+
+    /// The group's chip text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            StudyCategory::Structural => "Structural",
+            StudyCategory::Dynamics => "Dynamics",
+            StudyCategory::Thermal => "Thermal",
+            StudyCategory::Fluids => "Fluids",
+        }
+    }
+
+    /// The group's kinds, in their chips' order; the first is what picking the group switches to.
+    #[must_use]
+    pub const fn kinds(self) -> &'static [StudyKind] {
+        match self {
+            StudyCategory::Structural => &[StudyKind::Static, StudyKind::Nonlinear, StudyKind::Buckling, StudyKind::Topology],
+            StudyCategory::Dynamics => &[StudyKind::Modal, StudyKind::Harmonic, StudyKind::RandomPsd, StudyKind::DropTest],
+            StudyCategory::Thermal => &[StudyKind::Thermal, StudyKind::ThermalStress, StudyKind::TransientThermal],
+            StudyCategory::Fluids => &[StudyKind::Cfd],
+        }
+    }
+
+    /// The group `kind` belongs to.
+    #[must_use]
+    pub const fn of(kind: StudyKind) -> Self {
+        match kind {
+            StudyKind::Static | StudyKind::Nonlinear | StudyKind::Buckling | StudyKind::Topology => StudyCategory::Structural,
+            StudyKind::Modal | StudyKind::Harmonic | StudyKind::RandomPsd | StudyKind::DropTest => StudyCategory::Dynamics,
+            StudyKind::Thermal | StudyKind::ThermalStress | StudyKind::TransientThermal => StudyCategory::Thermal,
+            StudyKind::Cfd => StudyCategory::Fluids,
+        }
+    }
+
+    /// The kind after picking this group with `current` chosen: `current` when it is already in
+    /// the group (the group's chips just show), else the group's first kind.
+    #[must_use]
+    pub fn pick(self, current: StudyKind) -> StudyKind {
+        if StudyCategory::of(current) == self {
+            current
+        } else {
+            self.kinds().first().copied().unwrap_or(current)
+        }
+    }
+}
+
 /// A new transient thermal study's simulated time span (10 minutes).
 pub const DEFAULT_TRANSIENT_END_TIME_S: f64 = 600.0;
 /// A new transient thermal study's time step (60 steps over the default span).
@@ -274,8 +337,10 @@ pub struct State {
     pub palette_choice: PaletteChoice,
     /// Draw isolines over the contour.
     pub show_isolines: bool,
-    /// Draw the undeformed shape as a translucent ghost while the part is deformed.
-    pub show_ghost: bool,
+    /// The user's choice to draw the undeformed shape as a translucent ghost while the part is
+    /// deformed. Kept across result kinds: a CFD result hides the ghost without changing it (see
+    /// [`State::effective_show_ghost`]), so returning to a structural result restores the choice.
+    pub user_show_ghost: bool,
     /// Draw heat-flux or displacement arrows over the contour.
     pub show_vectors: bool,
     /// Draw a CFD result's streamlines through the air around the part.
@@ -286,10 +351,13 @@ pub struct State {
     yields_key: Option<(u64, u64, String)>,
     /// The viewport colour bar's last screen rectangle (probe clicks there are the legend's).
     pub legend_rect: Option<egui::Rect>,
-    /// Draw the Tet10 element boundary edges over the contour.
-    pub show_mesh_edges: bool,
-    /// Draw the `MAX` / `MIN` callout pins.
-    pub show_pins: bool,
+    /// Draw the mesh edges (Tet10 element boundaries, else the surface triangle edges) over the
+    /// deformed contour, honouring the section cut and Isolate.
+    pub show_wireframe: bool,
+    /// Draw the min/max callout pins (the minimum safety factor, else the maximum and its minimum).
+    pub show_minmax_pins: bool,
+    /// Where the CFD streamline arrowheads sit along their lines, in `[0, 1)`; Play glides it.
+    pub streamline_phase: f64,
     /// Draw support/load glyphs and bound-face highlights.
     pub show_glyphs: bool,
     /// A primary click in the viewport probes the nearest result node.
@@ -819,14 +887,15 @@ impl Default for State {
             solid_threshold: overlay::DEFAULT_SOLID_THRESHOLD,
             palette_choice: PaletteChoice::Auto,
             show_isolines: true,
-            show_ghost: true,
+            user_show_ghost: true,
             show_vectors: false,
             show_streamlines: true,
             body_yields: BodyYields::default(),
             yields_key: None,
             legend_rect: None,
-            show_mesh_edges: false,
-            show_pins: true,
+            show_wireframe: false,
+            show_minmax_pins: true,
+            streamline_phase: 0.0,
             show_glyphs: true,
             probe_mode: false,
             probe: None,
@@ -1111,6 +1180,29 @@ impl State {
         self.last_result.as_ref().is_some_and(is_cfd_solve)
     }
 
+    /// The results on screen are a CFD result showing streamlines: Play glides their arrowheads
+    /// downstream ([`State::streamline_phase`]).
+    #[must_use]
+    pub fn is_flowing_result(&self) -> bool {
+        self.show_streamlines
+            && self.last_result.as_ref().is_some_and(|r| is_cfd_solve(r) && r.summary.cfd.as_ref().is_some_and(|c| !c.streamlines.is_empty()))
+    }
+
+    /// Move the streamline arrowheads `cycles` of their spacing downstream (wrapping in `[0, 1)`)
+    /// and redraw.
+    pub fn advance_streamline_phase(&mut self, cycles: f32) {
+        let step = if cycles.is_finite() { f64::from(cycles) } else { 0.0 };
+        let next = self.streamline_phase + step;
+        self.streamline_phase = if next.is_finite() { next.rem_euclid(1.0) } else { 0.0 };
+        self.bump_revision();
+    }
+
+    /// Whether the ghost is drawn: the user's choice, hidden (not changed) on a CFD result, where
+    /// nothing deforms.
+    pub fn effective_show_ghost(&self) -> bool {
+        self.user_show_ghost && !self.is_cfd_result()
+    }
+
     /// The results on screen are a series of physical frames the scrubber steps through: a
     /// nonlinear solve's increments, a transient solve's times, a harmonic solve's frequencies,
     /// a topology optimization's iterations or a drop test's output times; also a random
@@ -1197,8 +1289,6 @@ impl State {
         if self.is_mode_result()
             || self.is_harmonic_result()
             || self.is_psd_result()
-            // The airflow is outside the solid: only a conjugate heat transfer temperature fills it.
-            || (self.is_cfd_result() && self.quantity != ResultQuantity::TemperatureC)
             || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available)
         {
             return None;
@@ -1456,13 +1546,11 @@ impl State {
                 self.anim_phase = STATIC_REST_PHASE;
             }
             self.deform_scale = 0.0;
-            self.show_ghost = false;
             self.iso_clip = false;
             return;
         }
         if was_cfd {
-            // The ghost was off for the airflow: other results open with it, on their own field.
-            self.show_ghost = true;
+            // The ghost was hidden (not switched off) for the airflow, so the user's choice returns.
             if self.quantity.is_cfd() {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.scale_mode = ScaleMode::Auto;
@@ -1545,7 +1633,7 @@ impl State {
                 self.harmonic_vibrate = false;
                 self.anim_phase = PEAK_PHASE;
                 self.deform_scale = overlay::auto_deform_scale_physical(sf, peak);
-                self.show_ghost = true;
+                self.user_show_ghost = true;
             }
             if !was_harmonic || !self.quantity.is_displacement() {
                 self.quantity = ResultQuantity::DisplacementMagMm;
@@ -1872,7 +1960,7 @@ impl State {
     /// Whether the host must supply a viewport projection to [`show`] this frame.
     #[must_use]
     pub fn wants_projection(&self) -> bool {
-        self.is_overlay_valid() && (self.show_pins || self.probe_mode || self.probe.is_some() || self.path_mode || self.path_start.is_some())
+        self.is_overlay_valid() && (self.show_minmax_pins || self.probe_mode || self.probe.is_some() || self.path_mode || self.path_start.is_some())
     }
 
     /// Re-read the result bodies' yield strengths when the session, revision or study changed;
@@ -2126,7 +2214,7 @@ pub fn sweep_selected(st: &mut State, session: &Session) -> Result<(), String> {
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
-    study_readiness(&study, solve_density(session, &study))?;
+    session_readiness(session, &study)?;
     let params = fx_engine_fea::sweep::list_user_parameters(&session.doc);
     if params.is_empty() {
         return Err("Add a user parameter (Parameters) to sweep design dimensions".to_owned());
@@ -2152,7 +2240,7 @@ pub fn optimize_selected(st: &mut State, session: &Session) -> Result<(), String
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
-    study_readiness(&study, solve_density(session, &study))?;
+    session_readiness(session, &study)?;
     if st.optimizer.variables.is_empty() {
         return Err("Add a user parameter for the optimizer to vary".to_owned());
     }
@@ -2196,6 +2284,64 @@ pub fn export_vtu_selected(st: &mut State) -> Result<PathBuf, String> {
     })();
     note_export(st, &outcome);
     outcome
+}
+
+/// The density threshold the topology Export Sculpted STL cuts at: the Solid Threshold while
+/// Isolate is on (what the view shows as solid), else
+/// [`fx_engine_fea::export_iso::DEFAULT_STL_THRESHOLD`]; always inside the exporter's range.
+#[must_use]
+pub fn stl_export_threshold(st: &State) -> f32 {
+    let (lo, hi) = fx_engine_fea::export_iso::STL_THRESHOLD_RANGE;
+    let t = if st.iso_clip && st.solid_threshold.is_finite() { st.solid_threshold } else { fx_engine_fea::export_iso::DEFAULT_STL_THRESHOLD };
+    t.clamp(lo, hi)
+}
+
+/// The topology results' Export Sculpted STL: write the solid region (density at or above
+/// [`stl_export_threshold`]) of the results on screen to `<cache>/exports/<study>.stl` in
+/// millimetres (no new solve). Returns the path and the triangle count; the panel's export
+/// notice reports both.
+///
+/// # Errors
+/// No current topology results with a volume field, no solid at the threshold, the browser
+/// build (no file system), or the file could not be written.
+pub fn export_stl_selected(st: &mut State) -> Result<(PathBuf, usize), String> {
+    export_stl_selected_in(st, None)
+}
+
+/// [`export_stl_selected`] into `cache_dir`'s `exports` folder (`None`: the FEA cache folder).
+///
+/// # Errors
+/// As [`export_stl_selected`].
+pub fn export_stl_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
+    let threshold = stl_export_threshold(st);
+    let outcome = (|| {
+        let res = current_result(st)?;
+        if !is_topology_solve(res) {
+            return Err("Export Sculpted STL needs topology optimization results".to_owned());
+        }
+        let vol = res.volume_field.as_deref().ok_or_else(|| "These results carry no volume field to sculpt (solve the study again)".to_owned())?;
+        write_topology_stl(vol, threshold, &res.study_id, cache_dir)
+    })();
+    st.export_notice_is_error = outcome.is_err();
+    st.last_export_notice = Some(match &outcome {
+        Ok((path, tris)) => format!("Saved {} ({tris} triangles, ρ >= {threshold:.2})", path.display()),
+        Err(why) => why.clone(),
+    });
+    st.bump_revision();
+    outcome
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_topology_stl(vol: &fx_fea_types::WireVolumeField, threshold: f32, study_id: &str, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
+    let path = fx_engine_fea::export_vtu::default_export_path(cache_dir, study_id, "stl")?;
+    let done = fx_engine_fea::export_iso::export_topology_stl_to_path(vol, threshold, study_id, &path)?;
+    Ok((done.path, done.triangle_count))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_topology_stl(vol: &fx_fea_types::WireVolumeField, threshold: f32, study_id: &str, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
+    let _ = (vol, threshold, study_id, cache_dir);
+    Err("Saving an STL needs the desktop app".to_owned())
 }
 
 /// The ribbon's and panel's HTML Report: write the results on screen (with their mesh study when
@@ -2263,17 +2409,83 @@ pub fn solve_selected(st: &mut State, session: &Session) -> Result<(), String> {
         return Ok(());
     }
     let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
-    study_readiness(&study, solve_density(session, &study))?;
+    session_readiness(session, &study)?;
     st.start_job(session, study);
     Ok(())
 }
 
-/// The mass density (kg/m³) `study` would solve with: the CAD body's material when the study
-/// follows it and it has elastic data, else the study's own.
+/// The material `study` would solve with: the CAD body's material when the study follows it and
+/// it has elastic data, else the study's own.
+#[must_use]
+pub fn solve_material(session: &Session, study: &FeaStudy) -> fx_fea_types::WireMaterial {
+    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    fx_engine_fea::solved_material(study, cad).0
+}
+
+/// The mass density (kg/m³) `study` would solve with ([`solve_material`]).
 #[must_use]
 pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
-    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
-    fx_engine_fea::solved_material(study, cad).0.density_kg_m3
+    solve_material(session, study).density_kg_m3
+}
+
+/// [`study_readiness_with`] for the material `study` would solve with in `session`.
+///
+/// # Errors
+/// What the study still lacks, in words for the panel.
+pub fn session_readiness(session: &Session, study: &FeaStudy) -> Result<(), String> {
+    let material = solve_material(session, study);
+    study_readiness_with(study, material.density_kg_m3, material.conductivity_w_m_k)
+}
+
+/// A material property a study's kind needs but its solved-with material lacks: what the panel's
+/// one-click "Apply … defaults" fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialGap {
+    /// A positive mass density (modal, harmonic, drop, random vibration, transient thermal, and
+    /// buckling with a gravity or centrifugal load).
+    Density,
+    /// A positive thermal conductivity (thermal, thermal stress, transient thermal, CFD with
+    /// conjugate heat transfer).
+    Conductivity,
+}
+
+/// Whether a material value is usable: finite and above zero.
+fn positive(v: Option<f64>) -> bool {
+    v.is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+/// Whether `study`'s kind needs the material's mass density.
+#[must_use]
+pub fn needs_density(study: &FeaStudy) -> bool {
+    match study.analysis {
+        WireAnalysisType::Modal { .. }
+        | WireAnalysisType::TransientThermal { .. }
+        | WireAnalysisType::Harmonic { .. }
+        | WireAnalysisType::DropTest { .. }
+        | WireAnalysisType::RandomVibration { .. } => true,
+        WireAnalysisType::Buckle { .. } => needs_mass(study),
+        _ => false,
+    }
+}
+
+/// Whether `study`'s kind conducts heat through the solid, so needs its thermal conductivity.
+#[must_use]
+pub fn needs_conductivity(study: &FeaStudy) -> bool {
+    match study.analysis {
+        WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. } => true,
+        WireAnalysisType::CfdFlow { thermal_coupling, .. } => thermal_coupling,
+        _ => false,
+    }
+}
+
+/// The first material property `study` needs that `density_kg_m3` / `conductivity_w_m_k` (the
+/// solved-with material's) lack; density first.
+#[must_use]
+pub fn material_gap(study: &FeaStudy, density_kg_m3: Option<f64>, conductivity_w_m_k: Option<f64>) -> Option<MaterialGap> {
+    if needs_density(study) && !positive(density_kg_m3) {
+        return Some(MaterialGap::Density);
+    }
+    (needs_conductivity(study) && !positive(conductivity_w_m_k)).then_some(MaterialGap::Conductivity)
 }
 
 /// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
@@ -2286,7 +2498,18 @@ pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
 /// # Errors
 /// What the study still lacks, in words for the panel.
 pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(), String> {
-    let has_density = density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0);
+    study_readiness_with(study, density_kg_m3, study.material.conductivity_w_m_k)
+}
+
+/// [`study_readiness`] with the solved-with material's thermal conductivity too: a thermal,
+/// thermal stress or transient thermal study, or a CFD study with conjugate heat transfer, needs
+/// a positive conductivity.
+///
+/// # Errors
+/// What the study still lacks, in words for the panel.
+pub fn study_readiness_with(study: &FeaStudy, density_kg_m3: Option<f64>, conductivity_w_m_k: Option<f64>) -> Result<(), String> {
+    let has_density = positive(density_kg_m3);
+    let has_conductivity = positive(conductivity_w_m_k);
     match study.analysis {
         WireAnalysisType::Modal { .. } => {
             if !has_density {
@@ -2310,6 +2533,9 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             if study.analysis.is_thermal_stress() && !study.constraints.iter().any(|c| !c.is_thermal()) {
                 return Err(format!("Thermal stress study `{}` needs at least one support", study.name));
             }
+            if !has_conductivity {
+                return Err(format!("Thermal study `{}` needs a material with a positive thermal conductivity", study.name));
+            }
             return Ok(());
         }
         WireAnalysisType::NonlinearStatic { .. } => {
@@ -2332,6 +2558,9 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             if !has_density {
                 return Err(format!("Transient thermal study `{}` needs a material with a positive density (it stores heat)", study.name));
+            }
+            if !has_conductivity {
+                return Err(format!("Transient thermal study `{}` needs a material with a positive thermal conductivity", study.name));
             }
             return Ok(());
         }
@@ -2374,10 +2603,16 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
-        WireAnalysisType::CfdFlow { .. } => {
+        WireAnalysisType::CfdFlow { thermal_coupling, .. } => {
             // The flow surrounds the solid: no supports, loads or density are needed.
             if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) {
                 return Err(format!("CFD study `{}` needs a solid body for the air to flow around (no shells)", study.name));
+            }
+            if thermal_coupling && !has_conductivity {
+                return Err(format!(
+                    "CFD study `{}` heats the solid (conjugate heat transfer): its material needs a positive thermal conductivity",
+                    study.name
+                ));
             }
             return Ok(());
         }
@@ -2558,7 +2793,8 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
 /// buckling result with at least one mode shape, or a deformed static or thermal stress result.
 #[must_use]
 pub fn animation_active(st: &State) -> bool {
-    let animatable = (st.is_mode_result() && st.mode_frame_count() > 0)
+    let animatable = st.is_flowing_result()
+        || (st.is_mode_result() && st.mode_frame_count() > 0)
         || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9)
         || (st.harmonic_vibrate && st.is_harmonic_result() && st.mode_frame_count() > 0 && st.deform_scale.abs() > 1e-9)
         || (!(st.harmonic_vibrate && st.is_harmonic_result()) && st.playable_frame_count() > 1);
@@ -2577,6 +2813,11 @@ fn tick_animation(st: &mut State, ctx: &egui::Context) {
     st.anim_last_time = Some(now);
     let speed = if st.anim_speed_hz.is_finite() { st.anim_speed_hz.clamp(0.0, MAX_ANIM_SPEED_HZ) } else { DEFAULT_ANIM_SPEED_HZ };
     ctx.request_repaint();
+    if st.is_flowing_result() {
+        // The streamline arrowheads glide downstream; the field itself holds still.
+        st.advance_streamline_phase(dt as f32 * speed);
+        return;
+    }
     if st.is_frame_series_result() && !(st.harmonic_vibrate && st.is_harmonic_result()) {
         step_increments(st, dt as f32 * speed * INCREMENT_STEPS_PER_CYCLE);
         return;
@@ -3001,7 +3242,7 @@ pub fn show(
         }
         if let Some(overlay) = &st.cached_overlay {
             let painter = ui.painter_at(rect);
-            if st.show_pins && overlay.field_available {
+            if st.show_minmax_pins && overlay.field_available {
                 paint_extreme_pins(&painter, overlay, st.palette(), project);
             }
             if st.path_start.is_some() {
@@ -3036,9 +3277,10 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
     let valid = st.is_overlay_valid();
     if valid && let Some(overlay) = &st.cached_overlay {
         // The nominal scale decides, so the ghost does not blink as a load ramp passes zero.
-        let ghost = st.show_ghost && st.deform_scale.abs() > 1e-6 && !st.is_thermal_only_result();
+        let ghost = st.effective_show_ghost() && st.deform_scale.abs() > 1e-6 && !st.is_thermal_only_result();
         let section = section_plane(overlay, st.section);
-        draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_mesh_edges, show_ghost: ghost, section });
+        let iso_clip = st.resolved_scale().and_then(|scale| overlay::IsoClip::of(&scale, st.palette()));
+        draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_wireframe, show_ghost: ghost, section, iso_clip });
         if let (Some(plane), Some(volume)) = (section.as_ref(), st.section_cap_field()) {
             let yield_mpa = st.body_yields.fallback_mpa.or_else(|| st.body_yields.min_mpa());
             let caps = overlay::section_caps(volume, overlay.quantity, overlay.deform_scale, yield_mpa, plane);
@@ -3052,7 +3294,7 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
         if st.show_streamlines
             && let Some(cfd) = st.last_result.as_ref().and_then(|r| r.summary.cfd.as_ref())
         {
-            draw_streamlines(sc, &cfd.streamlines, solidcraft_theme::Tokens::get());
+            draw_streamlines(sc, &cfd.streamlines, solidcraft_theme::Tokens::get(), st.streamline_phase);
         }
     }
     if st.glyphs_wanted()
@@ -4172,7 +4414,7 @@ mod tests {
         let mut sc = GpuScene::default();
         draw(&st, &mut sc);
         assert!(!sc.glass.is_empty(), "the undeformed ghost");
-        st.show_ghost = false;
+        st.user_show_ghost = false;
         let mut sc = GpuScene::default();
         draw(&st, &mut sc);
         assert!(sc.glass.is_empty());
@@ -5017,7 +5259,7 @@ mod tests {
         let mut st = armed_harmonic_state(&session, "h", "Bar");
         assert!(st.is_harmonic_result() && st.is_frame_series_result() && st.is_animatable_result());
         assert!(!st.is_mode_result() && !st.is_thermal_only_result() && !st.is_load_ramp_result() && !st.is_nonlinear_result());
-        assert_eq!((st.quantity, st.show_ghost, st.anim_playing, st.harmonic_vibrate), (ResultQuantity::DisplacementMagMm, true, false, false));
+        assert_eq!((st.quantity, st.user_show_ghost, st.anim_playing, st.harmonic_vibrate), (ResultQuantity::DisplacementMagMm, true, false, false));
         // The thinned sweep's peak (250 Hz) is frame 2 of 4, not the last frame.
         assert_eq!((st.active_increment, st.increment_frame_count(), st.default_increment_idx(), st.active_increment_idx()), (None, 4, 2, 2));
         assert_eq!(st.active_frame(), FrameSel::increment(2));
@@ -5155,6 +5397,52 @@ mod tests {
         st.rebuild_overlay();
         assert!(st.section_cap_field().is_none());
         assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()));
+    }
+
+    #[test]
+    fn export_sculpted_stl_writes_the_solid_region_at_the_solid_threshold() {
+        use fx_fea_types::{WireVolumeField, WireVolumeScalar};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = crate::tests_support::armed_topology_state(&session, "topo", "Bar");
+        // Isolate off: the exporter's default; on: the view's Solid Threshold (kept in range).
+        st.iso_clip = false;
+        assert_eq!(stl_export_threshold(&st), fx_engine_fea::export_iso::DEFAULT_STL_THRESHOLD);
+        st.iso_clip = true;
+        st.solid_threshold = 0.3;
+        assert_eq!(stl_export_threshold(&st), 0.3);
+        st.solid_threshold = 0.99;
+        assert_eq!(stl_export_threshold(&st), fx_engine_fea::export_iso::STL_THRESHOLD_RANGE.1);
+        st.solid_threshold = f32::NAN;
+        assert_eq!(stl_export_threshold(&st), fx_engine_fea::export_iso::DEFAULT_STL_THRESHOLD);
+        st.iso_clip = false;
+
+        let dir = std::env::temp_dir().join(format!("fx-ui-fea-stl-{}", std::process::id()));
+        let dir_s = dir.to_string_lossy().into_owned();
+        // No volume field: refused, and the notice says why.
+        assert!(export_stl_selected_in(&mut st, Some(&dir_s)).is_err());
+        assert!(st.export_notice_is_error && st.last_export_notice.as_deref().is_some_and(|n| n.contains("volume field")));
+
+        // One solid tetrahedron: its four faces.
+        if let Some(r) = st.last_result.as_mut() {
+            r.volume_field = Some(std::sync::Arc::new(WireVolumeField {
+                positions_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+                displacements_m: vec![[0.0; 3]; 4],
+                tet_corners: vec![[0, 1, 2, 3]],
+                fields: vec![WireVolumeScalar { name: fx_fea_types::FIELD_DENSITY.into(), values: vec![1.0; 4] }],
+            }));
+        }
+        let (path, tris) = export_stl_selected_in(&mut st, Some(&dir_s)).unwrap();
+        assert!(tris >= 4, "{tris} triangles");
+        assert!(path.extension().is_some_and(|e| e == "stl") && path.starts_with(&dir));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), fx_engine_fea::export_iso::STL_HEADER_BYTES + 4 + tris * fx_engine_fea::export_iso::STL_TRIANGLE_BYTES);
+        let notice = st.last_export_notice.clone().unwrap_or_default();
+        assert!(!st.export_notice_is_error && notice.contains(&format!("{tris} triangles")) && notice.contains("Saved"), "{notice}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A static result is no topology layout.
+        let mut st = crate::tests_support::armed_state(&session, "s", "Bar");
+        assert!(export_stl_selected_in(&mut st, Some(&dir_s)).unwrap_err().contains("topology"));
     }
 
     // ----- Phase 5D: topology optimization and the design optimizer -----
@@ -5439,7 +5727,7 @@ mod tests {
         assert!(st.is_cfd_result() && !st.is_frame_series_result() && !st.is_mode_result() && !st.is_thermal_only_result());
         assert!(!st.is_load_ramp_result() && !st.is_animatable_result(), "nothing moves in an airflow result");
         assert_eq!((st.quantity, st.deform_scale, st.auto_deform_scale_now()), (ResultQuantity::Velocity, 0.0, 0.0));
-        assert!(!st.show_ghost && !st.iso_clip && st.show_streamlines);
+        assert!(!st.effective_show_ghost() && !st.iso_clip && st.show_streamlines);
         let ov = st.cached_overlay.clone().unwrap();
         assert!(ov.field_available && ov.quantity == ResultQuantity::Velocity);
         assert!((ov.field_max - 1.4).abs() < 1e-6 && (ov.field_min - 0.2).abs() < 1e-6, "m/s as written");
@@ -5472,11 +5760,85 @@ mod tests {
         let done = crate::tests_support::sample_completed_solve("c", "Bar");
         st.adopt_display_defaults(&done, false);
         st.last_result = Some(done);
-        assert_eq!((st.quantity, st.show_ghost), (ResultQuantity::VonMisesAvgMpa, true));
+        assert_eq!((st.quantity, st.effective_show_ghost()), (ResultQuantity::VonMisesAvgMpa, true));
         assert!(!st.is_cfd_result() && !panel::offered_quantities(&st).iter().any(|q| q.is_cfd()));
         // A static result's quantity gives way to velocity when a CFD result opens.
-        st.adopt_display_defaults(&sample_completed_cfd("c", "Bar", false), false);
-        assert_eq!((st.quantity, st.deform_scale, st.show_ghost), (ResultQuantity::Velocity, 0.0, false));
+        let cfd = sample_completed_cfd("c", "Bar", false);
+        st.adopt_display_defaults(&cfd, false);
+        st.last_result = Some(cfd);
+        assert_eq!((st.quantity, st.deform_scale, st.effective_show_ghost()), (ResultQuantity::Velocity, 0.0, false));
+    }
+
+    #[test]
+    fn view_toggles_start_with_pins_on_mesh_edges_off_and_arrows_at_rest() {
+        let st = State::default();
+        assert!(st.show_minmax_pins && !st.show_wireframe);
+        assert_eq!(st.streamline_phase, 0.0);
+        assert!(!st.is_flowing_result(), "no result, nothing flows");
+    }
+
+    #[test]
+    fn the_users_ghost_choice_survives_a_trip_through_a_cfd_result() {
+        use crate::tests_support::{sample_completed_cfd, sample_completed_solve};
+        for choice in [false, true] {
+            let mut st = State { user_show_ghost: choice, ..State::default() };
+            let done = sample_completed_solve("c", "Bar");
+            st.adopt_display_defaults(&done, true);
+            st.last_result = Some(done);
+            assert_eq!(st.effective_show_ghost(), choice);
+            // The airflow hides the ghost without touching the choice ...
+            let cfd = sample_completed_cfd("c", "Bar", false);
+            st.adopt_display_defaults(&cfd, true);
+            st.last_result = Some(cfd);
+            assert!(!st.effective_show_ghost());
+            assert_eq!(st.user_show_ghost, choice, "CFD never writes the user's ghost choice");
+            // ... so a structural result afterwards shows what the user had.
+            let done = sample_completed_solve("c", "Bar");
+            st.adopt_display_defaults(&done, false);
+            st.last_result = Some(done);
+            assert_eq!(st.effective_show_ghost(), choice);
+        }
+    }
+
+    #[test]
+    fn a_cfd_flow_cut_plane_fills_its_cut_from_the_volumes_flow_fields() {
+        use crate::overlay::{SectionAxis, SectionCut, section_plane};
+        use fx_fea_types::{WireVolumeField, WireVolumeScalar};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = crate::tests_support::armed_cfd_state(&session, "c", "Bar", true);
+        if let Some(r) = st.last_result.as_mut() {
+            r.volume_field = Some(std::sync::Arc::new(WireVolumeField {
+                positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+                displacements_m: vec![[0.0; 3]; 4],
+                tet_corners: vec![[0, 1, 2, 3]],
+                fields: vec![
+                    WireVolumeScalar { name: fx_fea_types::FIELD_VELOCITY_MAG.into(), values: vec![0.2, 1.4, 0.8, 0.6] },
+                    WireVolumeScalar { name: fx_fea_types::FIELD_TEMPERATURE.into(), values: vec![20.0, 40.0, 30.0, 25.0] },
+                ],
+            }));
+        }
+        st.rebuild_overlay();
+        let tri = solidcraft_viewport_gpu::view::TRI_SIZE;
+        let tris = |st: &State| {
+            let mut sc = GpuScene::default();
+            draw(st, &mut sc);
+            sc.tris.len() / tri
+        };
+        st.set_section(SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false });
+        // Pressure is not in this volume: the cut stays open, without failing.
+        st.set_quantity(ResultQuantity::Pressure);
+        let plane = section_plane(st.cached_overlay.as_ref().unwrap(), st.section).unwrap();
+        assert!(overlay::section_caps(st.section_cap_field().unwrap(), ResultQuantity::Pressure, 0.0, None, &plane).is_empty());
+        let open = tris(&st);
+        // Velocity and temperature are in the volume: the same cut is capped with them.
+        for q in [ResultQuantity::Velocity, ResultQuantity::TemperatureC] {
+            st.set_quantity(q);
+            assert!(st.section_cap_field().is_some(), "{q:?}");
+            let plane = section_plane(st.cached_overlay.as_ref().unwrap(), st.section).unwrap();
+            let caps = overlay::section_caps(st.section_cap_field().unwrap(), q, 0.0, None, &plane);
+            assert!(!caps.is_empty(), "{q:?} caps the cut");
+            assert!(tris(&st) > open, "{q:?}: the skin plus its caps");
+        }
     }
 
     #[test]
@@ -5492,7 +5854,37 @@ mod tests {
         let with = lines(&st);
         st.show_streamlines = false;
         let without = lines(&st);
-        // Two streamlines: 3 + 2 segments.
-        assert_eq!(with - without, 5, "{with} vs {without}");
+        // Two streamlines: 3 + 2 segments, and one two-stroke arrowhead on each.
+        assert_eq!(with - without, 5 + 2 * 2, "{with} vs {without}");
+    }
+
+    #[test]
+    fn play_on_a_cfd_result_glides_the_streamline_arrowheads_downstream() {
+        use crate::tests_support::armed_cfd_state;
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_cfd_state(&session, "c", "Bar", false);
+        assert!(st.is_flowing_result() && st.streamline_phase == 0.0);
+        assert!(!animation_active(&st), "paused until Play");
+        st.set_anim_playing(true);
+        assert!(animation_active(&st));
+        let ctx = egui::Context::default();
+        let rev = st.revision;
+        for t in [0.0, 0.1, 0.2] {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..Default::default() }, |_| {});
+            out.textures_delta.clear();
+            tick_animation(&mut st, &ctx);
+        }
+        assert!(st.streamline_phase > 0.0 && st.streamline_phase < 1.0, "{}", st.streamline_phase);
+        assert_ne!(st.revision, rev, "each step redraws");
+        assert_eq!((st.deform_scale, st.quantity), (0.0, ResultQuantity::Velocity), "the field holds still");
+        // The phase wraps in [0, 1) and shrugs off non-finite steps.
+        st.advance_streamline_phase(2.75);
+        assert!((0.0..1.0).contains(&st.streamline_phase));
+        let before = st.streamline_phase;
+        st.advance_streamline_phase(f32::NAN);
+        assert_eq!(st.streamline_phase, before);
+        // Without streamlines on screen there is nothing to glide.
+        st.show_streamlines = false;
+        assert!(!st.is_flowing_result() && !animation_active(&st));
     }
 }

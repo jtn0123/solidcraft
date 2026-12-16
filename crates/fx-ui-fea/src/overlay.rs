@@ -1449,12 +1449,85 @@ pub fn clip_triangle(plane: &SectionPlane, corners: [ClipVertex; 3]) -> ClippedT
 /// What [`draw_overlay`] draws besides the contour.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DrawOptions {
-    /// The Tet10 element edges over the contour.
+    /// The mesh edges over the deformed contour ([`wireframe_edges`]).
     pub show_edges: bool,
     /// The undeformed shape as translucent glass with its face boundaries.
     pub show_ghost: bool,
     /// The section plane cutting the contour, the ghost and the edges ([`section_plane`]).
     pub section: Option<SectionPlane>,
+    /// Isolate's dimmed region: mesh edges wholly inside it are left out.
+    pub iso_clip: Option<IsoClip>,
+}
+
+/// The region Isolate dims ([`ResolvedScale::iso_clip`]): values below the scale's low end, or
+/// above its high end for the safety factor palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IsoClip {
+    Below(f32),
+    Above(f32),
+}
+
+impl IsoClip {
+    /// The dimmed region of `scale` drawn in `palette`, when Isolate is on.
+    #[must_use]
+    pub fn of(scale: &ResolvedScale, palette: ScalarPalette) -> Option<Self> {
+        if !scale.iso_clip {
+            return None;
+        }
+        Some(if palette == ScalarPalette::SafetyFactor { IsoClip::Above(scale.high) } else { IsoClip::Below(scale.low) })
+    }
+
+    /// Whether `v` is dimmed (a non-finite value is not).
+    #[must_use]
+    pub fn dims(self, v: f32) -> bool {
+        match self {
+            IsoClip::Below(low) => v < low,
+            IsoClip::Above(high) => v > high,
+        }
+    }
+}
+
+/// Most mesh edges the Mesh Edges view draws (a larger mesh shows an even sample of them).
+pub const MAX_WIREFRAME_EDGES: usize = 60_000;
+
+/// The mesh edges the Mesh Edges view draws: the Tet10 element boundary edges when the result
+/// carries them, else every surface triangle edge once (as `(min, max)` vertex pairs); at most
+/// [`MAX_WIREFRAME_EDGES`], spread evenly over the mesh.
+#[must_use]
+pub fn wireframe_edges(overlay: &OverlayMesh) -> Vec<[u32; 2]> {
+    let all: Vec<[u32; 2]> = if overlay.element_edges.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(overlay.tri_indices.len().saturating_mul(3) / 2);
+        let mut out = Vec::new();
+        for t in &overlay.tri_indices {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let e = [a.min(b), a.max(b)];
+                if a != b && seen.insert(e) {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    } else {
+        overlay.element_edges.clone()
+    };
+    if all.len() <= MAX_WIREFRAME_EDGES {
+        return all;
+    }
+    let stride = all.len().div_ceil(MAX_WIREFRAME_EDGES).max(1);
+    all.into_iter().step_by(stride).take(MAX_WIREFRAME_EDGES).collect()
+}
+
+/// Each vertex's plotted value (from its triangles' corners; `NaN` where none).
+fn vertex_field(overlay: &OverlayMesh) -> Vec<f32> {
+    let mut v = vec![f32::NAN; overlay.positions_mm.len()];
+    for (t, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
+        for k in 0..3 {
+            if let Some(slot) = v.get_mut(t[k] as usize) {
+                *slot = vals[k];
+            }
+        }
+    }
+    v
 }
 
 /// Width (pixels) of the cut boundary drawn where the section plane meets the surface.
@@ -1538,10 +1611,18 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
         }
     }
 
-    if opts.show_edges && !overlay.element_edges.is_empty() {
+    if opts.show_edges {
         let edge_col = sc.color(tk.body_edge.to_srgba_unmultiplied());
-        for e in &overlay.element_edges {
+        let clip = opts.iso_clip.filter(|_| overlay.field_available);
+        let values = clip.map(|_| vertex_field(overlay));
+        for e in &wireframe_edges(overlay) {
             let (a, b) = (e[0] as usize, e[1] as usize);
+            if let (Some(clip), Some(values)) = (clip, values.as_ref()) {
+                let dimmed = |i: usize| values.get(i).is_some_and(|v| clip.dims(*v));
+                if dimmed(a) && dimmed(b) {
+                    continue;
+                }
+            }
             if let (Some(&p0), Some(&p1), Some(&n0), Some(&n1)) =
                 (overlay.positions_mm.get(a), overlay.positions_mm.get(b), overlay.normals.get(a), overlay.normals.get(b))
                 && let Some((p0, p1, normals)) = section_segment(section, p0, p1, n0, n1)
@@ -2015,13 +2096,56 @@ mod tests {
     }
 
     #[test]
+    fn mesh_edges_fall_back_to_deduped_surface_edges_honour_isolate_and_are_capped() {
+        let line_size = solidcraft_viewport_gpu::view::LINE_SIZE;
+        // A 10-quad strip, no element edges: each triangle edge once (shared diagonals and rungs too).
+        let field = strip(11, |i| i as f32 * 1e6, vec!["F1".into()]);
+        let ov = build_overlay(vec!["B".into()], &field, ResultQuantity::VonMisesAvgMpa, 0.0, None);
+        assert!(ov.element_edges.is_empty());
+        let edges = wireframe_edges(&ov);
+        // 11 rungs + 2 × 10 rails + 10 diagonals.
+        assert_eq!(edges.len(), 11 + 20 + 10);
+        assert!(edges.iter().all(|e| e[0] < e[1]), "(min, max) pairs");
+        let mut sorted = edges.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), edges.len(), "no edge twice");
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, ..DrawOptions::default() });
+        assert_eq!(sc.lines.len() / line_size, edges.len());
+
+        // Isolate: edges with both ends in the dimmed low region drop out; the others stay.
+        let clip = IsoClip::Below(10.0);
+        let mut clipped = GpuScene::default();
+        draw_overlay(&ov, &mut clipped, DrawOptions { show_edges: true, iso_clip: Some(clip), ..DrawOptions::default() });
+        let kept = clipped.lines.len() / line_size;
+        assert!(kept > 0 && kept < edges.len(), "{kept} of {}", edges.len());
+        assert!(clip.dims(5.0) && !clip.dims(15.0) && !clip.dims(f32::NAN));
+        assert!(IsoClip::Above(4.0).dims(5.0) && !IsoClip::Above(4.0).dims(3.0));
+        let scale = ResolvedScale { low: 1.0, high: 4.0, over_highlight: false, iso_clip: true, mode: ScaleMode::Auto };
+        assert_eq!(IsoClip::of(&scale, ScalarPalette::SafetyFactor), Some(IsoClip::Above(4.0)));
+        assert_eq!(IsoClip::of(&scale, ScalarPalette::Turbo), Some(IsoClip::Below(1.0)));
+        assert_eq!(IsoClip::of(&ResolvedScale { iso_clip: false, ..scale }, ScalarPalette::Turbo), None);
+
+        // A huge mesh draws an even sample of at most the cap.
+        let mut big = ov.clone();
+        big.element_edges = (0..(MAX_WIREFRAME_EDGES as u32 * 2 + 7)).map(|i| [i, i + 1]).collect();
+        let sample = wireframe_edges(&big);
+        assert!(sample.len() <= MAX_WIREFRAME_EDGES && sample.len() >= MAX_WIREFRAME_EDGES / 2, "{}", sample.len());
+        assert_eq!(sample.first(), Some(&[0, 1]));
+        // Element edges win when the result carries them.
+        big.element_edges = vec![[0, 1]];
+        assert_eq!(wireframe_edges(&big), vec![[0, 1]]);
+    }
+
+    #[test]
     fn draw_overlay_emits_valued_triangles_ghost_glass_and_edges() {
         let sf = corner_field();
         let tri_size = solidcraft_viewport_gpu::view::TRI_SIZE;
         let line_size = solidcraft_viewport_gpu::view::LINE_SIZE;
         let ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::VonMisesUnavgMpa, 1000.0, None);
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: None });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: None, iso_clip: None });
         // One valued vertex per corner: no CPU band splitting.
         assert_eq!(sc.tris.len() / tri_size, 6);
         assert!(sc.glass.is_empty());
@@ -2029,7 +2153,7 @@ mod tests {
 
         // The ghost: the undeformed triangles as glass, outlined by its face boundaries.
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: None });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: None, iso_clip: None });
         assert_eq!(sc.tris.len() / tri_size, 6);
         assert_eq!(sc.glass.len() / tri_size, 6, "every undeformed triangle as glass");
         assert_eq!(sc.lines.len() / line_size, ov.feature_edges.len());
@@ -2138,7 +2262,7 @@ mod tests {
         assert_eq!(plane.cut, 5.0);
         let xs = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(tri_size).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect() };
         let mut sc = GpuScene::default();
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: Some(plane) });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: false, show_ghost: true, section: Some(plane), iso_clip: None });
         // Square [0,10]² as two triangles: x <= 5 keeps one triangle of each, both cut.
         assert_eq!(sc.tris.len() / tri_size, 3 * 3, "[0,1,2] keeps a quad (two triangles), [1,3,2] one triangle");
         assert!(xs(&sc.tris).iter().all(|x| *x <= 5.0 + 1e-6), "nothing past the plane");
@@ -2155,7 +2279,7 @@ mod tests {
         // Flipped, the other half shows.
         let mut sc = GpuScene::default();
         let flipped = SectionPlane { flip: true, ..plane };
-        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: Some(flipped) });
+        draw_overlay(&ov, &mut sc, DrawOptions { show_edges: true, show_ghost: false, section: Some(flipped), iso_clip: None });
         assert!(xs(&sc.tris).iter().all(|x| *x >= 5.0 - 1e-6));
         assert_eq!(sc.tris.len() / tri_size, 3 * 3);
         // Without a section everything draws, as before.

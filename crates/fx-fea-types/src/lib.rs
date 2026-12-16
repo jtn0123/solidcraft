@@ -223,6 +223,14 @@ pub enum WireAnalysisType {
         /// Maximum optimality-criteria iterations in `1..=100` (default `25`).
         #[serde(default = "default_topo_max_iterations")]
         max_iterations: u32,
+        /// Keep the elements touching a support or load face solid (default `true`, left out of
+        /// the wire when `true` so Phase 5D studies serialize unchanged).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        preserve_bc_regions: bool,
+        /// Mirror-symmetry plane enforced on the layout: the plane through the part's centre
+        /// normal to this axis (`None`: no symmetry).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry_plane: Option<WireSymmetryAxis>,
     },
     /// Explicit-dynamics drop test (Phase 5B): the part falls freely onto a rigid floor plane
     /// and the impact is integrated with central differences. Surface frame `k` is the state at
@@ -324,7 +332,24 @@ pub enum WireAnalysisType {
         /// Smagorinsky large-eddy turbulence model.
         #[serde(default)]
         turbulence: bool,
+        /// Internal flow only: persistent names of the faces the fluid enters through (empty:
+        /// the whole upstream end of the flow axis).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inlet_faces: Vec<String>,
+        /// Internal flow only: persistent names of the faces the fluid leaves through (empty:
+        /// the whole downstream end of the flow axis).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outlet_faces: Vec<String>,
     },
+}
+
+/// The axis normal to a topology optimization's mirror-symmetry plane (Phase 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSymmetryAxis {
+    X,
+    Y,
+    Z,
 }
 
 /// Where the fluid of a CFD study flows (Phase 5A).
@@ -635,6 +660,8 @@ impl WireAnalysisType {
             penalty: default_topo_penalty(),
             filter_radius_m: 0.0,
             max_iterations: default_topo_max_iterations(),
+            preserve_bc_regions: true,
+            symmetry_plane: None,
         }
     }
 
@@ -734,6 +761,8 @@ impl WireAnalysisType {
             inlet_temp_c: default_cfd_inlet_temp_c(),
             solid_heat_power_w: 0.0,
             turbulence: false,
+            inlet_faces: Vec::new(),
+            outlet_faces: Vec::new(),
         }
     }
 
@@ -920,6 +949,10 @@ pub struct WireLocalMeshSize {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn default_max_tets() -> usize {
@@ -4885,10 +4918,27 @@ mod phase5d_tests {
     #[test]
     fn topology_analysis_defaults_and_roundtrips() {
         let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "topology_opt"}"#).unwrap();
-        assert_eq!(bare, WireAnalysisType::TopologyOpt { volume_fraction: 0.40, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 });
+        assert_eq!(
+            bare,
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.40,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 25,
+                preserve_bc_regions: true,
+                symmetry_plane: None
+            }
+        );
         assert_eq!(bare, WireAnalysisType::topology_default());
         assert!(bare.is_topology() && bare.uses_structural() && !bare.is_static() && !bare.uses_thermal());
-        let custom = WireAnalysisType::TopologyOpt { volume_fraction: 0.3, penalty: 4.0, filter_radius_m: 0.002, max_iterations: 60 };
+        let custom = WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.3,
+            penalty: 4.0,
+            filter_radius_m: 0.002,
+            max_iterations: 60,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+        };
         let text = serde_json::to_value(&custom).unwrap();
         assert_eq!(
             text,
@@ -4921,6 +4971,103 @@ mod phase5d_tests {
     }
 
     #[test]
+    fn topology_bc_and_symmetry_options_roundtrip_omit_defaults_and_rehash_only_the_solve() {
+        // Defaults are left out, so a Phase 5D study writes (and hashes) exactly as before.
+        let default_text = serde_json::to_string(&WireAnalysisType::topology_default()).unwrap();
+        assert_eq!(default_text, r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#);
+        let old: WireAnalysisType =
+            serde_json::from_str(r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#).unwrap();
+        assert_eq!(old, WireAnalysisType::topology_default());
+        let explicit: WireAnalysisType = serde_json::from_str(r#"{"kind":"topology_opt","preserve_bc_regions":true,"symmetry_plane":null}"#).unwrap();
+        assert_eq!(explicit, WireAnalysisType::topology_default());
+
+        let custom = WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 25,
+            preserve_bc_regions: false,
+            symmetry_plane: Some(WireSymmetryAxis::Y),
+        };
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!((value["preserve_bc_regions"].clone(), value["symmetry_plane"].clone()), (serde_json::json!(false), serde_json::json!("y")));
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+        for (axis, text) in [(WireSymmetryAxis::X, "\"x\""), (WireSymmetryAxis::Y, "\"y\""), (WireSymmetryAxis::Z, "\"z\"")] {
+            assert_eq!(serde_json::to_string(&axis).unwrap(), text);
+            assert_eq!(serde_json::from_str::<WireSymmetryAxis>(text).unwrap(), axis);
+        }
+        for bad in ["\"X\"", "\"w\"", "0", "null"] {
+            assert!(serde_json::from_str::<WireSymmetryAxis>(bad).is_err(), "{bad}");
+        }
+
+        let fp = "fp";
+        let mut study = bare_study();
+        study.analysis = WireAnalysisType::topology_default();
+        let base = compute_staleness_keys("geo", &study, fp);
+        let mut seen = vec![base.solve_hash.clone()];
+        for (preserve, plane) in
+            [(false, None), (true, Some(WireSymmetryAxis::X)), (true, Some(WireSymmetryAxis::Z)), (false, Some(WireSymmetryAxis::Z))]
+        {
+            let mut st = study.clone();
+            st.analysis = WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 25,
+                preserve_bc_regions: preserve,
+                symmetry_plane: plane,
+            };
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&k.solve_hash), "({preserve}, {plane:?}) must re-solve");
+            seen.push(k.solve_hash);
+        }
+    }
+
+    #[test]
+    fn cfd_inlet_and_outlet_faces_roundtrip_omit_empty_lists_and_rehash_only_the_solve() {
+        let default_text = serde_json::to_value(WireAnalysisType::cfd_default()).unwrap();
+        assert!(default_text.get("inlet_faces").is_none() && default_text.get("outlet_faces").is_none());
+        let old: WireAnalysisType = serde_json::from_str(r#"{"kind":"cfd_flow","mode":"internal"}"#).unwrap();
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &old else { panic!("{old:?}") };
+        assert!(inlet_faces.is_empty() && outlet_faces.is_empty());
+
+        let mut ported = WireAnalysisType::cfd_default();
+        if let WireAnalysisType::CfdFlow { mode, inlet_faces, outlet_faces, .. } = &mut ported {
+            *mode = WireFlowMode::Internal;
+            *inlet_faces = vec!["F1:-x".into()];
+            *outlet_faces = vec!["F2:+x".into(), "F7:side".into()];
+        }
+        let value = serde_json::to_value(&ported).unwrap();
+        assert_eq!(value["inlet_faces"], serde_json::json!(["F1:-x"]));
+        assert_eq!(value["outlet_faces"], serde_json::json!(["F2:+x", "F7:side"]));
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), ported);
+
+        let fp = "fp";
+        let mut study = bare_study();
+        study.analysis = WireAnalysisType::cfd_default();
+        if let WireAnalysisType::CfdFlow { mode, .. } = &mut study.analysis {
+            *mode = WireFlowMode::Internal;
+        }
+        let base = compute_staleness_keys("geo", &study, fp);
+        // Empty lists hash exactly as the Phase 5A analysis did.
+        let expected = hash_stage("solve", &base.stiffness_hash, &(PROTOCOL_VERSION, fp, &study.loads, &study.analysis));
+        assert_eq!(base.solve_hash, expected);
+        let mut seen = vec![base.solve_hash.clone()];
+        for (inlets, outlets) in [(vec!["F1"], vec![]), (vec![], vec!["F2"]), (vec!["F1"], vec!["F2"]), (vec!["F1"], vec!["F2", "F3"])] {
+            let mut st = study.clone();
+            if let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &mut st.analysis {
+                *inlet_faces = inlets.iter().map(|s| (*s).to_owned()).collect();
+                *outlet_faces = outlets.iter().map(|s| (*s).to_owned()).collect();
+            }
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&k.mesh_hash, &k.stiffness_hash), (&base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&k.solve_hash), "{inlets:?} / {outlets:?} must re-solve");
+            seen.push(k.solve_hash);
+        }
+    }
+
+    #[test]
     fn topology_parameters_invalidate_only_the_solve_hash() {
         let fp = "fp";
         let study = bare_study();
@@ -4936,10 +5083,38 @@ mod phase5d_tests {
         assert_ne!(k.solve_hash, base.solve_hash, "static vs topology must not share a cache");
 
         let variants = [
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.3, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 },
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 2.0, filter_radius_m: 0.0, max_iterations: 25 },
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.003, max_iterations: 25 },
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 40 },
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.3,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 25,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            },
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 2.0,
+                filter_radius_m: 0.0,
+                max_iterations: 25,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            },
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 3.0,
+                filter_radius_m: 0.003,
+                max_iterations: 25,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            },
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 40,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            },
         ];
         let mut seen = vec![k.solve_hash.clone()];
         for analysis in variants {
@@ -5364,6 +5539,8 @@ mod phase5a_tests {
                 inlet_temp_c: 20.0,
                 solid_heat_power_w: 0.0,
                 turbulence: false,
+                inlet_faces: Vec::new(),
+                outlet_faces: Vec::new(),
             }
         );
         assert!(bare.is_cfd() && !bare.is_cfd_thermal() && !bare.uses_structural() && !bare.uses_thermal() && !bare.is_static());
@@ -5383,6 +5560,8 @@ mod phase5a_tests {
             inlet_temp_c: 15.0,
             solid_heat_power_w: 12.0,
             turbulence: true,
+            inlet_faces: Vec::new(),
+            outlet_faces: Vec::new(),
         };
         assert!(custom.is_cfd_thermal());
         let value = serde_json::to_value(&custom).unwrap();

@@ -2268,6 +2268,19 @@ fn phase5d_solidcraft_topology_opt_gate() {
     let v_dens = vol.field(fx_fea_types::FIELD_DENSITY).expect("FXVF missing density field");
     assert_eq!(v_dens.values.len(), vol.positions_m.len());
 
+    // Export sculpted STL isosurface (rho >= 0.5) via sim.export.stl and verify binary STL header + exact byte length.
+    let stl_path = cache_dir.join("cant_topo.stl");
+    let stl_res = run(
+        &mut s,
+        "sim.export.stl",
+        json!({"study_id": "cant-topo", "out_path": stl_path.to_string_lossy(), "threshold": 0.5, "worker_bin": wb, "cache_dir": cd}),
+    );
+    let tri_count = stl_res["triangle_count"].as_u64().unwrap() as usize;
+    let stl_bytes = std::fs::read(&stl_path).expect("sculpted STL written");
+    assert!(tri_count >= 100, "sculpted topology STL too few triangles: {tri_count}");
+    assert_eq!(stl_bytes.len(), 84 + 50 * tri_count, "binary STL length mismatch");
+    eprintln!("Phase 6 Polish Topology STL Export: {tri_count} triangles, {} bytes", stl_bytes.len());
+
     // HTML report includes Topology Optimization summary & SVG compliance chart.
     let html_path = cache_dir.join("cant_topo.html");
     run(&mut s, "sim.report.html", json!({"study_id": "cant-topo", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
@@ -2571,7 +2584,7 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
                     "fluid_conductivity_w_m_k": 0.0257,
                     "fluid_specific_heat_j_kg_k": 1007.0,
                     "cell_size_m": 0.0,
-                    "max_steps": 1500,
+                    "max_steps": 2500,
                     "thermal_coupling": true,
                     "inlet_temp_c": 20.0,
                     "solid_heat_power_w": 5.0
@@ -2587,20 +2600,29 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         let drag = cfd["drag_force_n"].as_f64().unwrap();
         let t_solid = cfd["max_solid_temperature_c"].as_f64().unwrap();
         let t_fluid = cfd["max_temperature_c"].as_f64().unwrap();
+        let t_min = cfd["min_temperature_c"].as_f64().unwrap();
         let cd_coeff = drag / (0.5 * 1.204 * 4.0 * 0.02 * 0.02);
         eprintln!(
-            "Phase 5A External CHT CFD (SolidCraft -> fea-worker): drag={drag:.4e} N (Cd={cd_coeff:.3}), T_solid={t_solid:.2} C, T_fluid_max={t_fluid:.2} C, streamlines={}",
+            "Phase 5A/6 External CHT CFD (SolidCraft -> fea-worker): drag={drag:.4e} N (Cd={cd_coeff:.3}), T_min={t_min:.2} C, T_solid={t_solid:.2} C, T_fluid_max={t_fluid:.2} C, streamlines={}",
             cfd["streamlines"].as_array().unwrap().len()
         );
         assert!(drag > 0.0 && (0.3..=3.0).contains(&cd_coeff), "cube drag coefficient out of physical range: Cd={cd_coeff}");
-        assert!(t_solid > 20.5 && t_solid < 500.0, "heated solid temp out of range: {t_solid} C");
-        assert!(t_fluid > 20.0, "fluid should warm downstream: {t_fluid} C");
+        assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
+        assert!(t_solid > 25.0 && t_solid < 500.0, "heated solid temp out of range: {t_solid} C");
+        assert!(t_solid >= t_fluid - 0.5, "heat source solid ({t_solid} C) colder than fluid ({t_fluid} C)");
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
         let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("CHT FXSF v2");
         assert!(surf.field(0, fx_fea_types::FIELD_VELOCITY_MAG).is_some());
         assert!(surf.field(0, fx_fea_types::FIELD_PRESSURE).is_some());
         assert!(surf.field(0, fx_fea_types::FIELD_TEMPERATURE).is_some(), "CHT FXSF missing temperature field");
+
+        // Verify CFD FXVF v1 3D flow volume decodes cleanly for live X/Y/Z Flow Cut Planes!
+        let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("CFD FXVF v1 flow volume");
+        assert!(!vol.tet_corners.is_empty(), "CFD volume field must contain tets");
+        assert!(vol.field(fx_fea_types::FIELD_VELOCITY_MAG).is_some());
+        assert!(vol.field(fx_fea_types::FIELD_PRESSURE).is_some());
+        assert!(vol.field(fx_fea_types::FIELD_TEMPERATURE).is_some());
 
         let html_path = cache_dir.join("cube_cht.html");
         run(&mut s, "sim.report.html", json!({"study_id": "cube-cht", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));

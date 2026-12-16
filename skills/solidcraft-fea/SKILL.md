@@ -1,48 +1,49 @@
 ---
 name: solidcraft-fea
-description: Use when running a finite element study on a SolidCraft design over MCP (stress, modes, buckling, heat, nonlinear, transient, frequency response, assemblies), checking a result can be trusted, or iterating a design to a target.
+description: Use when running a finite element, CFD or topology study on a SolidCraft design over MCP (stress, modes, buckling, heat, nonlinear, dynamics, fatigue, airflow, assemblies), checking a result can be trusted, or iterating a design to a target.
 ---
 
 # SolidCraft FEA
 
-## Overview
-Studies live in the design; the `fea-worker` process solves them. Call each `sim.*` command with `call_command` (or in a `batch`). SI units: m, Pa, N, °C, s, Hz.
+Studies live in the design; the `fea-worker` process solves them. Call `sim.*` with `call_command`. SI units: m, Pa, N, °C, s, Hz.
 
 ## Before the first call
-1. `sim.ping`: `worker_available` must be true; otherwise stop and say the worker is missing.
-2. `sim.study.list`: reuse or `sim.study.update` a study before creating one; `sim.study.delete` only on request.
-3. `body_topology` gives face `name`s. Bind loads and constraints by `face_names` only; never guess a face from nearness. A `sim.solve` with `inferred_face_warnings` is not done: rebind.
-4. Material: the body's CAD material is used when it has elastic data (`use_cad_material`); a `material` is the override. Never invent values: ask, or name the assumed grade.
+1. `sim.ping`: `worker_available` must be true, else stop and say so.
+2. `sim.study.list`: reuse or `sim.study.update` a study before creating one.
+3. `body_topology` gives face `name`s. Bind by `face_names` only, never by nearness; `inferred_face_warnings` means rebind.
+4. Material: the CAD material when it has elastic data, `material` overrides. Never invent values.
 
 ## Study types (`analysis.kind`)
-- `static`; `modal` (`modes`, `min_hz`, `max_hz`); `buckle` (`modes`, `shift`).
-- `thermal`; `thermal_stress` (`reference_temp_c`, material `thermal_expansion_1_k`).
-- `nonlinear_static`: `nonlinear_geometry` (large deformation), `initial_increment`, `max_increments`, `line_search`; plasticity from `yield_pa` plus `hardening_modulus_pa` (bilinear); unilateral `contacts`.
-- `transient_thermal`: `end_time_s`, `dt_s`, `initial_temp_c`, `theta`; material `specific_heat_j_kg_k`, `density_kg_m3`.
-- `harmonic`: `start_hz`, `stop_hz`, `points`, `damping_ratio`, `log_spacing`.
+- `static`; `modal`; `buckle`; `thermal`; `thermal_stress`.
+- `nonlinear_static`: `nonlinear_geometry`, increments, plasticity (`yield_pa`), `contacts`; `arc_length` traces snap-through; `preload_loads` names bolt loads ramped first (not with `arc_length`).
+- `transient_thermal`; `harmonic` (`start_hz`, `stop_hz`, `damping_ratio`).
+- `drop_test`: `drop_height_m`, `floor_normal`, `duration_s`.
+- `random_vibration`: `psd_table` `[[hz, g²/Hz]]`, `direction`; 1σ and 3σ frames.
+- `topology_opt`: `volume_fraction`, `penalty`, `preserve_bc_regions` (default true keeps support/load faces solid), `symmetry_plane` (`x`/`y`/`z`). Single solid only.
+- `cfd_flow`: `mode` `external` (drag, lift) or `internal` (pressure drop; `inlet_faces`/`outlet_faces`, internal only), `flow_axis`, `inlet_velocity_m_s`; `thermal_coupling` + `solid_heat_power_w` for conjugate heat transfer. Needs no supports or loads.
 
-Thermal kinds need `conductivity_w_m_k` and thermal loads (temperature, heat flux, convection, heat generation).
+Study extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`) gives S–N life; `shell` (`thickness_m`) idealizes a thin wall.
 
 ## Assemblies
-- `bodies`: one entry per body, keyed `{"definition":…,"occurrence_path":[…]}`; a face is `face_refs` `{"body":i,"face":"…"}`, `i` the index in `bodies`.
-- `sim.ties.suggest` is read-only: it lists touching face pairs. Show them; write confirmed ones into `ties` (bonded) or `contacts` (separating, `nonlinear_static` only) with `sim.study.update`. Never tie unconfirmed pairs.
+`bodies` keyed `{"definition","occurrence_path"}`; faces as `face_refs` `{"body":i,"face"}`. `sim.ties.suggest` is read-only: confirm pairs before writing `ties` or `contacts`.
 
 ## Solve and verify
-1. `sim.solve {"study_id":…}`: read `summary` (peak von Mises, displacement, safety factor, frequencies or load factors) and `cached`.
-2. `sim.converge`: three mesh levels on the peak, a `face_name` or `probe_point_m`. A peak that keeps rising at a sharp corner or point load is a singularity: report the stress away from it and say the safety factor is withheld. Never quote an unconverged peak.
-3. Compare with a hand estimate (beam formula, Euler load); a factor-of-ten miss is a setup error.
-4. `sim.report.html` (`include_convergence:true`) for the record; `sim.export.vtu` (`volumetric` for the full mesh) for other viewers.
+1. `sim.solve {"study_id"}`: read `summary` and `cached`.
+2. `sim.converge` on the peak, a `face_name` or `probe_point_m`. A peak rising at a sharp corner is a singularity: report stress away from it. Never quote an unconverged peak.
+3. Compare with a hand estimate; a factor-of-ten miss is a setup error.
+4. `sim.report.html` for the record; `sim.export.vtu` for other viewers; `sim.export.stl` (`threshold`, default 0.5) writes a topology result's kept solid as a closed STL in mm.
 
 ## Design iteration
-- Change user parameters, never raw dimensions; each change re-solves only what is stale.
-- `sim.sweep` runs a study over a list of parameter values; without it, loop `parameters.change` then `sim.solve`, at most 8 candidates.
-- Stop at the target; report the winner, its margin, each candidate and whether it converged.
+- Change user parameters, never raw dimensions; only stale stages re-solve.
+- `sim.sweep`: one parameter over values. `sim.optimize`: up to 4 `variables`, an `objective`, `constraints`; it never edits the design, so apply the best values with `parameters.change`.
+- Report the winner, its margin, each candidate and whether it converged.
 
 ## Red flags
 
 | Thought | Do instead |
 |---|---|
-| "The face nearest the load point" | `body_topology` names; bind by name. |
-| "Peak stress is the answer" | `sim.converge` first; corners lie. |
-| "Steel is about 200 GPa" | Use the CAD material or ask. |
+| "The face nearest the load" | Bind by `body_topology` name. |
+| "Peak stress is the answer" | `sim.converge` first. |
+| "Steel is about 200 GPa" | CAD material or ask. |
 | "These faces touch, tie them" | `sim.ties.suggest`, then confirm. |
+| "The topology layout is the part" | Export STL, remodel, re-solve as `static`. |

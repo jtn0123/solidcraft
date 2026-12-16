@@ -289,35 +289,94 @@ fn paint_callout(painter: &Painter, anchor: Pos2, offset: Vec2, rect: Rect, gall
     painter.galley(rect.min + pad, galley, t.text);
 }
 
-/// Paint the `MAX` / `MIN` callouts for `overlay`, keeping the two pills apart on screen; each
-/// is edged in its end of `palette`.
-pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, palette: ScalarPalette, project: &ProjectFn<'_>) {
-    let (low_col, high_col) = (solidcraft_theme::srgb(palette_rgb(palette, 0.0)), solidcraft_theme::srgb(palette_rgb(palette, 1.0)));
-    let text_of = |v: f32| fmt_quantity(overlay.quantity, overlay.frame.is_mode, v);
-    let clip = painter.clip_rect();
-    let place = |s: &FieldSample| project(s.pos_mm).filter(|p| clip.contains(*p));
-    let max = overlay.max_sample.as_ref().and_then(|s| place(s).map(|p| (p, s.value)));
-    let min = overlay.min_sample.as_ref().and_then(|s| place(s).map(|p| (p, s.value)));
-    let mut max_rect: Option<Rect> = None;
-    if let Some((p, v)) = max {
-        let offset = vec2(22.0, -26.0);
-        let (rect, galley) = callout_rect(painter, p, offset, &format!("MAX {}", text_of(v)));
-        paint_callout(painter, p, offset, rect, galley, high_col);
-        max_rect = Some(rect);
+/// One min/max callout pin: where it sits, its text, which end of the field it marks and whether
+/// it is the headline pin (the subtle one is the other end, smaller and muted).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinSpec {
+    pub sample: FieldSample,
+    pub text: String,
+    /// It marks the field's low end (else its high end).
+    pub low_end: bool,
+    /// The headline pin; `false` for the subtle tag at the other end.
+    pub primary: bool,
+}
+
+/// Whether `quantity` is read at its minimum: a safety factor or a fatigue life, where the low end
+/// is the critical one.
+#[must_use]
+pub const fn critical_at_min(quantity: ResultQuantity) -> bool {
+    matches!(quantity, ResultQuantity::SafetyFactor | ResultQuantity::FatigueSf | ResultQuantity::FatigueLogLife)
+}
+
+/// The min/max pins for `overlay`. A safety factor (static or fatigue) pins only its minimum
+/// (`MIN SF 1.75`), a fatigue life only its shortest; every other quantity pins its maximum
+/// (`MAX 142.5 MPa`) and, as a subtle tag, its minimum when that is a different place with a
+/// meaningfully different value. Nothing without a plotted field.
+#[must_use]
+pub fn extreme_pin_plan(overlay: &OverlayMesh) -> Vec<PinSpec> {
+    if !overlay.field_available {
+        return Vec::new();
     }
-    if let Some((p, v)) = min {
-        let text = format!("MIN {}", text_of(v));
-        let mut offset = vec2(-22.0, 26.0);
-        let (mut rect, mut galley) = callout_rect(painter, p, offset, &text);
-        if let Some(mr) = max_rect {
-            let mut tries = 0;
-            while rect.expand(2.0).intersects(mr) && tries < 6 {
-                offset.y += rect.height() + 4.0;
-                (rect, galley) = callout_rect(painter, p, offset, &text);
-                tries += 1;
-            }
+    let q = overlay.quantity;
+    let text_of = |v: f32| fmt_quantity(q, overlay.frame.is_mode, v);
+    let finite = |s: &&FieldSample| s.value.is_finite() && s.pos_mm.iter().all(|c| c.is_finite());
+    let max = overlay.max_sample.as_ref().filter(finite);
+    let min = overlay.min_sample.as_ref().filter(finite);
+    let mut out = Vec::new();
+    if critical_at_min(q) {
+        if let Some(s) = min {
+            let label = if matches!(q, ResultQuantity::SafetyFactor | ResultQuantity::FatigueSf) { "MIN SF" } else { "MIN" };
+            out.push(PinSpec { sample: *s, text: format!("{label} {}", text_of(s.value)), low_end: true, primary: true });
         }
-        paint_callout(painter, p, offset, rect, galley, low_col);
+        return out;
+    }
+    if let Some(s) = max {
+        out.push(PinSpec { sample: *s, text: format!("MAX {}", text_of(s.value)), low_end: false, primary: true });
+    }
+    if let Some(lo) = min {
+        let distinct = max.is_none_or(|hi| {
+            let span = hi.value - lo.value;
+            let size = hi.value.abs().max(lo.value.abs());
+            hi.vertex != lo.vertex && span > 1e-3 * size && span > f32::EPSILON
+        });
+        if distinct {
+            out.push(PinSpec { sample: *lo, text: format!("MIN {}", text_of(lo.value)), low_end: true, primary: max.is_none() });
+        }
+    }
+    out
+}
+
+/// Paint `overlay`'s min/max pins ([`extreme_pin_plan`]), keeping the pills apart on screen; each
+/// is edged in its end of `palette`, the subtle one smaller and muted.
+pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, palette: ScalarPalette, project: &ProjectFn<'_>) {
+    let t = Tokens::get();
+    let (low_col, high_col) = (solidcraft_theme::srgb(palette_rgb(palette, 0.0)), solidcraft_theme::srgb(palette_rgb(palette, 1.0)));
+    let clip = painter.clip_rect();
+    let mut placed: Vec<Rect> = Vec::new();
+    for pin in extreme_pin_plan(overlay) {
+        let Some(p) = project(pin.sample.pos_mm).filter(|p| clip.contains(*p)) else { continue };
+        let accent = if pin.low_end { low_col } else { high_col };
+        let mut offset = if pin.primary { vec2(22.0, -26.0) } else { vec2(-20.0, 24.0) };
+        let (mut rect, mut galley) = callout_rect(painter, p, offset, &pin.text);
+        let mut tries = 0;
+        while placed.iter().any(|r| rect.expand(2.0).intersects(*r)) && tries < 6 {
+            offset.y += rect.height() + 4.0;
+            (rect, galley) = callout_rect(painter, p, offset, &pin.text);
+            tries += 1;
+        }
+        if pin.primary {
+            paint_callout(painter, p, offset, rect, galley, accent);
+        } else {
+            // The subtle tag: a thin muted leader, a small dot and a pill in dim text.
+            painter.line_segment([p, p + offset], Stroke::new(1.0, accent.gamma_multiply(0.7)));
+            painter.circle_filled(p, 3.0, accent);
+            painter.rect_filled(rect, f32::from(t.radius_sm), t.overlay.gamma_multiply(0.85));
+            painter.rect_stroke(rect, f32::from(t.radius_sm), Stroke::new(1.0, accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+            let dim = painter.layout_no_wrap(pin.text.clone(), FontId::proportional(t.font_small), t.text_dim);
+            drop(galley);
+            painter.galley(rect.min + vec2(t.space_6, t.space_3), dim, t.text_dim);
+        }
+        placed.push(rect);
     }
 }
 
@@ -572,6 +631,60 @@ mod tests {
     use crate::overlay::build_overlay;
     use crate::tests_support::{armed_state, sample_completed_solve};
     use egui::pos2;
+
+    #[test]
+    fn minmax_pins_headline_the_critical_end_with_a_subtle_other_end() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("P"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        // Stress: MAX is the headline, MIN a subtle tag.
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        let ov = st.cached_overlay.clone().unwrap();
+        let vm = ov.clone();
+        let plan = extreme_pin_plan(&ov);
+        let max = ov.max_sample.unwrap();
+        assert_eq!(plan.first().map(|p| (p.primary, p.low_end, p.sample.vertex)), Some((true, false, max.vertex)));
+        assert_eq!(plan[0].text, format!("MAX {}", fmt_quantity(ResultQuantity::VonMisesAvgMpa, false, max.value)));
+        assert!(plan[0].text.starts_with("MAX ") && plan[0].text.ends_with("MPa"), "{}", plan[0].text);
+        if let Some(min) = plan.get(1) {
+            assert!(!min.primary && min.low_end && min.text.starts_with("MIN "));
+        }
+        assert!(plan.len() <= 2);
+
+        // A safety factor pins only its minimum, as `MIN SF`.
+        st.yield_pa = Some(250e6);
+        st.set_quantity(ResultQuantity::SafetyFactor);
+        let ov = st.cached_overlay.clone().unwrap();
+        if ov.field_available {
+            let plan = extreme_pin_plan(&ov);
+            assert_eq!(plan.len(), 1);
+            assert!(plan[0].primary && plan[0].low_end && plan[0].text.starts_with("MIN SF "), "{}", plan[0].text);
+            assert_eq!(plan[0].sample.vertex, ov.min_sample.unwrap().vertex);
+        }
+
+        // Same place or the same value: no subtle tag; no field: no pins.
+        let mut flat = vm.clone();
+        flat.min_sample = flat.max_sample;
+        assert_eq!(extreme_pin_plan(&flat).len(), 1);
+        flat.field_available = false;
+        assert!(extreme_pin_plan(&flat).is_empty());
+        let mut nan = vm.clone();
+        if let Some(s) = nan.max_sample.as_mut() {
+            s.value = f32::NAN;
+        }
+        let nan_plan = extreme_pin_plan(&nan);
+        assert!(nan_plan.iter().all(|p| p.text.starts_with("MIN ") && p.primary), "a NaN maximum is never pinned: {nan_plan:?}");
+        assert!(critical_at_min(ResultQuantity::FatigueSf) && critical_at_min(ResultQuantity::FatigueLogLife));
+        assert!(!critical_at_min(ResultQuantity::Velocity) && !critical_at_min(ResultQuantity::TemperatureC));
+
+        // Painting never panics, with pins on and off screen.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ov = st.cached_overlay.clone().unwrap();
+            paint_extreme_pins(ui.painter(), &ov, ScalarPalette::Turbo, &|p: [f32; 3]| Some(pos2(100.0 + p[0], 100.0 + p[1])));
+            paint_extreme_pins(ui.painter(), &flat, ScalarPalette::Turbo, &|_| None);
+        });
+        out.textures_delta.clear();
+    }
 
     fn ortho(p: [f32; 3]) -> Option<Pos2> {
         Some(pos2(p[0] * 2.0 + 50.0, 400.0 - p[1] * 2.0))

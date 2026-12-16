@@ -2,7 +2,9 @@
 # Build a side-by-side SolidCraft-FEA bundle for macOS: the `solidcraft` app and the out-of-process
 # `fea-worker` solver in one folder, so the app finds the worker next to its own executable with no
 # environment variables. Verifies the worker (protocol handshake + `fea-worker self-test` oracles)
-# and makes sure both binaries carry a valid code signature (ad-hoc when unsigned).
+# and makes sure both binaries carry a valid code signature (ad-hoc when unsigned). Also builds a
+# double-clickable `SolidCraft-FEA.app` holding both binaries and a launcher that keeps its
+# settings, recovery, control and cache folders under ~/Library/Application Support/SolidCraft-FEA.
 #
 # Usage: scripts/bundle-fea-macos.sh [--worker-dir DIR] [--out DIR] [--sign] [--debug] [--skip-self-test]
 #   --worker-dir DIR   fea-worker checkout (default: ../fea-worker next to this repository)
@@ -27,7 +29,7 @@ while [[ $# -gt 0 ]]; do
     --sign) FORCE_SIGN=1; shift ;;
     --debug) PROFILE="debug"; shift ;;
     --skip-self-test) SELF_TEST=0; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -123,12 +125,102 @@ else
   echo "==> Skipping fea-worker self-test (--skip-self-test)"
 fi
 
+echo "==> Building SolidCraft-FEA.app"
+APP_BUNDLE="$OUT_DIR/SolidCraft-FEA.app"
+APP_MACOS="$APP_BUNDLE/Contents/MacOS"
+APP_RESOURCES="$APP_BUNDLE/Contents/Resources"
+# Start from an empty bundle so no stale file (or a running copy's inode) survives.
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_MACOS" "$APP_RESOURCES"
+cp "$OUT_DIR/solidcraft" "$APP_MACOS/solidcraft"
+cp "$OUT_DIR/fea-worker" "$APP_MACOS/fea-worker"
+chmod 755 "$APP_MACOS/solidcraft" "$APP_MACOS/fea-worker"
+
+ICON_SRC="$ROOT/assets/icons/app/macos/exports/icon.icns"
+ICON_PLIST=""
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$APP_RESOURCES/SolidCraft-FEA.icns"
+  ICON_PLIST="    <key>CFBundleIconFile</key>
+    <string>SolidCraft-FEA</string>"
+fi
+APP_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+APP_VERSION="${APP_VERSION:-0.0.0}"
+
+cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>SolidCraft-FEA</string>
+    <key>CFBundleDisplayName</key>
+    <string>SolidCraft-FEA</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.jtn0123.solidcraft-fea</string>
+    <key>CFBundleExecutable</key>
+    <string>solidcraft-fea-launcher</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$APP_VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$APP_VERSION</string>
+$ICON_PLIST
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+</dict>
+</plist>
+PLIST
+plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
+
+# The launcher pins this bundle's worker and keeps the app's state apart from a plain SolidCraft.
+cat >"$APP_MACOS/solidcraft-fea-launcher" <<'LAUNCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SUPPORT="$HOME/Library/Application Support/SolidCraft-FEA"
+export SOLIDCRAFT_SETTINGS_DIR="$SUPPORT"
+export SOLIDCRAFT_RECOVERY_DIR="$SUPPORT/recovery"
+export SOLIDCRAFT_CONTROL_DIR="$SUPPORT/control"
+export FX_FEA_CACHE_DIR="$SUPPORT/cache"
+export FX_FEA_WORKER_BIN="$HERE/fea-worker"
+mkdir -p "$SOLIDCRAFT_RECOVERY_DIR" "$SOLIDCRAFT_CONTROL_DIR" "$FX_FEA_CACHE_DIR"
+exec "$HERE/solidcraft" --new-instance "$@"
+LAUNCHER
+chmod 755 "$APP_MACOS/solidcraft-fea-launcher"
+bash -n "$APP_MACOS/solidcraft-fea-launcher"
+
+echo "==> Signing SolidCraft-FEA.app"
+# Finder metadata or a quarantine flag makes strict verification fail; clear every xattr first.
+xattr -cr "$APP_BUNDLE"
+for bin in "$APP_MACOS/fea-worker" "$APP_MACOS/solidcraft"; do
+  codesign --force --sign - "$bin"
+done
+if [[ "$FORCE_SIGN" -eq 1 ]] || ! codesign --verify --strict --deep "$APP_BUNDLE" >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+if ! codesign --verify --strict --deep "$APP_BUNDLE" >/dev/null 2>&1; then
+  codesign --verify --strict --deep --verbose=2 "$APP_BUNDLE" >&2 || true
+  echo "error: $APP_BUNDLE has no valid code signature after signing" >&2
+  exit 1
+fi
+echo "    SolidCraft-FEA.app: signature valid"
+
 APP_SUPPORT="\$HOME/Library/Application Support/SolidCraft-FEA"
 cat <<EOF
 
 SolidCraft-FEA bundle ready in $OUT_DIR:
-  solidcraft   (app)
-  fea-worker   (solver, found next to the app; protocol $WORKER_PROTOCOL)
+  SolidCraft-FEA.app  (double-click it, or: open "$APP_BUNDLE")
+  solidcraft          (app)
+  fea-worker          (solver, found next to the app; protocol $WORKER_PROTOCOL)
+
+The .app keeps its settings, recovery files, control channel and FEA cache in
+  $APP_SUPPORT
+and always uses the fea-worker inside it.
 
 Launch with isolated settings and cache (FX_FEA_WORKER_BIN pins this bundle's worker over any
 value already set in your shell):

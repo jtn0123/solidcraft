@@ -9,6 +9,7 @@
 pub mod assembly;
 pub mod cad_material;
 pub mod converge;
+pub mod export_iso;
 pub mod export_vtu;
 pub mod optimize;
 pub mod report_html;
@@ -37,10 +38,10 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimConvergeParams, SimConvergeResult, SimExportVtuParams, SimExportVtuResult, SimOptimizeParams, SimOptimizeResult, SimPanelParams,
-    SimPanelResult, SimPingParams, SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStudyCreateParams,
-    SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams,
-    SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
+    SimConvergeParams, SimConvergeResult, SimExportStlParams, SimExportStlResult, SimExportVtuParams, SimExportVtuResult, SimOptimizeParams,
+    SimOptimizeResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams,
+    SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult,
+    SimStudyUpdateParams, SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -52,6 +53,7 @@ const UPDATE_CMD: &str = "sim.study.update";
 const DELETE_CMD: &str = "sim.study.delete";
 const SOLVE_CMD: &str = "sim.solve";
 const CONVERGE_CMD: &str = "sim.converge";
+const EXPORT_STL_CMD: &str = "sim.export.stl";
 const EXPORT_VTU_CMD: &str = "sim.export.vtu";
 const REPORT_HTML_CMD: &str = "sim.report.html";
 const SUGGEST_TIES_CMD: &str = "sim.ties.suggest";
@@ -67,6 +69,7 @@ const UPDATE_CONTRACT: TypedContract<SimStudyUpdateParams> = TypedContract::new(
 const DELETE_CONTRACT: TypedContract<SimStudyDeleteParams> = TypedContract::new();
 const SOLVE_CONTRACT: TypedContract<SimSolveParams> = TypedContract::new();
 const CONVERGE_CONTRACT: TypedContract<SimConvergeParams> = TypedContract::new();
+const EXPORT_STL_CONTRACT: TypedContract<SimExportStlParams> = TypedContract::new();
 const EXPORT_VTU_CONTRACT: TypedContract<SimExportVtuParams> = TypedContract::new();
 const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::new();
 const SUGGEST_TIES_CONTRACT: TypedContract<SimTiesSuggestParams> = TypedContract::new();
@@ -321,6 +324,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXPORT_VTU_CONTRACT)
         .output(output_schema_for::<SimExportVtuResult>)
         .params("study_id, out_path? (default <cache>/exports/<study>.vtu), volumetric?, worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash"),
+    CommandSpec::new(EXPORT_STL_CMD, "Export Topology STL", solidcraft_engine::checked!("sim.export.stl", run_export_stl))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .contract(&EXPORT_STL_CONTRACT)
+        .output(output_schema_for::<SimExportStlResult>)
+        .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir? -> path, triangle_count, threshold, bytes, solve_hash (a closed binary STL in mm of the solid where density >= threshold)"),
     CommandSpec::new(REPORT_HTML_CMD, "Simulation HTML Report", solidcraft_engine::checked!("sim.report.html", run_report_html))
         .icon("settings")
         .read_only()
@@ -722,6 +732,9 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
             return validate_random_vibration(cmd, direction, *damping_ratio, psd_table, *max_modes);
         }
         WireAnalysisType::CfdFlow {
+            mode,
+            inlet_faces,
+            outlet_faces,
             inlet_velocity_m_s,
             outlet_pressure_pa,
             fluid_density_kg_m3,
@@ -748,6 +761,7 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
                 inlet_temp_c: *inlet_temp_c,
                 solid_heat_power_w: *solid_heat_power_w,
             };
+            validate_cfd_ports(cmd, *mode, inlet_faces, outlet_faces)?;
             return validate_cfd(cmd, &cfd);
         }
         WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
@@ -756,7 +770,8 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, .. } => {
             return validate_harmonic(cmd, *start_hz, *stop_hz, *points, *damping_ratio);
         }
-        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+        // `preserve_bc_regions` and `symmetry_plane` take every value their types allow.
+        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, .. } => {
             return validate_topology(cmd, *volume_fraction, *penalty, *filter_radius_m, *max_iterations);
         }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => (modes, min_hz, max_hz),
@@ -963,6 +978,37 @@ fn validate_cfd(cmd: &str, c: &CfdSettings) -> Result<()> {
     }
     if !c.solid_heat_power_w.is_finite() || c.solid_heat_power_w < 0.0 {
         return Err(bad(cmd, "`analysis.solid_heat_power_w` must be finite and >= 0 W"));
+    }
+    Ok(())
+}
+
+/// The hint a CFD study with inlet or outlet faces in external mode gets.
+pub const CFD_PORTS_NEED_INTERNAL: &str = "`analysis.inlet_faces` and `analysis.outlet_faces` pick the openings of internal flow; an external \
+     (wind tunnel) study takes its inlet and outlet from the flow axis: set `analysis.mode` to `internal` or clear the faces";
+
+/// The inlet and outlet faces of a CFD study: internal flow only, each list at most
+/// [`MAX_FACES_PER_ITEM`] non-empty names with none repeated, and no face both an inlet and an
+/// outlet.
+fn validate_cfd_ports(cmd: &str, mode: fx_fea_types::WireFlowMode, inlet_faces: &[String], outlet_faces: &[String]) -> Result<()> {
+    if inlet_faces.is_empty() && outlet_faces.is_empty() {
+        return Ok(());
+    }
+    if mode == fx_fea_types::WireFlowMode::External {
+        return Err(bad(cmd, CFD_PORTS_NEED_INTERNAL));
+    }
+    for (field, faces) in [("analysis.inlet_faces", inlet_faces), ("analysis.outlet_faces", outlet_faces)] {
+        if faces.len() > MAX_FACES_PER_ITEM {
+            return Err(bad(cmd, format!("`{field}` may list at most {MAX_FACES_PER_ITEM} faces")));
+        }
+        for (i, name) in faces.iter().enumerate() {
+            validate_non_empty_text(cmd, field, name)?;
+            if faces.iter().take(i).any(|other| other == name) {
+                return Err(bad(cmd, format!("`{field}` lists `{name}` twice")));
+            }
+        }
+    }
+    if let Some(both) = inlet_faces.iter().find(|f| outlet_faces.contains(f)) {
+        return Err(bad(cmd, format!("face `{both}` is both an inlet and an outlet: a face can only be one of them")));
     }
     Ok(())
 }
@@ -2276,6 +2322,74 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimExportStlParams = parse_params(EXPORT_STL_CMD, p)?;
+    if let Some(out) = &params.out_path {
+        validate_path_text(EXPORT_STL_CMD, "out_path", out)?;
+    }
+    if let Some(bin) = &params.worker_bin {
+        validate_path_text(EXPORT_STL_CMD, "worker_bin", bin)?;
+    }
+    let threshold = params.threshold.unwrap_or(export_iso::DEFAULT_STL_THRESHOLD);
+    let (lo, hi) = export_iso::STL_THRESHOLD_RANGE;
+    if !threshold.is_finite() || !(lo..=hi).contains(&threshold) {
+        return Err(bad(EXPORT_STL_CMD, format!("`threshold` must be finite and in [{lo}, {hi}]")));
+    }
+    let study = stored_study(EXPORT_STL_CMD, s, &params.study_id)?;
+    if !study.analysis.is_topology() {
+        return Err(bad(
+            EXPORT_STL_CMD,
+            format!(
+                "study `{}` is not a topology optimization study: STL export writes a topology result's kept solid (use sim.export.vtu for other results)",
+                study.id
+            ),
+        ));
+    }
+    let cache_dir = params.cache_dir.as_deref();
+    let path = output_path(EXPORT_STL_CMD, params.out_path.as_deref(), cache_dir, &study.id, "stl")?;
+    let doc_json = s.doc.to_json();
+    let worker_bin = params.worker_bin.as_deref();
+    let prepared =
+        prepare_study(&doc_json, &study, default_exchange_tolerance(), worker_bin, None).map_err(|fail| solve_error(EXPORT_STL_CMD, &fail))?;
+    let done =
+        solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, None, None).map_err(|fail| solve_error(EXPORT_STL_CMD, &fail))?;
+    let volume = done.volume_field.as_ref().ok_or_else(|| {
+        bad(EXPORT_STL_CMD, "these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker")
+    })?;
+    let export = write_topology_stl(volume, threshold, &study.name, &path).map_err(|e| bad(EXPORT_STL_CMD, e))?;
+    reply(
+        EXPORT_STL_CMD,
+        SimExportStlResult {
+            path: export.path.to_string_lossy().into_owned(),
+            triangle_count: export.triangle_count,
+            threshold: export.threshold,
+            bytes: export.bytes,
+            solve_hash: done.staleness.solve_hash,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_topology_stl(
+    volume: &fx_fea_types::WireVolumeField,
+    threshold: f32,
+    label: &str,
+    path: &std::path::Path,
+) -> std::result::Result<export_iso::StlExport, String> {
+    export_iso::export_topology_stl_to_path(volume, threshold, label, path)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_topology_stl(
+    _volume: &fx_fea_types::WireVolumeField,
+    _threshold: f32,
+    _label: &str,
+    _path: &std::path::Path,
+) -> std::result::Result<export_iso::StlExport, String> {
+    Err("writing an STL file needs the desktop app".into())
 }
 
 /// Read a PNG screenshot to embed: at most [`report_html::MAX_SCREENSHOT_BYTES`], PNG signature.
@@ -3796,7 +3910,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             studies(&s)[0].analysis,
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.95, penalty: 5.0, filter_radius_m: 0.003, max_iterations: 100 }
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.95,
+                penalty: 5.0,
+                filter_radius_m: 0.003,
+                max_iterations: 100,
+                preserve_bc_regions: true,
+                symmetry_plane: None
+            }
         );
         s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "topology_opt", "penalty": 1.0, "max_iterations": 1}})).unwrap();
         let before = studies(&s);
@@ -3828,11 +3949,36 @@ mod tests {
             assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
         }
         let nan_cases: [fn(&mut FeaStudy); 4] = [
-            |st| st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: f64::NAN, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 },
             |st| {
-                st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: f64::INFINITY, filter_radius_m: 0.0, max_iterations: 25 }
+                st.analysis = WireAnalysisType::TopologyOpt {
+                    volume_fraction: f64::NAN,
+                    penalty: 3.0,
+                    filter_radius_m: 0.0,
+                    max_iterations: 25,
+                    preserve_bc_regions: true,
+                    symmetry_plane: None,
+                }
             },
-            |st| st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: f64::NAN, max_iterations: 25 },
+            |st| {
+                st.analysis = WireAnalysisType::TopologyOpt {
+                    volume_fraction: 0.4,
+                    penalty: f64::INFINITY,
+                    filter_radius_m: 0.0,
+                    max_iterations: 25,
+                    preserve_bc_regions: true,
+                    symmetry_plane: None,
+                }
+            },
+            |st| {
+                st.analysis = WireAnalysisType::TopologyOpt {
+                    volume_fraction: 0.4,
+                    penalty: 3.0,
+                    filter_radius_m: f64::NAN,
+                    max_iterations: 25,
+                    preserve_bc_regions: true,
+                    symmetry_plane: None,
+                }
+            },
             |st| {
                 st.bodies = vec![
                     serde_json::from_value(json!({"key": {"definition": "a"}})).unwrap(),
@@ -4119,6 +4265,88 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "nl", "loads": []})).unwrap();
         let stored = serde_json::to_value(&studies(&s)[0].analysis).unwrap();
         assert!(stored.get("preload_loads").is_none(), "an emptied sequence leaves no key: {stored}");
+    }
+
+    #[test]
+    fn topology_options_and_cfd_ports_store_validate_and_refuse_misuse() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "topo", "name": "Topo", "body": "Bar", "analysis": {"kind": "topology_opt"}})).unwrap();
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "topo", "analysis": {"kind": "topology_opt", "preserve_bc_regions": false, "symmetry_plane": "z"}}),
+        )
+        .unwrap();
+        let WireAnalysisType::TopologyOpt { preserve_bc_regions, symmetry_plane, .. } = studies(&s)[0].analysis else {
+            panic!("not a topology study");
+        };
+        assert_eq!((preserve_bc_regions, symmetry_plane), (false, Some(fx_fea_types::WireSymmetryAxis::Z)));
+        for bad_axis in [json!("w"), json!(1), json!("X")] {
+            let params = json!({"id": "topo", "analysis": {"kind": "topology_opt", "symmetry_plane": bad_axis}});
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted symmetry plane {bad_axis}");
+        }
+
+        s.execute("sim.study.create", &json!({"id": "duct", "name": "Duct", "body": "Bar", "analysis": {"kind": "cfd_flow"}})).unwrap();
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "duct", "analysis": {"kind": "cfd_flow", "mode": "internal", "inlet_faces": ["F1:-x"], "outlet_faces": ["F2:+x", "F3:top"]}}),
+        )
+        .unwrap();
+        let duct = studies(&s).into_iter().find(|st| st.id == "duct").unwrap();
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &duct.analysis else {
+            panic!("not a CFD study");
+        };
+        assert_eq!((inlet_faces.as_slice(), outlet_faces.len()), (["F1:-x".to_owned()].as_slice(), 2));
+        let before = studies(&s);
+        let long = "f".repeat(200);
+        let too_many: Vec<String> = (0..=MAX_FACES_PER_ITEM).map(|i| format!("F{i}")).collect();
+        let hostile = [
+            (json!({"inlet_faces": ["F1"]}), "internal"),
+            (json!({"mode": "external", "outlet_faces": ["F2"]}), "internal"),
+            (json!({"mode": "internal", "inlet_faces": [""]}), "non-control"),
+            (json!({"mode": "internal", "inlet_faces": ["  "]}), "non-control"),
+            (json!({"mode": "internal", "outlet_faces": [long]}), "non-control"),
+            (json!({"mode": "internal", "outlet_faces": ["F\u{1}"]}), "non-control"),
+            (json!({"mode": "internal", "inlet_faces": ["F1", "F1"]}), "twice"),
+            (json!({"mode": "internal", "inlet_faces": ["F1"], "outlet_faces": ["F2", "F1"]}), "both an inlet and an outlet"),
+            (json!({"mode": "internal", "inlet_faces": too_many}), "at most"),
+            (json!({"mode": "internal", "inlet_faces": "F1"}), ""),
+        ];
+        for (extra, needle) in hostile {
+            let mut analysis = json!({"kind": "cfd_flow"});
+            if let (Some(o), Some(e)) = (analysis.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            let err = s.execute("sim.study.update", &json!({"id": "duct", "analysis": analysis})).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the studies unchanged");
+        assert!(CFD_PORTS_NEED_INTERNAL.contains("set `analysis.mode` to `internal`"));
+    }
+
+    #[test]
+    fn export_stl_refuses_other_studies_and_bad_parameters_before_solving() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "static", "name": "Static", "body": "Bar"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "topo", "name": "Topo", "body": "Bar", "analysis": {"kind": "topology_opt"}})).unwrap();
+        let err = s.execute("sim.export.stl", &json!({"study_id": "static"})).unwrap_err().to_string();
+        assert!(err.contains("not a topology optimization study"), "{err}");
+        for (params, needle) in [
+            (json!({"study_id": "topo", "threshold": 0.0}), "threshold"),
+            (json!({"study_id": "topo", "threshold": 0.96}), "threshold"),
+            (json!({"study_id": "topo", "threshold": -1}), "threshold"),
+            (json!({"study_id": "topo", "threshold": "half"}), ""),
+            (json!({"study_id": "topo", "out_path": ""}), "out_path"),
+            (json!({"study_id": "topo", "out_path": "a\u{0}b.stl"}), "out_path"),
+            (json!({"study_id": "missing"}), "no study"),
+            (json!({"study_id": ""}), "study_id"),
+            (json!({"study_id": "topo", "units": "in"}), ""),
+            (json!({}), ""),
+        ] {
+            let err = s.execute("sim.export.stl", &params).unwrap_err().to_string();
+            assert!(err.contains(needle), "{params}: {err}");
+        }
+        let spec = COMMANDS.iter().find(|c| c.id == EXPORT_STL_CMD).unwrap();
+        assert_eq!(spec.label, "Export Topology STL");
     }
 
     #[test]

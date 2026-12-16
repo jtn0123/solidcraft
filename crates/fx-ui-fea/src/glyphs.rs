@@ -64,6 +64,10 @@ pub enum GlyphKind {
     Convection,
     /// Volumetric heat generation.
     HeatGeneration,
+    /// A drop test's rigid floor (a grid under the part).
+    Floor,
+    /// A contact pair's interface marker (a diamond and a chevron at each side's centroid).
+    ContactInterface,
 }
 
 impl GlyphKind {
@@ -87,6 +91,8 @@ impl GlyphKind {
         GlyphKind::HeatFlux,
         GlyphKind::Convection,
         GlyphKind::HeatGeneration,
+        GlyphKind::Floor,
+        GlyphKind::ContactInterface,
     ];
 }
 
@@ -651,6 +657,83 @@ fn remote_marks(point: [f32; 3], leaders: &[[f32; 3]], force: [f32; 3], moment: 
 /// its analysis uses (structural, thermal or both).
 #[must_use]
 pub fn build_setup_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
+    let mut out = build_body_glyphs(mesh, study, hovered);
+    if let Some((n, offset_mm)) = drop_floor(study) {
+        out.lines.extend(drop_floor_grid(mesh.positions, n, offset_mm));
+    }
+    out
+}
+
+/// A drop test's floor: its outward unit normal and the part's clearance above it (display
+/// millimetres); `None` for another study kind or an unusable normal.
+fn drop_floor(study: &FeaStudy) -> Option<([f32; 3], f32)> {
+    let fx_fea_types::WireAnalysisType::DropTest { floor_normal, floor_offset_m, .. } = study.analysis else { return None };
+    let n = unit3(floor_normal.map(|c| c as f32)).filter(|n| finite3(*n))?;
+    let offset = (floor_offset_m * 1000.0) as f32;
+    Some((n, if offset.is_finite() { offset.max(0.0) } else { 0.0 }))
+}
+
+/// Lines across the floor grid each way: five cells by five.
+pub const FLOOR_GRID_LINES: usize = 6;
+/// The floor grid's width as a multiple of the part's widest extent across the floor.
+pub const FLOOR_GRID_SPAN: f32 = 2.5;
+
+/// A drop test's rigid floor as a [`FLOOR_GRID_LINES`]-line grid each way under `positions`
+/// (display millimetres): in the plane with outward unit normal `n` at the part's lowest point
+/// along `n` less `offset_mm`, centred under the part and [`FLOOR_GRID_SPAN`] times its widest
+/// extent across. Empty with no finite position.
+#[must_use]
+pub fn drop_floor_grid(positions: &[[f32; 3]], n: [f32; 3], offset_mm: f32) -> Vec<GlyphLine> {
+    let (u, v) = basis(n);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in positions.iter().filter(|p| finite3(**p)) {
+        let proj = [dot3(*p, u), dot3(*p, v), dot3(*p, n)];
+        for k in 0..3 {
+            lo[k] = lo[k].min(proj[k]);
+            hi[k] = hi[k].max(proj[k]);
+        }
+    }
+    if !(finite3(lo) && finite3(hi)) {
+        return Vec::new();
+    }
+    let width = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+    let half = 0.5 * FLOOR_GRID_SPAN * if width > 0.0 { width } else { 1.0 };
+    let level = lo[2] - offset_mm;
+    let centre = add(add(scale(u, 0.5 * (lo[0] + hi[0])), scale(v, 0.5 * (lo[1] + hi[1]))), scale(n, level));
+    let at = |a: f32, b: f32| add(centre, add(scale(u, a), scale(v, b)));
+    let steps = FLOOR_GRID_LINES.saturating_sub(1).max(1) as f32;
+    let mut out = Vec::with_capacity(2 * FLOOR_GRID_LINES);
+    for i in 0..FLOOR_GRID_LINES {
+        let t = -half + 2.0 * half * i as f32 / steps;
+        out.push(GlyphLine { a: at(t, -half), b: at(t, half), kind: GlyphKind::Floor, hovered: false });
+        out.push(GlyphLine { a: at(-half, t), b: at(half, t), kind: GlyphKind::Floor, hovered: false });
+    }
+    out.retain(|l| finite3(l.a) && finite3(l.b));
+    out
+}
+
+/// A contact interface marker at a contact side's centroid: a diamond in the face's plane and a
+/// chevron pointing into the face along its outward normal `normal`, `size` across.
+fn contact_interface_marker(centroid: [f32; 3], normal: [f32; 3], size: f32, hovered: bool, out: &mut Vec<GlyphLine>) {
+    let (u, v) = basis(normal);
+    let kind = GlyphKind::ContactInterface;
+    let lift = add(centroid, scale(normal, 0.25 * size));
+    let corners = [scale(u, size), scale(v, size), scale(u, -size), scale(v, -size)].map(|d| add(lift, d));
+    for k in 0..4 {
+        out.push(GlyphLine { a: corners[k], b: corners[(k + 1) % 4], kind, hovered });
+    }
+    // The chevron: two strokes meeting at the tip just off the face.
+    let tip = add(centroid, scale(normal, 0.4 * size));
+    let back = add(centroid, scale(normal, 1.4 * size));
+    for side in [scale(u, 0.6 * size), scale(u, -0.6 * size)] {
+        out.push(GlyphLine { a: add(back, side), b: tip, kind, hovered });
+    }
+}
+
+/// [`build_setup_glyphs`] without the drop test floor (a multi-body study draws it once, under
+/// every body).
+fn build_body_glyphs(mesh: &BodyMesh<'_>, study: &FeaStudy, hovered: Hovered) -> SetupGlyphs {
     let mut out = SetupGlyphs::default();
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
@@ -1027,6 +1110,7 @@ fn pair_side_glyphs(mesh: &BodyMesh<'_>, items: &[PairItem<'_>], body: u32, out:
                 let n = normal.unwrap_or([0.0, 0.0, 1.0]);
                 let len = 0.08 * diag;
                 arrow(add(p.centroid, scale(n, len)), p.centroid, 0.3 * len, 0.15 * len, kind, hov, &mut out.lines);
+                contact_interface_marker(p.centroid, n, 0.025 * diag, hov, &mut out.lines);
             } else {
                 // A small cross marks each side's patch so a tie reads even without highlights.
                 let r = 0.03 * diag;
@@ -1079,7 +1163,7 @@ pub fn build_multibody_glyphs(meshes: &[Option<BodyMesh<'_>>], study: &FeaStudy,
     let mut size = 0.0f32;
     for (b, mesh) in meshes.iter().enumerate() {
         let (Some(mesh), Ok(body)) = (mesh, u32::try_from(b)) else { continue };
-        let g = build_setup_glyphs(mesh, &study_on_body(study, body), hovered);
+        let g = build_body_glyphs(mesh, &study_on_body(study, body), hovered);
         out.lines.extend(g.lines);
         out.highlights.extend(g.highlights);
         for name in g.missing_faces {
@@ -1104,6 +1188,10 @@ pub fn build_multibody_glyphs(meshes: &[Option<BodyMesh<'_>>], study: &FeaStudy,
             out.lines.push(GlyphLine { a: a.centroid, b: mid, kind: item.kinds.0, hovered: item.hovered });
             out.lines.push(GlyphLine { a: mid, b: b.centroid, kind: item.kinds.1, hovered: item.hovered });
         }
+    }
+    if let Some((n, offset_mm)) = drop_floor(study) {
+        let all: Vec<[f32; 3]> = meshes.iter().flatten().flat_map(|m| m.positions.iter().copied()).collect();
+        out.lines.extend(drop_floor_grid(&all, n, offset_mm));
     }
     out.lines.retain(|l| finite3(l.a) && finite3(l.b));
     out.highlights.retain(|t| t.p.iter().all(|p| finite3(*p)));
@@ -1175,6 +1263,8 @@ fn kind_color(tk: &Tokens, kind: GlyphKind) -> egui::Color32 {
         GlyphKind::HeatFlux => tk.figure_axis_x,
         GlyphKind::Convection => tk.figure_accent,
         GlyphKind::HeatGeneration => tk.bend_down,
+        GlyphKind::Floor => tk.grid_major,
+        GlyphKind::ContactInterface => tk.joint_axis,
     }
 }
 
@@ -1203,8 +1293,10 @@ pub fn draw_setup_glyphs(g: &SetupGlyphs, sc: &mut GpuScene, highlights: bool) {
         }
     }
     for l in &g.lines {
-        let width = if l.hovered { 2.6 } else { 1.7 };
-        sc.line(l.a, l.b, line_cols[slot(l.kind)], width, true);
+        // The floor sits behind the part (the body hides it), thinner than the setup glyphs.
+        let floor = l.kind == GlyphKind::Floor;
+        let width = if floor { 1.2 } else if l.hovered { 2.6 } else { 1.7 };
+        sc.line(l.a, l.b, line_cols[slot(l.kind)], width, !floor);
     }
 }
 
@@ -1348,6 +1440,11 @@ fn streamline_indices(n: usize) -> Vec<usize> {
 /// streamline there, and a missing or non-finite speed reads as the slowest step.
 #[must_use]
 pub fn streamline_segments(streamlines: &[fx_fea_types::WireStreamline]) -> Vec<StreamSegment> {
+    streamline_runs(streamlines).into_iter().flatten().collect()
+}
+
+/// [`streamline_segments`] kept as unbroken runs (one per streamline piece), downstream order.
+fn streamline_runs(streamlines: &[fx_fea_types::WireStreamline]) -> Vec<Vec<StreamSegment>> {
     let peak = streamlines.iter().flat_map(|s| s.speed_m_s.iter().copied()).filter(|v| v.is_finite()).fold(0.0f64, f64::max);
     let step_of = |v: f64| -> usize {
         if !(peak > 0.0 && v.is_finite()) {
@@ -1361,20 +1458,86 @@ pub fn streamline_segments(streamlines: &[fx_fea_types::WireStreamline]) -> Vec<
     for line in streamlines.iter().step_by(stride).take(MAX_DRAWN_STREAMLINES) {
         let idx = streamline_indices(line.points_m.len());
         let mut prev: Option<([f32; 3], f64)> = None;
+        let mut run = Vec::new();
         for &i in &idx {
             let Some(&p) = line.points_m.get(i) else { continue };
             let mm = m_to_mm(p);
             if !finite3(mm) {
                 prev = None;
+                if !run.is_empty() {
+                    out.push(std::mem::take(&mut run));
+                }
                 continue;
             }
             let speed = line.speed_m_s.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
             if let Some((a, sa)) = prev {
-                out.push(StreamSegment { a, b: mm, step: step_of(0.5 * (sa + speed)) });
+                run.push(StreamSegment { a, b: mm, step: step_of(0.5 * (sa + speed)) });
             }
             prev = Some((mm, speed));
         }
+        if !run.is_empty() {
+            out.push(run);
+        }
     }
+    out
+}
+
+/// Streamline segments between two arrowheads.
+pub const STREAMLINE_ARROW_EVERY: usize = 8;
+/// Arrowhead size as a share of the streamlines' widest extent.
+const STREAMLINE_ARROW_SIZE: f32 = 0.012;
+
+/// `v` divided by its largest component's magnitude (the L-infinity norm), so its largest
+/// component is ±1; `None` for a zero or non-finite vector.
+fn linf_unit(v: [f32; 3]) -> Option<[f32; 3]> {
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    (m.is_finite() && m > 1e-20).then(|| scale(v, 1.0 / m))
+}
+
+/// The two strokes of each streamline arrowhead: a chevron every [`STREAMLINE_ARROW_EVERY`]
+/// segments along each run, pointing downstream, shifted along the run by `phase` (in `[0, 1)`,
+/// one full spacing per cycle) so Play makes them glide with the flow. Each stroke keeps its
+/// segment's speed step. Directions are scaled by their largest component (no square roots).
+#[must_use]
+pub fn streamline_arrowheads(streamlines: &[fx_fea_types::WireStreamline], phase: f64) -> Vec<StreamSegment> {
+    let runs = streamline_runs(streamlines);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for seg in runs.iter().flatten() {
+        for p in [seg.a, seg.b] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+    if !(extent.is_finite() && extent > 0.0) {
+        return Vec::new();
+    }
+    let size = STREAMLINE_ARROW_SIZE * extent;
+    let phase = if phase.is_finite() { phase.rem_euclid(1.0) as f32 } else { 0.0 };
+    let every = STREAMLINE_ARROW_EVERY as f32;
+    let mut out = Vec::new();
+    for run in &runs {
+        let mut at = phase * every;
+        while let Some(seg) = run.get(at as usize) {
+            let frac = at.fract();
+            at += every;
+            let Some(d) = linf_unit(sub(seg.b, seg.a)) else { continue };
+            // A side direction across the flow: the cross with the axis it leans on least.
+            let k = (0..3).min_by(|&i, &j| d[i].abs().total_cmp(&d[j].abs())).unwrap_or(0);
+            let mut axis = [0.0f32; 3];
+            axis[k] = 1.0;
+            let Some(side) = linf_unit(cross3(d, axis)) else { continue };
+            let tip = add(seg.a, scale(sub(seg.b, seg.a), frac));
+            let back = sub(tip, scale(d, size));
+            for wing in [scale(side, 0.6 * size), scale(side, -0.6 * size)] {
+                out.push(StreamSegment { a: add(back, wing), b: tip, step: seg.step });
+            }
+        }
+    }
+    out.retain(|s| finite3(s.a) && finite3(s.b));
     out
 }
 
@@ -1383,8 +1546,9 @@ fn streamline_ramp(tk: &Tokens) -> [egui::Color32; STREAMLINE_SPEED_STEPS] {
     [tk.figure_accent, tk.accent, tk.form_success, tk.warning, tk.error]
 }
 
-/// Draw a CFD result's streamlines into `sc` as depth-tested 3D polylines coloured by speed.
-pub fn draw_streamlines(sc: &mut GpuScene, streamlines: &[fx_fea_types::WireStreamline], tk: Tokens) {
+/// Draw a CFD result's streamlines into `sc` as depth-tested 3D polylines coloured by speed,
+/// with downstream arrowheads at `phase` ([`streamline_arrowheads`]).
+pub fn draw_streamlines(sc: &mut GpuScene, streamlines: &[fx_fea_types::WireStreamline], tk: Tokens, phase: f64) {
     let segments = streamline_segments(streamlines);
     if segments.is_empty() {
         return;
@@ -1393,6 +1557,10 @@ pub fn draw_streamlines(sc: &mut GpuScene, streamlines: &[fx_fea_types::WireStre
     for seg in &segments {
         let Some(&col) = cols.get(seg.step).or_else(|| cols.first()) else { continue };
         sc.line(seg.a, seg.b, col, 1.6, false);
+    }
+    for head in &streamline_arrowheads(streamlines, phase) {
+        let Some(&col) = cols.get(head.step).or_else(|| cols.first()) else { continue };
+        sc.line(head.a, head.b, col, 1.8, false);
     }
 }
 
@@ -1582,6 +1750,15 @@ mod tests {
         // Colours: warning for the main side, accent for the secondary.
         let tk = Tokens::get();
         assert_eq!((kind_color(&tk, GlyphKind::ContactMain), kind_color(&tk, GlyphKind::ContactSecondary)), (tk.warning, tk.accent));
+
+        // The interface markers: a diamond (4 lines) and a chevron (2) at each side's centroid,
+        // in their own theme colour, standing just off the shared face.
+        let g = build_multibody_glyphs(&[Some(a), Some(b)], &s, Hovered::default());
+        assert_eq!(g.count(GlyphKind::ContactInterface), (2 * 6, 0));
+        assert_eq!(kind_color(&tk, GlyphKind::ContactInterface), tk.joint_axis);
+        let marks: Vec<&GlyphLine> = g.lines.iter().filter(|l| l.kind == GlyphKind::ContactInterface).collect();
+        assert!(marks.iter().all(|l| (l.a[2] - 10.0).abs() < 4.0 && (l.b[2] - 10.0).abs() < 4.0), "at the interface");
+        assert!(marks.iter().all(|l| (l.a[0] - 50.0).abs() < 5.0 && (l.a[1] - 5.0).abs() < 5.0), "at the face centroid");
         // A missing body draws one side and no tick; a missing face is reported.
         let g = build_multibody_glyphs(&[Some(a), None], &s, Hovered::default());
         assert_eq!((g.count(GlyphKind::ContactMain), g.count(GlyphKind::ContactSecondary)), ((5, 2), (0, 0)));
@@ -1987,6 +2164,82 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_test_draws_its_rigid_floor_grid_under_the_part() {
+        let (pos, nrm, tris, tf, names) = box_mesh();
+        let mesh = BodyMesh { positions: &pos, normals: &nrm, tris: &tris, tri_face: &tf, face_names: &names };
+        let mut s = study(Vec::new(), Vec::new());
+        assert_eq!(build_setup_glyphs(&mesh, &s, Hovered::default()).count(GlyphKind::Floor), (0, 0), "no floor outside a drop test");
+        s.analysis = fx_fea_types::WireAnalysisType::drop_test_default();
+        let fx_fea_types::WireAnalysisType::DropTest { floor_offset_m, .. } = s.analysis else { panic!("drop") };
+        let g = build_setup_glyphs(&mesh, &s, Hovered::default());
+        assert_eq!(g.count(GlyphKind::Floor), (2 * FLOOR_GRID_LINES, 0));
+        // +Z floor: flat at the part's lowest z (0) less the clearance, centred under the part,
+        // 2.5 x its widest extent (100 mm) across.
+        let level = -(floor_offset_m * 1000.0) as f32;
+        let floor: Vec<&GlyphLine> = g.lines.iter().filter(|l| l.kind == GlyphKind::Floor).collect();
+        assert!(floor.iter().all(|l| (l.a[2] - level).abs() < 1e-3 && (l.b[2] - level).abs() < 1e-3), "flat under the part");
+        let xs: Vec<f32> = floor.iter().flat_map(|l| [l.a[0], l.b[0]]).collect();
+        let (x0, x1) = (xs.iter().copied().fold(f32::INFINITY, f32::min), xs.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        assert!(((x1 - x0) - FLOOR_GRID_SPAN * 100.0).abs() < 1e-2 && ((x0 + x1) * 0.5 - 50.0).abs() < 1e-2, "{x0}..{x1}");
+        // A tilted floor (-X normal) sits past the part's +x end.
+        if let fx_fea_types::WireAnalysisType::DropTest { floor_normal, .. } = &mut s.analysis {
+            *floor_normal = [-1.0, 0.0, 0.0];
+        }
+        let g = build_setup_glyphs(&mesh, &s, Hovered::default());
+        assert!(g.lines.iter().filter(|l| l.kind == GlyphKind::Floor).all(|l| l.a[0] > 100.0 && l.b[0] > 100.0));
+        // Hostile normals draw no floor; the floor draws behind the part, thinner.
+        if let fx_fea_types::WireAnalysisType::DropTest { floor_normal, .. } = &mut s.analysis {
+            *floor_normal = [f64::NAN, 0.0, 0.0];
+        }
+        assert_eq!(build_setup_glyphs(&mesh, &s, Hovered::default()).count(GlyphKind::Floor), (0, 0));
+        assert!(drop_floor_grid(&[], [0.0, 0.0, 1.0], 0.0).is_empty());
+        assert!(drop_floor_grid(&[[f32::NAN; 3]], [0.0, 0.0, 1.0], 0.0).is_empty());
+        let tk = Tokens::get();
+        assert_eq!(kind_color(&tk, GlyphKind::Floor), tk.grid_major);
+        let mut sc = GpuScene::default();
+        draw_setup_glyphs(&g, &mut sc, false);
+        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, g.lines.len());
+    }
+
+    #[test]
+    fn streamline_arrowheads_point_downstream_every_eight_segments_and_glide_with_phase() {
+        use fx_fea_types::WireStreamline;
+        // One straight 20-segment streamline along +X, 1 mm apart.
+        let pts: Vec<[f64; 3]> = (0..=20).map(|i| [f64::from(i) * 0.001, 0.0, 0.0]).collect();
+        let lines = vec![WireStreamline { speed_m_s: vec![1.0; pts.len()], points_m: pts }];
+        let heads = streamline_arrowheads(&lines, 0.0);
+        // Segments 0, 8 and 16: three chevrons of two strokes.
+        assert_eq!(heads.len(), 3 * 2);
+        for pair in heads.chunks(2) {
+            let tip = pair[0].b;
+            assert_eq!(pair[1].b, tip);
+            for stroke in pair {
+                assert!(stroke.a[0] < tip[0], "the wings trail upstream: {stroke:?}");
+            }
+            // The wings open across the flow, symmetric about it.
+            assert!((pair[0].a[1] + pair[1].a[1]).abs() < 1e-4 && (pair[0].a[2] + pair[1].a[2]).abs() < 1e-4);
+            assert!((pair[0].a[1] - pair[1].a[1]).abs() + (pair[0].a[2] - pair[1].a[2]).abs() > 0.0);
+        }
+        let tips: Vec<f32> = heads.chunks(2).map(|p| p[0].b[0]).collect();
+        assert_eq!(tips, [0.0, 8.0, 16.0]);
+        // Half a cycle later every arrow has moved four segments downstream.
+        let tips: Vec<f32> = streamline_arrowheads(&lines, 0.5).chunks(2).map(|p| p[0].b[0]).collect();
+        assert_eq!(tips, [4.0, 12.0]);
+        let glide = |phase: f64| streamline_arrowheads(&lines, phase).first().map(|h| h.b[0]);
+        assert!(glide(0.1).unwrap() > glide(0.0).unwrap() && glide(0.99).unwrap() > glide(0.5).unwrap());
+        assert_eq!(glide(1.0), glide(0.0), "a full cycle is one spacing: it wraps");
+        assert_eq!(glide(f64::NAN), glide(0.0));
+        // Diagonal flow: still downstream, no square root needed.
+        let diag = vec![WireStreamline { points_m: vec![[0.0; 3], [0.001, 0.001, 0.001]], speed_m_s: vec![1.0, 1.0] }];
+        let heads = streamline_arrowheads(&diag, 0.1);
+        assert_eq!(heads.len(), 2);
+        assert!(heads.iter().all(|h| (0..3).all(|k| h.a[k] < h.b[k] + 1e-6) && h.a.iter().all(|c| c.is_finite())));
+        assert!(linf_unit([0.0; 3]).is_none() && linf_unit([f32::NAN, 0.0, 0.0]).is_none());
+        assert_eq!(linf_unit([2.0, -4.0, 1.0]), Some([0.5, -1.0, 0.25]));
+        assert!(streamline_arrowheads(&[], 0.3).is_empty());
+    }
+
+    #[test]
     fn streamlines_become_millimetre_segments_coloured_by_speed_and_are_capped() {
         use fx_fea_types::WireStreamline;
         let line = |points_m: Vec<[f64; 3]>, speed_m_s: Vec<f64>| WireStreamline { points_m, speed_m_s };
@@ -2027,10 +2280,11 @@ mod tests {
 
         // Drawing: one line per segment, depth-tested; none for no streamlines.
         let mut sc = GpuScene::default();
-        draw_streamlines(&mut sc, &lines, Tokens::get());
-        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 3);
+        draw_streamlines(&mut sc, &lines, Tokens::get(), 0.0);
+        // Three segments plus one two-stroke arrowhead at the start of each run.
+        assert_eq!(sc.lines.len() / solidcraft_viewport_gpu::view::LINE_SIZE, 3 + 2 * 2);
         let mut sc = GpuScene::default();
-        draw_streamlines(&mut sc, &[], Tokens::get());
+        draw_streamlines(&mut sc, &[], Tokens::get(), 0.0);
         assert!(sc.lines.is_empty());
     }
 }

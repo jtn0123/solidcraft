@@ -36,10 +36,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireDropHistoryPoint,
-    WireCfdSummary, WireDropSummary, WireFatigueSummary, WireFlowAxis, WireFlowMode, WirePsdSummary, WireStreamline,
-    WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
-    WireModeInfo, WireNonlinearSummary, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary,
+    WireDropHistoryPoint, WireDropSummary, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary,
+    WireIncrementPoint, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary,
+    WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary,
+    WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -561,13 +562,25 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Damping ratio ζ", &pct(*damping_ratio));
         out.push_str("</table>\n");
     }
-    if let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } = &study.analysis {
+    if let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } =
+        &study.analysis
+    {
         out.push_str("<h2>Topology settings</h2>\n<table id=\"topology-settings\">\n");
         row(&mut out, "Target volume fraction", &pct(*volume_fraction));
         row(&mut out, "SIMP penalization p", &fmt_sig(*penalty));
         row(&mut out, "Filter radius", &if *filter_radius_m > 0.0 { mm(*filter_radius_m) } else { "Automatic (1.8 × mean edge length)".to_owned() });
         row(&mut out, "Most iterations", &max_iterations.to_string());
+        row(
+            &mut out,
+            "Support and load regions",
+            if *preserve_bc_regions { "Kept solid (elements on support and load faces are never removed)" } else { "Free to optimize" },
+        );
+        row(&mut out, "Mirror symmetry", &symmetry_plane.map_or_else(|| "None".to_owned(), |axis| symmetry_label(axis).to_owned()));
         out.push_str("</table>\n");
+        out.push_str(
+            "<p class=\"sub\" id=\"topology-settings-note\">Kept support and load regions keep the part attached where it is held and \
+             loaded; a symmetry plane mirrors the layout through the part's centre so the result is symmetric about it.</p>\n",
+        );
     }
     if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
         out.push_str("<h2>Buckling settings</h2>\n<table>\n");
@@ -1073,11 +1086,19 @@ fn cfd_setup(out: &mut String, study: &FeaStudy) {
         inlet_temp_c,
         solid_heat_power_w,
         turbulence,
+        inlet_faces,
+        outlet_faces,
     } = &study.analysis
     {
         out.push_str("<h2>CFD settings</h2>\n<table id=\"cfd-settings\">\n");
         row(out, "Flow mode", flow_mode_label(*mode));
         row(out, "Flow direction", flow_axis.label());
+        if !inlet_faces.is_empty() {
+            row(out, "Inlet faces", &inlet_faces.join(", "));
+        }
+        if !outlet_faces.is_empty() {
+            row(out, "Outlet faces", &outlet_faces.join(", "));
+        }
         row(out, "Inlet velocity", &format!("{} m/s", fmt_sig(*inlet_velocity_m_s)));
         row(out, "Outlet gauge pressure", &format!("{} Pa", fmt_sig(*outlet_pressure_pa)));
         row(out, "Fluid density", &format!("{} kg/m³", fmt_sig(*fluid_density_kg_m3)));
@@ -1093,6 +1114,15 @@ fn cfd_setup(out: &mut String, study: &FeaStudy) {
             row(out, "Solid heat power", &format!("{} W", fmt_sig(*solid_heat_power_w)));
         }
         out.push_str("</table>\n");
+    }
+}
+
+/// The plane a topology layout is mirrored about, by the axis normal to it.
+fn symmetry_label(axis: WireSymmetryAxis) -> &'static str {
+    match axis {
+        WireSymmetryAxis::X => "About the YZ plane (normal to X)",
+        WireSymmetryAxis::Y => "About the XZ plane (normal to Y)",
+        WireSymmetryAxis::Z => "About the XY plane (normal to Z)",
     }
 }
 
@@ -3088,7 +3118,14 @@ mod tests {
     #[test]
     fn topology_report_shows_volume_compliance_and_chart_instead_of_static_stress() {
         let mut st = study();
-        st.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 30 };
+        st.analysis = WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 30,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+        };
         let mut done = completed();
         done.summary.topology = Some(fx_fea_types::WireTopologySummary {
             volume_fraction_target: 0.4,
@@ -3136,6 +3173,19 @@ mod tests {
         let html = render_html_report(&input(&st, &done, None, &info));
         assert!(html.contains("banner warn\" id=\"topology-summary\"") && html.contains("Stopped at the iteration limit"));
         assert!(!html.contains("id=\"topology-compliance\""));
+        assert!(html.contains("Kept solid (elements on support and load faces are never removed)") && html.contains("<td>None</td>"));
+        st.analysis = WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 30,
+            preserve_bc_regions: false,
+            symmetry_plane: Some(WireSymmetryAxis::Y),
+        };
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(
+            html.contains("Free to optimize") && html.contains("About the XZ plane (normal to Y)") && html.contains("id=\"topology-settings-note\"")
+        );
         done.summary.topology = None;
         assert!(render_html_report(&input(&st, &done, None, &info)).contains("The worker reported no topology optimization results"));
         // A hostile history never panics and stays inside the chart.
@@ -3372,6 +3422,8 @@ mod tests {
             inlet_temp_c: 20.0,
             solid_heat_power_w: 5.0,
             turbulence: true,
+            inlet_faces: Vec::new(),
+            outlet_faces: Vec::new(),
         };
         let mut done = completed();
         done.summary.cfd = Some(cfd_summary());
@@ -3414,7 +3466,9 @@ mod tests {
 
         // An internal, isothermal, unconverged flow along -Y: pressure drop first, a warning, no
         // temperatures, and planes through Y.
-        if let WireAnalysisType::CfdFlow { mode, flow_axis, thermal_coupling, .. } = &mut st.analysis {
+        if let WireAnalysisType::CfdFlow { mode, flow_axis, thermal_coupling, inlet_faces, outlet_faces, .. } = &mut st.analysis {
+            *inlet_faces = vec!["F3:<in>".into()];
+            *outlet_faces = vec!["F4:out".into(), "F5:out".into()];
             *mode = WireFlowMode::Internal;
             *flow_axis = WireFlowAxis::MinusY;
             *thermal_coupling = false;
@@ -3427,7 +3481,16 @@ mod tests {
             c.max_solid_temperature_c = None;
         }
         let html = render_html_report(&input(&st, &done, None, &info));
-        for needle in ["banner warn\" id=\"cfd-summary\"", "Pressure drop ΔP 0.8 Pa", "Internal Duct", "did not reach a steady state", "Y–X plane", "Y–Z plane"] {
+        for needle in [
+            "<td>F3:&lt;in&gt;</td>",
+            "<td>F4:out, F5:out</td>",
+            "banner warn\" id=\"cfd-summary\"",
+            "Pressure drop ΔP 0.8 Pa",
+            "Internal Duct",
+            "did not reach a steady state",
+            "Y–X plane",
+            "Y–Z plane",
+        ] {
             assert!(html.contains(needle), "internal CFD report lacks `{needle}`");
         }
         for absent in ["Fluid °C", "Solid °C", "Solid heat power"] {

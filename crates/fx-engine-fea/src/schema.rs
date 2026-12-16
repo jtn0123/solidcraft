@@ -322,6 +322,39 @@ pub struct SimExportVtuResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Parameters for `sim.export.stl`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimExportStlParams {
+    /// Identifier of the topology optimization study whose sculpted solid to export.
+    pub study_id: String,
+    /// Where to write the `.stl` file (default: `<cache>/exports/<study>.stl`).
+    #[serde(default)]
+    pub out_path: Option<String>,
+    /// Solid threshold: nodes with density `>= threshold` are kept (default `0.5`, allowed
+    /// `[0.05, 0.95]`).
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    /// Optional explicit path to the `fea-worker` executable.
+    #[serde(default)]
+    pub worker_bin: Option<String>,
+    /// Optional explicit sidecar cache directory override.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+}
+
+/// Result returned by `sim.export.stl`: a closed binary STL in millimetres.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimExportStlResult {
+    pub path: String,
+    pub triangle_count: usize,
+    pub threshold: f32,
+    pub bytes: usize,
+    pub solve_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Parameters for `sim.report.html`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

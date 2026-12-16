@@ -10,7 +10,7 @@ use fx_fea_types::{
     WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
 };
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
-use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode};
+use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode, WireSymmetryAxis};
 use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ use crate::overlay::{
     banded_rgb, quantity_available, quantity_available_with, section_plane, tidy_solid_threshold,
 };
 use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
-use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyKind, headline_safety_factor, picked_faces};
+use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyCategory, StudyKind, headline_safety_factor, picked_faces};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -217,8 +217,11 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                             // 2. Solve bar & results/legend right near the top when results exist
                             if let Some(active) = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)) {
                                 ui.add_space(t.space_4);
-                                let readiness = crate::study_readiness(active, crate::solve_density(session, active));
-                                show_solve_bar(st, active, &readiness, ui, &mut start_solve_study, &mut cancel_solve);
+                                let material = crate::solve_material(session, active);
+                                let readiness = crate::study_readiness_with(active, material.density_kg_m3, material.conductivity_w_m_k);
+                                let gap = crate::material_gap(active, material.density_kg_m3, material.conductivity_w_m_k);
+                                let fix = SolveFix { gap, material: &material };
+                                show_solve_bar(st, active, &readiness, fix, ui, &mut actions, &mut start_solve_study, &mut cancel_solve);
                                 show_results_section(st, ui, &mut rebuild_overlay_needed);
                                 show_trust_section(st, active, ui, &mut trust);
                                 show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
@@ -348,10 +351,9 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             actions.push(("sim.study.create".to_owned(), params));
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Type:").size(t.font_small).color(t.text_dim));
+    {
         let mut idx = st.draft_kind.index();
-        let changed = ui.push_id("fx_fea_draft_kind", |ui| study_type_chips(ui, &mut idx)).inner;
+        let changed = ui.push_id("fx_fea_draft_kind", |ui| study_type_picker(ui, "Type:", &mut idx)).inner;
         if changed {
             let from = default_study_name(st.draft_kind);
             st.draft_kind = StudyKind::from_index(idx);
@@ -360,7 +362,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
                 st.draft_study_name = default_study_name(st.draft_kind).to_owned();
             }
         }
-    });
+    }
+    show_template_bar(st, studies, ui, actions);
     if bodies.len() > 1 {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Body:").size(t.font_small).color(t.text_dim));
@@ -373,23 +376,201 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     }
 }
 
-/// The study type chips: each takes its own text's width and wraps as a whole, so no type name
-/// is ever cut short. Returns whether the choice changed.
-fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
-    let t = Tokens::get();
-    let mut changed = false;
-    for (i, name) in STUDY_TYPES.iter().enumerate() {
-        if ui.selectable_label(*idx == i, RichText::new(*name).size(t.font_small)).clicked() && *idx != i {
-            *idx = i;
-            changed = true;
+/// A quick-start preset the Templates dropdown applies to the selected study: its analysis and,
+/// for some, a material. Supports, loads and their faces stay as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudyTemplate {
+    /// Linear static in structural steel.
+    BracketStress,
+    /// A 1 m drop onto a rigid `+Z` floor, 2 ms of impact, steel.
+    DropOneMetre,
+    /// External airflow along `+X` at 2 m/s cooling a 10 W aluminium part (conjugate heat transfer).
+    HeatsinkCht,
+    /// Topology optimization keeping 40 % of the volume, the supports' and loads' faces kept.
+    LightTopology,
+    /// Nonlinear static (small deformation) in quarter-load increments: preload, then service.
+    BoltPreload,
+}
+
+impl StudyTemplate {
+    /// Every template, in the dropdown's order.
+    pub const ALL: [StudyTemplate; 5] =
+        [StudyTemplate::BracketStress, StudyTemplate::DropOneMetre, StudyTemplate::HeatsinkCht, StudyTemplate::LightTopology, StudyTemplate::BoltPreload];
+
+    /// The dropdown text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            StudyTemplate::BracketStress => "Bracket Stress Check",
+            StudyTemplate::DropOneMetre => "1 m Drop onto Floor",
+            StudyTemplate::HeatsinkCht => "Air-Cooled Heatsink (CHT)",
+            StudyTemplate::LightTopology => "Light-Weight Topology (40%)",
+            StudyTemplate::BoltPreload => "Bolt Preload + Service",
         }
     }
+
+    /// The study kind the template sets.
+    #[must_use]
+    pub const fn kind(self) -> StudyKind {
+        match self {
+            StudyTemplate::BracketStress => StudyKind::Static,
+            StudyTemplate::DropOneMetre => StudyKind::DropTest,
+            StudyTemplate::HeatsinkCht => StudyKind::Cfd,
+            StudyTemplate::LightTopology => StudyKind::Topology,
+            StudyTemplate::BoltPreload => StudyKind::Nonlinear,
+        }
+    }
+
+    /// The template's analysis.
+    #[must_use]
+    pub fn analysis(self) -> WireAnalysisType {
+        let mut analysis = self.kind().default_analysis();
+        match (&mut analysis, self) {
+            (WireAnalysisType::DropTest { drop_height_m, floor_normal, duration_s, .. }, StudyTemplate::DropOneMetre) => {
+                *drop_height_m = 1.0;
+                *floor_normal = [0.0, 0.0, 1.0];
+                *duration_s = 0.002;
+            }
+            (
+                WireAnalysisType::CfdFlow {
+                    mode, flow_axis, inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w, inlet_faces, outlet_faces, ..
+                },
+                StudyTemplate::HeatsinkCht,
+            ) => {
+                *mode = WireFlowMode::External;
+                *flow_axis = WireFlowAxis::PlusX;
+                *inlet_velocity_m_s = 2.0;
+                *thermal_coupling = true;
+                *inlet_temp_c = 20.0;
+                *solid_heat_power_w = 10.0;
+                inlet_faces.clear();
+                outlet_faces.clear();
+            }
+            (WireAnalysisType::TopologyOpt { volume_fraction, penalty, preserve_bc_regions, .. }, StudyTemplate::LightTopology) => {
+                *volume_fraction = 0.40;
+                *penalty = 3.0;
+                *preserve_bc_regions = true;
+            }
+            (WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, .. }, StudyTemplate::BoltPreload) => {
+                *nonlinear_geometry = false;
+                *initial_increment = 0.25;
+            }
+            _ => {}
+        }
+        analysis
+    }
+
+    /// The [`MATERIAL_PRESETS`] index the template's material comes from (with its specific
+    /// heat), or `None` to keep the study's material.
+    #[must_use]
+    pub const fn material_preset(self) -> Option<usize> {
+        match self {
+            StudyTemplate::BracketStress | StudyTemplate::DropOneMetre => Some(0),
+            StudyTemplate::HeatsinkCht => Some(1),
+            StudyTemplate::LightTopology | StudyTemplate::BoltPreload => None,
+        }
+    }
+}
+
+/// The `sim.study.update` that applies `template` to `study`: the kind switch's clean-up
+/// ([`kind_switch_params`]), the template's analysis and, when it has one, its material as the
+/// study's own. The body, supports, loads and their face references are untouched.
+#[must_use]
+pub fn template_params(study: &FeaStudy, template: StudyTemplate) -> Value {
+    let mut params = kind_switch_params(study, template.kind());
+    params["analysis"] = json!(template.analysis());
+    if let Some(preset) = template.material_preset() {
+        let mut material = preset_material(preset);
+        material.specific_heat_j_kg_k = PRESET_SPECIFIC_HEAT.get(preset).copied();
+        params["material"] = json!(material);
+        params["use_cad_material"] = json!(false);
+    }
+    params
+}
+
+/// The Templates dropdown's entries: a prompt, then [`StudyTemplate::ALL`]'s labels.
+const TEMPLATE_CHOICES: [&str; 6] = [
+    "Choose a template…",
+    StudyTemplate::BracketStress.label(),
+    StudyTemplate::DropOneMetre.label(),
+    StudyTemplate::HeatsinkCht.label(),
+    StudyTemplate::LightTopology.label(),
+    StudyTemplate::BoltPreload.label(),
+];
+
+/// The quick-start Templates dropdown: applies a preset to the selected study (disabled until
+/// one is selected).
+fn show_template_bar(st: &State, studies: &[FeaStudy], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let selected = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Templates:").size(t.font_small).color(t.text_dim));
+        ui.add_enabled_ui(selected.is_some(), |ui| {
+            let mut idx = 0;
+            let resp = solidcraft_ui_kit::dropdown(ui, "fx_fea_templates", &mut idx, &TEMPLATE_CHOICES);
+            let resp = resp.backing_on_hover_text("Set the selected study up from a preset; its supports, loads and faces stay");
+            if resp.changed()
+                && let Some(template) = idx.checked_sub(1).and_then(|i| StudyTemplate::ALL.get(i))
+                && let Some(study) = selected
+            {
+                actions.push(("sim.study.update".to_owned(), template_params(study, *template)));
+            }
+        });
+    });
+}
+
+/// The study type picker: a row of group chips ([`StudyCategory`]), then the chosen group's
+/// kinds. Picking a group shows its kinds, switching to its first kind unless the current one is
+/// already in it; each row is at most four short chips, so nothing overflows the panel. `idx` is
+/// a [`StudyKind::index`]. Returns whether the kind changed.
+fn study_type_picker(ui: &mut egui::Ui, label: &str, idx: &mut usize) -> bool {
+    let t = Tokens::get();
+    let current = StudyKind::from_index(*idx);
+    let group = StudyCategory::of(current);
+    let mut next = current;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
+        for cat in StudyCategory::ALL {
+            let tip = match cat {
+                StudyCategory::Structural => "Static, nonlinear, buckling and topology studies",
+                StudyCategory::Dynamics => "Modal, harmonic, random vibration and drop test studies",
+                StudyCategory::Thermal => "Steady thermal, thermal stress and transient thermal studies",
+                StudyCategory::Fluids => "CFD airflow studies",
+            };
+            if ui.selectable_label(group == cat, RichText::new(cat.label()).size(t.font_small).strong()).backing_on_hover_text(tip).clicked() {
+                next = cat.pick(current);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(t.space_8);
+        for kind in StudyCategory::of(next).kinds() {
+            let name = STUDY_TYPES.get(kind.index()).copied().unwrap_or("Study");
+            if ui.selectable_label(next == *kind, RichText::new(name).size(t.font_small)).clicked() {
+                next = *kind;
+            }
+        }
+    });
+    let changed = next != current;
+    *idx = next.index();
     changed
 }
 
-/// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: &[&str] =
-    &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology", "Drop Test", "Random PSD", "CFD Airflow"];
+/// The study type picker's kind names, in [`StudyKind::ALL`]'s order.
+const STUDY_TYPES: &[&str] = &[
+    "Static",
+    "Modal",
+    "Buckling",
+    "Thermal",
+    "Thermal Stress",
+    "Nonlinear",
+    "Transient",
+    "Harmonic",
+    "Topology",
+    "Drop Test",
+    "Random PSD",
+    "CFD Airflow",
+];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
@@ -1208,7 +1389,7 @@ fn show_study_editor(
     let picks = study_picks(study, picked);
     let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
     ui.separator();
-    show_analysis_section(session, study, ui, actions);
+    show_analysis_section(session, study, &picks, ui, actions);
     if live.len() >= 2 || study.is_multibody() {
         ui.add_space(t.space_4);
         show_bodies_section(session, study, &live, ui, actions);
@@ -1940,17 +2121,14 @@ fn edit_done(resp: &egui::Response) -> bool {
 
 /// The study type (Static | Modal | Buckling) and its settings: the modal mode count and
 /// frequency window, or the buckling mode count and shift.
-fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Study type").strong().size(t.font_small).color(t.text_dim));
-        let current = StudyKind::of(&study.analysis);
-        let mut idx = current.index();
-        let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| study_type_chips(ui, &mut idx)).inner;
-        if changed && StudyKind::from_index(idx) != current {
-            actions.push(("sim.study.update".to_owned(), kind_switch_params(study, StudyKind::from_index(idx))));
-        }
-    });
+    let current = StudyKind::of(&study.analysis);
+    let mut idx = current.index();
+    let changed = ui.push_id(("fx_fea_study_kind", &study.id), |ui| study_type_picker(ui, "Study type", &mut idx)).inner;
+    if changed && StudyKind::from_index(idx) != current {
+        actions.push(("sim.study.update".to_owned(), kind_switch_params(study, StudyKind::from_index(idx))));
+    }
     if let WireAnalysisType::NonlinearStatic { .. } = &study.analysis {
         show_nonlinear_settings(study, ui, actions);
         return;
@@ -1980,7 +2158,7 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         return;
     }
     if study.analysis.is_cfd() {
-        show_cfd_settings(session, study, ui, actions);
+        show_cfd_settings(session, study, picks, ui, actions);
         return;
     }
     if study.analysis.uses_thermal() {
@@ -2796,7 +2974,7 @@ pub const MIN_PANEL_FLUID: f64 = 1e-9;
 pub const MAX_PANEL_HEAT_POWER_W: f64 = 1e9;
 
 /// The CFD settings the panel edits (see [`fit_cfd`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CfdEdit {
     pub mode: WireFlowMode,
     pub flow_axis: WireFlowAxis,
@@ -2811,6 +2989,10 @@ pub struct CfdEdit {
     pub inlet_temp_c: f64,
     pub solid_heat_power_w: f64,
     pub turbulence: bool,
+    /// Internal flow's inlet openings (face names); empty: the flow axis's upstream end.
+    pub inlet_faces: Vec<String>,
+    /// Internal flow's outlet openings (face names); empty: the flow axis's downstream end.
+    pub outlet_faces: Vec<String>,
 }
 
 impl CfdEdit {
@@ -2832,6 +3014,8 @@ impl CfdEdit {
             inlet_temp_c,
             solid_heat_power_w,
             turbulence,
+            ref inlet_faces,
+            ref outlet_faces,
         } = *analysis
         else {
             return None;
@@ -2848,8 +3032,34 @@ impl CfdEdit {
             inlet_temp_c,
             solid_heat_power_w,
             turbulence,
+            inlet_faces: inlet_faces.clone(),
+            outlet_faces: outlet_faces.clone(),
         })
     }
+}
+
+/// CFD inlet and outlet faces the engine accepts for `mode`: none for an external wind tunnel;
+/// for internal flow each list without blanks or repeats, at most
+/// [`fx_fea_types::MAX_FACES_PER_ITEM`] long, and an outlet that is also an inlet dropped (the
+/// inlet keeps it).
+#[must_use]
+pub fn fit_cfd_ports(mode: WireFlowMode, inlet: &[String], outlet: &[String]) -> (Vec<String>, Vec<String>) {
+    if mode == WireFlowMode::External {
+        return (Vec::new(), Vec::new());
+    }
+    let tidy = |faces: &[String], taken: &[String]| {
+        let mut out: Vec<String> = Vec::new();
+        for f in faces {
+            let f = f.trim();
+            if !f.is_empty() && !out.iter().any(|o| o == f) && !taken.iter().any(|o| o == f) && out.len() < fx_fea_types::MAX_FACES_PER_ITEM {
+                out.push(f.to_owned());
+            }
+        }
+        out
+    };
+    let inlet = tidy(inlet, &[]);
+    let outlet = tidy(outlet, &inlet);
+    (inlet, outlet)
 }
 
 /// The CFD analysis of `next`, every value brought to the nearest one the engine accepts: the
@@ -2860,6 +3070,7 @@ impl CfdEdit {
 #[must_use]
 pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
     let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let (inlet_faces, outlet_faces) = fit_cfd_ports(next.mode, &next.inlet_faces, &next.outlet_faces);
     let air = FLUID_PRESETS[0].2;
     let fluid: [f64; 4] =
         std::array::from_fn(|k| match (next.fluid.get(k), air.get(k), MAX_PANEL_FLUID.get(k)) {
@@ -2888,6 +3099,8 @@ pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
         inlet_temp_c: or(next.inlet_temp_c, fx_fea_types::default_cfd_inlet_temp_c()).clamp(fx_engine_fea::MIN_TEMPERATURE_C, fx_engine_fea::MAX_CFD_INLET_TEMP_C),
         solid_heat_power_w: power,
         turbulence: next.turbulence,
+        inlet_faces,
+        outlet_faces,
     }
 }
 
@@ -2911,10 +3124,10 @@ pub const fn flow_mode_text(mode: WireFlowMode) -> (&'static str, &'static str) 
 /// The CFD settings: flow mode and direction, the fluid (presets or custom properties), the
 /// inlet speed and outlet pressure, the grid cell (Auto or a size), the step limit, the
 /// turbulence model and conjugate heat transfer (inlet temperature and solid heat power).
-fn show_cfd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let Some(now) = CfdEdit::of(&study.analysis) else { return };
-    let mut next = now;
+    let mut next = now.clone();
     ui.push_id(("fx_fea_cfd", &study.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Flow:").size(t.font_small).color(t.text_dim));
@@ -2925,6 +3138,34 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, act
                 }
             }
         });
+        if now.mode == WireFlowMode::Internal {
+            let ports: [(&str, &str, &Vec<String>, bool); 2] = [
+                ("Inlet Faces:", "The openings the fluid enters through (empty: the flow direction's upstream end)", &now.inlet_faces, true),
+                ("Outlet Faces:", "The openings the fluid leaves through (empty: the flow direction's downstream end)", &now.outlet_faces, false),
+            ];
+            for (label, tip, faces, inlet) in ports {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+                    let shown = if faces.is_empty() { "Auto".to_owned() } else { faces.join(", ") };
+                    ui.label(RichText::new(shown).size(t.font_small).color(t.text));
+                    let pick = format!("Use picked faces ({})", picks.len());
+                    if ui.add_enabled(!picks.is_empty(), egui::Button::new(pick).small()).backing_on_hover_text(tip).clicked() {
+                        if inlet {
+                            next.inlet_faces.clone_from(&picks.names);
+                        } else {
+                            next.outlet_faces.clone_from(&picks.names);
+                        }
+                    }
+                    if !faces.is_empty() && ui.small_button("Clear").backing_on_hover_text("Go back to the flow direction's end").clicked() {
+                        if inlet {
+                            next.inlet_faces.clear();
+                        } else {
+                            next.outlet_faces.clear();
+                        }
+                    }
+                });
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Direction:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("The direction the air flows in (model axes)");
@@ -3223,9 +3464,17 @@ pub const DEFAULT_TOPOLOGY_FILTER_MM: f64 = 2.0;
 /// The topology optimization analysis `(volume_fraction, penalty, filter_radius_m,
 /// max_iterations)` the engine accepts: a value it accepts stays (one stored over MCP outside the
 /// panel's ranges too), any other is brought into the panel's range, and a non-positive or
-/// non-finite radius is Auto.
+/// non-finite radius is Auto. `preserve_bc_regions` keeps the supports' and loads' faces solid;
+/// `symmetry_plane` mirrors the layout across the part's mid-plane normal to that axis.
 #[must_use]
-pub fn fit_topology(volume_fraction: f64, penalty: f64, filter_radius_m: f64, max_iterations: u32) -> WireAnalysisType {
+pub fn fit_topology(
+    volume_fraction: f64,
+    penalty: f64,
+    filter_radius_m: f64,
+    max_iterations: u32,
+    preserve_bc_regions: bool,
+    symmetry_plane: Option<WireSymmetryAxis>,
+) -> WireAnalysisType {
     let fit = |v: f64, r: &std::ops::RangeInclusive<f64>, fallback: f64| if v.is_finite() { v.clamp(*r.start(), *r.end()) } else { fallback };
     let (vf_lo, vf_hi) = fx_engine_fea::TOPOLOGY_VOLUME_FRACTION_RANGE;
     let volume_fraction = if volume_fraction > vf_lo && volume_fraction <= vf_hi {
@@ -3245,17 +3494,26 @@ pub fn fit_topology(volume_fraction: f64, penalty: f64, filter_radius_m: f64, ma
         penalty: fit(penalty, &TOPOLOGY_PANEL_PENALTY, fx_fea_types::default_topo_penalty()),
         filter_radius_m: radius,
         max_iterations,
+        preserve_bc_regions,
+        symmetry_plane,
     }
 }
+
+/// The topology settings' mirror-symmetry choices, `None` first.
+const SYMMETRY_CHOICES: [(&str, Option<WireSymmetryAxis>); 4] =
+    [("None", None), ("X", Some(WireSymmetryAxis::X)), ("Y", Some(WireSymmetryAxis::Y)), ("Z", Some(WireSymmetryAxis::Z))];
 
 /// The topology optimization settings: the kept volume, the penalty, the filter radius (Auto or
 /// millimetres) and the iteration limit, then what the study still lacks.
 fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } = study.analysis else {
+    let WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } =
+        study.analysis
+    else {
         return;
     };
-    let mut next = (volume_fraction, penalty, filter_radius_m, max_iterations);
+    let now = (volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane);
+    let mut next = now;
     ui.push_id(("fx_fea_topology", &study.id), |ui| {
         ui.horizontal(|ui| {
             let tip = "Share of the part's volume the layout keeps";
@@ -3292,9 +3550,23 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
                 }
             }
         });
+        let mut keep = preserve_bc_regions;
+        let tip = "Keep the material under the supports and loads solid, so the layout always reaches them";
+        if ui.checkbox(&mut keep, RichText::new("Preserve BC/Load Faces").size(t.font_small)).backing_on_hover_text(tip).changed() {
+            next.4 = keep;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Mirror the layout across the part's mid-plane normal to this axis";
+            ui.label(RichText::new("Mirror Symmetry:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+            for (label, axis) in SYMMETRY_CHOICES {
+                if ui.selectable_label(symmetry_plane == axis, RichText::new(label).size(t.font_small)).clicked() {
+                    next.5 = axis;
+                }
+            }
+        });
     });
-    if next != (volume_fraction, penalty, filter_radius_m, max_iterations) {
-        let analysis = fit_topology(next.0, next.1, next.2, next.3);
+    if next != now {
+        let analysis = fit_topology(next.0, next.1, next.2, next.3, next.4, next.5);
         if analysis != study.analysis {
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
         }
@@ -3556,11 +3828,22 @@ fn draw_status_badge(st: &State, ui: &mut egui::Ui) {
     }
 }
 
+/// What the solve bar offers to fix: the material property the study still lacks, and the
+/// solved-with material the one-click defaults start from.
+#[derive(Clone, Copy)]
+struct SolveFix<'a> {
+    gap: Option<crate::MaterialGap>,
+    material: &'a WireMaterial,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_solve_bar(
     st: &State,
     study: &FeaStudy,
     readiness: &Result<(), String>,
+    fix: SolveFix<'_>,
     ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
     start_solve_study: &mut Option<FeaStudy>,
     cancel_solve: &mut bool,
 ) {
@@ -3568,8 +3851,9 @@ fn show_solve_bar(
     ui.separator();
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (st, study, readiness, start_solve_study, cancel_solve);
+        let _ = (st, readiness, start_solve_study, cancel_solve);
         ui.label(RichText::new("Native fea-worker is required to solve (browser solve not yet available).").size(t.font_small).color(t.text_dim));
+        show_material_fixes(study, fix, ui, actions);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -3637,29 +3921,88 @@ fn show_solve_bar(
                     *start_solve_study = Some(study.clone());
                 }
                 if !ready {
-                    let why = match kind {
-                        StudyKind::Modal => "Needs a material density",
-                        StudyKind::Buckling if crate::needs_mass(study) && !study.constraints.is_empty() => "Needs a material density",
-                        StudyKind::Nonlinear if !study.contacts.is_empty() && !study.is_multibody() => "Contact pairs need two bodies",
-                        StudyKind::Static | StudyKind::Buckling | StudyKind::Nonlinear => "Add >=1 support & >=1 load",
-                        StudyKind::Thermal | StudyKind::ThermalStress if !crate::has_heat_sink(study) => "Add a Temperature or Convection",
-                        StudyKind::Thermal | StudyKind::ThermalStress => "Add >=1 support",
-                        StudyKind::TransientThermal if !has_thermal_condition(study) => "Add a temperature, heat or convection",
-                        StudyKind::TransientThermal => "Needs a material density",
-                        StudyKind::Harmonic if !study.loads.iter().any(|l| !l.is_thermal()) => "Add >=1 load",
-                        StudyKind::Harmonic => "Needs a material density",
-                        StudyKind::Topology if !crate::is_single_solid(study) => "Needs one solid body",
-                        StudyKind::Topology => "Add >=1 support & >=1 load",
-                        StudyKind::DropTest if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) => "Needs solid bodies",
-                        StudyKind::DropTest => "Needs a material density",
-                        StudyKind::RandomPsd if !study.constraints.iter().any(|c| !c.is_thermal()) => "Add >=1 support",
-                        StudyKind::RandomPsd => "Needs a material density",
-                        StudyKind::Cfd => "Needs a solid body",
-                    };
-                    ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
+                    ui.label(RichText::new(not_ready_hint(study, fix.gap)).size(t.font_small).color(t.text_dim));
                 }
             });
+            show_material_fixes(study, fix, ui, actions);
         }
+    }
+}
+
+/// The one-click material fixes under the solve bar, when the study lacks a material property.
+fn show_material_fixes(study: &FeaStudy, fix: SolveFix<'_>, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let Some(gap) = fix.gap else { return };
+    let tip = match gap {
+        crate::MaterialGap::Density => "Fill in the density, thermal conductivity and specific heat",
+        crate::MaterialGap::Conductivity => "Fill in the thermal conductivity, specific heat and density",
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (label, preset) in MATERIAL_FIXES {
+            if ui.small_button(label).backing_on_hover_text(tip).clicked() {
+                actions.push(("sim.study.update".to_owned(), material_fix_params(study, fix.material, preset)));
+            }
+        }
+    });
+}
+
+/// The solve bar's one-click material fixes: the button text and its [`MATERIAL_PRESETS`] index.
+const MATERIAL_FIXES: [(&str, usize); 2] = [("Apply Steel defaults", 0), ("Apply Aluminium defaults", 1)];
+
+/// Specific heat (J/(kg·K)) of each [`MATERIAL_PRESETS`] entry, for the one-click fixes.
+const PRESET_SPECIFIC_HEAT: [f64; 4] = [490.0, 896.0, 526.0, 1300.0];
+
+/// `base` (the solved-with material) with preset `preset`'s physical properties: its density,
+/// thermal conductivity and specific heat, plus its expansion when `base` has none. The elastic
+/// properties and the name stay, so only what the study lacked changes.
+#[must_use]
+pub fn material_with_defaults(base: &WireMaterial, preset: usize) -> WireMaterial {
+    let p = MATERIAL_PRESETS.get(preset).unwrap_or(&MATERIAL_PRESETS[0]);
+    let mut m = base.clone();
+    m.density_kg_m3 = Some(p.density_kg_m3);
+    m.conductivity_w_m_k = Some(p.conductivity_w_m_k);
+    m.specific_heat_j_kg_k = PRESET_SPECIFIC_HEAT.get(preset).copied().or(Some(PRESET_SPECIFIC_HEAT[0]));
+    if !m.thermal_expansion_1_k.is_some_and(f64::is_finite) {
+        m.thermal_expansion_1_k = Some(p.expansion_1_k);
+    }
+    m
+}
+
+/// The `sim.study.update` of a one-click material fix: the filled material as the study's own
+/// (a CAD material would otherwise win over it).
+#[must_use]
+pub fn material_fix_params(study: &FeaStudy, base: &WireMaterial, preset: usize) -> Value {
+    json!({"id": study.id, "material": material_with_defaults(base, preset), "use_cad_material": false})
+}
+
+/// The solve bar's short reason `study` cannot solve: its missing setup first, then `gap`.
+#[must_use]
+pub fn not_ready_hint(study: &FeaStudy, gap: Option<crate::MaterialGap>) -> &'static str {
+    let material = match gap {
+        Some(crate::MaterialGap::Density) => "Needs a material density",
+        Some(crate::MaterialGap::Conductivity) => "Needs a thermal conductivity",
+        None => "Check the material",
+    };
+    let shell = study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some());
+    match StudyKind::of(&study.analysis) {
+        StudyKind::Modal => material,
+        StudyKind::Buckling if crate::needs_mass(study) && !study.constraints.is_empty() && gap.is_some() => material,
+        StudyKind::Nonlinear if !study.contacts.is_empty() && !study.is_multibody() => "Contact pairs need two bodies",
+        StudyKind::Static | StudyKind::Buckling | StudyKind::Nonlinear => "Add >=1 support & >=1 load",
+        StudyKind::Thermal | StudyKind::ThermalStress if !crate::has_heat_sink(study) => "Add a Temperature or Convection",
+        StudyKind::ThermalStress if !study.constraints.iter().any(|c| !c.is_thermal()) => "Add >=1 support",
+        StudyKind::Thermal | StudyKind::ThermalStress => material,
+        StudyKind::TransientThermal if !has_thermal_condition(study) => "Add a temperature, heat or convection",
+        StudyKind::TransientThermal => material,
+        StudyKind::Harmonic if !study.loads.iter().any(|l| !l.is_thermal()) => "Add >=1 load",
+        StudyKind::Harmonic => material,
+        StudyKind::Topology if !crate::is_single_solid(study) => "Needs one solid body",
+        StudyKind::Topology => "Add >=1 support & >=1 load",
+        StudyKind::DropTest if shell => "Needs solid bodies",
+        StudyKind::DropTest => material,
+        StudyKind::RandomPsd if !study.constraints.iter().any(|c| !c.is_thermal()) => "Add >=1 support",
+        StudyKind::RandomPsd => material,
+        StudyKind::Cfd if shell => "Needs a solid body",
+        StudyKind::Cfd => material,
     }
 }
 
@@ -4707,6 +5050,15 @@ fn show_topology_results(st: &mut State, ui: &mut egui::Ui, topo: &WireTopologyS
     if let Some(sf) = sf {
         show_sweep_bar(st, ui, sf, SweepKind::Iteration);
     }
+    let has_volume = st.last_result.as_ref().is_some_and(|r| r.volume_field.is_some());
+    let threshold = crate::stl_export_threshold(st);
+    let tip = format!("Save the material at density ρ >= {threshold:.2} as a closed STL in millimetres, to remodel or print");
+    ui.horizontal(|ui| {
+        if ui.add_enabled(has_volume, egui::Button::new("Export Sculpted STL")).backing_on_hover_text(tip).clicked() {
+            // The outcome (path and triangle count, or why not) lands in the export notice.
+            let _ = crate::export_stl_selected(st);
+        }
+    });
     hint(ui, "A concept layout for redesign, not a checked part: model it in CAD and solve it.");
 }
 
@@ -5609,7 +5961,7 @@ fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui
                 ui.label(RichText::new(format!("{done} / {total}")).size(t.font_small).color(t.text_dim));
             });
         } else {
-            let ready = crate::study_readiness(study, crate::solve_density(session, study)).is_ok() && st.sweep_min < st.sweep_max;
+            let ready = crate::session_readiness(session, study).is_ok() && st.sweep_min < st.sweep_max;
             let tip = "Rebuild and solve the study at each value; the design keeps its own value";
             if ui.add_enabled(ready, egui::Button::new("Run Sweep")).backing_on_hover_text(tip).clicked() {
                 out.run = true;
@@ -5961,7 +6313,7 @@ fn optimizer_body(
             });
         } else {
             let bounds_ok = !st.optimizer.variables.is_empty() && st.optimizer.variables.iter().all(|v| v.min < v.max);
-            let ready = crate::study_readiness(study, crate::solve_density(session, study)).is_ok() && bounds_ok;
+            let ready = crate::session_readiness(session, study).is_ok() && bounds_ok;
             let tip = "Search the parameters for the best design, rebuilding and solving each one; the design keeps its own values";
             if ui.add_enabled(ready, egui::Button::new("Optimize")).backing_on_hover_text(tip).clicked() {
                 out.run = true;
@@ -6059,9 +6411,16 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
         if cfd {
             let tip = "Show the paths the air takes around the part, coloured by speed";
             changed |= ui.toggle_value(&mut st.show_streamlines, "Streamlines").backing_on_hover_text(tip).changed();
+            if st.is_flowing_result() {
+                let (label, tip) =
+                    if st.anim_playing { ("Pause", "Hold the streamline arrows where they are") } else { ("Play", "Glide the streamline arrows downstream with the flow") };
+                if ui.button(label).backing_on_hover_text(tip).clicked() {
+                    st.set_anim_playing(!st.anim_playing);
+                }
+            }
         }
         if !thermal_only && !cfd {
-            changed |= ui.toggle_value(&mut st.show_ghost, "Ghost").backing_on_hover_text("Show the undeformed shape as glass").changed();
+            changed |= ui.toggle_value(&mut st.user_show_ghost, "Ghost").backing_on_hover_text("Show the undeformed shape as glass").changed();
         }
         changed |= ui.toggle_value(&mut st.show_isolines, "Isolines").backing_on_hover_text("Draw lines of equal value over the colours").changed();
         let mut banded = st.style == ContourStyle::Banded;
@@ -6069,12 +6428,14 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
             st.style = if banded { ContourStyle::Banded } else { ContourStyle::Smooth };
             changed = true;
         }
-        changed |= ui.toggle_value(&mut st.show_mesh_edges, "Mesh").backing_on_hover_text("Show the element edges").changed();
+        let tip = "Draw the mesh edges over the deformed contour (honouring the section cut and Isolate)";
+        changed |= ui.toggle_value(&mut st.show_wireframe, "Mesh Edges").backing_on_hover_text(tip).changed();
         if !mode && !cfd {
             let tip = if thermal_only { "Show heat flux arrows" } else { "Show heat flux or displacement arrows for the field shown" };
             changed |= ui.toggle_value(&mut st.show_vectors, "Vectors").backing_on_hover_text(tip).changed();
         }
-        changed |= ui.toggle_value(&mut st.show_pins, "Pins").backing_on_hover_text("Label the maximum and minimum").changed();
+        let tip = "Pin the critical value: the minimum safety factor, else the maximum (and a small minimum tag)";
+        changed |= ui.toggle_value(&mut st.show_minmax_pins, "Min/Max Pins").backing_on_hover_text(tip).changed();
         changed |= ui.toggle_value(&mut st.show_glyphs, "BCs").backing_on_hover_text("Show supports and loads").changed();
         let mut probe = st.probe_mode;
         if ui.toggle_value(&mut probe, "Probe").backing_on_hover_text("Click the model to read values at a node").changed() {
@@ -6258,7 +6619,10 @@ fn show_section_controls(st: &mut State, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let mut cut = st.section;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Section:").size(t.font_small).color(t.text_dim));
+        // A CFD result's cut shows the flow field through the plane (its caps carry the
+        // velocity, pressure or temperature of the volume where the result has them).
+        let label = if st.is_cfd_result() { "Flow Cut Plane:" } else { "Section:" };
+        ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
         for axis in SectionAxis::ALL {
             let on = cut.axis == *axis;
             let tip = if *axis == SectionAxis::Off { "Show the whole part" } else { "Cut the part open across this axis to see the results inside" };
@@ -6528,17 +6892,188 @@ mod tests {
 
     #[test]
     fn every_study_type_name_shows_in_full() {
-        let ctx = egui::Context::default();
-        let mut idx = 4;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.set_width(PANEL_WIDTH - 40.0);
-            ui.horizontal_wrapped(|ui| {
-                assert!(!study_type_chips(ui, &mut idx));
+        // Every kind, picked, draws its group and kind rows inside the panel's width: no chip
+        // runs off the right edge.
+        for kind in StudyKind::ALL {
+            let ctx = egui::Context::default();
+            let mut idx = kind.index();
+            let width = PANEL_WIDTH - 40.0;
+            let mut used = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                let left = ui.min_rect().left();
+                let r = ui.scope(|ui| assert!(!study_type_picker(ui, "Type:", &mut idx))).response.rect;
+                used = r.right() - left;
             });
-        });
-        out.textures_delta.clear();
-        assert_eq!(idx, 4);
-        assert!(STUDY_TYPES.contains(&"Th.Stress"));
+            out.textures_delta.clear();
+            assert_eq!(idx, kind.index());
+            assert!(used <= width + 0.5, "{kind:?}: {used} > {width}");
+        }
+        assert!(STUDY_TYPES.contains(&"Thermal Stress") && STUDY_TYPES.contains(&"Transient"));
+    }
+
+    #[test]
+    fn the_study_picker_groups_every_kind_once_and_picks_a_groups_first_kind() {
+        let mut seen: Vec<StudyKind> = StudyCategory::ALL.iter().flat_map(|c| c.kinds().iter().copied()).collect();
+        assert_eq!(seen.len(), StudyKind::ALL.len(), "every kind in exactly one group");
+        seen.sort_by_key(|k| k.index());
+        seen.dedup();
+        assert_eq!(seen.len(), StudyKind::ALL.len());
+        for kind in StudyKind::ALL {
+            assert!(StudyCategory::of(*kind).kinds().contains(kind));
+        }
+        assert_eq!(StudyCategory::Structural.kinds(), [StudyKind::Static, StudyKind::Nonlinear, StudyKind::Buckling, StudyKind::Topology]);
+        assert_eq!(StudyCategory::Dynamics.kinds(), [StudyKind::Modal, StudyKind::Harmonic, StudyKind::RandomPsd, StudyKind::DropTest]);
+        assert_eq!(StudyCategory::Thermal.kinds(), [StudyKind::Thermal, StudyKind::ThermalStress, StudyKind::TransientThermal]);
+        assert_eq!(StudyCategory::Fluids.kinds(), [StudyKind::Cfd]);
+        // Picking the current kind's group keeps it; another group switches to its first kind.
+        assert_eq!(StudyCategory::Structural.pick(StudyKind::Topology), StudyKind::Topology);
+        assert_eq!(StudyCategory::Dynamics.pick(StudyKind::Topology), StudyKind::Modal);
+        assert_eq!(StudyCategory::Thermal.pick(StudyKind::Cfd), StudyKind::Thermal);
+        assert_eq!(StudyCategory::Fluids.pick(StudyKind::Static), StudyKind::Cfd);
+        assert_eq!(StudyCategory::Dynamics.pick(StudyKind::DropTest), StudyKind::DropTest);
+        assert_eq!(StudyCategory::ALL.map(StudyCategory::label), ["Structural", "Dynamics", "Thermal", "Fluids"]);
+    }
+
+    /// A bar with one static study `tpl`: a fixed end and a force on the other.
+    fn bar_study_session() -> Session {
+        let mut s = bar_session();
+        let constraints = vec![named_bc(0, "F1:-x")];
+        let loads = vec![named_load(0, "F1:+x")];
+        s.execute("sim.study.create", &json!({"id": "tpl", "name": "Tpl", "body": "Bar", "constraints": constraints, "loads": loads})).unwrap();
+        s
+    }
+
+    fn first_study(s: &Session) -> FeaStudy {
+        fx_engine_fea::load_studies(&s.doc).studies.remove(0)
+    }
+
+    #[test]
+    fn templates_set_the_analysis_and_material_but_keep_the_setup_and_faces() {
+        let s = bar_study_session();
+        let mut study = first_study(&s);
+        let constraints = study.constraints.clone();
+        let loads = study.loads.clone();
+        study.use_cad_material = true;
+        for template in StudyTemplate::ALL {
+            let params = template_params(&study, template);
+            assert_eq!(params["id"], json!(study.id));
+            assert!(params.get("constraints").is_none() && params.get("loads").is_none() && params.get("body").is_none(), "{template:?} keeps the setup");
+            let analysis: WireAnalysisType = serde_json::from_value(params["analysis"].clone()).unwrap();
+            assert_eq!(StudyKind::of(&analysis), template.kind());
+            match template.material_preset() {
+                Some(_) => {
+                    let m: WireMaterial = serde_json::from_value(params["material"].clone()).unwrap();
+                    assert!(m.density_kg_m3.is_some_and(|d| d > 0.0) && m.conductivity_w_m_k.is_some_and(|k| k > 0.0));
+                    assert!(m.specific_heat_j_kg_k.is_some_and(|c| c > 0.0));
+                    assert_eq!(params["use_cad_material"], json!(false), "the template's material must win over the CAD one");
+                }
+                None => assert!(params.get("material").is_none()),
+            }
+        }
+        let a = StudyTemplate::DropOneMetre.analysis();
+        let WireAnalysisType::DropTest { drop_height_m, floor_normal, duration_s, .. } = a else { panic!("{a:?}") };
+        assert_eq!((drop_height_m, floor_normal, duration_s), (1.0, [0.0, 0.0, 1.0], 0.002));
+        let a = StudyTemplate::HeatsinkCht.analysis();
+        let WireAnalysisType::CfdFlow { mode, flow_axis, inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w, .. } = a else {
+            panic!("{a:?}")
+        };
+        assert_eq!((mode, flow_axis), (WireFlowMode::External, WireFlowAxis::PlusX));
+        assert_eq!((inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w), (2.0, true, 20.0, 10.0));
+        let m: WireMaterial = serde_json::from_value(template_params(&study, StudyTemplate::HeatsinkCht)["material"].clone()).unwrap();
+        assert_eq!((m.density_kg_m3, m.conductivity_w_m_k, m.specific_heat_j_kg_k), (Some(2700.0), Some(167.0), Some(896.0)));
+        let a = StudyTemplate::LightTopology.analysis();
+        let WireAnalysisType::TopologyOpt { volume_fraction, penalty, preserve_bc_regions, .. } = a else { panic!("{a:?}") };
+        assert_eq!((volume_fraction, penalty, preserve_bc_regions), (0.40, 3.0, true));
+        let a = StudyTemplate::BoltPreload.analysis();
+        let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, .. } = a else { panic!("{a:?}") };
+        assert_eq!((nonlinear_geometry, initial_increment), (false, 0.25));
+        assert_eq!(TEMPLATE_CHOICES.len(), StudyTemplate::ALL.len() + 1);
+
+        // Applied through the engine, each template keeps the study's supports and loads.
+        let mut s = bar_study_session();
+        for template in StudyTemplate::ALL {
+            let study = first_study(&s);
+            s.execute("sim.study.update", &template_params(&study, template)).unwrap();
+            let after = first_study(&s);
+            assert_eq!(StudyKind::of(&after.analysis), template.kind(), "{template:?}");
+            assert_eq!((&after.constraints, &after.loads), (&constraints, &loads), "{template:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_conductivity_blocks_thermal_kinds_and_one_click_defaults_fix_it() {
+        let mut s = bar_study_session();
+        let id = first_study(&s).id;
+        s.execute("sim.study.update", &json!({"id": id, "use_cad_material": false})).unwrap();
+        let bare = WireMaterial {
+            name: "Bare".into(),
+            young_pa: 100e9,
+            poisson: 0.3,
+            density_kg_m3: None,
+            yield_pa: None,
+            conductivity_w_m_k: None,
+            thermal_expansion_1_k: None,
+            reference_temp_c: None,
+            hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
+        };
+        s.execute("sim.study.update", &json!({"id": id, "material": bare})).unwrap();
+        let thermal = |s: &mut Session, kind: StudyKind| {
+            let study = first_study(s);
+            s.execute("sim.study.update", &kind_switch_params(&study, kind)).unwrap();
+            if kind == StudyKind::Cfd {
+                let mut a = WireAnalysisType::cfd_default();
+                if let WireAnalysisType::CfdFlow { thermal_coupling, solid_heat_power_w, .. } = &mut a {
+                    *thermal_coupling = true;
+                    *solid_heat_power_w = 5.0;
+                }
+                s.execute("sim.study.update", &json!({"id": study.id, "analysis": a})).unwrap();
+            }
+            first_study(s)
+        };
+        for kind in [StudyKind::Thermal, StudyKind::ThermalStress, StudyKind::TransientThermal, StudyKind::Cfd] {
+            let study = thermal(&mut s, kind);
+            let m = crate::solve_material(&s, &study);
+            assert!(crate::needs_conductivity(&study), "{kind:?}");
+            let gap = crate::material_gap(&study, m.density_kg_m3, m.conductivity_w_m_k);
+            let expect = if kind == StudyKind::TransientThermal { crate::MaterialGap::Density } else { crate::MaterialGap::Conductivity };
+            assert_eq!(gap, Some(expect), "{kind:?}");
+            if kind == StudyKind::Cfd {
+                let err = crate::session_readiness(&s, &study).unwrap_err();
+                assert!(err.contains("conductivity"), "{err}");
+                assert_eq!(not_ready_hint(&study, gap), "Needs a thermal conductivity");
+            }
+            // One click fills density, conductivity and specific heat as the study's own material.
+            for (_, preset) in MATERIAL_FIXES {
+                let params = material_fix_params(&study, &m, preset);
+                s.execute("sim.study.update", &params).unwrap();
+                let after = first_study(&s);
+                assert!(!after.use_cad_material);
+                let m2 = crate::solve_material(&s, &after);
+                assert_eq!(crate::material_gap(&after, m2.density_kg_m3, m2.conductivity_w_m_k), None, "{kind:?}");
+                assert_eq!((m2.young_pa, m2.name.as_str()), (100e9, "Bare"), "the elastic data stay");
+                assert!(m2.specific_heat_j_kg_k.is_some_and(|c| c > 0.0));
+                s.execute("sim.study.update", &json!({"id": id, "material": bare})).unwrap();
+            }
+        }
+        // Without coupling, CFD needs no conductivity; a static study needs neither.
+        let study = thermal(&mut s, StudyKind::Cfd);
+        let mut plain = study.clone();
+        plain.analysis = WireAnalysisType::cfd_default();
+        assert!(!crate::needs_conductivity(&plain) && crate::material_gap(&plain, None, None).is_none());
+        let study = thermal(&mut s, StudyKind::Static);
+        assert!(crate::material_gap(&study, None, None).is_none());
+        // Density first, for the kinds that need mass.
+        for kind in [StudyKind::Modal, StudyKind::DropTest, StudyKind::RandomPsd] {
+            let study = thermal(&mut s, kind);
+            assert_eq!(crate::material_gap(&study, None, Some(50.0)), Some(crate::MaterialGap::Density), "{kind:?}");
+            assert_eq!(not_ready_hint(&study, Some(crate::MaterialGap::Density)), if kind == StudyKind::RandomPsd && study.constraints.is_empty() { "Add >=1 support" } else { "Needs a material density" });
+        }
+        // An existing expansion stays; a missing one is filled.
+        let with_alpha = WireMaterial { thermal_expansion_1_k: Some(1e-6), ..crate::solve_material(&s, &study) };
+        assert_eq!(material_with_defaults(&with_alpha, 0).thermal_expansion_1_k, Some(1e-6));
+        assert_eq!(material_with_defaults(&crate::solve_material(&s, &study), 1).thermal_expansion_1_k, Some(23.6e-6));
     }
 
     fn bar_session() -> Session {
@@ -7498,7 +8033,7 @@ mod tests {
             assert!(frame(&mut st, &s).is_empty());
         }
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
-        assert_eq!(STUDY_TYPES.get(StudyKind::TransientThermal.index()), Some(&"Trans.Th"));
+        assert_eq!(STUDY_TYPES.get(StudyKind::TransientThermal.index()), Some(&"Transient"));
         assert_eq!(STUDY_TYPES.get(StudyKind::Harmonic.index()), Some(&"Harmonic"));
         assert_eq!(default_study_name(StudyKind::TransientThermal), TRANSIENT_THERMAL_STUDY_NAME);
         assert_eq!(default_study_name(StudyKind::Harmonic), HARMONIC_STUDY_NAME);
@@ -7796,24 +8331,50 @@ mod tests {
         assert_eq!(solid_threshold_label(f32::NAN), "Solid Threshold (ρ >= 0.45)");
 
         // Settings: valid values stay, others land in the panel's ranges; radius ≤ 0 is Auto.
-        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25), WireAnalysisType::topology_default());
+        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25, true, None), WireAnalysisType::topology_default());
         assert_eq!(
-            fit_topology(0.07, 3.0, -1.0, 80),
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.07, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 80 }
+            fit_topology(0.07, 3.0, -1.0, 80, true, None),
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.07,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 80,
+                preserve_bc_regions: true,
+                symmetry_plane: None
+            }
         );
         assert_eq!(
-            fit_topology(f64::NAN, 9.0, 99.0, 0),
+            fit_topology(f64::NAN, 9.0, 99.0, 0, true, None),
             WireAnalysisType::TopologyOpt {
                 volume_fraction: 0.4,
                 penalty: 5.0,
                 filter_radius_m: fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M,
-                max_iterations: 5
+                max_iterations: 5,
+                preserve_bc_regions: true,
+                symmetry_plane: None
             }
         );
         assert_eq!(
-            fit_topology(0.01, 0.5, f64::INFINITY, 500),
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.1, penalty: 1.0, filter_radius_m: 0.0, max_iterations: 60 }
+            fit_topology(0.01, 0.5, f64::INFINITY, 500, true, None),
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.1,
+                penalty: 1.0,
+                filter_radius_m: 0.0,
+                max_iterations: 60,
+                preserve_bc_regions: true,
+                symmetry_plane: None
+            }
         );
+        // Preserve BC/Load Faces and Mirror Symmetry pass through as chosen.
+        for (_, axis) in SYMMETRY_CHOICES {
+            for keep in [false, true] {
+                let WireAnalysisType::TopologyOpt { preserve_bc_regions, symmetry_plane, .. } = fit_topology(0.4, 3.0, 0.0, 25, keep, axis) else {
+                    panic!("topology")
+                };
+                assert_eq!((preserve_bc_regions, symmetry_plane), (keep, axis));
+            }
+        }
+        assert_eq!(SYMMETRY_CHOICES.map(|c| c.0), ["None", "X", "Y", "Z"]);
         assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
         assert_eq!(STUDY_TYPES.get(StudyKind::Topology.index()), Some(&"Topology"));
         assert_eq!(default_study_name(StudyKind::Topology), TOPOLOGY_STUDY_NAME);
@@ -8286,7 +8847,7 @@ mod tests {
     fn cfd_settings_fit_into_the_engines_ranges_and_fluid_presets_are_recognised() {
         let now = CfdEdit::of(&WireAnalysisType::cfd_default()).unwrap();
         assert!(CfdEdit::of(&WireAnalysisType::Static).is_none());
-        assert_eq!(fit_cfd(now), WireAnalysisType::cfd_default(), "the defaults fit as they are");
+        assert_eq!(fit_cfd(now.clone()), WireAnalysisType::cfd_default(), "the defaults fit as they are");
         assert_eq!(now.fluid, FLUID_PRESETS[0].2, "a new study flows air");
         assert_eq!(fluid_preset(now.fluid, false), Some("Air 20°C"));
         assert_eq!(fluid_preset(FLUID_PRESETS[1].2, true), Some("Water 20°C"));
@@ -8308,6 +8869,8 @@ mod tests {
             inlet_temp_c: -1e6,
             solid_heat_power_w: f64::NAN,
             turbulence: true,
+            inlet_faces: vec!["F1:-x".into(), " ".into(), "F1:-x".into()],
+            outlet_faces: vec!["F1:+x".into(), "F1:-x".into()],
         };
         let fitted = fit_cfd(hostile);
         let WireAnalysisType::CfdFlow {
@@ -8325,6 +8888,7 @@ mod tests {
             inlet_temp_c,
             solid_heat_power_w,
             turbulence,
+            ..
         } = fitted
         else {
             panic!("not a CFD analysis: {fitted:?}");
@@ -8335,19 +8899,54 @@ mod tests {
         assert_eq!(fluid_specific_heat_j_kg_k, MAX_PANEL_FLUID[3]);
         assert_eq!((cell_size_m, max_steps), (0.0, fx_engine_fea::CFD_STEPS_RANGE.0));
         assert_eq!((inlet_temp_c, solid_heat_power_w), (fx_engine_fea::MIN_TEMPERATURE_C, 0.0));
-        let tiny = fit_cfd(CfdEdit { inlet_velocity_m_s: 0.0, cell_size_m: 1e-9, max_steps: u32::MAX, ..now });
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &fitted else { panic!("{fitted:?}") };
+        assert_eq!((inlet_faces.as_slice(), outlet_faces.as_slice()), (&["F1:-x".to_owned()][..], &["F1:+x".to_owned()][..]), "tidy, disjoint ports");
+        let tiny = fit_cfd(CfdEdit { inlet_velocity_m_s: 0.0, cell_size_m: 1e-9, max_steps: u32::MAX, ..now.clone() });
         let WireAnalysisType::CfdFlow { inlet_velocity_m_s, cell_size_m, max_steps, .. } = tiny else { panic!("{tiny:?}") };
         assert_eq!((inlet_velocity_m_s, max_steps), (MIN_PANEL_INLET_VELOCITY_M_S, fx_engine_fea::CFD_STEPS_RANGE.1));
         assert!((cell_size_m - MIN_PANEL_CFD_CELL_MM * 1e-3).abs() < 1e-15);
 
         // The engine takes every fitted analysis.
         let mut s = bar_session();
-        for (i, analysis) in [fitted, tiny, fit_cfd(now)].into_iter().enumerate() {
+        // An external wind tunnel takes no ports (the engine refuses them).
+        let external = fit_cfd(CfdEdit { inlet_faces: vec!["F1:-x".into()], outlet_faces: vec!["F1:+x".into()], ..now.clone() });
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &external else { panic!("{external:?}") };
+        assert!(inlet_faces.is_empty() && outlet_faces.is_empty());
+        for (i, analysis) in [fitted, tiny, external, fit_cfd(now)].into_iter().enumerate() {
             let id = format!("c{i}");
             s.execute("sim.study.create", &json!({"id": id, "name": CFD_STUDY_NAME, "body": "Bar", "analysis": analysis})).unwrap();
         }
         assert_eq!(flow_mode_text(WireFlowMode::External).0, "External Wind Tunnel");
         assert_eq!(flow_mode_text(WireFlowMode::Internal).0, "Internal Duct");
+    }
+
+    #[test]
+    fn internal_cfd_offers_inlet_and_outlet_face_pickers_the_engine_accepts() {
+        let mut s = bar_session();
+        let duct = json!({"kind": "cfd_flow", "mode": "internal", "inlet_faces": ["F1:-x"]});
+        s.execute("sim.study.create", &json!({"id": "d", "name": "Duct", "body": "Bar", "analysis": duct})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "w", "name": "Wind", "body": "Bar", "analysis": WireAnalysisType::cfd_default()})).unwrap();
+        let studies = fx_engine_fea::load_studies(&s.doc).studies;
+        let duct = studies.iter().find(|x| x.id == "d").cloned().unwrap();
+        let wind = studies.iter().find(|x| x.id == "w").cloned().unwrap();
+        let picks = Picks { names: vec!["F1:+x".into()], ..Picks::default() };
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &duct, &picks, ui, actions));
+        assert!(actions.is_empty(), "drawing alone sends nothing");
+        for want in ["Inlet Faces:", "Outlet Faces:", "F1:-x", "Auto", "Use picked faces (1)", "Clear"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &wind, &picks, ui, actions));
+        assert!(!texts.iter().any(|t| t == "Inlet Faces:" || t == "Outlet Faces:"), "a wind tunnel takes its ends from the axis");
+
+        // The picked faces as the outlet, fitted, pass the engine; switching to External drops them.
+        let mut edit = CfdEdit::of(&duct.analysis).unwrap();
+        edit.outlet_faces.clone_from(&picks.names);
+        s.execute("sim.study.update", &json!({"id": "d", "analysis": fit_cfd(edit.clone())})).unwrap();
+        let after = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|x| x.id == "d").unwrap();
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &after.analysis else { panic!("{:?}", after.analysis) };
+        assert_eq!((inlet_faces.as_slice(), outlet_faces.as_slice()), (&["F1:-x".to_owned()][..], &["F1:+x".to_owned()][..]));
+        edit.mode = WireFlowMode::External;
+        s.execute("sim.study.update", &json!({"id": "d", "analysis": fit_cfd(edit)})).unwrap();
     }
 
     #[test]
@@ -8390,7 +8989,7 @@ mod tests {
         let studies = fx_engine_fea::load_studies(&s.doc).studies;
         let cfd = studies.iter().find(|x| x.id == "c").cloned().unwrap();
         let heated = studies.iter().find(|x| x.id == "h").cloned().unwrap();
-        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &cfd, ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &cfd, &Picks::default(), ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in [
             "Flow:",
@@ -8416,7 +9015,7 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "Inlet T:" || t == "Heat Power:" || t == "k:"), "heat settings only with coupling: {texts:?}");
-        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &heated, ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &heated, &Picks::default(), ui, actions));
         assert!(actions.is_empty());
         for want in ["Inlet T:", "Heat Power:", "k:", "c_p:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
@@ -8458,7 +9057,8 @@ mod tests {
         for want in ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.01 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
-        assert!(!texts.iter().any(|t| t == "Ghost" || t == "Vectors" || t == "Play"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Ghost" || t == "Vectors"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Play"), "Play glides the streamline arrows: {texts:?}");
         assert!(!texts.iter().any(|t| t.starts_with("von Mises")), "no stress in an airflow result: {texts:?}");
     }
 }
