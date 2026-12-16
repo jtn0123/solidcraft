@@ -238,6 +238,11 @@ pub struct SimSolveParams {
     /// Optional override for the worker thread cap.
     #[serde(default)]
     pub max_threads: Option<usize>,
+    /// Wait for the result (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default: `false` in the desktop app,
+    /// whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.solve`.
@@ -274,6 +279,11 @@ pub struct SimConvergeParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Wait for the result (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default: `false` in the desktop app,
+    /// whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.converge`.
@@ -442,6 +452,11 @@ pub struct SimSweepParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Wait for the result (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default: `false` in the desktop app,
+    /// whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.sweep`.
@@ -479,12 +494,107 @@ pub struct SimOptimizeParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Wait for the result (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default: `false` in the desktop app,
+    /// whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.optimize`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SimOptimizeResult {
     pub report: OptimizeReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What a long `sim.*` command returns: its result when it waited, else the background job it started.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SimOrJob<T> {
+    /// The command waited for its result.
+    Done(T),
+    /// The command started a background job (`wait: false`, the desktop app's default).
+    Started(SimJobStarted),
+}
+
+/// A background job's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SimJobState {
+    /// Still running: poll `sim.status` again.
+    Running,
+    /// Finished: `result` is what the command returns when it waits.
+    Done,
+    /// Failed: `error` says why.
+    Failed,
+    /// Stopped by `sim.cancel` (or the panel's Stop).
+    Cancelled,
+}
+
+/// The reply of a long `sim.*` command that started a background job.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimJobStarted {
+    /// Pass to `sim.status` and `sim.cancel`.
+    pub job_id: String,
+    /// The command the job runs (`sim.solve`, `sim.converge`, `sim.sweep` or `sim.optimize`).
+    pub command: String,
+    pub study_id: String,
+    /// Always `running`.
+    pub status: SimJobState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.status`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimStatusParams {
+    /// The job to report (from a `wait: false` reply). Omitted: the most recently started job.
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+/// Result returned by `sim.status`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimStatusResult {
+    pub job_id: String,
+    pub command: String,
+    pub study_id: String,
+    pub status: SimJobState,
+    /// Time since the job started (to its end once finished), in milliseconds.
+    pub elapsed_ms: u64,
+    /// The latest stage the worker reported, while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<fx_fea_types::WireProgress>,
+    /// Once `done`: the command's own reply, as if it had waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    /// Once `failed`: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Parameters for `sim.cancel`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SimCancelParams {
+    /// The job to stop. Omitted: the most recently started job.
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+/// Result returned by `sim.cancel`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SimCancelResult {
+    pub job_id: String,
+    /// The job's state after the request: `cancelled`, or `done`/`failed` when it had already finished.
+    pub status: SimJobState,
+    /// Whether this request stopped a running job.
+    pub cancelled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

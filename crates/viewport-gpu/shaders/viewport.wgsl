@@ -584,9 +584,9 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    let fv = fwidth(i.v);
+    fea_fv = fwidth(i.v); // fork (FEA add-on): the contour's isoline derivative, in uniform control flow
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(i, front, k, ndv, fw, fv);
+    return solid_shaded(i, front, k, ndv, fw);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -597,21 +597,21 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    let fv = fwidth(i.v);
-    return solid_shaded(i, front, k, ndv, fw, fv);
+    fea_fv = fwidth(i.v); // fork (FEA add-on), as in `solid`
+    return solid_shaded(i, front, k, ndv, fw);
 }
 
-/// `solid` past its cut: `k`, `ndv`, `fw` and `fv` its derivatives, taken before.
-fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, fv: f32) -> vec4<f32> {
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        if (u.ana.x > 8.5) {
-            if (i.hv != 0u) {
-                return fea_scalar(i, fv);
-            }
-        } else if (u.ana.x > 7.5) {
+        // Fork (FEA add-on): mode 100, outside upstream's id sequence, is the FEA contour.
+        if (u.ana.x > 99.5) {
+            if (i.hv != 0u) { return fea_scalar(i, fea_fv); }
+        } else
+        if (u.ana.x > 7.5) {
             if (thickness_shaded(i)) {
                 return analysis(i, k);
             }
@@ -958,7 +958,10 @@ fn ramp6(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>, c4:
     return mix(c4, c5, s - 4.0);
 }
 
-/// Scientific per-pixel colourmap for `AnalysisMode::ScalarField` (mode 9).
+/// Fork (FEA add-on): `fwidth(i.v)`, taken by `solid` and `solid_whole` before any branch.
+var<private> fea_fv: f32;
+
+/// Scientific per-pixel colourmap for `AnalysisMode::ScalarField` (mode 100).
 /// 0 = Turbo (Mikhailov 2019, Apache-2.0), 1 = Inferno, 2 = Coolwarm, 3 = Viridis, 4 = SafetyFactor.
 fn fea_palette(pid: f32, t_in: f32) -> vec3<f32> {
     let t = clamp(t_in, 0.0, 1.0);
@@ -1016,7 +1019,7 @@ fn fea_palette(pid: f32, t_in: f32) -> vec3<f32> {
     );
 }
 
-/// Mode 9 (`AnalysisMode::ScalarField`): per-pixel scientific FEA contour with studio lighting,
+/// Mode 100 (`AnalysisMode::ScalarField`): per-pixel scientific FEA contour with studio lighting,
 /// optional discrete banding, anti-aliased `fwidth` isolines, over-cap/yield highlight and iso-clip.
 fn fea_scalar(i: TOut, fv: f32) -> vec4<f32> {
     let span = max(u.ana.z - u.ana.y, 1e-12);

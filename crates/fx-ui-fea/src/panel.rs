@@ -222,6 +222,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 let gap = crate::material_gap(active, material.density_kg_m3, material.conductivity_w_m_k);
                                 let fix = SolveFix { gap, material: &material };
                                 show_solve_bar(st, active, &readiness, fix, ui, &mut actions, &mut start_solve_study, &mut cancel_solve);
+                                show_fallback_material_note(session, active, ui, &mut actions);
                                 show_results_section(st, Some(active), ui, &mut rebuild_overlay_needed);
                                 show_trust_section(st, active, ui, &mut trust);
                                 show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
@@ -2289,8 +2290,11 @@ pub fn offers_shell(study: &FeaStudy) -> bool {
 /// Shell thickness of a new thin-wall shell (m).
 pub const DEFAULT_SHELL_THICKNESS_M: f64 = 0.002;
 
-/// The thin-wall shell: a toggle, its thickness and the faces it covers (all of them, or the
-/// faces picked in the 3D view).
+/// The thin-wall shell: a toggle, its thickness and the faces it covers (the faces picked in the
+/// 3D view: one skin, or the mid-surface, of each wall). Turning it on takes the current picks;
+/// with none, the section asks for faces and Solve waits for them
+/// ([`crate::shell_needs_faces`]): every face of the solid would make a closed box of
+/// full-thickness shells, several times too stiff.
 fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.push_id(("fx_fea_shell", &study.id), |ui| {
@@ -2301,7 +2305,7 @@ fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, action
             .changed()
         {
             let params = if on {
-                json!({"id": study.id, "shell": WireShellSection { face_names: Vec::new(), thickness_m: DEFAULT_SHELL_THICKNESS_M, offset: 0.0 }})
+                json!({"id": study.id, "shell": WireShellSection { face_names: picks.names.clone(), thickness_m: DEFAULT_SHELL_THICKNESS_M, offset: 0.0 }})
             } else {
                 json!({"id": study.id, "clear_shell": true})
             };
@@ -2321,20 +2325,18 @@ fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, action
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let faces = if shell.face_names.is_empty() { "all faces".to_owned() } else { shell.face_names.join(", ") };
-            ui.add(egui::Label::new(RichText::new(format!("Faces: {faces}")).size(t.font_small).color(t.text_dim)).wrap());
+            let (faces, colour) = if shell.face_names.is_empty() {
+                ("Faces: none yet. Select one skin (or the mid-surface) of each wall in the 3D view, then Pick Faces".to_owned(), t.warning)
+            } else {
+                (format!("Faces: {}", shell.face_names.join(", ")), t.text_dim)
+            };
+            ui.add(egui::Label::new(RichText::new(faces).size(t.font_small).color(colour)).wrap());
             if ui
                 .add_enabled(!picks.is_empty(), egui::Button::new("Pick Faces"))
-                .backing_on_hover_text("Make the shell from the faces picked in the 3D view")
+                .backing_on_hover_text("Make the shell from the faces picked in the 3D view: one skin, or the mid-surface, of each wall")
                 .clicked()
             {
                 let next = WireShellSection { face_names: picks.names.clone(), ..shell.clone() };
-                if let Some(action) = shell_update(study, &next) {
-                    actions.push(action);
-                }
-            }
-            if !shell.face_names.is_empty() && ui.button("All Faces").backing_on_hover_text("Make the shell from every face").clicked() {
-                let next = WireShellSection { face_names: Vec::new(), ..shell.clone() };
                 if let Some(action) = shell_update(study, &next) {
                     actions.push(action);
                 }
@@ -4039,6 +4041,25 @@ fn show_material_fixes(study: &FeaStudy, fix: SolveFix<'_>, ui: &mut egui::Ui, a
     });
 }
 
+/// Under the solve bar: the warning that the study's body has no CAD material, so it would solve
+/// with the fallback ([`crate::fallback_material_note`]), and the one click that sets steel.
+fn show_fallback_material_note(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let Some(note) = crate::fallback_material_note(session, study) else { return };
+    let t = Tokens::get();
+    ui.add(egui::Label::new(RichText::new(note).size(t.font_small).color(t.warning)).wrap());
+    let tip = "Use Structural Steel as the study's own material (stops following the CAD body's material)";
+    if ui.small_button(MATERIAL_FIXES[0].0).backing_on_hover_text(tip).clicked() {
+        actions.push(("sim.study.update".to_owned(), fallback_fix_params(study)));
+    }
+}
+
+/// The `sim.study.update` of the fallback-material warning's one click: full steel defaults as the
+/// study's own material.
+#[must_use]
+pub fn fallback_fix_params(study: &FeaStudy) -> Value {
+    material_fix_params(study, &preset_material(MATERIAL_FIXES[0].1), MATERIAL_FIXES[0].1)
+}
+
 /// The solve bar's one-click material fixes: the button text and its [`MATERIAL_PRESETS`] index.
 const MATERIAL_FIXES: [(&str, usize); 2] = [("Apply Steel defaults", 0), ("Apply Aluminium defaults", 1)];
 
@@ -5382,7 +5403,8 @@ pub const fn cfd_steady_badge(c: &WireCfdSummary) -> (&'static str, bool) {
 /// The CFD results card's lines, each with whether it warns: the steady status, the largest
 /// residual (when the worker reports one), drag F_D, lift F_L, pressure drop ΔP, peak speed,
 /// Reynolds number, the grid, and with conjugate heat transfer the fluid's temperature range and
-/// the solid's peak temperature.
+/// the solid's peak temperature (a warning, marked indicative only, when the air's conductivity
+/// was raised: [`WireCfdSummary::solid_temperature_indicative`]).
 #[must_use]
 pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
@@ -5410,7 +5432,17 @@ pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
         lines.push((format!("Fluid T: {} – {} °C", num(lo), num(hi)), false));
     }
     if let Some(t) = c.max_solid_temperature_c {
-        lines.push((format!("Max Solid T: {} °C", num(t)), false));
+        match c.fluid_conductivity_factor.filter(|_| c.solid_temperature_indicative()) {
+            Some(f) => lines.push((
+                format!(
+                    "Max Solid T: {} °C (indicative only: the grid needed the air's conductivity raised {}×, so the part runs cooler than it would)",
+                    num(t),
+                    num(f)
+                ),
+                true,
+            )),
+            None => lines.push((format!("Max Solid T: {} °C", num(t)), false)),
+        }
     }
     lines
 }
@@ -7259,6 +7291,25 @@ mod tests {
         assert_eq!(material_with_defaults(&crate::solve_material(&s, &study), 1).thermal_expansion_1_k, Some(23.6e-6));
     }
 
+    #[test]
+    fn a_body_without_a_cad_material_is_flagged_before_the_solve_and_one_click_sets_steel() {
+        let mut s = bar_study_session();
+        let mut study = first_study(&s);
+        study.use_cad_material = true;
+        s.execute("sim.study.update", &json!({"id": study.id, "use_cad_material": true})).unwrap();
+        let note = crate::fallback_material_note(&s, &first_study(&s)).expect("the bar has no CAD material");
+        assert!(note.contains("`Bar`") && note.contains("fallback"), "{note}");
+        // The study's own material (not following CAD) is a choice, not a fallback.
+        let own = FeaStudy { use_cad_material: false, ..study.clone() };
+        assert!(crate::fallback_material_note(&s, &own).is_none());
+        s.execute("sim.study.update", &fallback_fix_params(&study)).unwrap();
+        let after = first_study(&s);
+        assert!(!after.use_cad_material && crate::fallback_material_note(&s, &after).is_none());
+        let m = crate::solve_material(&s, &after);
+        assert_eq!((m.name.as_str(), m.young_pa), ("Structural Steel", 200e9));
+        assert!(m.density_kg_m3.is_some_and(|d| d > 0.0) && m.conductivity_w_m_k.is_some_and(|k| k > 0.0));
+    }
+
     fn bar_session() -> Session {
         let mut s = solidcraft_engine_app::session();
         s.param_check = ParamCheck::Strict;
@@ -8416,7 +8467,7 @@ mod tests {
             "Thin-Wall Shell",
             "Thickness:",
             "Pick Faces",
-            "All Faces",
+            "Faces: F1:+z",
             "Fatigue (S–N)",
             "Enable",
             "Load ratio:",
@@ -8429,6 +8480,19 @@ mod tests {
             assert!(texts.iter().any(|t| t.contains(needle)), "lacks `{needle}`: {texts:?}");
         }
         assert!(offers_shell(&study));
+        assert!(!texts.iter().any(|t| t.contains("All Faces")), "no every-face shell: {texts:?}");
+        assert!(!crate::shell_needs_faces(&study));
+        assert!(crate::study_readiness(&study, Some(7850.0)).is_err_and(|e| !e.contains("needs its faces")), "picked faces are enough");
+
+        // A shell with no faces asks for them and Solve waits: every face of the solid would be a
+        // closed box of full-thickness shells, several times too stiff.
+        let mut unpicked = study.clone();
+        unpicked.shell = Some(WireShellSection { face_names: Vec::new(), ..shell.clone() });
+        assert!(crate::shell_needs_faces(&unpicked));
+        let err = crate::study_readiness(&unpicked, Some(7850.0)).unwrap_err();
+        assert!(err.contains("needs its faces") && err.contains("Pick Faces"), "{err}");
+        let (_, texts) = body_frame(|ui, actions| show_shell_section(&unpicked, &picks, ui, actions));
+        assert!(texts.iter().any(|t| t.starts_with("Faces: none yet")), "{texts:?}");
 
         // Leaving a stress study drops the fatigue evaluation, and the shell outside static and
         // modal studies, in the same accepted update.
@@ -9169,6 +9233,17 @@ mod tests {
         );
         assert!(lines.iter().all(|(_, warn)| !warn));
         assert_eq!(cfd_steady_badge(&c), ("Steady", false), "a settled flow wears a quiet badge");
+        // A raised fluid conductivity makes the part temperature indicative only, as a warning.
+        let raised = fx_fea_types::WireCfdSummary { fluid_conductivity_factor: Some(31.5), ..c.clone() };
+        let last = cfd_result_lines(&raised).last().cloned();
+        assert_eq!(
+            last,
+            Some((
+                "Max Solid T: 46 °C (indicative only: the grid needed the air's conductivity raised 31.5×, so the part runs cooler than it would)"
+                    .to_owned(),
+                true
+            ))
+        );
         // Without conjugate heat transfer: no temperatures; an unsteady flow warns; NaN reads as a dash.
         let cold = crate::tests_support::sample_cfd_summary(false);
         assert_eq!(cfd_result_lines(&cold).len(), 7);

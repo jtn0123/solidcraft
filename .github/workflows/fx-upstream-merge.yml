@@ -1,0 +1,175 @@
+name: SolidCraft FEA upstream merge rehearsal
+
+# Weekly (and on demand): merge tangency-labs/solidcraft main into a scratch copy of `sim`, report
+# every conflict (files and hunks) in the job summary, and, when the merge is clean, run the seam
+# ledger and the fast checks against the merged tree. It never pushes: the checkout keeps no
+# credentials and the token can only read. The real merge is done by hand: docs/fork-merge-runbook.md.
+#
+# GitHub fires `schedule` only from the repository's default branch. While the fork's default
+# branch is `main` (the upstream mirror), start it from Actions > "Run workflow" on `sim`, or
+# `gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref sim`; the push trigger below
+# registers the workflow and rehearses once whenever this file or the ledger script changes.
+
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream branch to rehearse merging"
+        type: string
+        default: main
+  push:
+    branches: [sim]
+    paths:
+      - .github/workflows/fx-upstream-merge.yml
+      - scripts/check-seam-ledger.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fx-upstream-merge
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "8388608"
+  UPSTREAM_URL: https://github.com/tangency-labs/solidcraft
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+
+jobs:
+  rehearse:
+    name: Rehearse merging upstream into sim
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sim
+        uses: actions/checkout@v4
+        with:
+          # A scheduled run checks out the default branch unless told otherwise.
+          ref: sim
+          fetch-depth: 0
+          # Nothing in this job may push.
+          persist-credentials: false
+
+      - name: Fetch upstream
+        run: |
+          if ! [[ "$UPSTREAM_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::unsupported upstream ref '$UPSTREAM_REF'"
+            exit 1
+          fi
+          git remote add upstream "$UPSTREAM_URL"
+          git remote set-url --push upstream DISABLED
+          git fetch --no-tags upstream "+refs/heads/$UPSTREAM_REF:refs/remotes/upstream/main"
+          base="$(git merge-base HEAD upstream/main)"
+          behind="$(git rev-list --count "$base"..upstream/main)"
+          {
+            echo "## Upstream merge rehearsal"
+            echo
+            echo "- sim: \`$(git rev-parse --short HEAD)\` ($(git log -1 --format=%cs HEAD))"
+            echo "- upstream $UPSTREAM_REF: \`$(git rev-parse --short upstream/main)\` ($(git log -1 --format=%cs upstream/main))"
+            echo "- last merged upstream commit: \`$(git rev-parse --short "$base")\` ($(git log -1 --format=%cs "$base")), $behind upstream commit(s) behind"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge upstream into a scratch copy of sim
+        id: merge
+        run: |
+          git config user.name "fx-merge-rehearsal"
+          git config user.email "fx-merge-rehearsal@users.noreply.github.com"
+          git switch -q -c fx-merge-rehearsal
+          if git merge --no-ff --no-edit upstream/main > "$RUNNER_TEMP/merge.log" 2>&1; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Clean merge"
+              echo
+              echo "Upstream merges into sim with no conflicts; the checks below ran on the merged tree."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat "$RUNNER_TEMP/merge.log"
+          echo "clean=false" >> "$GITHUB_OUTPUT"
+          mapfile -t files < <(git diff --name-only --diff-filter=U)
+          total=0
+          {
+            echo "### Conflicts: ${#files[@]} file(s)"
+            echo
+            echo "| File | Hunks | Fork-owned seam file? |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in "${files[@]}"; do
+            hunks="$(grep -c '^<<<<<<< ' -- "$f" 2>/dev/null || true)"
+            total=$((total + ${hunks:-0}))
+            if grep -qF "\"$f\"" scripts/check-seam-ledger.sh; then seam=ledger; else seam="-"; fi
+            echo "| \`$f\` | ${hunks:-?} | $seam |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning file=$f::upstream merge conflict (${hunks:-?} hunk(s))"
+          done
+          {
+            echo
+            echo "$total conflict hunk(s) in all. Each file's conflicted regions (first 150 lines of \`git diff\`):"
+            echo
+            for f in "${files[@]}"; do
+              echo "<details><summary><code>$f</code></summary>"
+              echo
+              echo '```diff'
+              git diff -- "$f" | head -n 150 || true
+              echo '```'
+              echo
+              echo "</details>"
+            done
+            echo
+            echo "Resolve them by hand with docs/fork-merge-runbook.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+          git merge --abort
+
+      - name: Fail on conflicts
+        if: steps.merge.outputs.clean != 'true'
+        run: |
+          echo "::error::Merging upstream into sim conflicts; see the job summary and docs/fork-merge-runbook.md"
+          exit 1
+
+      # Judged against the upstream commit just merged: only the fork's own changes remain.
+      - name: Seam ledger on the merged tree
+        run: ./scripts/check-seam-ledger.sh upstream/main
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-xtask
+          # Restore only: the merged tree is not one any other run builds.
+          save-if: false
+
+      - name: Router and skills
+        run: cargo xtask skills
+
+      - name: Dependency layers and app geometry
+        run: |
+          cargo xtask layers --base upstream/main
+          cargo xtask app-geometry --base upstream/main
+
+      - name: UI containers, modules and sorted lists
+        run: |
+          cargo xtask ui-containers
+          cargo xtask ui-modules
+          cargo xtask lists
+
+      - name: Translations in the complete catalogs
+        run: cargo xtask i18n --check --no-registry
+
+      # The seam compiles against the new upstream: the fork's crates and every upstream crate
+      # that carries a hook, tests included. Not --locked: a textually merged Cargo.lock may need
+      # a refresh, which the step reports.
+      - name: The FEA crates and the seam crates still compile
+        run: |
+          cargo check --profile ci --all-targets \
+            -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea \
+            -p solidcraft-viewport -p solidcraft-viewport-gpu \
+            -p solidcraft-ui-egui -p solidcraft-engine-app
+          if ! git diff --quiet -- Cargo.lock; then
+            echo "::warning file=Cargo.lock::the merged Cargo.lock needed updating; run cargo check after the real merge and commit Cargo.lock"
+          fi

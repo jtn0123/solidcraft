@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Enforce the thin-seam fork ledger: fail if any upstream SolidCraft file outside the approved
 # seam ledger has been modified compared to BASE_REF (default: upstream/main).
+# Judge against upstream itself, not this fork's main: once sim has merged upstream, the fork's
+# main is no longer sim's base and every upstream change would read as a violation. CI fetches
+# upstream (.github/workflows/fx-fea.yml); docs/fork-merge-runbook.md covers the local remote.
 set -euo pipefail
 
 BASE_REF="${1:-upstream/main}"
 
 if ! git rev-parse --verify -q "$BASE_REF" >/dev/null 2>&1; then
   echo "error: base ref '$BASE_REF' not found" >&2
+  echo "  git remote add upstream https://github.com/tangency-labs/solidcraft.git  # once" >&2
+  echo "  git fetch upstream main" >&2
   exit 2
 fi
 
@@ -28,6 +33,7 @@ ALLOWED_EXACT=(
   "Cargo.lock"
   "THIRD-PARTY-LICENSES.txt"
   "xtask/src/layers.rs"
+  "xtask/src/skills.rs"
   "crates/engine/src/cmd/mod.rs"
   "crates/engine-app/Cargo.toml"
   "crates/engine-app/src/lib.rs"
@@ -42,7 +48,7 @@ ALLOWED_EXACT=(
   "crates/viewport/src/lib.rs"
   "crates/viewport-gpu/shaders/viewport.wgsl"
   "crates/viewport-gpu/src/view.rs"
-  ".github/workflows/fx-fea.yml"
+  "docs/fork-merge-runbook.md"
   "scripts/check-seam-ledger.sh"
   "scripts/run-fea-dev.sh"
   "scripts/bundle-fea-macos.sh"
@@ -50,6 +56,7 @@ ALLOWED_EXACT=(
 )
 
 ALLOWED_PREFIXES=(
+  ".github/workflows/fx-"
   "crates/fx-"
   "assets/locales/pending/fx-"
   "docs/fx-"

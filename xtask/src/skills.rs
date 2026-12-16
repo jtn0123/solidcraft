@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// 5600, not 5000, since the router lists every skill on its own line with when to use it.
-pub const ROUTER_MAX_CHARS: usize = 5600;
+pub const ROUTER_MAX_CHARS: usize = 5600 + 300; // fork: room for the FEA add-on block at the top of AGENTS.md
 pub const SKILL_MAX_CHARS: usize = 3600;
 /// Skills written before the size cap (the modelling skills carry their command shapes).
 const LONG_SKILLS: &[&str] =

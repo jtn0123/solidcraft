@@ -1,11 +1,29 @@
 name: SolidCraft FEA Checks
 
+# The fork's own CI, in parallel jobs so a one-line FEA mistake surfaces in minutes, not after an
+# hour of upstream-wide guardrails:
+#   checks     seam ledger (against tangency-labs/solidcraft main), scripts, skills, layers, lists,
+#              translations (catalogs only)                                   ~5 min
+#   shared     `cargo xtask shared`, the shared crates in scratch workspaces   ~25-30 min cold
+#   wasm       `cargo xtask wasm`                                              ~10 min cold
+#   clippy     FEA crates and every upstream crate that carries the seam       ~15-20 min cold
+#   fea        FEA unit tests, then the end-to-end tests against the pinned fea-worker
+#   ui         viewport/viewport-gpu tests on lavapipe+llvmpipe, the ui-egui seam tests and the
+#              command-label translation check (builds solidcraft-cli)
+# Every job's cache is saved even when the job fails (cache-on-failure), so a red run still warms
+# the next one. Only runs on `sim` save caches; pull requests into `sim` restore them read-only,
+# which keeps the fork inside GitHub's 10 GB cache budget.
+# Upstream merges are rehearsed weekly by fx-upstream-merge.yml (docs/fork-merge-runbook.md).
+
 on:
   push:
     branches: [sim]
   pull_request:
     branches: [sim]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: fx-fea-${{ github.ref }}
@@ -16,35 +34,239 @@ env:
   CARGO_INCREMENTAL: "0"
   # The test threads' stack, as `cargo xtask test` and the upstream CI give it.
   RUST_MIN_STACK: "8388608"
-  # viewport-gpu's offscreen tests draw on Mesa's lavapipe (software Vulkan); a test that would
-  # skip for want of an adapter fails instead.
-  VIEWPORT_TEST_GPU: software
-  VIEWPORT_TEST_REQUIRE_GPU: "1"
+  UPSTREAM_URL: https://github.com/tangency-labs/solidcraft
+  WORKER_URL: https://github.com/jtn0123/fea-worker
 
 jobs:
-  fea-checks:
-    name: Seam Ledger, Guardrails & FEA Tests
+  checks:
+    name: Seam ledger and repository checks
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # The ledger, `layers` and `app-geometry` take the merge base with upstream's main.
           fetch-depth: 0
 
-      - name: Check thin-seam ledger
+      # An Actions checkout has only `origin` (this fork). Its main can lag upstream or, after an
+      # upstream merge into sim, no longer be sim's base, so judge the seam against upstream itself.
+      - name: Fetch upstream SolidCraft main
         run: |
-          if git rev-parse --verify -q upstream/main >/dev/null 2>&1; then
-            ./scripts/check-seam-ledger.sh upstream/main
-          else
-            ./scripts/check-seam-ledger.sh origin/main
-          fi
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+          echo "upstream/main is $(git rev-parse --short upstream/main); merge base $(git merge-base HEAD upstream/main | cut -c1-10);" \
+            "sim is $(git rev-list --count "$(git merge-base HEAD upstream/main)"..upstream/main) upstream commit(s) behind"
+
+      - name: Check thin-seam ledger
+        run: ./scripts/check-seam-ledger.sh upstream/main
 
       - name: Syntax-check the FEA scripts
         run: |
           bash -n scripts/check-seam-ledger.sh
           bash -n scripts/run-fea-dev.sh
           bash -n scripts/bundle-fea-macos.sh
+
+      # rust-toolchain.toml pins the channel, clippy and the wasm32 target; an upstream bump
+      # moves this job with it.
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-xtask
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      - name: Router and skills (AGENTS.md, skills/solidcraft-fea)
+        run: cargo xtask skills
+
+      - name: Dependency layers and app geometry (against upstream main)
+        run: |
+          cargo xtask layers --base upstream/main
+          cargo xtask app-geometry --base upstream/main
+
+      - name: UI containers and modules
+        run: |
+          cargo xtask ui-containers
+          cargo xtask ui-modules
+
+      - name: Sorted lists
+        run: cargo xtask lists
+
+      # Catalog coverage only, as upstream's repository checks run it. The command labels need
+      # the app's command table: the `ui` job builds solidcraft-cli and checks them there.
+      - name: Translations in the complete catalogs
+        run: cargo xtask i18n --check --no-registry
+
+  shared:
+    name: Shared crates build on their own (xtask shared)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-shared
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      # Builds and tests each shared crate in a scratch workspace under target/ (ci profile), so a
+      # fork change that makes a shared crate depend on the rest of the workspace fails here.
+      - name: Shared crates build on their own
+        run: cargo xtask shared
+
+  wasm:
+    name: Web build (wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-wasm
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      - name: Web build (wasm32)
+        run: cargo xtask wasm
+
+  clippy:
+    name: Clippy (FEA crates and the seam crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-clippy
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+
+      # The `ci` profile, as upstream's Native Linux Clippy runs it, so upstream code in the seam
+      # crates (ui-egui, engine-app, viewport, viewport-gpu) is linted exactly as upstream lints it.
+      - name: Clippy on FEA crates and the seam crates
+        run: >
+          cargo clippy --locked --profile ci
+          -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
+          -p solidcraft-viewport -p solidcraft-viewport-gpu
+          -p solidcraft-ui-egui -p solidcraft-engine-app
+          --all-targets -- -D warnings
+
+  fea:
+    name: FEA unit and cross-repo end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      WORKER_DIR: ${{ github.workspace }}/../fea-worker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The worker revision is pinned in crates/fx-engine-fea/fea-worker.rev, so an old sim commit
+      # re-runs against the worker it was tested with, and a worker push cannot turn sim red.
+      # Cloned outside the workspace so no SolidCraft check ever sees its files. Before the cache
+      # step: the cache restores the worker's target/ into this folder.
+      - name: Check out the pinned fea-worker
+        run: |
+          rev="$(grep -Ev '^[[:space:]]*(#|$)' crates/fx-engine-fea/fea-worker.rev | head -n 1 | tr -d '[:space:]')"
+          if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=crates/fx-engine-fea/fea-worker.rev::expected one 40-character commit SHA, found '$rev'"
+            exit 1
+          fi
+          git init -q "$WORKER_DIR"
+          cd "$WORKER_DIR"
+          git remote add origin "$WORKER_URL"
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q --detach FETCH_HEAD
+          git log --oneline -1
+
+      # The protocol and FXSF goldens are mirrored byte for byte between the repositories; each
+      # side round-trips its own copy, so a copy that drifts would pass both test suites.
+      - name: Wire-protocol goldens match the pinned fea-worker
+        run: |
+          if ! diff -r crates/fx-fea-types/tests/fixtures "$WORKER_DIR/crates/fx-sim-wire/tests/fixtures"; then
+            echo "::error file=crates/fx-engine-fea/fea-worker.rev::crates/fx-fea-types/tests/fixtures differs from fea-worker's crates/fx-sim-wire/tests/fixtures at the pinned revision; copy the worker's fixtures and bump fea-worker.rev together"
+            exit 1
+          fi
+          echo "Goldens identical: $(find crates/fx-fea-types/tests/fixtures -type f | wc -l) file(s)"
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cd "$WORKER_DIR" && (rustup show active-toolchain || rustup toolchain install)
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-fea
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
+          workspaces: |
+            . -> target
+            ${{ github.workspace }}/../fea-worker -> target
+
+      # Phases 0-4: wire protocol and FXSF goldens, exchange, study CRUD, assemblies and ties,
+      # thermal, nonlinear, transient and harmonic contracts, mesh convergence, reports, VTU
+      # export and the Simulation panel. The goldens first: they are the cheapest.
+      - name: FEA unit tests (Phases 0-4)
+        run: |
+          cargo test --locked -p fx-fea-types -p fx-fea-exchange
+          cargo test --locked -p fx-engine-fea --lib
+          cargo test --locked -p fx-ui-fea
+
+      - name: Build fea-worker (release)
+        run: |
+          cd "$WORKER_DIR"
+          cargo build --locked --release
+          echo "FX_FEA_WORKER_BIN=$WORKER_DIR/target/release/fea-worker" >> "$GITHUB_ENV"
+
+      # `fx-engine-fea`'s `tests/end_to_end.rs` drives the real `fea-worker` binary.
+      - name: Cross-repo end-to-end tests (SolidCraft CAD -> fea-worker)
+        run: cargo test --locked -p fx-engine-fea --test end_to_end
+
+  ui:
+    name: Viewport, ui-egui seam and command-label tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # viewport-gpu's offscreen tests (and any ui-egui test that draws) run on Mesa's lavapipe
+      # (software Vulkan); a test that would skip for want of an adapter fails instead.
+      VIEWPORT_TEST_GPU: software
+      VIEWPORT_TEST_REQUIRE_GPU: "1"
+      SOLIDCRAFT_GPU: software
+      SOLIDCRAFT_REQUIRE_GPU: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - name: Install software Vulkan and OpenGL drivers (lavapipe, llvmpipe)
         run: |
@@ -53,64 +275,35 @@ jobs:
           # OpenGL tests need a GL adapter, and GitHub's ubuntu image ships neither driver.
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
 
-      - name: Install Rust toolchain & wasm32 target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: wasm32-unknown-unknown
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-ui
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/sim' }}
 
-      - name: Router and skills (AGENTS.md, skills/solidcraft-fea)
-        run: cargo xtask skills
-
-      - name: SolidCraft architectural guardrails
-        run: |
-          cargo xtask layers
-          cargo xtask app-geometry
-          cargo xtask ui-containers
-          cargo xtask ui-modules
-          cargo xtask lists
-          cargo xtask i18n --check
-          cargo xtask shared
-
-      - name: Web build (wasm32)
-        run: cargo xtask wasm
-
-      - name: Clippy on FEA crates and the viewport seams
-        run: >
-          cargo clippy
-          -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea
-          -p solidcraft-viewport -p solidcraft-viewport-gpu
-          --all-targets -- -D warnings
-
-      # Phases 0-4: wire protocol and FXSF goldens, exchange, study CRUD, assemblies and ties,
-      # thermal, nonlinear, transient and harmonic contracts, mesh convergence, reports, VTU
-      # export and the Simulation panel.
-      - name: FEA unit tests (Phases 0-4)
-        run: |
-          cargo test -p fx-fea-types -p fx-fea-exchange
-          cargo test -p fx-engine-fea --lib
-          cargo test -p fx-ui-fea
-
-      # `fx-engine-fea`'s `tests/end_to_end.rs` drives a real `fea-worker` binary from the
-      # separate jtn0123/fea-worker repository. It is cloned outside the workspace so the
-      # repository-wide xtask checks never see its files.
-      - name: Build fea-worker (release)
-        run: |
-          git clone --depth 1 https://github.com/jtn0123/fea-worker "$RUNNER_TEMP/fea-worker"
-          cd "$RUNNER_TEMP/fea-worker"
-          git log --oneline -1
-          cargo build --release
-          echo "FX_FEA_WORKER_BIN=$RUNNER_TEMP/fea-worker/target/release/fea-worker" >> "$GITHUB_ENV"
-
-      - name: Cross-repo end-to-end tests (SolidCraft CAD -> fea-worker)
-        run: cargo test -p fx-engine-fea --test end_to_end
+      # Everything here builds with the `ci` profile, as upstream's test job does, so the three
+      # steps share their dependency builds with the solidcraft-cli build of the last one.
 
       # The scalar-field (contour, isoline, safety factor, ghost) shader and its uniform layout:
       # naga validation, the OpenGL fragment-shader rules and the offscreen draws.
       - name: Viewport shader and analysis tests
         run: |
-          cargo test -p solidcraft-viewport --lib
-          cargo test -p solidcraft-viewport-gpu --lib
+          cargo test --locked --profile ci -p solidcraft-viewport --lib
+          cargo test --locked --profile ci -p solidcraft-viewport-gpu --lib
+
+      # The seam in crates/ui-egui: the fork's own tests (fx_fea_hook.rs) and workspace.rs's tests,
+      # which hold the Simulate tab, the edited tab table and the contextual-tab expectations. These
+      # are where a hand-resolved upstream merge breaks first. engine-app installs the "fea" family.
+      - name: ui-egui seam tests and engine-app
+        run: |
+          cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
+          cargo test --locked --profile ci -p solidcraft-engine-app
+
+      # Every command label (the FEA commands included) has an English catalog entry. Builds
+      # solidcraft-cli (ci profile) to read the command table.
+      - name: Command labels are translatable
+        run: cargo xtask i18n --check

@@ -442,7 +442,7 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
     let ping = run(&mut s, "sim.ping", json!({"worker_bin": wb_str}));
     assert_eq!(ping["protocol_version"], fx_fea_types::PROTOCOL_VERSION);
     assert_eq!(ping["worker_available"], true);
-    assert_eq!(ping["worker_info"]["protocol_version"], 2);
+    assert_eq!(ping["worker_info"]["protocol_version"], fx_fea_types::PROTOCOL_VERSION);
     assert_eq!(ping["worker_info"]["fieldcraft_rev"], "cd61ee70");
 
     // 2. Build a 100x20x10 mm bar and solve it.
@@ -2675,6 +2675,15 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
         assert!(t_solid > 25.0 && t_solid < 500.0, "heated solid temp out of range: {t_solid} C");
         assert!(t_solid >= t_fluid - 0.5, "heat source solid ({t_solid} C) colder than fluid ({t_fluid} C)");
+        // The grid raises the air's conductivity at this speed (cell Péclet number ~157), so the
+        // part temperatures are indicative only: the result says by how much, and warns.
+        let k_factor = cfd["fluid_conductivity_factor"].as_f64().expect("CHT reports the raised conductivity factor");
+        assert!(k_factor > 1.0, "raised conductivity factor {k_factor}");
+        let warnings = res["summary"]["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings.iter().filter_map(|w| w.as_str()).any(|w| w.contains("conductivity was raised") && w.contains("indicative only")),
+            "CHT conductivity warning must say the part temperatures are indicative: {warnings:?}"
+        );
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
         let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("CHT FXSF v2");
@@ -2693,7 +2702,88 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         run(&mut s, "sim.report.html", json!({"study_id": "cube-cht", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("CFD") && html.contains("<svg"), "CFD HTML report missing summary or streamline SVG");
+        assert!(html.contains("cfd-temperature-indicative"), "CFD HTML report missing the indicative-temperature note");
     }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// Poll `sim.status` for `job_id` until the job leaves `running`, returning every reply seen.
+fn follow_job(s: &mut Session, job_id: &str) -> Vec<Value> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut seen = Vec::new();
+    loop {
+        let status = run(s, "sim.status", json!({"job_id": job_id}));
+        let running = status["status"] == "running";
+        seen.push(status);
+        if !running || std::time::Instant::now() > until {
+            return seen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A command-path solve that does not wait (the desktop app's default, so its window never waits
+/// on the worker) returns a job at once; `sim.status` reports its progress and then the reply a
+/// waiting solve gives, and `sim.cancel` stops a running one. A body with no CAD material solves
+/// with the fallback steel, and the result names it (U3).
+#[test]
+fn background_command_solve_reports_progress_completes_and_cancels() {
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("background-job");
+    let cd = cache_dir.to_string_lossy().into_owned();
+
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "bg-bar",
+            "name": "Background Bar",
+            "body": "Bar",
+            "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 200000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -500.0]}]
+        }),
+    );
+
+    let t0 = std::time::Instant::now();
+    let started = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": false, "worker_bin": wb, "cache_dir": cd, "bypass_cache": true}));
+    let start_ms = t0.elapsed().as_millis();
+    assert_eq!(started["status"], "running", "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+
+    let seen = follow_job(&mut s, &job_id);
+    let last = seen.last().unwrap();
+    assert_eq!(last["status"], "done", "{last}");
+    let elapsed_ms = last["elapsed_ms"].as_u64().unwrap();
+    assert!((start_ms as u64) < elapsed_ms, "starting ({start_ms} ms) returned before the solve ended ({elapsed_ms} ms)");
+    assert!(seen.iter().any(|v| v["status"] == "running"), "the job was seen running");
+    assert!(seen.iter().any(|v| v.get("progress").is_some_and(|p| p["stage"].is_string())), "a running job reports its stage");
+    let result = &last["result"];
+    assert_eq!(result["study_id"], "bg-bar");
+    assert!(result["summary"]["max_von_mises_pa"].as_f64().unwrap() > 0.0);
+    let warnings: Vec<&str> = result["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("Body `Bar` has no CAD material") && w.contains("Structural Steel")),
+        "the fallback steel is named: {warnings:?}"
+    );
+
+    // The waiting solve gives the same reply (from the cache now), fallback warning included.
+    let waited = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(waited["staleness"]["solve_hash"], result["staleness"]["solve_hash"]);
+    assert_eq!(waited["summary"]["warnings"], result["summary"]["warnings"]);
+
+    // Cancel stops a running solve.
+    let started = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": false, "worker_bin": wb, "cache_dir": cd, "bypass_cache": true}));
+    let job_id = started["job_id"].as_str().unwrap().to_owned();
+    let cancelled = run(&mut s, "sim.cancel", json!({"job_id": job_id}));
+    assert_eq!((cancelled["status"].as_str(), cancelled["cancelled"].as_bool()), (Some("cancelled"), Some(true)), "{cancelled}");
+    let after = follow_job(&mut s, &job_id);
+    assert_eq!(after.last().unwrap()["status"], "cancelled");
+    assert!(after.last().unwrap().get("result").is_none());
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

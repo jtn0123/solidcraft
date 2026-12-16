@@ -606,6 +606,24 @@ pub(crate) fn run_optimize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let plan = plan(&s.doc, &params.study_id, &params.variables, params.objective, &params.constraints, params.max_evaluations)
         .map_err(|e| bad(OPTIMIZE_CMD, e))?;
+    if !crate::jobs::resolve_wait(params.wait) {
+        let (doc_json, study_id, budget) = (s.doc.to_json(), plan.study.id.clone(), plan.budget);
+        let request = OptimizeRequest {
+            study_id: params.study_id,
+            variables: params.variables,
+            objective: params.objective,
+            constraints: params.constraints,
+            max_evaluations: params.max_evaluations,
+            worker_bin: params.worker_bin,
+            cache_dir: params.cache_dir,
+        };
+        return crate::start_job(OPTIMIZE_CMD, &study_id, move |cancel, progress| {
+            let mut on_design = |index: usize, _: &OptimizePoint, _: Option<&OptimizePoint>| crate::jobs::design_progress(progress, index, budget);
+            let report = optimize_from_json(&doc_json, &request, Some(cancel), Some(&mut on_design))?;
+            let reply = serde_json::to_value(SimOptimizeResult { report, param_warnings: Vec::new() }).map_err(|e| e.to_string())?;
+            Ok(crate::jobs::JobDone { reply, completed: None })
+        });
+    }
     let report =
         run_plan(s, plan, params.worker_bin.as_deref(), params.cache_dir.as_deref(), None, None).map_err(|fail| solve_error(OPTIMIZE_CMD, &fail))?;
     crate::reply(OPTIMIZE_CMD, SimOptimizeResult { report, param_warnings: Vec::new() })

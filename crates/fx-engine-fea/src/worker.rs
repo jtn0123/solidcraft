@@ -295,12 +295,13 @@ mod native {
         WireSurfaceField, WireVolumeField, WireWorkerInfo,
     };
 
-    use super::{
-        CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure,
-        WORKER_BIN_ENV,
-    };
+    use super::{CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure, WORKER_BIN_ENV};
 
     static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// What to do about a worker in another protocol version (or one that refuses a job field).
+    pub(crate) const UPDATE_WORKER_HINT: &str =
+        "Update fea-worker to the release that matches this SolidCraft FEA (or rebuild it from source), so both speak the same wire protocol";
 
     type WorkerInfoCache = HashMap<(PathBuf, Option<SystemTime>), WireWorkerInfo>;
     static WORKER_INFO_CACHE: OnceLock<Mutex<WorkerInfoCache>> = OnceLock::new();
@@ -430,7 +431,7 @@ mod native {
             serde_json::from_slice(&output.stdout).map_err(|e| format!("failed to parse `fea-worker version --json` output: {e}"))?;
         if info.protocol_version != PROTOCOL_VERSION {
             return Err(format!(
-                "fea-worker protocol mismatch: worker reports protocol_version {}, expected {PROTOCOL_VERSION} (rebuild fea-worker)",
+                "fea-worker protocol mismatch: worker reports protocol_version {}, expected {PROTOCOL_VERSION} (update fea-worker to the release that matches this SolidCraft FEA)",
                 info.protocol_version
             ));
         }
@@ -440,7 +441,9 @@ mod native {
         Ok(info)
     }
 
-    /// Read a cached summary (and optional surface field) for `solve_hash`.
+    /// Read a cached summary (and optional surface field) for `solve_hash`. A damaged entry (a
+    /// summary that does not parse, or names a surface field that is missing or does not decode)
+    /// is a miss, so the study solves again rather than showing a result without its contours.
     pub fn read_cached(cache_root: &Path, solve_hash: &str) -> Option<(WireResultSummary, Option<WireSurfaceField>)> {
         let dir = cache_root.join("results").join(solve_hash);
         let bytes = std::fs::read(dir.join("summary.json")).ok()?;
@@ -448,11 +451,10 @@ mod native {
         if summary.protocol_version != PROTOCOL_VERSION || summary.job_id != solve_hash {
             return None;
         }
-        let surface_field = summary
-            .surface_field_file
-            .as_deref()
-            .and_then(|rel| std::fs::read(dir.join(rel)).ok())
-            .and_then(|b| WireSurfaceField::from_bytes(&b).ok());
+        let surface_field = match summary.surface_field_file.as_deref() {
+            Some(rel) => Some(WireSurfaceField::from_bytes(&std::fs::read(dir.join(rel)).ok()?).ok()?),
+            None => None,
+        };
         Some((summary, surface_field))
     }
 
@@ -555,17 +557,63 @@ mod native {
         (total, newest)
     }
 
+    /// File that marks a folder as this cache's root. Eviction deletes nothing in a folder
+    /// without it, so a `cache_dir` pointed at someone's project never loses their files.
+    pub(super) const CACHE_MARKER: &str = ".solidcraft-fea-cache";
+
+    /// Make `cache_root` a cache by writing [`CACHE_MARKER`] into it, when it is new, empty, or
+    /// holds only this cache's own `results/`, `jobs/` and `exports/` (a cache from before the
+    /// marker).
+    /// Any other folder stays unmarked, and eviction then leaves it alone. Returns whether the
+    /// root is marked.
+    pub(super) fn claim_cache_root(cache_root: &Path) -> bool {
+        let marker = cache_root.join(CACHE_MARKER);
+        if marker.is_file() {
+            return true;
+        }
+        let only_ours = match std::fs::read_dir(cache_root) {
+            Ok(rd) => rd.flatten().all(|e| matches!(e.file_name().to_str(), Some("results" | "jobs" | "exports"))),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        only_ours
+            && std::fs::create_dir_all(cache_root).is_ok()
+            && std::fs::write(&marker, "SolidCraft FEA result cache: entries here are deleted when the cache is full.\n").is_ok()
+    }
+
+    /// A result entry's name: a solve hash, 64 lowercase hex digits.
+    pub(super) fn is_solve_hash_name(name: &str) -> bool {
+        name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// A job folder's name as [`invoke_worker`] (`<hash16>-<pid>-<seq>`) or
+    /// [`invoke_suggest_ties`] (`suggest-<pid>-<seq>`) makes it.
+    pub(super) fn is_job_dir_name(name: &str) -> bool {
+        let mut parts = name.split('-');
+        let (Some(head), Some(pid), Some(seq), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let head_ok = head == "suggest" || (head.len() == 16 && head.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        head_ok && number(pid) && number(seq)
+    }
+
+    /// Delete the oldest result entries beyond `max_entries` / `max_bytes` (never `keep_hash`)
+    /// and job folders older than `orphan_job_age`. Only in a root with [`CACHE_MARKER`], and
+    /// only entries whose names have the shape this cache gives them.
     pub(super) fn evict_cache_with_limits(cache_root: &Path, keep_hash: &str, max_entries: usize, max_bytes: u64, orphan_job_age: Duration) {
+        if !cache_root.join(CACHE_MARKER).is_file() {
+            return;
+        }
         let results_dir = cache_root.join("results");
         if let Ok(rd) = std::fs::read_dir(&results_dir) {
             let mut entries: Vec<(PathBuf, String, SystemTime, u64)> = Vec::new();
             let mut total_bytes = 0u64;
             for entry in rd.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_solve_hash_name(&name) || !path.is_dir() {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
                 let (bytes, mtime) = dir_bytes_and_mtime(&path);
                 total_bytes = total_bytes.saturating_add(bytes);
                 entries.push((path, name, mtime, bytes));
@@ -594,14 +642,13 @@ mod native {
         if let Ok(rd) = std::fs::read_dir(&jobs_dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
+                if !is_job_dir_name(&entry.file_name().to_string_lossy()) || !path.is_dir() {
+                    continue;
+                }
                 let (_, mtime) = dir_bytes_and_mtime(&path);
                 let is_old = now.duration_since(mtime).is_ok_and(|age| age >= orphan_job_age);
                 if is_old {
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
+                    let _ = std::fs::remove_dir_all(&path);
                 }
             }
         }
@@ -619,6 +666,7 @@ mod native {
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             return Err(SolveFailure::cancelled());
         }
+        claim_cache_root(cache_root);
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let short_hash = solve_hash.get(..16).unwrap_or(solve_hash);
         let job_dir = cache_root.join("jobs").join(format!("{short_hash}-{}-{seq}", std::process::id()));
@@ -721,13 +769,27 @@ mod native {
                 code: WireErrorCode::ProtocolMismatch,
                 message: format!("worker returned protocol_version {}, expected {PROTOCOL_VERSION}", summary.protocol_version),
                 owner: None,
-                hint: Some("Rebuild fea-worker so its wire protocol matches SolidCraft FEA".into()),
+                hint: Some(UPDATE_WORKER_HINT.into()),
                 free_motions: Vec::new(),
             }));
         }
 
-        let sf_bytes = summary.surface_field_file.as_deref().and_then(|rel| std::fs::read(results_dir.join(rel)).ok());
-        let sf = sf_bytes.as_deref().and_then(|b| WireSurfaceField::from_bytes(b).ok());
+        // A surface field the summary names but that is missing or does not decode is a failed
+        // run, never a result without contours (nor a damaged cache entry).
+        let (sf, sf_bytes) = match summary.surface_field_file.as_deref() {
+            Some(rel) => {
+                let bytes = std::fs::read(results_dir.join(rel)).map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    SolveFailure::plain(format!("fea-worker reported success but its result file `{rel}` cannot be read: {e}"))
+                })?;
+                let field = WireSurfaceField::from_bytes(&bytes).map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    SolveFailure::plain(format!("fea-worker wrote a damaged result file `{rel}` ({e}); the result was not used"))
+                })?;
+                (Some(field), Some(bytes))
+            }
+            None => (None, None),
+        };
 
         // A requested volume mesh moves into the result's cache entry before the job dir goes.
         if let Some(rel) = summary.volume_vtu_file.as_deref() {
@@ -749,7 +811,7 @@ mod native {
             code: WireErrorCode::ProtocolMismatch,
             message: format!("worker returned protocol_version {got}, expected {PROTOCOL_VERSION}"),
             owner: None,
-            hint: Some("Rebuild fea-worker so its wire protocol matches SolidCraft FEA".into()),
+            hint: Some(UPDATE_WORKER_HINT.into()),
             free_motions: Vec::new(),
         })
     }
@@ -761,6 +823,7 @@ mod native {
         cache_root: &Path,
         request: &WireSuggestTiesRequest,
     ) -> Result<WireSuggestTiesResponse, SolveFailure> {
+        claim_cache_root(cache_root);
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_dir = cache_root.join("jobs").join(format!("suggest-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&job_dir).map_err(|e| SolveFailure::plain(format!("create job dir `{}`: {e}", job_dir.display())))?;
@@ -862,7 +925,7 @@ pub(crate) fn require_worker_info(explicit_worker: Option<&str>) -> Result<(std:
                     code: WireErrorCode::ProtocolMismatch,
                     message: msg,
                     owner: None,
-                    hint: Some("Rebuild fea-worker against Protocol v2 so it matches SolidCraft FEA".into()),
+                    hint: Some(native::UPDATE_WORKER_HINT.into()),
                     free_motions: Vec::new(),
                 }))
             } else {
@@ -1341,35 +1404,291 @@ impl FeaSuggestJob {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// A fresh, empty temporary folder for one test.
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("fx-fea-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A solve-hash-shaped entry name: 64 hex digits ending in `i`.
+    fn hash_name(i: u32) -> String {
+        format!("{i:064x}")
+    }
+
     #[test]
     fn cache_eviction_caps_entries_and_preserves_kept_hash() {
-        let root = std::env::temp_dir().join(format!("fx-fea-evict-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("evict-test");
+        assert!(native::claim_cache_root(&root));
         let results = root.join("results");
         std::fs::create_dir_all(&results).unwrap();
 
         for i in 0..5 {
-            let dir = results.join(format!("hash-{i}"));
+            let dir = results.join(hash_name(i));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("summary.json"), vec![b'x'; 128]).unwrap();
             std::thread::sleep(Duration::from_millis(15));
         }
 
-        // Keep max 2 entries, protecting hash-0 even though it is the oldest.
-        native::evict_cache_with_limits(&root, "hash-0", 2, u64::MAX, Duration::from_secs(3600));
+        // Keep max 2 entries, protecting entry 0 even though it is the oldest.
+        native::evict_cache_with_limits(&root, &hash_name(0), 2, u64::MAX, Duration::from_secs(3600));
         let mut remaining: Vec<String> =
             std::fs::read_dir(&results).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         remaining.sort();
         assert_eq!(remaining.len(), 2);
-        assert!(remaining.contains(&"hash-0".to_owned()), "kept hash must never be deleted: {remaining:?}");
-        assert!(remaining.contains(&"hash-4".to_owned()), "newest hash should remain: {remaining:?}");
+        assert!(remaining.contains(&hash_name(0)), "kept hash must never be deleted: {remaining:?}");
+        assert!(remaining.contains(&hash_name(4)), "newest hash should remain: {remaining:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R4: `cache_dir` pointed at a folder that is not a cache (someone's project with its own
+    /// `results/` and `jobs/`) never loses a file to eviction, even when everything is over the
+    /// limits and old.
+    #[test]
+    fn cache_eviction_never_deletes_a_foreign_folder() {
+        let fill = |root: &std::path::Path| {
+            for dir in ["results/run-1", "results/notes", "jobs/train-7", "jobs/ab-1-2", &format!("results/{}", hash_name(1))] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+                std::fs::write(root.join(dir).join("data.txt"), b"keep me").unwrap();
+            }
+            std::fs::write(root.join("jobs/loose-file.txt"), b"keep me").unwrap();
+            std::fs::write(root.join("README.md"), b"my project").unwrap();
+        };
+        let count = |root: &std::path::Path| walk_count(root);
+
+        // Unmarked: the project folder is never claimed, and nothing in it is deleted, not even
+        // the entry whose name looks like a solve hash.
+        let project = temp_root("foreign-project");
+        fill(&project);
+        let before = count(&project);
+        assert!(!native::claim_cache_root(&project), "a folder with other files must not become a cache");
+        assert!(!project.join(native::CACHE_MARKER).exists());
+        native::evict_cache_with_limits(&project, "none", 0, 0, Duration::ZERO);
+        assert_eq!(count(&project), before);
+        assert!(project.join("results").join(hash_name(1)).join("data.txt").is_file());
+
+        // Marked (say a user put the marker there): still only this cache's own names go.
+        std::fs::write(project.join(native::CACHE_MARKER), b"").unwrap();
+        let ours = project.join("jobs").join(format!("{}-12-3", &hash_name(9)[..16]));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(project.join("jobs/suggest-12-4")).unwrap();
+        native::evict_cache_with_limits(&project, "none", 0, 0, Duration::ZERO);
+        assert!(!ours.exists() && !project.join("jobs/suggest-12-4").exists(), "this cache's own old job folders go");
+        assert!(!project.join("results").join(hash_name(1)).exists(), "a solve-hash entry over the limits goes");
+        for kept in
+            ["results/run-1/data.txt", "results/notes/data.txt", "jobs/train-7/data.txt", "jobs/ab-1-2/data.txt", "jobs/loose-file.txt", "README.md"]
+        {
+            assert!(project.join(kept).is_file(), "{kept} was deleted");
+        }
+        let _ = std::fs::remove_dir_all(&project);
+
+        // A new or empty folder, or a cache from before the marker, is claimed.
+        let fresh = std::env::temp_dir().join(format!("fx-fea-fresh-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        assert!(native::claim_cache_root(&fresh));
+        assert!(fresh.join(native::CACHE_MARKER).is_file());
+        let legacy = temp_root("legacy-cache");
+        std::fs::create_dir_all(legacy.join("results").join(hash_name(2))).unwrap();
+        std::fs::create_dir_all(legacy.join("jobs")).unwrap();
+        std::fs::create_dir_all(legacy.join("exports")).unwrap();
+        assert!(native::claim_cache_root(&legacy));
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn cache_entry_names_have_the_shapes_the_cache_makes() {
+        assert!(native::is_solve_hash_name(&hash_name(7)));
+        assert!(!native::is_solve_hash_name(&hash_name(7).to_uppercase().replace('0', "A")));
+        assert!(!native::is_solve_hash_name("hash-0"));
+        assert!(!native::is_solve_hash_name(&format!("{}0", hash_name(7))));
+        assert!(native::is_job_dir_name("0123456789abcdef-4242-1"));
+        assert!(native::is_job_dir_name("suggest-4242-17"));
+        for bad in ["0123456789abcdef-4242", "0123456789abcdef-x-1", "train-7", "suggest--1", "0123456789abcde-1-1", "a-b-c-d", ""] {
+            assert!(!native::is_job_dir_name(bad), "{bad}");
+        }
+    }
+
+    /// Files and folders under `root`, recursively.
+    fn walk_count(root: &std::path::Path) -> usize {
+        std::fs::read_dir(root).map_or(0, |rd| rd.flatten().map(|e| 1 + if e.path().is_dir() { walk_count(&e.path()) } else { 0 }).sum())
+    }
+
+    /// A summary for `job_id` in this protocol, naming a surface field.
+    fn summary_json(job_id: &str) -> String {
+        serde_json::json!({"protocol_version": fx_fea_types::PROTOCOL_VERSION, "job_id": job_id, "study_id": "s", "node_count": 4,
+            "element_count": 1, "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 1e-6,
+            "cad_volume_error_rel": null, "min_scaled_jacobian": 0.5, "straightened_edges": 0, "unsnapped_vertices": 0,
+            "max_displacement_m": 1e-6, "max_von_mises_pa": 1.0, "min_safety_factor": null, "applied_force_n": [0.0, 0.0, 0.0],
+            "reaction_force_n": [0.0, 0.0, 0.0], "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1,
+            "solve_elapsed_ms": 1, "warnings": [], "surface_field_file": "surface_field.bin"})
+        .to_string()
+    }
+
+    /// The bytes of a small valid surface field.
+    fn surface_field_bytes() -> Vec<u8> {
+        WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            face_names: vec!["F".into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap()
+    }
+
+    /// R6: a damaged cache entry is a miss (the study solves again), never a result shown
+    /// without its contours or from a summary that does not parse.
+    #[test]
+    fn a_damaged_cache_entry_is_not_trusted() {
+        let root = temp_root("damaged-cache");
+        let hash = hash_name(3);
+        let entry = root.join("results").join(&hash);
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("summary.json"), summary_json(&hash)).unwrap();
+        std::fs::write(entry.join("surface_field.bin"), surface_field_bytes()).unwrap();
+        let (summary, field) = native::read_cached(&root, &hash).expect("an intact entry is a hit");
+        assert_eq!(summary.job_id, hash);
+        assert!(field.is_some());
+
+        let good = surface_field_bytes();
+        std::fs::write(entry.join("surface_field.bin"), &good[..good.len() / 2]).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a truncated surface field is a miss");
+        std::fs::remove_file(entry.join("surface_field.bin")).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a missing surface field is a miss");
+        std::fs::write(entry.join("surface_field.bin"), &good).unwrap();
+        let text = summary_json(&hash);
+        std::fs::write(entry.join("summary.json"), &text[..text.len() / 2]).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a truncated summary is a miss");
+        std::fs::write(entry.join("summary.json"), summary_json("another-hash")).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a summary of another solve is a miss");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stand-in `fea-worker`: a shell script with `body` run for every command. It answers a
+    /// `probe` call (made here) with exit 0 at once.
+    #[cfg(unix)]
+    fn fake_worker(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fx-fea-fake-workers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = probe ] && exit 0\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test thread that forked while this file was open for writing keeps it busy
+        // (ETXTBSY) until its child execs; wait that out so the real call never sees it.
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        path
+    }
+
+    /// The golden job: any valid job does, the fake workers do not read it.
+    fn any_job() -> fx_fea_types::WireJob {
+        let golden: serde_json::Value = serde_json::from_str(include_str!("../../fx-fea-types/tests/fixtures/protocol_v3_golden.json")).unwrap();
+        serde_json::from_value(golden["job"].clone()).unwrap()
+    }
+
+    /// Run `worker` on a job in a fresh cache; the error, and whether the job folder was removed.
+    #[cfg(unix)]
+    fn run_fake(name: &str, worker: &std::path::Path, cancel: Option<&CancelHandle>) -> (SolveFailure, bool) {
+        let root = temp_root(name);
+        let hash = hash_name(5);
+        let err = native::invoke_worker(worker, &root, &hash, &any_job(), cancel, None).expect_err("the run must fail");
+        let jobs_left = std::fs::read_dir(root.join("jobs")).map_or(0, |rd| rd.count());
+        assert!(native::read_cached(&root, &hash).is_none(), "a failed run must not leave a cache entry");
+        let _ = std::fs::remove_dir_all(&root);
+        (err, jobs_left == 0)
+    }
+
+    /// R6: a worker that is killed (or crashes) mid-job, leaving no error.json, is a clean error
+    /// naming how it ended; its job folder is cleaned up.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_killed_mid_job_is_a_clean_error() {
+        let worker = fake_worker("killed", "echo '{\"stage\":\"solving\",\"message\":\"Solving\"}'\nkill -9 $$");
+        let (err, cleaned) = run_fake("killed", &worker, None);
+        assert!(err.wire_error.is_none());
+        assert!(err.message.starts_with("fea-worker exited with"), "{err}");
+        assert!(err.message.contains('9') || err.message.contains("KILL"), "{err}");
+        assert!(cleaned, "the job folder must be removed");
+
+        let worker = fake_worker("crashed", "echo 'thread main panicked: boom' >&2\nexit 101");
+        let (err, cleaned) = run_fake("crashed", &worker, None);
+        assert!(err.message.contains("101") && err.message.contains("boom"), "{err}");
+        assert!(cleaned);
+    }
+
+    /// R6: a worker that reports success but leaves a truncated summary or a damaged surface
+    /// field is an error, not a result (and nothing is cached).
+    #[cfg(unix)]
+    #[test]
+    fn a_truncated_worker_result_is_reported_not_trusted() {
+        let worker =
+            fake_worker("truncated-summary", "mkdir -p \"$2/results\"\nprintf '{\"protocol_version\":3,\"job_' > \"$2/results/summary.json\"");
+        let (err, cleaned) = run_fake("truncated-summary", &worker, None);
+        assert!(err.message.contains("parse worker summary JSON"), "{err}");
+        assert!(cleaned);
+
+        let src = temp_root("damaged-field-src");
+        std::fs::write(src.join("summary.json"), summary_json(&hash_name(5))).unwrap();
+        let good = surface_field_bytes();
+        std::fs::write(src.join("surface_field.bin"), &good[..good.len() - 7]).unwrap();
+        let body = format!("mkdir -p \"$2/results\"\ncp '{0}/summary.json' '{0}/surface_field.bin' \"$2/results/\"", src.display());
+        let worker = fake_worker("damaged-field", &body);
+        let (err, cleaned) = run_fake("damaged-field", &worker, None);
+        assert!(err.message.contains("damaged result file `surface_field.bin`"), "{err}");
+        assert!(cleaned);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    /// R6: cancelling a running job closes the worker's stdin; the run ends as cancelled at once.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_running_job_ends_it_as_cancelled() {
+        // Says it is solving, then waits for stdin to close as the real worker's watchdog does.
+        let worker = fake_worker("cancel", "echo '{\"stage\":\"solving\",\"message\":\"Solving\"}'\ncat > /dev/null\nexit 130");
+        let cancel = CancelHandle::new();
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.cancel();
+            })
+        };
+        let start = std::time::Instant::now();
+        let (err, cleaned) = run_fake("cancel", &worker, Some(&cancel));
+        canceller.join().unwrap();
+        assert!(err.is_cancelled(), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10), "cancel took {:?}", start.elapsed());
+        assert!(cleaned);
+    }
+
+    /// R3: a worker in another protocol version is refused at the handshake with advice to
+    /// update it, before any job is sent.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_another_protocol_is_refused_with_update_advice() {
+        let reply = r#"{"protocol_version":2,"worker_version":"0.1.0","worker_git_rev":"old","fieldcraft_rev":"cd61ee70"}"#;
+        let worker = fake_worker("old-protocol", &format!("echo '{reply}'"));
+        let err = require_worker_info(Some(&worker.to_string_lossy())).expect_err("a protocol-2 worker must be refused");
+        let wire = err.wire_error.as_deref().expect("structured error");
+        assert_eq!(wire.code, WireErrorCode::ProtocolMismatch);
+        assert!(wire.message.contains("protocol_version 2") && wire.message.contains(&format!("expected {}", fx_fea_types::PROTOCOL_VERSION)));
+        assert!(err.to_string().contains("Update fea-worker"), "{err}");
     }
 
     #[test]

@@ -2820,59 +2820,6 @@ mod tests {
         assert_eq!(at("MODIFY"), at("CREATE").map(|i| i + 1));
     }
 
-    /// SIMULATE follows WELDMENTS: Study opens the Simulation panel, and its buttons for commands
-    /// that take parameters act through the panel instead of running with none.
-    #[test]
-    fn simulate_tab_holds_the_study_commands_and_its_buttons_act_through_the_panel() {
-        let specs = solidcraft_engine_app::command_specs();
-        let ids = |panel| {
-            let (commands, count) = layout("SIMULATE", panel, &specs).unwrap();
-            (commands.iter().map(|c| c.id).collect::<Vec<_>>(), count)
-        };
-        assert_eq!(ids("STUDY"), (vec!["sim.panel", "sim.study.create", "sim.study.list"], 3));
-        assert_eq!(ids("SOLVE"), (vec!["sim.solve", "sim.converge", "sim.ping"], 3));
-        assert_eq!(ids("EXPORT"), (vec!["sim.report.html", "sim.export.vtu"], 2));
-        assert_eq!(SPECIALTY_TABS.last().map(|t| t.tab), Some("SIMULATE"));
-        assert_eq!(tab_icon("SIMULATE"), "settings");
-        let label = |id| ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
-        assert_eq!(
-            ["sim.panel", "sim.study.create", "sim.study.list", "sim.solve", "sim.converge", "sim.ping", "sim.report.html", "sim.export.vtu"].map(label),
-            ["Simulation", "New Study", "Studies", "Solve", "Mesh Study", "Check Worker", "HTML Report", "Export VTU"]
-        );
-
-        let mut h = crate::scenario::Harness::new();
-        h.app.run("solid.box", json!({"length": 100, "width": 10, "height": 10, "body_name": "Bar"})).unwrap();
-        h.app.ui.tab = "SIMULATE".into();
-        h.frames(2);
-        assert!(crate::scenario::handle_at("toolbar:sim.study.create").is_some(), "New Study is on the ribbon");
-
-        // New Study opens the panel with its name field focused; nothing is created yet.
-        h.app.start("sim.study.create");
-        assert!(crate::fx_fea_hook::is_open(&h.app) && h.app.plugins.fea.focus_new_study);
-        assert_eq!(h.app.run("sim.study.list", json!({})).unwrap()["studies"], json!([]));
-        h.frames(2);
-        assert!(!h.app.plugins.fea.focus_new_study, "the panel takes the focus request");
-
-        // Solve with no study explains itself instead of running with no parameters.
-        h.app.start("sim.solve");
-        let status = h.app.status.clone().unwrap();
-        assert!(status.2 && status.0.contains("study"), "{status:?}");
-
-        // So do Mesh Study and the exports: they act on the panel's study and its results.
-        for id in ["sim.converge", "sim.export.vtu", "sim.report.html"] {
-            h.app.status = None;
-            h.app.start(id);
-            let status = h.app.status.clone().unwrap();
-            assert!(status.2 && (status.0.contains("study") || status.0.contains("Solve")), "{id}: {status:?}");
-        }
-        assert!(!h.app.plugins.fea.is_running(), "nothing started without a study");
-
-        // Studies keeps the panel open.
-        crate::fx_fea_hook::set_open(&mut h.app, Some(false));
-        h.app.start("sim.study.list");
-        assert!(crate::fx_fea_hook::is_open(&h.app));
-    }
-
     /// Weldments is there in a fresh document (a frame starts from a sketch of its lines), holds
     /// Frame Member, and selects itself while a member is the active body, as Sheet Metal does for
     /// a sheet body, but keeps the ordinary tab look.

@@ -1,7 +1,7 @@
 //! 3D FEA contour & deformed-shape overlay builder for `solidcraft_viewport_gpu::view::GpuScene`.
 //!
 //! Every coloured triangle is emitted once through `GpuScene::tri_value` with its corner values and
-//! shaded per pixel by the shader's `AnalysisMode::ScalarField` (mode 9): a scientific palette
+//! shaded per pixel by the shader's `AnalysisMode::ScalarField` (mode 100): a scientific palette
 //! (Turbo, Inferno, Coolwarm, Viridis or the safety-factor ramp) under the studio lighting, with
 //! optional discrete bands ([`ContourStyle::Banded`]), anti-aliased isolines, a magenta highlight
 //! for values past the scale (yielding, `SF < 1`) and an iso-clip that dims the safe region.
@@ -2536,5 +2536,70 @@ mod tests {
         assert!(ov.field_available && ov.field_min == 0.0 && ov.field_max == 2.0);
         let ov = build_overlay(vec!["B".into()], &field, Q::Pressure, 0.0, None);
         assert!(ov.field_available && ov.field_min == -3.0 && ov.field_max == 5.0, "suction stays negative");
+    }
+
+    /// One sample of every analysis mode. The match is exhaustive, so a mode upstream adds stops
+    /// this from compiling until it is listed here and its shader id checked below.
+    fn every_analysis_mode() -> Vec<solidcraft_viewport::AnalysisMode> {
+        use solidcraft_viewport::{AnalysisMode as A, ScalarPalette};
+        let all = vec![
+            A::Zebra { stripes: 8.0, direction: cad_values::Vec3::new(0.0, 0.0, 1.0), width: 0.5 },
+            A::Draft { pull: cad_values::Vec3::new(0.0, 0.0, 1.0), angle: 1.0 },
+            A::Overhang { direction: cad_values::Vec3::new(0.0, 0.0, 1.0), angle: 45.0, plate_level: Some(0.0) },
+            A::Curvature { radius: 1.0 },
+            A::Environment,
+            A::Access { dir: cad_values::Vec3::new(0.0, 0.0, 1.0) },
+            A::Values { low: 0.0, high: 1.0 },
+            A::Thickness { low: -2.0, high: -1.0, clip_low: false, focus: false },
+            A::ScalarField { low: 0.0, high: 1.0, palette: ScalarPalette::Turbo, bands: 0, isolines: 0, over_highlight: false, iso_clip: false },
+        ];
+        for m in &all {
+            match m {
+                A::Zebra { .. }
+                | A::Draft { .. }
+                | A::Overhang { .. }
+                | A::Curvature { .. }
+                | A::Environment
+                | A::Access { .. }
+                | A::Values { .. }
+                | A::Thickness { .. }
+                | A::ScalarField { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// The FEA contour's shader id sits outside upstream's sequence (A4): no other mode shares
+    /// it, the shader tests the same threshold, and every mode keeps a distinct id.
+    #[test]
+    fn scalar_field_mode_id_is_distinct_and_matches_the_shader() {
+        use solidcraft_viewport::AnalysisMode as A;
+        use solidcraft_viewport_gpu::view::{SHADER, analysis_uniform};
+        let mut ids: Vec<(f32, String)> = Vec::new();
+        for m in every_analysis_mode() {
+            let id = analysis_uniform(Some(m), None)[0];
+            assert!(id > 0.5, "{m:?} draws as an analysis");
+            assert!(!ids.iter().any(|(other, _)| *other == id), "{m:?} shares id {id} with {ids:?}");
+            ids.push((id, format!("{m:?}")));
+        }
+        let fea = analysis_uniform(
+            Some(A::ScalarField {
+                low: 0.0,
+                high: 1.0,
+                palette: solidcraft_viewport::ScalarPalette::Turbo,
+                bands: 0,
+                isolines: 0,
+                over_highlight: false,
+                iso_clip: false,
+            }),
+            None,
+        )[0];
+        assert_eq!(fea, 100.0);
+        for (id, mode) in &ids {
+            if *id != fea {
+                assert!(*id < 99.5, "{mode} (id {id}) would draw as the FEA contour");
+            }
+        }
+        assert!(SHADER.contains("if (u.ana.x > 99.5) {"), "the shader tests the FEA contour's id first");
     }
 }

@@ -469,7 +469,13 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     out.push_str("<h2>Material</h2>\n<table>\n");
     let m = input.material;
     row(&mut out, "Name", &m.name);
-    row(&mut out, "Source", if input.material_from_cad { "CAD body material" } else { "Study override" });
+    let source = match (input.material_from_cad, input.study.use_cad_material) {
+        (true, _) => "CAD body material",
+        // Followed CAD, but the body had none: say so, not "override" (the Warnings repeat it).
+        (false, true) => "Fallback: the CAD body has no material",
+        (false, false) => "Study override",
+    };
+    row(&mut out, "Source", source);
     row(&mut out, "Young's modulus", &format!("{} GPa", fmt_sig(m.young_pa * 1e-9)));
     row(&mut out, "Poisson's ratio", &fmt_sig(m.poisson));
     row(&mut out, "Density", &m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d))));
@@ -1194,13 +1200,26 @@ fn cfd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResul
         row(out, "Min / Max Fluid °C", &format!("{} / {}", t(c.min_temperature_c), t(c.max_temperature_c)));
     }
     if let Some(t) = c.max_solid_temperature_c {
-        row(out, "Max Solid °C", &celsius(t));
+        let qualifier = if c.solid_temperature_indicative() { " (indicative only)" } else { "" };
+        row(out, "Max Solid °C", &format!("{}{qualifier}", celsius(t)));
     }
     row(out, "Solid mesh", &format!("{} nodes, {} elements", sum.node_count, sum.element_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
     if !c.steady_converged {
         out.push_str("<p class=\"sub\">The residuals did not fall to the steady tolerance: raise the most steps or coarsen the grid before trusting the forces.</p>\n");
+    }
+    if c.max_solid_temperature_c.is_some()
+        && let Some(f) = c.fluid_conductivity_factor.filter(|_| c.solid_temperature_indicative())
+    {
+        let _ = writeln!(
+            out,
+            "<p class=\"sub warn\" id=\"cfd-temperature-indicative\">The part temperatures are indicative only: this grid cannot carry the air's heat \
+at this speed without numerical over- and undershoot, so the air's conductivity was raised {}×. That thickens the thermal boundary layer and \
+overstates the heat the air takes from the part, so the part's temperature rise above the inlet comes out too small, by several times at a large \
+raise. A finer grid or a slower flow needs less raise; size cooling from a hand estimate or a test, not from this number.</p>",
+            html_escape(&fmt_sig(f))
+        );
     }
     if !c.streamlines.is_empty() {
         let axis = match &study.analysis {
@@ -2364,6 +2383,12 @@ mod tests {
             assert_eq!(hits, allowed, "the report must be self-contained: found `{banned}`");
         }
         assert!(!html.contains("WITHHELD"));
+        // A study that followed CAD but solved with its fallback says so; its own material is an override.
+        for (use_cad, expect) in [(true, "Fallback: the CAD body has no material"), (false, "Study override")] {
+            let st = FeaStudy { use_cad_material: use_cad, ..study() };
+            let html = render_html_report(&HtmlReportInput { material_from_cad: false, ..input(&st, &done, None, &info) });
+            assert!(html.contains(expect), "report lacks `{expect}`");
+        }
     }
 
     #[test]
@@ -3441,6 +3466,7 @@ mod tests {
             max_solid_temperature_c: Some(48.2),
             streamlines: vec![line(-0.01), line(0.0), line(0.01)],
             convergence: None,
+            fluid_conductivity_factor: Some(31.5),
         }
     }
 
@@ -3485,7 +3511,9 @@ mod tests {
             "Drag F_D</th><td>0.012 N",
             "Lift F_L</th><td>-0.001 N",
             "Min / Max Fluid °C</th><td>20 °C / 31.5 °C",
-            "Max Solid °C</th><td>48.2 °C",
+            "Max Solid °C</th><td>48.2 °C (indicative only)",
+            "id=\"cfd-temperature-indicative\"",
+            "raised 31.5×",
             "id=\"cfd-streamlines-top\"",
             "id=\"cfd-streamlines-side\"",
             "X–Y plane",
@@ -3528,6 +3556,7 @@ mod tests {
             c.max_solid_temperature_c = None;
         }
         let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(!html.contains("cfd-temperature-indicative"), "no part temperature, no note");
         for needle in [
             "<td>F3:&lt;in&gt;</td>",
             "<td>F4:out, F5:out</td>",

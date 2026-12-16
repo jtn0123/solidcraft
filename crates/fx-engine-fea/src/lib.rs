@@ -11,6 +11,7 @@ pub mod cad_material;
 pub mod converge;
 pub mod export_iso;
 pub mod export_vtu;
+pub mod jobs;
 pub mod optimize;
 pub mod report_html;
 pub mod schema;
@@ -38,10 +39,11 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimConvergeParams, SimConvergeResult, SimExportStlParams, SimExportStlResult, SimExportVtuParams, SimExportVtuResult, SimOptimizeParams,
-    SimOptimizeResult, SimPanelParams, SimPanelResult, SimPingParams, SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams,
-    SimSolveResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult,
-    SimStudyUpdateParams, SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
+    SimCancelParams, SimCancelResult, SimConvergeParams, SimConvergeResult, SimExportStlParams, SimExportStlResult, SimExportVtuParams,
+    SimExportVtuResult, SimJobStarted, SimJobState, SimOptimizeParams, SimOptimizeResult, SimOrJob, SimPanelParams, SimPanelResult, SimPingParams,
+    SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStatusParams, SimStatusResult, SimStudyCreateParams,
+    SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams,
+    SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -75,6 +77,8 @@ const REPORT_HTML_CONTRACT: TypedContract<SimReportHtmlParams> = TypedContract::
 const SUGGEST_TIES_CONTRACT: TypedContract<SimTiesSuggestParams> = TypedContract::new();
 const SWEEP_CONTRACT: TypedContract<SimSweepParams> = TypedContract::new();
 const OPTIMIZE_CONTRACT: TypedContract<SimOptimizeParams> = TypedContract::new();
+const STATUS_CONTRACT: TypedContract<SimStatusParams> = TypedContract::new();
+const CANCEL_CONTRACT: TypedContract<SimCancelParams> = TypedContract::new();
 /// Longest file path a command accepts.
 const MAX_PATH_LEN: usize = 4096;
 
@@ -308,15 +312,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .noundo()
         .contract(&SOLVE_CONTRACT)
-        .output(output_schema_for::<SimSolveResult>)
-        .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads? -> study_id, body, cached, staleness, inferred_face_warnings, summary"),
+        .output(output_schema_for::<SimOrJob<SimSolveResult>>)
+        .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads?, wait? (default false in the desktop app: returns {job_id, status: running} at once; poll sim.status) -> study_id, body, cached, staleness, inferred_face_warnings, summary"),
     CommandSpec::new(CONVERGE_CMD, "Mesh Convergence Study", solidcraft_engine::checked!("sim.converge", run_study_converge))
         .icon("settings")
         .read_only()
         .noundo()
         .contract(&CONVERGE_CONTRACT)
-        .output(output_schema_for::<SimConvergeResult>)
-        .params("study_id, face_name?, probe_point_m? ([x, y, z] m), worker_bin?, cache_dir? -> study_id, body, report, fine_summary, staleness"),
+        .output(output_schema_for::<SimOrJob<SimConvergeResult>>)
+        .params("study_id, face_name?, probe_point_m? ([x, y, z] m), worker_bin?, cache_dir?, wait? (as sim.solve) -> study_id, body, report, fine_summary, staleness"),
     CommandSpec::new(EXPORT_VTU_CMD, "Export Simulation VTU", solidcraft_engine::checked!("sim.export.vtu", run_export_vtu))
         .icon("settings")
         .read_only()
@@ -350,15 +354,33 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .noundo()
         .contract(&SWEEP_CONTRACT)
-        .output(output_schema_for::<SimSweepResult>)
-        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir? -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
+        .output(output_schema_for::<SimOrJob<SimSweepResult>>)
+        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
     CommandSpec::new(optimize::OPTIMIZE_CMD, "Design Optimizer", solidcraft_engine::checked!("sim.optimize", optimize::run_optimize))
         .icon("settings")
         .read_only()
         .noundo()
         .contract(&OPTIMIZE_CONTRACT)
-        .output(output_schema_for::<SimOptimizeResult>)
-        .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir? -> report {study_id, study_name, variables, units, objective, constraints, evaluations: [{iteration, values, expressions, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is rebuilt and solved in a copy of the design; the design itself is never changed: apply the best values with parameters.change)"),
+        .output(output_schema_for::<SimOrJob<SimOptimizeResult>>)
+        .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, study_name, variables, units, objective, constraints, evaluations: [{iteration, values, expressions, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is rebuilt and solved in a copy of the design; the design itself is never changed: apply the best values with parameters.change)"),
+    CommandSpec::new(jobs::STATUS_CMD, "Simulation Job Status", solidcraft_engine::checked!("sim.status", run_status))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .any_part()
+        .contract(&STATUS_CONTRACT)
+        .output(output_schema_for::<SimStatusResult>)
+        .params("job_id? (omitted: the latest job) -> job_id, command, study_id, status (running | done | failed | cancelled), elapsed_ms, progress? ({stage, message, fraction?}), result? (the command's reply once done), error? (once failed); never waits"),
+    CommandSpec::new(jobs::CANCEL_CMD, "Cancel Simulation Job", solidcraft_engine::checked!("sim.cancel", run_cancel))
+        .icon("settings")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .any_part()
+        .contract(&CANCEL_CONTRACT)
+        .output(output_schema_for::<SimCancelResult>)
+        .params("job_id? (omitted: the latest job) -> job_id, status, cancelled (whether this stopped a running job)"),
 ];
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
@@ -1669,6 +1691,9 @@ pub(crate) struct PreparedBody {
     pub(crate) material: WireMaterial,
     /// `material` is the body's CAD material (else the study's or the body's own override).
     pub(crate) material_from_cad: bool,
+    /// The body follows its CAD material but has none with elastic data, so `material` is the
+    /// study's fallback (structural steel unless the study names one): the results say so.
+    pub(crate) material_fallback: bool,
     /// The kernel's size of the body (its bounding-box diagonal) in metres.
     pub(crate) size_m: f64,
     /// The body's label in messages (its world name for a single-body study).
@@ -1743,6 +1768,7 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
             Err(e) => return Err(BodyLoadFailure::Error(format!("exchange adaptation failed: {e}"))),
         };
         let cad = cad_material::snapshot_cad_material(&snapshot, &adapted);
+        let follows_cad = study.bodies.get(index).map_or(study.use_cad_material, |b| b.use_cad_material);
         let (material, material_from_cad, label, mesh, shell) = match study.bodies.get(index) {
             Some(body) => {
                 let (m, from_cad) = body_solved_material(study, body, cad);
@@ -1754,7 +1780,8 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
             }
         };
         let size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == name).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
-        bodies.push(PreparedBody { adapted, material, material_from_cad, size_m, label, mesh, shell });
+        let material_fallback = follows_cad && !material_from_cad;
+        bodies.push(PreparedBody { adapted, material, material_from_cad, material_fallback, size_m, label, mesh, shell });
     }
     Ok(bodies)
 }
@@ -1792,7 +1819,8 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
 
     let fingerprint = worker::probe_worker_fingerprint(worker_bin).unwrap_or_default();
     let staleness = bodies_staleness(&bodies, study, &fingerprint);
-    if let Some((summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
+    if let Some((mut summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
+        add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
         let names: Vec<String> = bodies.into_iter().map(|b| b.adapted.body_name).collect();
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
@@ -1884,6 +1912,34 @@ impl PreparedStudy {
     /// The materials the bodies solve with, labelled, in order.
     pub(crate) fn body_materials(&self) -> Vec<(String, WireMaterial, bool)> {
         self.bodies().map(|b| (b.adapted.body_name.clone(), b.material.clone(), b.material_from_cad)).collect()
+    }
+}
+
+/// A warning for each body that follows its CAD material but has none with elastic data, so solved
+/// with the study's fallback material instead (structural steel unless the study names another):
+/// a part with no material assigned must not quietly report steel's stresses as its own.
+pub(crate) fn fallback_material_warnings<'a>(bodies: impl Iterator<Item = &'a PreparedBody>) -> Vec<String> {
+    bodies.filter(|b| b.material_fallback).map(|b| fallback_material_warning(&b.label, &b.material)).collect()
+}
+
+/// The warning for body `body`, solved with fallback `material` because it has no CAD material
+/// with elastic data.
+#[must_use]
+pub fn fallback_material_warning(body: &str, material: &WireMaterial) -> String {
+    let yield_text = material.yield_pa.filter(|y| y.is_finite()).map(|y| format!(", yield {:.0} MPa", y * 1e-6)).unwrap_or_default();
+    format!(
+        "Body `{body}` has no CAD material with elastic data: solved with the fallback {} (E = {:.0} GPa{yield_text}). Assign a material to the body, or set the study's material",
+        material.name,
+        material.young_pa * 1e-9
+    )
+}
+
+/// Append each of `more` to `warnings` once.
+fn add_warnings(warnings: &mut Vec<String>, more: Vec<String>) {
+    for w in more {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
     }
 }
 
@@ -2094,7 +2150,9 @@ pub(crate) fn solve_prepared(
         ties: study.ties.clone(),
     };
 
-    let (summary, surface_field, cached) = worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
+    let (mut summary, surface_field, cached) =
+        worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
+    add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
     Ok(CompletedSolve {
@@ -2156,23 +2214,94 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let doc_json = s.doc.to_json();
+    if !jobs::resolve_wait(params.wait) {
+        let study_id = study.id.clone();
+        let (worker_bin, cache_dir, bypass_cache) = (params.worker_bin, params.cache_dir, params.bypass_cache);
+        return start_job(SOLVE_CMD, &study_id, move |cancel, progress| {
+            let completed = run_study_pipeline(
+                &doc_json,
+                &study,
+                tolerance,
+                worker_bin.as_deref(),
+                cache_dir.as_deref(),
+                bypass_cache,
+                Some(cancel),
+                Some(progress),
+            )
+            .map_err(|fail| fail.to_string())?;
+            let reply = serde_json::to_value(solve_result(&completed)).map_err(|e| e.to_string())?;
+            Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(completed)) })
+        });
+    }
     let completed =
         run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
             .map_err(|fail| solve_error(SOLVE_CMD, &fail))?;
+    reply(SOLVE_CMD, solve_result(&completed))
+}
 
+/// The reply of `sim.solve` for `completed`.
+fn solve_result(completed: &CompletedSolve) -> SimSolveResult {
+    SimSolveResult {
+        study_id: completed.study_id.clone(),
+        body: completed.body.clone(),
+        bodies: if completed.bodies.len() > 1 { completed.bodies.clone() } else { Vec::new() },
+        cached: completed.cached,
+        staleness: completed.staleness.clone(),
+        inferred_face_warnings: completed.inferred_face_warnings.clone(),
+        summary: completed.summary.clone(),
+        param_warnings: Vec::new(),
+    }
+}
+
+/// Start `run` as a background job of `cmd` on `study_id` and reply with its id ([`jobs`]).
+pub(crate) fn start_job(
+    cmd: &str,
+    study_id: &str,
+    run: impl FnOnce(&CancelHandle, &ProgressSlot) -> jobs::Outcome + Send + 'static,
+) -> Result<Value> {
+    let job_id = jobs::start(cmd, study_id, run).map_err(EngineError::Other)?;
     reply(
-        SOLVE_CMD,
-        SimSolveResult {
-            study_id: completed.study_id,
-            body: completed.body,
-            bodies: if completed.bodies.len() > 1 { completed.bodies } else { Vec::new() },
-            cached: completed.cached,
-            staleness: completed.staleness,
-            inferred_face_warnings: completed.inferred_face_warnings,
-            summary: completed.summary,
+        cmd,
+        SimJobStarted { job_id, command: cmd.to_owned(), study_id: study_id.to_owned(), status: SimJobState::Running, param_warnings: Vec::new() },
+    )
+}
+
+/// `sim.status`: never waits.
+fn run_status(_s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimStatusParams = parse_params(jobs::STATUS_CMD, p)?;
+    let Some(job) = jobs::snapshot(params.job_id.as_deref()) else {
+        return Err(bad(jobs::STATUS_CMD, no_job(params.job_id.as_deref())));
+    };
+    reply(
+        jobs::STATUS_CMD,
+        SimStatusResult {
+            job_id: job.job_id,
+            command: job.command,
+            study_id: job.study_id,
+            status: job.state,
+            elapsed_ms: job.elapsed_ms,
+            progress: job.progress,
+            result: job.done.map(|d| d.reply),
+            error: job.error,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// `sim.cancel`: stops the job's worker; its result is dropped.
+fn run_cancel(_s: &mut Session, p: &Value) -> Result<Value> {
+    let params: SimCancelParams = parse_params(jobs::CANCEL_CMD, p)?;
+    let Some((job_id, status, cancelled)) = jobs::cancel(params.job_id.as_deref()) else {
+        return Err(bad(jobs::CANCEL_CMD, no_job(params.job_id.as_deref())));
+    };
+    reply(jobs::CANCEL_CMD, SimCancelResult { job_id, status, cancelled, param_warnings: Vec::new() })
+}
+
+fn no_job(job_id: Option<&str>) -> String {
+    match job_id {
+        Some(id) => format!("no simulation job `{id}` (jobs end with the app; the oldest finished ones are forgotten)"),
+        None => "no simulation job has started: run sim.solve, sim.converge, sim.sweep or sim.optimize with `wait: false`".to_owned(),
+    }
 }
 
 /// A failed solve as a command error: a broken face binding or invalid input is the caller's to fix.
@@ -2230,6 +2359,25 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CONVERGE_CMD, refusal));
     }
     let doc_json = s.doc.to_json();
+    if !jobs::resolve_wait(params.wait) {
+        let study_id = study.id.clone();
+        return start_job(CONVERGE_CMD, &study_id, move |cancel, progress| {
+            let (report, fine) = converge::run_convergence_study(
+                &doc_json,
+                &study,
+                default_exchange_tolerance(),
+                params.worker_bin.as_deref(),
+                params.cache_dir.as_deref(),
+                params.face_name.as_deref().map(str::trim),
+                params.probe_point_m,
+                Some(cancel),
+                Some(progress),
+            )
+            .map_err(|fail| fail.to_string())?;
+            let reply = serde_json::to_value(converge_result(report, &fine)).map_err(|e| e.to_string())?;
+            Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(fine)) })
+        });
+    }
     let (report, fine) = converge::run_convergence_study(
         &doc_json,
         &study,
@@ -2242,17 +2390,19 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         None,
     )
     .map_err(|fail| solve_error(CONVERGE_CMD, &fail))?;
-    reply(
-        CONVERGE_CMD,
-        SimConvergeResult {
-            study_id: fine.study_id,
-            body: fine.body,
-            report,
-            fine_summary: fine.summary,
-            staleness: fine.staleness,
-            param_warnings: Vec::new(),
-        },
-    )
+    reply(CONVERGE_CMD, converge_result(report, &fine))
+}
+
+/// The reply of `sim.converge`: the report and its Fine level.
+fn converge_result(report: fx_fea_types::ConvergenceReport, fine: &CompletedSolve) -> SimConvergeResult {
+    SimConvergeResult {
+        study_id: fine.study_id.clone(),
+        body: fine.body.clone(),
+        report,
+        fine_summary: fine.summary.clone(),
+        staleness: fine.staleness.clone(),
+        param_warnings: Vec::new(),
+    }
 }
 
 /// Bonded-tie candidates between the bodies of multi-body `study`: touching (or within
@@ -4532,5 +4682,121 @@ mod tests {
         assert_eq!(converge_refusal(&WireAnalysisType::cfd_default()), Some(CONVERGE_CFD_REFUSAL));
         let err = s.execute("sim.converge", &json!({"study_id": "cfd", "worker_bin": NO_WORKER})).unwrap_err().to_string();
         assert!(err.contains(CONVERGE_CFD_REFUSAL), "{err}");
+    }
+
+    /// A body that follows its CAD material but has none solves with the study's fallback steel,
+    /// and says so, naming the body (U3); a CAD material or an explicit study material does not.
+    #[test]
+    fn a_body_without_a_cad_material_is_named_in_a_fallback_warning() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "follow", "name": "Follow", "body": "Bar"})).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "own", "name": "Own", "body": "Bar", "material": {"name": "Soft", "young_pa": 1e9, "poisson": 0.3}}),
+        )
+        .unwrap();
+        let find = |s: &Session, id: &str| studies(s).into_iter().find(|st| st.id == id).unwrap();
+        let bodies = |s: &Session, id: &str| {
+            let study = find(s, id);
+            let Ok(bodies) = load_study_bodies(&s.doc.to_json(), &study, default_exchange_tolerance()) else { panic!("the bar loads") };
+            bodies
+        };
+
+        let follow = bodies(&s, "follow");
+        assert!(follow[0].material_fallback && !follow[0].material_from_cad);
+        let warnings = fallback_material_warnings(follow.iter());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Body `Bar`") && warnings[0].contains("Structural Steel"), "{warnings:?}");
+        assert!(warnings[0].contains("E = 200 GPa") && warnings[0].contains("yield 250 MPa"), "{warnings:?}");
+
+        // An explicit study material is the user's choice: no warning.
+        let own = bodies(&s, "own");
+        assert!(!own[0].material_fallback && fallback_material_warnings(own.iter()).is_empty());
+
+        // Once the body has a material with elastic data, the study follows it: no warning.
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let follow = bodies(&s, "follow");
+        assert!(follow[0].material_from_cad && !follow[0].material_fallback);
+        assert!(fallback_material_warnings(follow.iter()).is_empty());
+
+        // A design material without elastic data falls back again.
+        s.execute("material.create", &json!({"name": "Mystery", "density_g_cm3": 2.0})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Mystery"})).unwrap();
+        assert!(bodies(&s, "follow")[0].material_fallback);
+
+        // Each warning is added once (a cached summary may already carry it).
+        let mut list = vec!["Mesh is coarse".to_owned()];
+        add_warnings(&mut list, warnings.clone());
+        add_warnings(&mut list, warnings);
+        assert_eq!(list.len(), 2);
+    }
+
+    /// `wait: false` starts the solve as a background job and returns its id at once; `sim.status`
+    /// follows it to its end, and `sim.cancel` of a finished job stops nothing (S1).
+    #[test]
+    fn a_solve_that_does_not_wait_returns_a_job_and_status_follows_it() {
+        let mut s = bar_session();
+        let cache = temp_cache("no-wait");
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "bar", "name": "Bar", "body": "Bar", "constraints": serde_json::from_str::<Value>(BASE_BC).unwrap(),
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -100.0]}]}),
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let started = s.execute("sim.solve", &json!({"study_id": "bar", "wait": false, "worker_bin": NO_WORKER, "cache_dir": cache})).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "starting must not wait on the solve");
+        assert_eq!(
+            (started["status"].as_str(), started["command"].as_str(), started["study_id"].as_str()),
+            (Some("running"), Some("sim.solve"), Some("bar"))
+        );
+        let job_id = started["job_id"].as_str().unwrap().to_owned();
+        assert!(started.get("summary").is_none());
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            let status = s.execute("sim.status", &json!({"job_id": job_id})).unwrap();
+            if status["status"] != "running" || std::time::Instant::now() > until {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // There is no worker here: the job fails and says why, as the waiting solve would.
+        assert_eq!(status["status"], "failed", "{status}");
+        assert!(status["error"].as_str().is_some_and(|e| !e.is_empty()), "{status}");
+        assert_eq!((status["job_id"].as_str(), status["command"].as_str()), (Some(job_id.as_str()), Some("sim.solve")));
+        let waited = s.execute("sim.solve", &json!({"study_id": "bar", "wait": true, "worker_bin": NO_WORKER, "cache_dir": cache})).unwrap_err();
+        assert!(!waited.to_string().is_empty());
+
+        let cancelled = s.execute("sim.cancel", &json!({"job_id": job_id})).unwrap();
+        assert_eq!((cancelled["status"].as_str(), cancelled["cancelled"].as_bool()), (Some("failed"), Some(false)));
+
+        // Bad parameters are refused before any job starts; unknown jobs are named.
+        assert!(s.execute("sim.solve", &json!({"study_id": "nope", "wait": false})).is_err());
+        let err = s.execute("sim.status", &json!({"job_id": "job-unknown"})).unwrap_err().to_string();
+        assert!(err.contains("job-unknown"), "{err}");
+        assert!(s.execute("sim.cancel", &json!({"job_id": "job-unknown"})).is_err());
+        assert!(s.execute("sim.status", &json!({"job_id": 3})).is_err(), "a job id is text");
+    }
+
+    /// Without a window the long commands wait by default; a window makes them start jobs.
+    #[test]
+    fn only_a_window_makes_the_long_commands_start_jobs_by_default() {
+        assert!(jobs::waits_by_default(), "tests run without a window");
+        assert!(jobs::resolve_wait(None) && jobs::resolve_wait(Some(true)) && !jobs::resolve_wait(Some(false)));
+        // The four long commands all take `wait`; the reply schema allows both shapes.
+        for id in [SOLVE_CMD, CONVERGE_CMD, sweep::SWEEP_CMD, optimize::OPTIMIZE_CMD] {
+            let spec = COMMANDS.iter().find(|c| c.id == id).unwrap();
+            assert!(spec.params.contains("wait?"), "{id}");
+        }
+        let started = serde_json::to_value(SimOrJob::<SimSolveResult>::Started(SimJobStarted {
+            job_id: "job-1".into(),
+            command: SOLVE_CMD.into(),
+            study_id: "bar".into(),
+            status: SimJobState::Running,
+            param_warnings: Vec::new(),
+        }))
+        .unwrap();
+        assert_eq!(started, json!({"job_id": "job-1", "command": "sim.solve", "study_id": "bar", "status": "running"}));
     }
 }

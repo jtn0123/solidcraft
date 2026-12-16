@@ -339,6 +339,23 @@ pub(crate) fn run_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let values = sweep_values(params.values.as_deref(), params.min, params.max, params.steps).map_err(|e| bad(SWEEP_CMD, e))?;
     let plan = plan(&s.doc, &params.study_id, &params.parameter).map_err(|e| bad(SWEEP_CMD, e))?;
+    if !crate::jobs::resolve_wait(params.wait) {
+        let (doc_json, study_id) = (s.doc.to_json(), plan.study.id.clone());
+        let request = SweepRequest {
+            study_id: params.study_id,
+            parameter: params.parameter,
+            values,
+            worker_bin: params.worker_bin,
+            cache_dir: params.cache_dir,
+        };
+        return crate::start_job(SWEEP_CMD, &study_id, move |cancel, progress| {
+            let count = request.values.len();
+            let mut on_point = |index: usize, _: &SweepPoint| crate::jobs::design_progress(progress, index, count);
+            let report = sweep_from_json(&doc_json, &request, Some(cancel), Some(&mut on_point))?;
+            let reply = serde_json::to_value(SimSweepResult { report, param_warnings: Vec::new() }).map_err(|e| e.to_string())?;
+            Ok(crate::jobs::JobDone { reply, completed: None })
+        });
+    }
     let report = run_plan(s, plan, &values, params.worker_bin.as_deref(), params.cache_dir.as_deref(), None, None)
         .map_err(|fail| solve_error(SWEEP_CMD, &fail))?;
     crate::reply(SWEEP_CMD, SimSweepResult { report, param_warnings: Vec::new() })

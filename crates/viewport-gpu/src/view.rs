@@ -1891,8 +1891,9 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Thickness { low, high, clip_low, focus }) => {
             [8.0, low as f32, high as f32, 0.0, if clip_low { 1.0 } else { 0.0 }, if focus { 1.0 } else { 0.0 }, 1.0, 0.0]
         }
+        // Fork (FEA add-on): 100, outside upstream's mode ids, so a new upstream mode never collides.
         Some(A::ScalarField { low, high, palette, bands, isolines, over_highlight, iso_clip }) => [
-            9.0,
+            100.0,
             low as f32,
             high as f32,
             palette.shader_id(),

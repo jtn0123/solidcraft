@@ -13,8 +13,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Wire protocol version matching `fx-sim-wire` in `fea-worker`.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Wire protocol version matching `fx-sim-wire` in `fea-worker`; bump both together on every
+/// wire change. v3 covers everything added after v2 (assemblies through CFD); from v3 the
+/// worker refuses a job field it does not know, so an older worker cannot silently drop a newer
+/// setting. These types stay lenient on read: the study types are saved in designs.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Worker binary & solver identity returned by `fea-worker version --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1392,8 +1395,9 @@ pub struct WireFatigueSummary {
     pub infinite_life: bool,
 }
 
-/// Thin-wall shell idealization of a body (Phase 5C): its mid-surface (or the listed faces)
-/// solved as shell elements of `thickness_m`.
+/// Thin-wall shell idealization of a body (Phase 5C): the listed faces (one skin or the
+/// mid-surface of each wall) solved as shell elements of `thickness_m`. The solve needs them:
+/// an empty or closed face list is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireShellSection {
     /// The faces that form the shell (empty: every face of the body).
@@ -1656,6 +1660,22 @@ pub struct WireCfdSummary {
     /// residual. Absent from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<WireCfdConvergence>,
+    /// With heat (CHT): how many times the fluid's conductivity was raised so the grid carries
+    /// its heat free of over- and undershoot (absent when it was not raised). A raise thickens
+    /// the thermal boundary layer and so overstates the heat the air takes from the part: the
+    /// part's temperature rise above the inlet comes out too small, and the part temperatures
+    /// are indicative only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid_conductivity_factor: Option<f64>,
+}
+
+impl WireCfdSummary {
+    /// Whether the part temperatures are indicative only: the fluid's conductivity was raised
+    /// ([`WireCfdSummary::fluid_conductivity_factor`]), so the part runs cooler than it would.
+    #[must_use]
+    pub fn solid_temperature_indicative(&self) -> bool {
+        self.fluid_conductivity_factor.is_some_and(|f| f > 1.0)
+    }
 }
 
 /// Why a CFD run stopped.
@@ -3413,14 +3433,14 @@ mod tests {
     }
 
     #[test]
-    fn protocol_v2_golden_json_roundtrip() {
+    fn protocol_golden_json_roundtrip() {
         let info = WireWorkerInfo {
             protocol_version: PROTOCOL_VERSION,
             worker_version: "0.2.0".into(),
             worker_git_rev: "deadbeef".into(),
             fieldcraft_rev: "cafebabe".into(),
         };
-        assert_eq!(info.cache_fingerprint(), "p2:0.2.0:deadbeef:cafebabe");
+        assert_eq!(info.cache_fingerprint(), "p3:0.2.0:deadbeef:cafebabe");
         let info_json = serde_json::to_string(&info).unwrap();
         assert_eq!(serde_json::from_str::<WireWorkerInfo>(&info_json).unwrap(), info);
 
@@ -5684,6 +5704,7 @@ mod phase5a_tests {
             max_solid_temperature_c: Some(48.2),
             streamlines: vec![WireStreamline { points_m: vec![[0.0, 0.0, 0.0], [0.01, 0.001, 0.0]], speed_m_s: vec![1.0, 1.2] }],
             convergence: None,
+            fluid_conductivity_factor: Some(31.5),
         }
     }
 
@@ -5768,15 +5789,18 @@ mod phase5a_tests {
         assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), with);
 
         // Without thermal coupling or streamlines the optional fields are left out.
+        assert!(cfd_summary().solid_temperature_indicative(), "a raised fluid conductivity makes the part temperatures indicative");
         let isothermal = WireCfdSummary {
             min_temperature_c: None,
             max_temperature_c: None,
             max_solid_temperature_c: None,
             streamlines: Vec::new(),
+            fluid_conductivity_factor: None,
             ..cfd_summary()
         };
+        assert!(!isothermal.solid_temperature_indicative());
         let value = serde_json::to_value(&isothermal).unwrap();
-        for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines"] {
+        for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines", "fluid_conductivity_factor"] {
             assert!(value.get(key).is_none(), "{key} must be left out");
         }
         assert_eq!(value["mode"], "external");

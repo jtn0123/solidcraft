@@ -426,6 +426,9 @@ pub struct State {
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
     converge_job: Option<FeaConvergeJob>,
+    /// A `sim.solve` or `sim.converge` an agent started without waiting ([`fx_engine_fea::jobs`]):
+    /// the panel shows its progress and Stop, then its results.
+    command_job: Option<CommandJob>,
     /// The confirmed-tie row under the pointer.
     pub hovered_tie_idx: Option<usize>,
     /// The contact-pair row under the pointer.
@@ -940,6 +943,7 @@ impl Default for State {
             job: None,
             check_job: None,
             converge_job: None,
+            command_job: None,
             hovered_tie_idx: None,
             hovered_contact_idx: None,
             tie_suggestions: Vec::new(),
@@ -966,13 +970,13 @@ impl Default for State {
 impl State {
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.job.is_some() || self.converge_job.is_some()
+        self.job.is_some() || self.converge_job.is_some() || self.command_job.is_some()
     }
 
     /// A 3-level mesh study is running.
     #[must_use]
     pub fn is_converging(&self) -> bool {
-        self.converge_job.is_some()
+        self.converge_job.is_some() || self.command_job.as_ref().is_some_and(|j| j.converge)
     }
 
     /// A parametric design sweep is running.
@@ -1779,7 +1783,8 @@ impl State {
     /// Cancel an active solve job, returning `true` if one was running.
     pub fn cancel_job(&mut self) -> bool {
         self.active_progress = None;
-        let converging = self.cancel_converge();
+        let commanded = self.command_job.take().is_some_and(|j| fx_engine_fea::jobs::cancel(Some(&j.job_id)).is_some_and(|c| c.2));
+        let converging = self.cancel_converge() || commanded;
         if let Some(job) = self.job.take() {
             job.cancel();
             true
@@ -2110,8 +2115,43 @@ pub fn set_open(st: &mut State, visible: Option<bool>) {
     }
 }
 
+/// A `sim.solve` or `sim.converge` an agent started without waiting, which the panel follows.
+#[derive(Debug, Clone)]
+struct CommandJob {
+    job_id: String,
+    session_uid: u64,
+    doc_revision: u64,
+    /// A mesh study (its report joins the results).
+    converge: bool,
+}
+
+/// Follow the background job a `sim.solve`/`sim.converge` reply started, if it is one: the panel
+/// shows its progress and Stop while it runs and its results once done, read off the window thread.
+fn adopt_command_job(st: &mut State, session: &Session, reply: &Value, converge: bool) -> bool {
+    let (Some(job_id), Some("running")) = (reply.get("job_id").and_then(Value::as_str), reply.get("status").and_then(Value::as_str)) else {
+        return false;
+    };
+    // An earlier agent job runs on for its agent; the panel follows the newest one.
+    st.command_job = None;
+    st.cancel_job();
+    st.check_job = None;
+    if let Some(study_id) = reply.get("study_id").and_then(Value::as_str) {
+        st.selected_study_id = Some(study_id.to_owned());
+        st.last_seen_study_id = st.selected_study_id.clone();
+    }
+    st.last_seen_session_uid = Some(session.uid);
+    st.last_seen_doc_revision = Some(session.doc_revision());
+    st.command_job = Some(CommandJob { job_id: job_id.to_owned(), session_uid: session.uid, doc_revision: session.doc_revision(), converge });
+    st.open = true;
+    st.bump_revision();
+    true
+}
+
 /// Adopt a `sim.solve` command reply into the live viewport overlay (for command palette / MCP / control channel).
 pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
+    if adopt_command_job(st, session, reply, false) {
+        return;
+    }
     let Ok(summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get("summary").cloned().unwrap_or(Value::Null)) else {
         return;
     };
@@ -2164,6 +2204,9 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
 
 /// Adopt a `sim.converge` command reply: its Fine level's results and its report.
 pub fn load_converge_result(st: &mut State, session: &Session, reply: &Value) {
+    if adopt_command_job(st, session, reply, true) {
+        return;
+    }
     let Ok(report) = serde_json::from_value::<ConvergenceReport>(reply.get("report").cloned().unwrap_or(Value::Null)) else {
         return;
     };
@@ -2441,6 +2484,19 @@ pub fn solve_material(session: &Session, study: &FeaStudy) -> fx_fea_types::Wire
     fx_engine_fea::solved_material(study, cad).0
 }
 
+/// The solve bar's warning, before the solve, when single-body `study` follows its CAD body's
+/// material but the body has none with elastic data, so it would solve with the fallback material
+/// (structural steel unless the study names another). The solve's result repeats it.
+#[must_use]
+pub fn fallback_material_note(session: &Session, study: &FeaStudy) -> Option<String> {
+    if study.is_multibody() || !study.use_cad_material || study.body.trim().is_empty() {
+        return None;
+    }
+    let cad = fx_engine_fea::cad_material::cad_material_for_body(session, &study.body);
+    let (material, from_cad) = fx_engine_fea::solved_material(study, cad);
+    (!from_cad).then(|| fx_engine_fea::fallback_material_warning(&study.body, &material))
+}
+
 /// The mass density (kg/m³) `study` would solve with ([`solve_material`]).
 #[must_use]
 pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
@@ -2529,6 +2585,12 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
 pub fn study_readiness_with(study: &FeaStudy, density_kg_m3: Option<f64>, conductivity_w_m_k: Option<f64>) -> Result<(), String> {
     let has_density = positive(density_kg_m3);
     let has_conductivity = positive(conductivity_w_m_k);
+    if (study.analysis.is_static() || study.analysis.is_modal()) && shell_needs_faces(study) {
+        return Err(format!(
+            "The thin-wall shell of study `{}` needs its faces: select one skin (or the mid-surface) of each wall in the 3D view, then press Pick Faces",
+            study.name
+        ));
+    }
     match study.analysis {
         WireAnalysisType::Modal { .. } => {
             if !has_density {
@@ -2641,6 +2703,13 @@ pub fn study_readiness_with(study: &FeaStudy, density_kg_m3: Option<f64>, conduc
         return Err(format!("Study `{}` needs at least one support and one load", study.name));
     }
     Ok(())
+}
+
+/// Whether `study` has a thin-wall shell with no faces picked. The worker refuses one: every face
+/// of the solid would become a full-thickness shell, a closed box several times too stiff.
+#[must_use]
+pub fn shell_needs_faces(study: &FeaStudy) -> bool {
+    study.shell.iter().chain(study.bodies.iter().filter_map(|b| b.shell.as_ref())).any(|s| s.face_names.is_empty())
 }
 
 /// Whether `study` is one solid body (no extra bodies, no shell idealization): what a topology
@@ -2802,6 +2871,8 @@ fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
 /// Poll background FEA jobs and maintain strict result identity against `(session.uid, doc_revision, study_id)`
 /// without blocking the window thread, then refresh the setup glyphs.
 pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
+    // A window draws the app: long `sim.*` commands start background jobs instead of waiting.
+    fx_engine_fea::jobs::set_window_present(true);
     tick_jobs(st, session, ctx);
     st.refresh_yields(session);
     tick_animation(st, ctx);
@@ -2869,6 +2940,8 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
 
     // 1. Session / document tab switch: drop everything immediately.
     if st.last_seen_session_uid != Some(cur_uid) {
+        // An agent's job runs on for the agent (`sim.status`); the panel stops following it.
+        st.command_job = None;
         st.cancel_job();
         st.check_job = None;
         st.clear_tie_suggestions();
@@ -2896,6 +2969,11 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.last_seen_doc_revision = Some(cur_rev);
         if st.job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
             st.cancel_job();
+        }
+        if st.command_job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
+            // The agent's job solves the design it was given; its results no longer fit this one.
+            st.command_job = None;
+            st.active_progress = None;
         }
         if st.converge_job.as_ref().is_some_and(|j| j.doc_revision != cur_rev) {
             st.cancel_converge();
@@ -3084,6 +3162,9 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         }
     }
 
+    // 5b. Follow a solve or mesh study an agent started without waiting.
+    tick_command_job(st, cur_uid, cur_rev, ctx);
+
     // 6. Poll the 3-level mesh study: its Fine level becomes the results on screen.
     if let Some(job) = st.converge_job.as_mut() {
         st.active_progress = job.progress();
@@ -3132,6 +3213,65 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     tick_sweep(st, cur_uid, ctx);
     // 8. Poll the design optimization (a snapshot too, like the sweep).
     tick_optimize(st, cur_uid, ctx);
+}
+
+/// Follow the job an agent's `sim.solve`/`sim.converge` started: its progress while it runs, then
+/// its results (already read off the window thread) or its failure. Never waits.
+fn tick_command_job(st: &mut State, cur_uid: u64, cur_rev: u64, ctx: &egui::Context) {
+    let Some(job) = st.command_job.clone() else { return };
+    let Some(snap) = fx_engine_fea::jobs::snapshot(Some(&job.job_id)) else {
+        st.command_job = None;
+        st.active_progress = None;
+        return;
+    };
+    if snap.state == fx_engine_fea::schema::SimJobState::Running {
+        st.active_progress = snap.progress;
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        return;
+    }
+    st.command_job = None;
+    st.active_progress = None;
+    match (snap.done, snap.error) {
+        (Some(done), _) => {
+            let Some(completed) = done.completed else { return };
+            if job.session_uid != cur_uid || job.doc_revision != cur_rev {
+                st.status = ResultStatus::Stale { reason: "Model changed during solve".into() };
+                st.bump_revision();
+                return;
+            }
+            let completed = (*completed).clone();
+            let report = job
+                .converge
+                .then(|| serde_json::from_value::<ConvergenceReport>(done.reply.get("report").cloned().unwrap_or(Value::Null)).ok())
+                .flatten();
+            st.adopt_display_defaults(&completed, report.is_none());
+            st.selected_study_id = Some(completed.study_id.clone());
+            st.last_seen_study_id = Some(completed.study_id.clone());
+            st.result_session_uid = Some(cur_uid);
+            st.result_doc_revision = Some(cur_rev);
+            st.result_study_id = Some(completed.study_id.clone());
+            st.last_result = Some(completed);
+            if let Some(report) = report {
+                st.last_convergence = Some(report);
+                st.last_converge_error = None;
+            }
+            st.status = ResultStatus::UpToDate;
+            st.show_overlay = true;
+            st.rebuild_overlay();
+        }
+        (None, Some(message)) if job.converge => {
+            st.last_converge_error = Some(message);
+            st.bump_revision();
+        }
+        (None, Some(message)) => {
+            st.cached_overlay = None;
+            st.status = ResultStatus::Failed { message, wire_error: None };
+            st.bump_revision();
+        }
+        // Cancelled: the results on screen stay.
+        (None, None) => st.bump_revision(),
+    }
+    ctx.request_repaint();
 }
 
 /// Poll the running design optimization: its progress while it runs, then its report or failure.
@@ -4036,6 +4176,7 @@ pub(crate) mod tests_support {
                 },
             ],
             convergence: None,
+            fluid_conductivity_factor: None,
         }
     }
 
@@ -5983,5 +6124,46 @@ mod tests {
         // Without streamlines on screen there is nothing to glide.
         st.show_streamlines = false;
         assert!(!st.is_flowing_result() && !animation_active(&st));
+    }
+
+    /// An agent's `sim.solve` without `wait` returns a job at once; the panel follows it (running,
+    /// with its progress and Stop) and shows how it ended, and a tick marks the window present so
+    /// the long commands start jobs by default (S1).
+    #[test]
+    fn the_panel_follows_a_solve_an_agent_started_without_waiting() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &serde_json::json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s.execute(
+            "sim.study.create",
+            &serde_json::json!({"id": "bar", "name": "Bar", "body": "Bar",
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -100.0]}]}),
+        )
+        .unwrap();
+        let reply = s
+            .execute("sim.solve", &serde_json::json!({"study_id": "bar", "wait": false, "worker_bin": "/nonexistent/fx-ui-fea/fea-worker"}))
+            .unwrap();
+        assert_eq!(reply["status"], "running");
+
+        let mut st = State::default();
+        load_command_result(&mut st, &s, &reply);
+        assert!(st.is_running() && !st.is_converging() && st.open, "the panel follows the job");
+        assert_eq!(st.selected_study_id.as_deref(), Some("bar"));
+
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        while st.is_running() && t < 600.0 {
+            tick_at(&mut st, &s, &ctx, t);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            t += 0.1;
+        }
+        assert!(!st.is_running(), "the job ended");
+        assert!(matches!(&st.status, ResultStatus::Failed { message, .. } if !message.is_empty()), "{:?}", st.status);
+        assert!(!fx_engine_fea::jobs::waits_by_default(), "a ticking panel means a window: commands start jobs");
+        fx_engine_fea::jobs::set_window_present(false);
+
+        // A finished reply still loads as before; a reply that is neither is ignored.
+        load_command_result(&mut st, &s, &serde_json::json!({"job_id": "job-x", "status": "done"}));
+        assert!(!st.is_running());
     }
 }

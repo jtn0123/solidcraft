@@ -1,0 +1,408 @@
+//! Background command jobs for the long `sim.*` commands (`sim.solve`, `sim.converge`,
+//! `sim.sweep`, `sim.optimize`).
+//!
+//! A command reaches the engine on the thread that calls `Session::execute`: in the desktop app,
+//! a control-channel or MCP request runs on the window thread, which must never wait on a solve.
+//! So with `wait: false` (the desktop app's default, see [`waits_by_default`]) such a command
+//! checks its parameters, starts its work here on a thread of its own and returns a job id at
+//! once. `sim.status` reports the job's progress and, once finished, the reply the command gives
+//! when it waits; `sim.cancel` stops it. The Simulation panel adopts a job a command started
+//! (its progress, Stop and results), reading the finished solve from here instead of from disk.
+//!
+//! The registry only ever polls a channel, so asking about a job never blocks.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fx_fea_types::{WireProgress, WireStage};
+use serde_json::Value;
+
+use crate::schema::SimJobState;
+use crate::worker::{CancelHandle, CompletedSolve, ProgressSlot};
+
+/// `sim.status`: a background job's state, progress and, once done, its result.
+pub const STATUS_CMD: &str = "sim.status";
+/// `sim.cancel`: stop a background job.
+pub const CANCEL_CMD: &str = "sim.cancel";
+
+/// Most jobs running at once: each runs its own worker processes.
+pub const MAX_RUNNING: usize = 4;
+/// Most jobs remembered; the oldest finished ones are forgotten first.
+const MAX_KEPT: usize = 16;
+
+/// Set while a window draws the app (the desktop app's Simulation panel ticks it).
+static WINDOW: AtomicBool = AtomicBool::new(false);
+
+static JOBS: Mutex<Registry> = Mutex::new(Registry::new());
+
+/// Tell the engine whether a window is drawing the app: there, a long `sim.*` command given no
+/// `wait` starts a background job rather than holding the window thread.
+pub fn set_window_present(present: bool) {
+    WINDOW.store(present, Ordering::Relaxed);
+}
+
+/// Whether a long `sim.*` command given no `wait` waits for its result: everywhere but a window
+/// (the command line, headless MCP, scripts). The browser build always waits (it has no worker,
+/// so the command fails at once).
+#[must_use]
+pub fn waits_by_default() -> bool {
+    cfg!(target_arch = "wasm32") || !WINDOW.load(Ordering::Relaxed)
+}
+
+/// Whether a command given `wait` waits ([`waits_by_default`] when omitted).
+pub(crate) fn resolve_wait(wait: Option<bool>) -> bool {
+    cfg!(target_arch = "wasm32") || wait.unwrap_or_else(waits_by_default)
+}
+
+/// What a finished job produced.
+#[derive(Debug, Clone)]
+pub struct JobDone {
+    /// The reply the command gives when it waits.
+    pub reply: Value,
+    /// The solve on screen afterwards (a solve's, or a mesh study's Fine level), for the panel.
+    pub completed: Option<Arc<CompletedSolve>>,
+}
+
+/// A job's work: run with the job's cancel handle and progress slot, on its own thread.
+pub(crate) type Outcome = Result<JobDone, String>;
+
+/// A job as `sim.status` and the panel see it.
+#[derive(Debug, Clone)]
+pub struct JobSnapshot {
+    pub job_id: String,
+    pub command: String,
+    pub study_id: String,
+    pub state: SimJobState,
+    pub elapsed_ms: u64,
+    pub progress: Option<WireProgress>,
+    /// Once [`SimJobState::Done`].
+    pub done: Option<JobDone>,
+    /// Once [`SimJobState::Failed`].
+    pub error: Option<String>,
+}
+
+struct Entry {
+    id: String,
+    command: String,
+    study_id: String,
+    cancel: CancelHandle,
+    progress: ProgressSlot,
+    rx: Option<std::sync::mpsc::Receiver<Outcome>>,
+    started: Option<std::time::Instant>,
+    elapsed_ms: Option<u64>,
+    outcome: Option<Outcome>,
+    cancelled: bool,
+}
+
+impl Entry {
+    /// Take the job's outcome if its thread has sent it; never waits.
+    fn poll(&mut self) {
+        let Some(rx) = self.rx.as_ref() else { return };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the simulation job's thread ended unexpectedly".to_owned()),
+        };
+        self.rx = None;
+        self.elapsed_ms = Some(self.elapsed_now());
+        self.outcome = Some(outcome);
+    }
+
+    fn elapsed_now(&self) -> u64 {
+        self.started.map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// A cancelled job stays cancelled, even when its thread finished just as it was stopped.
+    fn state(&self) -> SimJobState {
+        match &self.outcome {
+            _ if self.cancelled => SimJobState::Cancelled,
+            Some(Ok(_)) => SimJobState::Done,
+            Some(Err(_)) => SimJobState::Failed,
+            None => SimJobState::Running,
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.state() != SimJobState::Running
+    }
+
+    fn snapshot(&self) -> JobSnapshot {
+        let state = self.state();
+        JobSnapshot {
+            job_id: self.id.clone(),
+            command: self.command.clone(),
+            study_id: self.study_id.clone(),
+            state,
+            elapsed_ms: self.elapsed_ms.unwrap_or_else(|| self.elapsed_now()),
+            progress: (state == SimJobState::Running).then(|| self.progress.get()).flatten(),
+            done: match (&self.outcome, state) {
+                (Some(Ok(done)), SimJobState::Done) => Some(done.clone()),
+                _ => None,
+            },
+            error: match (&self.outcome, state) {
+                (Some(Err(why)), SimJobState::Failed) => Some(why.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The jobs started in this process, oldest first.
+struct Registry {
+    next: u64,
+    entries: Vec<Entry>,
+}
+
+impl Registry {
+    const fn new() -> Self {
+        Self { next: 1, entries: Vec::new() }
+    }
+
+    fn find(&mut self, job_id: Option<&str>) -> Option<&mut Entry> {
+        match job_id {
+            Some(id) => self.entries.iter_mut().find(|e| e.id == id.trim()),
+            None => self.entries.last_mut(),
+        }
+    }
+
+    fn running(&mut self) -> usize {
+        for e in &mut self.entries {
+            e.poll();
+        }
+        self.entries.iter().filter(|e| !e.finished()).count()
+    }
+
+    /// Room for one more job, or why there is none.
+    fn make_room(&mut self) -> Result<(), String> {
+        if self.running() >= MAX_RUNNING {
+            return Err(format!("{MAX_RUNNING} simulation jobs are already running: wait for one (`{STATUS_CMD}`) or stop one (`{CANCEL_CMD}`)"));
+        }
+        while self.entries.len() >= MAX_KEPT {
+            let Some(oldest) = self.entries.iter().position(Entry::finished) else { break };
+            self.entries.remove(oldest);
+        }
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        command: &str,
+        study_id: &str,
+        cancel: CancelHandle,
+        progress: ProgressSlot,
+        rx: Option<std::sync::mpsc::Receiver<Outcome>>,
+    ) -> String {
+        let id = format!("job-{}", self.next);
+        self.next += 1;
+        let started = rx.as_ref().map(|_| std::time::Instant::now());
+        self.entries.push(Entry {
+            id: id.clone(),
+            command: command.to_owned(),
+            study_id: study_id.to_owned(),
+            cancel,
+            progress,
+            rx,
+            started,
+            elapsed_ms: None,
+            outcome: None,
+            cancelled: false,
+        });
+        id
+    }
+}
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Start `run` on a thread of its own as a job of `command` on `study_id`, returning its id at once.
+///
+/// # Errors
+/// [`MAX_RUNNING`] jobs are already running, the thread could not start, or this build has no
+/// worker (the browser).
+pub(crate) fn start(
+    command: &str,
+    study_id: &str,
+    run: impl FnOnce(&CancelHandle, &ProgressSlot) -> Outcome + Send + 'static,
+) -> Result<String, String> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(format!("{command} requires the native fea-worker process and is not available in the browser build yet"));
+    }
+    let mut jobs = registry();
+    jobs.make_room()?;
+    let cancel = CancelHandle::new();
+    let progress = ProgressSlot::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (cancel_bg, progress_bg) = (cancel.clone(), progress.clone());
+    std::thread::Builder::new()
+        .name("fx-fea-command-job".into())
+        .spawn(move || {
+            let _ = tx.send(run(&cancel_bg, &progress_bg));
+        })
+        .map_err(|e| format!("{command}: the background job could not start: {e}"))?;
+    Ok(jobs.add(command, study_id, cancel, progress, Some(rx)))
+}
+
+/// Job `job_id` (the latest when `None`) as it is now; `None` when there is no such job.
+#[must_use]
+pub fn snapshot(job_id: Option<&str>) -> Option<JobSnapshot> {
+    let mut jobs = registry();
+    let entry = jobs.find(job_id)?;
+    entry.poll();
+    Some(entry.snapshot())
+}
+
+/// Stop job `job_id` (the latest when `None`): its worker is stopped and its result dropped.
+/// Returns the job's state afterwards and whether this call stopped it; `None` when there is no
+/// such job.
+#[must_use]
+pub fn cancel(job_id: Option<&str>) -> Option<(String, SimJobState, bool)> {
+    let mut jobs = registry();
+    let entry = jobs.find(job_id)?;
+    entry.poll();
+    let stopping = !entry.finished();
+    if stopping {
+        entry.cancel.cancel();
+        entry.cancelled = true;
+        entry.elapsed_ms = Some(entry.elapsed_now());
+    }
+    Some((entry.id.clone(), entry.state(), stopping))
+}
+
+/// A sweep's or optimization's progress after design `index` of `count`.
+pub(crate) fn design_progress(progress: &ProgressSlot, index: usize, count: usize) {
+    let count = count.max(1);
+    let done = (index + 1).min(count);
+    progress.set(WireProgress {
+        stage: WireStage::Solving,
+        message: format!("design {done} of {count}"),
+        fraction: Some(done as f32 / count as f32),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Poll `job_id` until it leaves `Running` (or 10 s pass).
+    fn settle(job_id: &str) -> JobSnapshot {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = snapshot(Some(job_id)).expect("the job is known");
+            if snap.state != SimJobState::Running || Instant::now() > until {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A job's work that reports progress, then waits for `gate` (or a cancel) before finishing.
+    fn gated(gate: std::sync::mpsc::Receiver<()>) -> impl FnOnce(&CancelHandle, &ProgressSlot) -> Outcome + Send + 'static {
+        move |cancel, progress| {
+            progress.set(WireProgress { stage: WireStage::Meshing, message: "meshing".into(), fraction: Some(0.25) });
+            loop {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if gate.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    return Ok(JobDone { reply: serde_json::json!({"answer": 42}), completed: None });
+                }
+            }
+        }
+    }
+
+    /// Starting returns at once while the work runs on; status reports its progress, then its result.
+    #[test]
+    fn a_started_job_returns_at_once_and_reports_progress_then_its_result() {
+        let (open, gate) = std::sync::mpsc::channel();
+        let t0 = Instant::now();
+        let id = start("sim.solve", "bar", gated(gate)).expect("starts");
+        assert!(t0.elapsed() < Duration::from_secs(2), "starting must not wait on the work");
+        let until = Instant::now() + Duration::from_secs(10);
+        let running = loop {
+            let snap = snapshot(Some(&id)).expect("known");
+            if snap.progress.is_some() || Instant::now() > until {
+                break snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(running.state, SimJobState::Running);
+        assert_eq!((running.command.as_str(), running.study_id.as_str()), ("sim.solve", "bar"));
+        assert_eq!(running.progress.map(|p| p.stage), Some(WireStage::Meshing));
+        assert!(running.done.is_none() && running.error.is_none());
+        open.send(()).expect("the job waits on the gate");
+        let done = settle(&id);
+        assert_eq!(done.state, SimJobState::Done);
+        assert_eq!(done.done.map(|d| d.reply), Some(serde_json::json!({"answer": 42})));
+        assert!(done.progress.is_none(), "a finished job reports no stage");
+        // Asking again gives the same answer; cancelling a finished job changes nothing.
+        assert_eq!(snapshot(Some(&id)).map(|s| s.state), Some(SimJobState::Done));
+        assert_eq!(cancel(Some(&id)), Some((id.clone(), SimJobState::Done, false)));
+    }
+
+    /// Cancel stops a running job's work and reports it cancelled.
+    #[test]
+    fn cancel_stops_a_running_job() {
+        let (_open, gate) = std::sync::mpsc::channel();
+        let id = start("sim.converge", "bar", gated(gate)).expect("starts");
+        assert_eq!(snapshot(Some(&id)).map(|s| s.state), Some(SimJobState::Running));
+        assert_eq!(cancel(Some(&id)), Some((id.clone(), SimJobState::Cancelled, true)));
+        let after = settle(&id);
+        assert_eq!(after.state, SimJobState::Cancelled);
+        assert!(after.done.is_none() && after.error.is_none(), "{after:?}");
+        assert_eq!(cancel(Some(&id)).map(|c| c.2), Some(false), "a second cancel stops nothing");
+    }
+
+    /// A job whose work fails reports why; a panicking one reports that its thread ended.
+    #[test]
+    fn failed_and_lost_jobs_say_why() {
+        let id = start("sim.sweep", "bar", |_, _| Err("no worker".into())).expect("starts");
+        let snap = settle(&id);
+        assert_eq!((snap.state, snap.error.as_deref()), (SimJobState::Failed, Some("no worker")));
+        let id = start("sim.optimize", "bar", |_, _| panic!("lost")).expect("starts");
+        let snap = settle(&id);
+        assert_eq!(snap.state, SimJobState::Failed);
+        assert!(snap.error.is_some_and(|e| e.contains("ended unexpectedly")));
+        assert!(snapshot(Some("job-0")).is_none() && cancel(Some("no-such-job")).is_none());
+    }
+
+    /// No `job_id` means the latest job; finished jobs make room, running ones are capped.
+    #[test]
+    fn the_registry_finds_the_latest_job_and_keeps_a_bounded_history() {
+        let mut jobs = Registry::new();
+        assert!(jobs.find(None).is_none());
+        let a = jobs.add("sim.solve", "a", CancelHandle::new(), ProgressSlot::new(), None);
+        let b = jobs.add("sim.solve", "b", CancelHandle::new(), ProgressSlot::new(), None);
+        assert_ne!(a, b);
+        assert_eq!(jobs.find(None).map(|e| e.id.clone()), Some(b.clone()));
+        assert_eq!(jobs.find(Some(&format!(" {a} "))).map(|e| e.study_id.clone()), Some("a".into()));
+        // Entries without a thread never finish: they count as running.
+        for _ in 2..MAX_RUNNING {
+            jobs.add("sim.solve", "c", CancelHandle::new(), ProgressSlot::new(), None);
+        }
+        assert!(jobs.make_room().is_err_and(|e| e.contains("already running")));
+        for e in &mut jobs.entries {
+            e.outcome = Some(Err("done".into()));
+        }
+        for _ in 0..MAX_KEPT {
+            assert!(jobs.make_room().is_ok());
+            let id = jobs.add("sim.solve", "d", CancelHandle::new(), ProgressSlot::new(), None);
+            if let Some(e) = jobs.find(Some(&id)) {
+                e.outcome = Some(Err("done".into()));
+            }
+        }
+        assert!(jobs.entries.len() <= MAX_KEPT);
+        assert!(jobs.find(Some(&a)).is_none(), "the oldest finished job is forgotten first");
+    }
+
+    #[test]
+    fn design_progress_counts_designs() {
+        let slot = ProgressSlot::new();
+        design_progress(&slot, 2, 4);
+        let p = slot.get().expect("set");
+        assert_eq!((p.message.as_str(), p.fraction), ("design 3 of 4", Some(0.75)));
+        design_progress(&slot, 9, 0);
+        assert_eq!(slot.get().map(|p| p.fraction), Some(Some(1.0)));
+    }
+}
