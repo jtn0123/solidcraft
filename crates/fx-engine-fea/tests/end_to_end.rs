@@ -2276,3 +2276,208 @@ fn phase5d_solidcraft_topology_opt_gate() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase5b-drop-psd-riks");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+    let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+
+    // --- Gate 1: Explicit Dynamics Drop Test onto Rigid Floor ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "DropBlock"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "cube-drop",
+                "name": "Steel Cube Drop Test",
+                "body": "DropBlock",
+                "analysis": {
+                    "kind": "drop_test",
+                    "drop_height_m": 0.203943,
+                    "initial_velocity_m_s": [0.0, 0.0, -2.0],
+                    "floor_normal": [0.0, 0.0, 1.0],
+                    "floor_offset_m": 0.0001,
+                    "floor_friction": 0.0,
+                    "duration_s": 0.00025,
+                    "frames": 10,
+                    "dt_scale": 0.85,
+                    "nonlinear_geometry": true
+                },
+                "material": steel,
+                "mesh": {"target_size_m": 0.01, "quadratic": false, "max_tets": 20000},
+                "constraints": [],
+                "loads": []
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cube-drop", "worker_bin": wb, "cache_dir": cd}));
+        let dt = &res["summary"]["drop_test"];
+        let peak_vm_mpa = dt["peak_von_mises_pa"].as_f64().unwrap() * 1e-6;
+        let peak_f = dt["peak_contact_force_n"].as_f64().unwrap();
+        let peak_g = dt["peak_deceleration_g"].as_f64().unwrap();
+        let ebal = dt["energy_balance_rel"].as_f64().unwrap();
+        eprintln!(
+            "Phase 5B Drop Test (SolidCraft -> fea-worker): peak_vm={peak_vm_mpa:.2} MPa, peak_F={peak_f:.1} N, peak_decel={peak_g:.1} g, ebal={:.3}%",
+            ebal * 100.0
+        );
+        assert!(peak_vm_mpa > 1.0, "drop impact stress too low: {peak_vm_mpa} MPa");
+        assert!(peak_f > 10.0, "drop contact force too low: {peak_f} N");
+        assert!(peak_g > 10.0, "drop peak deceleration too low: {peak_g} g");
+        assert!(ebal < 0.05, "drop energy balance error > 5%: {ebal}");
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("drop FXSF v2");
+        assert!(surf.frames.len() >= 5, "expected multi-frame drop playback, got {}", surf.frames.len());
+        let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("drop FXVF v1");
+        assert!(!vol.tet_corners.is_empty());
+
+        let html_path = cache_dir.join("cube_drop.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cube-drop", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Drop") && html.contains("<svg"), "drop HTML missing section or SVG chart");
+    }
+
+    // --- Gate 2: Random Vibration PSD (Miles' Equation on Cantilever) ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "PsdBeam"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "cant-psd",
+                "name": "Cantilever Random Vibration PSD",
+                "body": "PsdBeam",
+                "analysis": {
+                    "kind": "random_vibration",
+                    "direction": [0.0, 1.0, 0.0],
+                    "damping_ratio": 0.02,
+                    "psd_table": [[20.0, 0.01], [1000.0, 0.01]],
+                    "log_log": true,
+                    "max_modes": 10
+                },
+                "material": steel,
+                "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 80000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": []
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cant-psd", "worker_bin": wb, "cache_dir": cd}));
+        let psd = &res["summary"]["psd"];
+        let g_rms = psd["input_rms_g"].as_f64().unwrap();
+        let d1 = psd["max_disp_1sigma_m"].as_f64().unwrap();
+        let d3 = psd["max_disp_3sigma_m"].as_f64().unwrap();
+        let s1 = psd["max_von_mises_1sigma_pa"].as_f64().unwrap();
+        let s3 = psd["max_von_mises_3sigma_pa"].as_f64().unwrap();
+        let exact_g_rms = (0.01_f64 * 980.0).sqrt(); // 3.130495 g
+        eprintln!(
+            "Phase 5B Random PSD (SolidCraft -> fea-worker): input={g_rms:.4} g (exact {exact_g_rms:.4} g), u1s={:.4} mm, u3s={:.4} mm, vm3s={:.2} MPa",
+            d1 * 1e3,
+            d3 * 1e3,
+            s3 * 1e-6
+        );
+        assert!(((g_rms - exact_g_rms) / exact_g_rms).abs() < 0.005, "input RMS g mismatch: {g_rms}");
+        assert!(((d3 - 3.0 * d1) / d3).abs() < 1e-6, "3sigma disp must equal 3 * 1sigma");
+        assert!(((s3 - 3.0 * s1) / s3).abs() < 1e-6, "3sigma stress must equal 3 * 1sigma");
+        assert!(d1 > 1e-5 && s3 > 1e5, "PSD response unexpectedly small");
+
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("PSD FXSF v2");
+        assert_eq!(surf.frames.len(), 2, "expected 1σ and 3σ frames in PSD FXSF");
+        let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("PSD FXVF v1");
+        assert!(!vol.tet_corners.is_empty());
+
+        let html_path = cache_dir.join("cant_psd.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cant-psd", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Random Vibration") && html.contains("<svg"), "PSD HTML missing section or SVG chart");
+    }
+
+    // --- Gate 3: Bolt Preload Sequence (load_paths) + Riks Arc-Length Control ---
+    {
+        // 3a. Bolt Preload on two-body contact stack: preload clamps joint at t=0.5, service load bends at t=1.0.
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "Cap"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "bolt-preload",
+                "name": "Bolted Stack Preload + Service",
+                "bodies": [
+                    {"key": {"definition": "Base", "occurrence_path": []}, "label": "Base", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.006, "quadratic": false}},
+                    {"key": {"definition": "Cap", "occurrence_path": []}, "label": "Cap", "use_cad_material": false, "material": steel, "mesh": {"target_size_m": 0.006, "quadratic": false}}
+                ],
+                "analysis": {
+                    "kind": "nonlinear_static",
+                    "nonlinear_geometry": false,
+                    "initial_increment": 0.25,
+                    "max_increments": 20,
+                    "preload_loads": ["Preload"]
+                },
+                "contacts": [{"name": "JointFace", "main": [{"body": 0, "face": "F1:+z"}], "secondary": [{"body": 1, "face": "F2:-z"}], "friction": 0.0}],
+                "constraints": [
+                    {"kind": "fixed", "name": "BaseFloor", "face_refs": [{"body": 0, "face": "F1:-z"}]},
+                    {"kind": "displacement", "name": "CapGuide", "face_refs": [{"body": 1, "face": "F2:+z"}], "values_m": [0.0, 0.0, null]}
+                ],
+                "loads": [
+                    {"kind": "force_on_faces", "name": "Preload", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": [0.0, 0.0, -1000.0]},
+                    {"kind": "force_on_faces", "name": "Service", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": [0.0, 0.0, -500.0]}
+                ]
+            }),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": "bolt-preload", "worker_bin": wb, "cache_dir": cd}));
+        let nl = &res["summary"]["nonlinear"];
+        let incs = nl["converged_increments"].as_u64().unwrap();
+        let c0 = &nl["contacts"][0];
+        let fn_total = c0["normal_force_n"].as_f64().unwrap();
+        eprintln!(
+            "Phase 5B Bolt Preload + Service (SolidCraft -> fea-worker): incs={incs}, total_contact_Fn={fn_total:.1} N (want ~1500 N)"
+        );
+        assert!(incs >= 2, "expected preload + service increments, got {incs}");
+        assert!((fn_total - 1500.0).abs() / 1500.0 < 0.03, "expected ~1500 N total clamped force, got {fn_total}");
+
+        // 3b. Riks Arc-Length nonlinear geometric cantilever.
+        let mut s_arc = solidcraft_engine_app::session();
+        s_arc.param_check = ParamCheck::Strict;
+        run(&mut s_arc, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "RiksBeam"}));
+        run(
+            &mut s_arc,
+            "sim.study.create",
+            json!({
+                "id": "cant-riks",
+                "name": "Cantilever Riks Arc-Length",
+                "body": "RiksBeam",
+                "analysis": {
+                    "kind": "nonlinear_static",
+                    "nonlinear_geometry": true,
+                    "initial_increment": 0.25,
+                    "max_increments": 30,
+                    "arc_length": {"spherical": false, "max_load_factor": 1.0}
+                },
+                "material": steel,
+                "mesh": {"target_size_m": 0.006, "quadratic": false, "max_tets": 40000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, -500.0, 0.0]}]
+            }),
+        );
+        let res_arc = run(&mut s_arc, "sim.solve", json!({"study_id": "cant-riks", "worker_bin": wb, "cache_dir": cd}));
+        let nl_arc = &res_arc["summary"]["nonlinear"];
+        let arc_incs = nl_arc["converged_increments"].as_u64().unwrap();
+        let lf = nl_arc["final_load_factor"].as_f64().unwrap();
+        eprintln!("Phase 5B Riks Arc-Length (SolidCraft -> fea-worker): final_lambda={lf:.4}, incs={arc_incs}");
+        assert!(arc_incs >= 1);
+        assert!(lf >= 0.99, "Riks arc-length stopped short: lambda={lf}");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

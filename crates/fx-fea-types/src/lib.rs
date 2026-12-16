@@ -169,6 +169,14 @@ pub enum WireAnalysisType {
         /// Backtracking line search on each Newton step.
         #[serde(default)]
         line_search: bool,
+        /// Riks arc-length continuation instead of load control (Phase 5B): traces snap-through
+        /// and limit points. Left out (load control) for Phase 4A studies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arc_length: Option<WireArcLength>,
+        /// Names of study loads applied as a bolt preload sequence (Phase 5B): ramped 0 → 100 %
+        /// over the first half of the load history, then held while the service loads ramp.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preload_loads: Vec<String>,
     },
     /// Transient heat conduction from a uniform initial temperature, stepped with the
     /// generalised-trapezoidal θ-method (Phase 4C).
@@ -216,6 +224,136 @@ pub enum WireAnalysisType {
         #[serde(default = "default_topo_max_iterations")]
         max_iterations: u32,
     },
+    /// Explicit-dynamics drop test (Phase 5B): the part falls freely onto a rigid floor plane
+    /// and the impact is integrated with central differences. Surface frame `k` is the state at
+    /// [`WireDropSummary::history`]`[k]` (labelled `t = …`).
+    DropTest {
+        /// Free-fall height above the floor in metres (sets the impact velocity `sqrt(2 g h)`).
+        #[serde(default = "default_drop_height_m")]
+        drop_height_m: f64,
+        /// Extra initial velocity in metres per second, added to the free-fall impact velocity.
+        #[serde(default)]
+        initial_velocity_m_s: [f64; 3],
+        /// Outward normal of the rigid floor plane (normalised by the worker).
+        #[serde(default = "default_floor_normal")]
+        floor_normal: [f64; 3],
+        /// Clearance between the part's lowest point and the floor at the start, in metres.
+        #[serde(default = "default_floor_offset_m")]
+        floor_offset_m: f64,
+        /// Coulomb friction coefficient between the part and the floor.
+        #[serde(default = "default_floor_friction")]
+        floor_friction: f64,
+        /// Simulated time after the start of contact, in seconds.
+        #[serde(default = "default_drop_duration_s")]
+        duration_s: f64,
+        /// Number of stored output frames.
+        #[serde(default = "default_drop_frames")]
+        frames: u32,
+        /// Fraction of the critical (Courant) time step used.
+        #[serde(default = "default_drop_dt_scale")]
+        dt_scale: f64,
+        /// Large-deformation (total Lagrangian) kinematics.
+        #[serde(default = "default_true")]
+        nonlinear_geometry: bool,
+    },
+    /// Random vibration (Phase 5B): a base acceleration PSD along `direction`, combined over the
+    /// modes by the Miles / modal superposition method. Surface frame 0 is the 1σ (RMS)
+    /// response and frame 1 the 3σ peak.
+    RandomVibration {
+        /// Base excitation direction (normalised by the worker).
+        #[serde(default = "default_floor_normal")]
+        direction: [f64; 3],
+        /// Modal damping ratio ζ applied to every mode.
+        #[serde(default = "default_psd_damping")]
+        damping_ratio: f64,
+        /// Breakpoints of the input acceleration PSD: `[frequency_hz, g²/Hz]`, ascending.
+        #[serde(default)]
+        psd_table: Vec<[f64; 2]>,
+        /// Interpolate the PSD between breakpoints on log–log axes (else linearly).
+        #[serde(default = "default_true")]
+        log_log: bool,
+        /// Most modes superposed.
+        #[serde(default = "default_psd_max_modes")]
+        max_modes: u32,
+    },
+}
+
+/// Riks arc-length continuation settings of a nonlinear static study (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireArcLength {
+    /// Spherical arc-length constraint (load and displacement); `false` is cylindrical
+    /// (displacement only).
+    #[serde(default)]
+    pub spherical: bool,
+    /// Load factor λ at which the continuation stops.
+    #[serde(default = "default_arc_max_load_factor")]
+    pub max_load_factor: f64,
+}
+
+impl Default for WireArcLength {
+    fn default() -> Self {
+        Self { spherical: false, max_load_factor: default_arc_max_load_factor() }
+    }
+}
+
+/// Default load factor at which an arc-length continuation stops.
+#[must_use]
+pub fn default_arc_max_load_factor() -> f64 {
+    1.0
+}
+
+/// Default free-fall height of a drop test, in metres.
+#[must_use]
+pub fn default_drop_height_m() -> f64 {
+    1.0
+}
+
+/// Default floor normal of a drop test (and base direction of a random vibration study): `+Z`.
+#[must_use]
+pub fn default_floor_normal() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+/// Default starting clearance between a dropped part and the floor, in metres.
+#[must_use]
+pub fn default_floor_offset_m() -> f64 {
+    0.0005
+}
+
+/// Default Coulomb friction coefficient of the drop test floor.
+#[must_use]
+pub fn default_floor_friction() -> f64 {
+    0.2
+}
+
+/// Default simulated impact time of a drop test, in seconds.
+#[must_use]
+pub fn default_drop_duration_s() -> f64 {
+    0.002
+}
+
+/// Default number of stored drop test frames.
+#[must_use]
+pub fn default_drop_frames() -> u32 {
+    20
+}
+
+/// Default fraction of the critical time step of a drop test.
+#[must_use]
+pub fn default_drop_dt_scale() -> f64 {
+    0.85
+}
+
+/// Default modal damping ratio ζ of a random vibration study.
+#[must_use]
+pub fn default_psd_damping() -> f64 {
+    0.02
+}
+
+/// Default most modes a random vibration study superposes.
+#[must_use]
+pub fn default_psd_max_modes() -> u32 {
+    15
 }
 
 /// Default kept volume fraction of a topology optimization study.
@@ -365,6 +503,48 @@ impl WireAnalysisType {
             initial_increment: default_initial_increment(),
             max_increments: default_max_increments(),
             line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
+        }
+    }
+
+    /// `true` for [`WireAnalysisType::DropTest`] (Phase 5B).
+    #[must_use]
+    pub fn is_drop_test(&self) -> bool {
+        matches!(self, Self::DropTest { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::RandomVibration`] (Phase 5B).
+    #[must_use]
+    pub fn is_random_vibration(&self) -> bool {
+        matches!(self, Self::RandomVibration { .. })
+    }
+
+    /// A drop test with the default settings (1 m onto a `+Z` floor).
+    #[must_use]
+    pub fn drop_test_default() -> Self {
+        Self::DropTest {
+            drop_height_m: default_drop_height_m(),
+            initial_velocity_m_s: [0.0; 3],
+            floor_normal: default_floor_normal(),
+            floor_offset_m: default_floor_offset_m(),
+            floor_friction: default_floor_friction(),
+            duration_s: default_drop_duration_s(),
+            frames: default_drop_frames(),
+            dt_scale: default_drop_dt_scale(),
+            nonlinear_geometry: default_true(),
+        }
+    }
+
+    /// A random vibration study along `+Z` with the given PSD breakpoints.
+    #[must_use]
+    pub fn random_vibration_default(psd_table: Vec<[f64; 2]>) -> Self {
+        Self::RandomVibration {
+            direction: default_floor_normal(),
+            damping_ratio: default_psd_damping(),
+            psd_table,
+            log_log: default_true(),
+            max_modes: default_psd_max_modes(),
         }
     }
 
@@ -1175,7 +1355,85 @@ pub struct WireResultSummary {
     /// SIMP topology optimization results (Phase 5D); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<WireTopologySummary>,
+    /// Explicit-dynamics drop test results (Phase 5B); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_test: Option<WireDropSummary>,
+    /// Random vibration (PSD) results (Phase 5B); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psd: Option<WirePsdSummary>,
 }
+
+/// The state of a drop test at one stored output time (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDropHistoryPoint {
+    pub time_s: f64,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub kinetic_energy_j: f64,
+    pub internal_energy_j: f64,
+    /// Total normal force between the part and the floor, in newtons.
+    pub contact_force_n: f64,
+}
+
+/// Explicit-dynamics drop test results block of [`WireResultSummary`] (Phase 5B). Surface frame
+/// `k` is the state at `history[k]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDropSummary {
+    /// Speed of the part when it first touches the floor, in metres per second.
+    pub impact_velocity_m_s: f64,
+    /// Simulated time, in seconds.
+    pub duration_s: f64,
+    /// Explicit time increments taken.
+    pub increments: u64,
+    /// Smallest time increment used, in seconds.
+    pub min_dt_s: f64,
+    pub peak_von_mises_pa: f64,
+    pub peak_displacement_m: f64,
+    pub peak_contact_force_n: f64,
+    /// Largest rigid-body deceleration of the part, in multiples of standard gravity.
+    pub peak_deceleration_g: f64,
+    /// `|E_end - E_start| / E_start` over kinetic, internal and dissipated energy.
+    pub energy_balance_rel: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<WireDropHistoryPoint>,
+}
+
+impl WireDropSummary {
+    /// Index into [`WireDropSummary::history`] (and so the surface frame) of the largest von
+    /// Mises stress; `None` for an empty history.
+    #[must_use]
+    pub fn peak_stress_index(&self) -> Option<usize> {
+        let finite = |v: f64| if v.is_finite() { v } else { f64::NEG_INFINITY };
+        self.history.iter().enumerate().max_by(|(_, a), (_, b)| finite(a.max_von_mises_pa).total_cmp(&finite(b.max_von_mises_pa))).map(|(i, _)| i)
+    }
+}
+
+/// Random vibration (PSD) results block of [`WireResultSummary`] (Phase 5B). Surface frame 0 is
+/// the 1σ (RMS) response and frame 1 the 3σ peak.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WirePsdSummary {
+    /// Unit base excitation direction.
+    pub direction: [f64; 3],
+    /// Modes superposed.
+    pub modes_used: usize,
+    /// RMS of the input acceleration PSD, in g.
+    pub input_rms_g: f64,
+    pub max_disp_1sigma_m: f64,
+    pub max_disp_3sigma_m: f64,
+    pub max_von_mises_1sigma_pa: f64,
+    pub max_von_mises_3sigma_pa: f64,
+    /// Natural frequency of each superposed mode, in hertz.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal_frequencies_hz: Vec<f64>,
+    /// RMS modal coordinate of each superposed mode (same order as the frequencies).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal_rms: Vec<f64>,
+}
+
+/// Surface frame of a random vibration result holding the 1σ (RMS) response.
+pub const PSD_FRAME_1SIGMA: usize = 0;
+/// Surface frame of a random vibration result holding the 3σ peak response.
+pub const PSD_FRAME_3SIGMA: usize = 1;
 
 /// SIMP topology optimization results block of [`WireResultSummary`] (Phase 5D). Surface frame
 /// `k` carries the node-averaged [`FIELD_DENSITY`] after iteration `k` (frame 0 is the uniform
@@ -2179,9 +2437,12 @@ pub fn compute_multibody_staleness_keys(
     StalenessKeys { geometry_hash, mesh_hash, stiffness_hash, solve_hash }
 }
 
-/// The `solve` stage: loads (and the analysis kind for non-static studies). Contact pairs join
-/// the payload only when present, so studies without contacts keep their Phase 3 keys; a fatigue
-/// evaluation joins it only when present too (it changes the solve, never the mesh or stiffness).
+/// The `solve` stage: loads (and the analysis kind for non-static studies). The analysis is
+/// hashed through its JSON form, whose Phase 5B fields (`arc_length`, `preload_loads`) are left
+/// out when unset, so Phase 4A nonlinear keys are unchanged; drop tests and random vibration
+/// change only this stage. Contact pairs join the payload only when present, so studies without
+/// contacts keep their Phase 3 keys; a fatigue evaluation joins it only when present too (it
+/// changes the solve, never the mesh or stiffness).
 fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> String {
     if let Some(fatigue) = &study.fatigue {
         return hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis, &study.contacts, fatigue));
@@ -2819,6 +3080,8 @@ mod tests {
             fatigue: None,
             volume_field_file: None,
             topology: None,
+            drop_test: None,
+            psd: None,
             nonlinear: None,
             transient_thermal: None,
             harmonic: None,
@@ -3754,11 +4017,11 @@ mod nonlinear_tests {
         assert_eq!(a, WireAnalysisType::nonlinear_default());
         assert_eq!(
             a,
-            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.25, max_increments: 40, line_search: false }
+            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.25, max_increments: 40, line_search: false, arc_length: None, preload_loads: Vec::new() }
         );
         assert!(a.is_nonlinear() && a.uses_structural() && !a.uses_thermal() && !a.is_static() && !a.is_thermal());
         assert_eq!((default_initial_increment(), default_max_increments()), (0.25, 40));
-        let custom = WireAnalysisType::NonlinearStatic { nonlinear_geometry: false, initial_increment: 0.1, max_increments: 80, line_search: true };
+        let custom = WireAnalysisType::NonlinearStatic { nonlinear_geometry: false, initial_increment: 0.1, max_increments: 80, line_search: true, arc_length: None, preload_loads: Vec::new() };
         let text = serde_json::to_string(&custom).unwrap();
         assert!(text.contains(r#""kind":"nonlinear_static""#) && text.contains(r#""line_search":true"#), "{text}");
         assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), custom);
@@ -3871,7 +4134,7 @@ mod nonlinear_tests {
         assert_ne!(k_nl.solve_hash, keys.solve_hash);
         let mut finer = nl.clone();
         finer.analysis =
-            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.1, max_increments: 40, line_search: false };
+            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.1, max_increments: 40, line_search: false, arc_length: None, preload_loads: Vec::new() };
         assert_ne!(compute_staleness_keys("geo", &finer, fp).solve_hash, k_nl.solve_hash);
 
         // Hardening: stiffness and solve, never the mesh.
@@ -4501,5 +4764,289 @@ mod phase5d_tests {
             serde_json::from_str(r#"{"iteration": 0, "values": [], "expressions": [], "feasible": false, "penalty": 0.0}"#).unwrap();
         assert_eq!(bare, OptimizePoint::new(0, Vec::new(), Vec::new()));
         const { assert!(MAX_OPTIMIZE_VARS == 4 && MAX_OPTIMIZE_EVALS == 60 && DEFAULT_OPTIMIZE_EVALS == 24) };
+    }
+}
+
+#[cfg(test)]
+mod phase5b_tests {
+    use super::*;
+
+    fn bare_study() -> FeaStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "body": "Body1",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "constraints": [{"kind": "fixed", "name": "Wall", "face_names": ["F1"]}],
+            "loads": [
+                {"kind": "force_on_faces", "name": "Bolt", "face_names": ["F2"], "force_n": [0.0, 0.0, -5000.0]},
+                {"kind": "force_on_faces", "name": "Service", "face_names": ["F3"], "force_n": [0.0, -1000.0, 0.0]}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn summary_json() -> serde_json::Value {
+        serde_json::json!({"protocol_version": 2, "job_id": "j", "study_id": "s", "node_count": 4, "element_count": 1,
+            "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 1e-6, "cad_volume_error_rel": null,
+            "min_scaled_jacobian": 0.5, "straightened_edges": 0, "unsnapped_vertices": 0, "max_displacement_m": 2e-5,
+            "max_von_mises_pa": 3e7, "min_safety_factor": 8.3, "applied_force_n": [0.0, 0.0, 0.0], "reaction_force_n": [0.0, 0.0, 0.0],
+            "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1, "warnings": []})
+    }
+
+    fn drop_summary() -> WireDropSummary {
+        let point = |t: f64, s: f64| WireDropHistoryPoint {
+            time_s: t,
+            max_displacement_m: 1e-5,
+            max_von_mises_pa: s,
+            kinetic_energy_j: 1.0,
+            internal_energy_j: 0.1,
+            contact_force_n: 50.0,
+        };
+        WireDropSummary {
+            impact_velocity_m_s: 4.43,
+            duration_s: 0.002,
+            increments: 1200,
+            min_dt_s: 1.6e-6,
+            peak_von_mises_pa: 180e6,
+            peak_displacement_m: 4e-5,
+            peak_contact_force_n: 3200.0,
+            peak_deceleration_g: 410.0,
+            energy_balance_rel: 0.012,
+            history: vec![point(0.0, 0.0), point(0.001, 180e6), point(0.002, 40e6)],
+        }
+    }
+
+    fn psd_summary() -> WirePsdSummary {
+        WirePsdSummary {
+            direction: [0.0, 0.0, 1.0],
+            modes_used: 3,
+            input_rms_g: 6.06,
+            max_disp_1sigma_m: 1e-5,
+            max_disp_3sigma_m: 3e-5,
+            max_von_mises_1sigma_pa: 20e6,
+            max_von_mises_3sigma_pa: 60e6,
+            modal_frequencies_hz: vec![120.0, 480.0, 910.0],
+            modal_rms: vec![1e-5, 2e-6, 4e-7],
+        }
+    }
+
+    #[test]
+    fn drop_test_defaults_and_roundtrips() {
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "drop_test"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::drop_test_default());
+        let WireAnalysisType::DropTest {
+            drop_height_m,
+            initial_velocity_m_s,
+            floor_normal,
+            floor_offset_m,
+            floor_friction,
+            duration_s,
+            frames,
+            dt_scale,
+            nonlinear_geometry,
+        } = bare.clone()
+        else {
+            panic!("parsed a drop test")
+        };
+        assert_eq!((drop_height_m, initial_velocity_m_s, floor_normal), (1.0, [0.0; 3], [0.0, 0.0, 1.0]));
+        assert_eq!((floor_offset_m, floor_friction, duration_s, frames, dt_scale, nonlinear_geometry), (0.0005, 0.2, 0.002, 20, 0.85, true));
+        assert!(bare.is_drop_test() && bare.uses_structural() && !bare.uses_thermal() && !bare.is_static() && !bare.is_random_vibration());
+
+        let custom = WireAnalysisType::DropTest {
+            drop_height_m: 0.5,
+            initial_velocity_m_s: [0.0, 1.0, 0.0],
+            floor_normal: [0.0, 1.0, 0.0],
+            floor_offset_m: 0.001,
+            floor_friction: 0.4,
+            duration_s: 0.004,
+            frames: 30,
+            dt_scale: 0.7,
+            nonlinear_geometry: false,
+        };
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!(value["kind"], "drop_test");
+        assert_eq!(value["floor_normal"], serde_json::json!([0.0, 1.0, 0.0]));
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+    }
+
+    #[test]
+    fn random_vibration_defaults_and_roundtrips() {
+        let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "random_vibration"}"#).unwrap();
+        assert_eq!(bare, WireAnalysisType::random_vibration_default(Vec::new()));
+        assert_eq!(
+            bare,
+            WireAnalysisType::RandomVibration { direction: [0.0, 0.0, 1.0], damping_ratio: 0.02, psd_table: Vec::new(), log_log: true, max_modes: 15 }
+        );
+        assert!(bare.is_random_vibration() && bare.uses_structural() && !bare.is_modal() && !bare.is_drop_test());
+
+        let custom = WireAnalysisType::RandomVibration {
+            direction: [1.0, 0.0, 0.0],
+            damping_ratio: 0.05,
+            psd_table: vec![[20.0, 0.01], [2000.0, 0.01]],
+            log_log: false,
+            max_modes: 30,
+        };
+        let value = serde_json::to_value(&custom).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"kind": "random_vibration", "direction": [1.0, 0.0, 0.0], "damping_ratio": 0.05,
+                "psd_table": [[20.0, 0.01], [2000.0, 0.01]], "log_log": false, "max_modes": 30})
+        );
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+        assert_eq!((PSD_FRAME_1SIGMA, PSD_FRAME_3SIGMA), (0, 1));
+    }
+
+    #[test]
+    fn arc_length_and_preload_are_left_out_of_phase_4a_json() {
+        // A Phase 4A nonlinear study serialises exactly as before.
+        let phase4a = WireAnalysisType::nonlinear_default();
+        let value = serde_json::to_value(&phase4a).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"kind": "nonlinear_static", "nonlinear_geometry": true, "initial_increment": 0.25,
+                "max_increments": 40, "line_search": false})
+        );
+        let old: WireAnalysisType = serde_json::from_value(value).unwrap();
+        assert_eq!(old, phase4a);
+
+        let arc: WireArcLength = serde_json::from_str("{}").unwrap();
+        assert_eq!(arc, WireArcLength { spherical: false, max_load_factor: 1.0 });
+        assert_eq!(arc, WireArcLength::default());
+
+        let riks = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.1,
+            max_increments: 60,
+            line_search: false,
+            arc_length: Some(WireArcLength { spherical: true, max_load_factor: 2.5 }),
+            preload_loads: Vec::new(),
+        };
+        let value = serde_json::to_value(&riks).unwrap();
+        assert_eq!(value["arc_length"], serde_json::json!({"spherical": true, "max_load_factor": 2.5}));
+        assert!(value.get("preload_loads").is_none());
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), riks);
+
+        let bolted = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.25,
+            max_increments: 40,
+            line_search: false,
+            arc_length: None,
+            preload_loads: vec!["Bolt".into()],
+        };
+        let value = serde_json::to_value(&bolted).unwrap();
+        assert!(value.get("arc_length").is_none());
+        assert_eq!(value["preload_loads"], serde_json::json!(["Bolt"]));
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), bolted);
+    }
+
+    #[test]
+    fn drop_and_psd_summaries_roundtrip_and_are_optional_on_the_result() {
+        let plain: WireResultSummary = serde_json::from_value(summary_json()).unwrap();
+        assert_eq!((plain.drop_test.as_ref(), plain.psd.as_ref()), (None, None));
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("drop_test").is_none() && value.get("psd").is_none(), "absent blocks must not be written");
+
+        let with = WireResultSummary { drop_test: Some(drop_summary()), psd: Some(psd_summary()), ..plain };
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<WireResultSummary>(&text).unwrap(), with);
+
+        let no_history = WireDropSummary { history: Vec::new(), ..drop_summary() };
+        let value = serde_json::to_value(&no_history).unwrap();
+        assert!(value.get("history").is_none());
+        assert_eq!(serde_json::from_value::<WireDropSummary>(value).unwrap(), no_history);
+        assert_eq!(drop_summary().peak_stress_index(), Some(1));
+        assert_eq!(no_history.peak_stress_index(), None);
+
+        let bare_psd = WirePsdSummary { modal_frequencies_hz: Vec::new(), modal_rms: Vec::new(), ..psd_summary() };
+        let value = serde_json::to_value(&bare_psd).unwrap();
+        assert!(value.get("modal_frequencies_hz").is_none() && value.get("modal_rms").is_none());
+        assert_eq!(serde_json::from_value::<WirePsdSummary>(value).unwrap(), bare_psd);
+    }
+
+    #[test]
+    fn drop_and_psd_invalidate_only_the_solve_hash() {
+        let fp = "fp";
+        let study = bare_study();
+        let base = compute_staleness_keys("geo", &study, fp);
+        let mut seen = vec![base.solve_hash.clone()];
+        let variants = [
+            WireAnalysisType::drop_test_default(),
+            WireAnalysisType::DropTest {
+                drop_height_m: 0.5,
+                initial_velocity_m_s: [0.0; 3],
+                floor_normal: [0.0, 0.0, 1.0],
+                floor_offset_m: 0.0005,
+                floor_friction: 0.2,
+                duration_s: 0.002,
+                frames: 20,
+                dt_scale: 0.85,
+                nonlinear_geometry: true,
+            },
+            WireAnalysisType::random_vibration_default(vec![[20.0, 0.01], [2000.0, 0.01]]),
+            WireAnalysisType::random_vibration_default(vec![[20.0, 0.02], [2000.0, 0.02]]),
+            WireAnalysisType::RandomVibration {
+                direction: [1.0, 0.0, 0.0],
+                damping_ratio: 0.02,
+                psd_table: vec![[20.0, 0.01], [2000.0, 0.01]],
+                log_log: true,
+                max_modes: 15,
+            },
+        ];
+        for analysis in variants {
+            let mut st = study.clone();
+            st.analysis = analysis;
+            let k = compute_staleness_keys("geo", &st, fp);
+            assert_eq!((&k.geometry_hash, &k.mesh_hash, &k.stiffness_hash), (&base.geometry_hash, &base.mesh_hash, &base.stiffness_hash));
+            assert!(!seen.contains(&k.solve_hash), "every drop / PSD setting must re-solve");
+            seen.push(k.solve_hash);
+        }
+    }
+
+    #[test]
+    fn arc_length_and_preload_keep_phase_4a_keys_until_set() {
+        let fp = "fp";
+        let mut nl = bare_study();
+        nl.analysis = WireAnalysisType::nonlinear_default();
+        let k_nl = compute_staleness_keys("geo", &nl, fp);
+        // The Phase 4A formula, bit for bit: hash the Phase 4A shape of the variant.
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Phase4a {
+            NonlinearStatic { nonlinear_geometry: bool, initial_increment: f64, max_increments: u32, line_search: bool },
+        }
+        let phase4a_analysis = Phase4a::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.25, max_increments: 40, line_search: false };
+        let expected = hash_stage("solve", &k_nl.stiffness_hash, &(PROTOCOL_VERSION, fp, &nl.loads, &phase4a_analysis));
+        assert_eq!(k_nl.solve_hash, expected);
+
+        let with = |arc: Option<WireArcLength>, preload: Vec<String>| {
+            let mut st = nl.clone();
+            st.analysis = WireAnalysisType::NonlinearStatic {
+                nonlinear_geometry: true,
+                initial_increment: 0.25,
+                max_increments: 40,
+                line_search: false,
+                arc_length: arc,
+                preload_loads: preload,
+            };
+            compute_staleness_keys("geo", &st, fp)
+        };
+        assert_eq!(with(None, Vec::new()), k_nl);
+        let riks = with(Some(WireArcLength::default()), Vec::new());
+        let riks_sph = with(Some(WireArcLength { spherical: true, max_load_factor: 1.0 }), Vec::new());
+        let riks_2 = with(Some(WireArcLength { spherical: false, max_load_factor: 2.0 }), Vec::new());
+        let bolt = with(None, vec!["Bolt".into()]);
+        let both = with(None, vec!["Bolt".into(), "Service".into()]);
+        let all = [&k_nl, &riks, &riks_sph, &riks_2, &bolt, &both];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!((&a.mesh_hash, &a.stiffness_hash), (&k_nl.mesh_hash, &k_nl.stiffness_hash));
+            for b in &all[i + 1..] {
+                assert_ne!(a.solve_hash, b.solve_hash);
+            }
+        }
+
+        // The multi-body path folds them in the same way.
+        let hashes = vec!["geo".to_owned()];
+        let mats = vec![nl.material.clone()];
+        assert_eq!(compute_multibody_staleness_keys(&hashes, &mats, &nl, fp), k_nl);
     }
 }

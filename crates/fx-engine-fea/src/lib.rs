@@ -26,7 +26,7 @@ use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
     PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef,
     WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie,
-    WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    WireArcLength, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -186,6 +186,35 @@ pub const TOPOLOGY_NEEDS_LOADS: &str =
 pub const TOPOLOGY_NEEDS_SUPPORTS: &str =
     "topology optimization needs at least one support (fixed, displacement, frictionless, symmetry or cylindrical)";
 
+/// Message `sim.converge` returns for an explicit-dynamics drop test.
+pub const CONVERGE_DROP_REFUSAL: &str =
+    "3-level stress convergence applies to static studies; a drop test computes an impact over time (check its mesh with a Static study)";
+/// Message `sim.converge` returns for a random vibration (PSD) study.
+pub const CONVERGE_PSD_REFUSAL: &str =
+    "3-level stress convergence applies to static studies; a random vibration study computes RMS responses (check its mesh with a Static study)";
+/// Smallest and largest friction coefficient of the drop test floor.
+pub const DROP_FRICTION_RANGE: (f64, f64) = (0.0, 2.0);
+/// Longest simulated time of a drop test (s).
+pub const MAX_DROP_DURATION_S: f64 = 10.0;
+/// Fewest and most stored frames of a drop test.
+pub const DROP_FRAMES_RANGE: (u32, u32) = (2, 60);
+/// Smallest (exclusive) and largest fraction of the critical time step of a drop test.
+pub const DROP_DT_SCALE_RANGE: (f64, f64) = (0.1, 1.0);
+/// Message a drop test on a shell-idealized study returns.
+pub const DROP_NEEDS_SOLID: &str = "a drop test needs solid bodies: remove the shell idealization, or use a Static study";
+/// Fewest and most breakpoints of a random vibration PSD table.
+pub const PSD_POINTS_RANGE: (usize, usize) = (2, 200);
+/// Most modes a random vibration study may superpose.
+pub const MAX_PSD_MODES: u32 = 60;
+/// Message a random vibration solve returns when the study has no support.
+pub const PSD_NEEDS_SUPPORTS: &str =
+    "a random vibration study needs at least one support: the base excitation drives the part through its supports";
+/// Largest load factor an arc-length (Riks) continuation may stop at.
+pub const MAX_ARC_LOAD_FACTOR: f64 = 100.0;
+/// Message a nonlinear study combining arc-length control with a bolt preload sequence returns.
+pub const ARC_LENGTH_WITH_PRELOAD: &str =
+    "arc-length (Riks) control traces one proportional load: turn off the bolt preload sequence or use load control";
+
 /// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
 /// thermal-stress study ends in a static stress solve, so it converges like a static one.
 #[must_use]
@@ -199,6 +228,8 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::TransientThermal { .. } => Some(CONVERGE_TRANSIENT_REFUSAL),
         WireAnalysisType::Harmonic { .. } => Some(CONVERGE_HARMONIC_REFUSAL),
         WireAnalysisType::TopologyOpt { .. } => Some(CONVERGE_TOPOLOGY_REFUSAL),
+        WireAnalysisType::DropTest { .. } => Some(CONVERGE_DROP_REFUSAL),
+        WireAnalysisType::RandomVibration { .. } => Some(CONVERGE_PSD_REFUSAL),
     }
 }
 
@@ -645,8 +676,35 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
             return Ok(());
         }
         WireAnalysisType::Buckle { modes, shift } => return validate_buckle(cmd, *modes, *shift),
-        WireAnalysisType::NonlinearStatic { initial_increment, max_increments, .. } => {
-            return validate_nonlinear(cmd, *initial_increment, *max_increments);
+        WireAnalysisType::NonlinearStatic { initial_increment, max_increments, arc_length, preload_loads, .. } => {
+            validate_nonlinear(cmd, *initial_increment, *max_increments)?;
+            return validate_arc_length(cmd, arc_length.as_ref(), preload_loads);
+        }
+        WireAnalysisType::DropTest {
+            drop_height_m,
+            initial_velocity_m_s,
+            floor_normal,
+            floor_offset_m,
+            floor_friction,
+            duration_s,
+            frames,
+            dt_scale,
+            ..
+        } => {
+            let drop = DropSettings {
+                drop_height_m: *drop_height_m,
+                initial_velocity_m_s: *initial_velocity_m_s,
+                floor_normal: *floor_normal,
+                floor_offset_m: *floor_offset_m,
+                floor_friction: *floor_friction,
+                duration_s: *duration_s,
+                frames: *frames,
+                dt_scale: *dt_scale,
+            };
+            return validate_drop_test(cmd, &drop);
+        }
+        WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, max_modes, .. } => {
+            return validate_random_vibration(cmd, direction, *damping_ratio, psd_table, *max_modes);
         }
         WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
             return validate_transient(cmd, *end_time_s, *dt_s, *initial_temp_c, *theta);
@@ -702,6 +760,134 @@ fn validate_nonlinear(cmd: &str, initial_increment: f64, max_increments: u32) ->
     }
     if !(1..=MAX_NONLINEAR_INCREMENTS).contains(&max_increments) {
         return Err(bad(cmd, format!("`analysis.max_increments` must be in 1..={MAX_NONLINEAR_INCREMENTS}")));
+    }
+    Ok(())
+}
+
+/// Arc-length (Riks) settings: a stop load factor in `(0, 100]`, never with a bolt preload
+/// sequence (whose names are checked against the study's loads in [`validate_study`]).
+fn validate_arc_length(cmd: &str, arc_length: Option<&WireArcLength>, preload_loads: &[String]) -> Result<()> {
+    let Some(arc) = arc_length else {
+        return Ok(());
+    };
+    if !arc.max_load_factor.is_finite() || arc.max_load_factor <= 0.0 || arc.max_load_factor > MAX_ARC_LOAD_FACTOR {
+        return Err(bad(cmd, format!("`analysis.arc_length.max_load_factor` must be finite and in (0, {MAX_ARC_LOAD_FACTOR}]")));
+    }
+    if !preload_loads.is_empty() {
+        return Err(bad(cmd, ARC_LENGTH_WITH_PRELOAD));
+    }
+    Ok(())
+}
+
+/// The numeric settings of a drop test, gathered for [`validate_drop_test`].
+struct DropSettings {
+    drop_height_m: f64,
+    initial_velocity_m_s: [f64; 3],
+    floor_normal: [f64; 3],
+    floor_offset_m: f64,
+    floor_friction: f64,
+    duration_s: f64,
+    frames: u32,
+    dt_scale: f64,
+}
+
+/// Drop test settings: a finite height `>= 0` (or a non-zero initial velocity when it is 0), a
+/// finite non-zero floor normal, a clearance `>= 0`, friction in `[0, 2]`, a duration in
+/// `(0, 10]` s, `2..=60` frames and a time-step fraction in `(0.1, 1]`. The density is checked
+/// against the solved material in [`check_analysis_ready`]; a drop test needs no supports or
+/// loads (the part falls freely onto the floor).
+fn validate_drop_test(cmd: &str, d: &DropSettings) -> Result<()> {
+    if !d.drop_height_m.is_finite() || d.drop_height_m < 0.0 {
+        return Err(bad(cmd, "`analysis.drop_height_m` must be finite and >= 0 m"));
+    }
+    if d.initial_velocity_m_s.iter().any(|v| !v.is_finite()) {
+        return Err(bad(cmd, "`analysis.initial_velocity_m_s` must be finite (m/s)"));
+    }
+    if d.drop_height_m == 0.0 && d.initial_velocity_m_s.iter().all(|v| *v == 0.0) {
+        return Err(bad(cmd, "a drop test needs a drop height above 0 m or a non-zero `analysis.initial_velocity_m_s`"));
+    }
+    validate_direction(cmd, "analysis.floor_normal", &d.floor_normal)?;
+    if !d.floor_offset_m.is_finite() || d.floor_offset_m < 0.0 {
+        return Err(bad(cmd, "`analysis.floor_offset_m` must be finite and >= 0 m"));
+    }
+    let (lo, hi) = DROP_FRICTION_RANGE;
+    if !d.floor_friction.is_finite() || !(lo..=hi).contains(&d.floor_friction) {
+        return Err(bad(cmd, format!("`analysis.floor_friction` must be finite and in [{lo}, {hi}]")));
+    }
+    if !d.duration_s.is_finite() || d.duration_s <= 0.0 || d.duration_s > MAX_DROP_DURATION_S {
+        return Err(bad(cmd, format!("`analysis.duration_s` must be finite and in (0, {MAX_DROP_DURATION_S}] s")));
+    }
+    let (lo, hi) = DROP_FRAMES_RANGE;
+    if !(lo..=hi).contains(&d.frames) {
+        return Err(bad(cmd, format!("`analysis.frames` must be in {lo}..={hi}")));
+    }
+    let (lo, hi) = DROP_DT_SCALE_RANGE;
+    if !d.dt_scale.is_finite() || d.dt_scale <= lo || d.dt_scale > hi {
+        return Err(bad(cmd, format!("`analysis.dt_scale` must be finite and in ({lo}, {hi}]")));
+    }
+    Ok(())
+}
+
+/// Random vibration settings: a finite non-zero direction, a damping ratio in `(0, 1)`, a PSD
+/// table of `2..=200` breakpoints with strictly ascending finite frequencies `>= 0` and finite
+/// levels `>= 0` (at least one above 0), and `1..=60` modes. The density and supports are
+/// checked in [`check_analysis_ready`]; the study needs no mechanical loads (the base PSD is the
+/// excitation).
+fn validate_random_vibration(cmd: &str, direction: &[f64; 3], damping_ratio: f64, psd_table: &[[f64; 2]], max_modes: u32) -> Result<()> {
+    validate_direction(cmd, "analysis.direction", direction)?;
+    if !damping_ratio.is_finite() || damping_ratio <= 0.0 || damping_ratio >= 1.0 {
+        return Err(bad(cmd, "`analysis.damping_ratio` must be finite and in (0, 1)"));
+    }
+    let (lo, hi) = PSD_POINTS_RANGE;
+    if !(lo..=hi).contains(&psd_table.len()) {
+        return Err(bad(cmd, format!("`analysis.psd_table` must have {lo}..={hi} breakpoints `[frequency_hz, g^2/Hz]`")));
+    }
+    for (i, [f, level]) in psd_table.iter().enumerate() {
+        if !f.is_finite() || *f < 0.0 {
+            return Err(bad(cmd, format!("`analysis.psd_table[{i}]` frequency must be finite and >= 0 Hz")));
+        }
+        if !level.is_finite() || *level < 0.0 {
+            return Err(bad(cmd, format!("`analysis.psd_table[{i}]` level must be finite and >= 0 g^2/Hz")));
+        }
+        if let Some(prev) = i.checked_sub(1).and_then(|j| psd_table.get(j))
+            && *f <= prev[0]
+        {
+            return Err(bad(cmd, format!("`analysis.psd_table` frequencies must strictly ascend (breakpoint {i})")));
+        }
+    }
+    if !psd_table.iter().any(|[_, level]| *level > 0.0) {
+        return Err(bad(cmd, "`analysis.psd_table` needs at least one level above 0 g^2/Hz"));
+    }
+    if !(1..=MAX_PSD_MODES).contains(&max_modes) {
+        return Err(bad(cmd, format!("`analysis.max_modes` must be in 1..={MAX_PSD_MODES}")));
+    }
+    Ok(())
+}
+
+/// Drop the bolt preload names of a nonlinear static study that no longer name one of its loads.
+fn prune_preload_loads(study: &mut FeaStudy) {
+    let names: Vec<String> = study.loads.iter().map(|l| l.name().to_owned()).collect();
+    if let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &mut study.analysis {
+        preload_loads.retain(|n| names.iter().any(|m| m == n));
+    }
+}
+
+/// Every bolt preload name of a nonlinear static study must name one of its loads, once.
+fn validate_preload_loads(cmd: &str, study: &FeaStudy) -> Result<()> {
+    let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &study.analysis else {
+        return Ok(());
+    };
+    if preload_loads.len() > MAX_BC_OR_LOADS {
+        return Err(bad(cmd, format!("`analysis.preload_loads` may list at most {MAX_BC_OR_LOADS} loads")));
+    }
+    for (i, name) in preload_loads.iter().enumerate() {
+        validate_non_empty_text(cmd, "analysis.preload_loads", name)?;
+        if !study.loads.iter().any(|l| l.name() == name) {
+            return Err(bad(cmd, format!("`analysis.preload_loads` names `{name}`, which is not a load of the study")));
+        }
+        if preload_loads.iter().take(i).any(|other| other == name) {
+            return Err(bad(cmd, format!("`analysis.preload_loads` lists `{name}` twice")));
+        }
     }
     Ok(())
 }
@@ -794,6 +980,10 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     if study.analysis.is_topology() && (study.is_multibody() || study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())) {
         return Err(bad(cmd, TOPOLOGY_NEEDS_SINGLE_SOLID));
     }
+    if study.analysis.is_drop_test() && (study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())) {
+        return Err(bad(cmd, DROP_NEEDS_SOLID));
+    }
+    validate_preload_loads(cmd, study)?;
     if let Some(fatigue) = &study.fatigue {
         validate_fatigue(cmd, fatigue, &study.analysis)?;
     }
@@ -1105,6 +1295,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(constraints) = params.constraints {
         updated.constraints = constraints;
     }
+    let loads_changed = params.loads.is_some();
     if let Some(loads) = params.loads {
         updated.loads = loads;
     }
@@ -1113,6 +1304,10 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(analysis) = params.analysis {
         updated.analysis = analysis;
+    } else if loads_changed {
+        // Removing or renaming a load drops it from the bolt preload sequence (an update naming
+        // the analysis says what it wants and is checked as given).
+        prune_preload_loads(&mut updated);
     }
     if let Some(bodies) = params.bodies {
         // A study turned multi-body without naming its body follows its first body.
@@ -1571,6 +1766,20 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
         }
         return Ok(());
     }
+    if study.analysis.is_drop_test() {
+        return check_density(study, material, "a drop test");
+    }
+    if study.analysis.is_random_vibration() {
+        check_density(study, material, "a random vibration study")?;
+        if !study.constraints.iter().any(|c| !matches!(c, WireConstraint::Temperature { .. })) {
+            return Err(invalid_input(
+                PSD_NEEDS_SUPPORTS,
+                Some(&study.name),
+                "Add a fixed support where the part is mounted on the shaker, then solve again",
+            ));
+        }
+        return Ok(());
+    }
     if study.analysis.is_harmonic() {
         if !study.loads.iter().any(|l| !l.is_thermal()) {
             return Err(invalid_input(HARMONIC_NEEDS_LOADS, Some(&study.name), "Add a force, pressure or other load to the study, then solve again"));
@@ -1609,6 +1818,18 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
         ));
     }
     Ok(())
+}
+
+/// A positive, finite mass density on the solved material, which `what` (an analysis) needs.
+fn check_density(study: &FeaStudy, material: &WireMaterial, what: &str) -> std::result::Result<(), SolveFailure> {
+    if material.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+        return Ok(());
+    }
+    Err(invalid_input(
+        format!("{what} needs a positive mass density, and material `{}` has none", material.name),
+        Some(&study.name),
+        "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+    ))
 }
 
 /// Thermal and thermal-stress preconditions: a positive conductivity, a thermal expansion
@@ -2900,6 +3121,8 @@ mod tests {
                     initial_increment: f64::NAN,
                     max_increments: 10,
                     line_search: false,
+                    arc_length: None,
+                    preload_loads: Vec::new(),
                 }
             },
             |st: &mut FeaStudy| st.material.hardening_modulus_pa = Some(f64::INFINITY),
@@ -2930,7 +3153,9 @@ mod tests {
                 nonlinear_geometry: false,
                 initial_increment: 1.0,
                 max_increments: MAX_NONLINEAR_INCREMENTS,
-                line_search: true
+                line_search: true,
+                arc_length: None,
+                preload_loads: Vec::new(),
             }
         );
         // Hardening is ignored by linear studies but still validated; switching kinds keeps it.
@@ -3531,5 +3756,250 @@ mod tests {
         // Switching back to static keeps working.
         s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "static"}})).unwrap();
         assert!(studies(&s)[0].analysis.is_static());
+    }
+
+    #[test]
+    fn drop_tests_store_defaults_validate_and_need_only_a_density() {
+        let mut s = bar_session();
+        let created =
+            s.execute("sim.study.create", &json!({"id": "drop", "name": "Drop", "body": "Bar", "analysis": {"kind": "drop_test"}})).unwrap();
+        assert_eq!(created["study"]["analysis"]["kind"], json!("drop_test"));
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::drop_test_default());
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "drop", "analysis": {"kind": "drop_test", "drop_height_m": 0.0, "initial_velocity_m_s": [0.0, 0.0, -3.0],
+                "floor_normal": [0.0, 1.0, 0.0], "floor_offset_m": 0.0, "floor_friction": 2.0, "duration_s": 10.0, "frames": 60,
+                "dt_scale": 1.0, "nonlinear_geometry": false}}),
+        )
+        .unwrap();
+        s.execute("sim.study.update", &json!({"id": "drop", "analysis": {"kind": "drop_test", "frames": 2}})).unwrap();
+        let before = studies(&s);
+        let drop = |extra: Value| {
+            let mut a = json!({"kind": "drop_test"});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let hostile = [
+            drop(json!({"drop_height_m": -0.1})),
+            drop(json!({"drop_height_m": 0.0})),
+            drop(json!({"drop_height_m": "high"})),
+            drop(json!({"floor_normal": [0.0, 0.0, 0.0]})),
+            drop(json!({"floor_normal": [0.0, 1.0]})),
+            drop(json!({"floor_offset_m": -0.001})),
+            drop(json!({"floor_friction": -0.1})),
+            drop(json!({"floor_friction": 2.01})),
+            drop(json!({"duration_s": 0.0})),
+            drop(json!({"duration_s": 10.5})),
+            drop(json!({"frames": 1})),
+            drop(json!({"frames": 61})),
+            drop(json!({"dt_scale": 0.1})),
+            drop(json!({"dt_scale": 1.01})),
+            json!({"shell": {"thickness_m": 0.002}}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("drop");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        let nan_cases: [fn(&mut FeaStudy); 4] = [
+            |st| {
+                if let WireAnalysisType::DropTest { drop_height_m, .. } = &mut st.analysis {
+                    *drop_height_m = f64::NAN;
+                }
+            },
+            |st| {
+                if let WireAnalysisType::DropTest { initial_velocity_m_s, .. } = &mut st.analysis {
+                    *initial_velocity_m_s = [f64::INFINITY, 0.0, 0.0];
+                }
+            },
+            |st| {
+                if let WireAnalysisType::DropTest { floor_normal, .. } = &mut st.analysis {
+                    *floor_normal = [f64::NAN, 0.0, 1.0];
+                }
+            },
+            |st| {
+                if let WireAnalysisType::DropTest { dt_scale, .. } = &mut st.analysis {
+                    *dt_scale = f64::NAN;
+                }
+            },
+        ];
+        for (i, case) in nan_cases.iter().enumerate() {
+            let mut st = before[0].clone();
+            st.analysis = WireAnalysisType::drop_test_default();
+            case(&mut st);
+            assert!(validate_study("t", &st).is_err(), "case {i}");
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+
+        // No supports or loads needed, only a density.
+        let mut st = before[0].clone();
+        st.constraints.clear();
+        st.loads.clear();
+        st.material.density_kg_m3 = Some(7850.0);
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+        st.material.density_kg_m3 = None;
+        assert!(check_analysis_ready(&st, &st.material).unwrap_err().message.contains("a drop test needs a positive mass density"));
+
+        assert_eq!(converge_refusal(&WireAnalysisType::drop_test_default()), Some(CONVERGE_DROP_REFUSAL));
+        let err = s.execute("sim.converge", &json!({"study_id": "drop", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_DROP_REFUSAL), "{err}");
+    }
+
+    #[test]
+    fn random_vibration_studies_validate_psd_tables_and_need_supports_and_density() {
+        let mut s = bar_session();
+        let flat = json!([[20.0, 0.01], [2000.0, 0.01]]);
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "psd", "name": "PSD", "body": "Bar", "analysis": {"kind": "random_vibration", "psd_table": flat}}),
+        )
+        .unwrap();
+        assert_eq!(studies(&s)[0].analysis, WireAnalysisType::random_vibration_default(vec![[20.0, 0.01], [2000.0, 0.01]]));
+        // Boundaries: a 0 Hz start, a zero level next to a positive one, one mode, 60 modes, 200 points.
+        let many: Vec<[f64; 2]> = (0..200).map(|i| [f64::from(i) * 10.0, 0.01]).collect();
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "psd", "analysis": {"kind": "random_vibration", "psd_table": [[0.0, 0.0], [100.0, 0.02]], "max_modes": 1,
+                "direction": [1.0, 1.0, 0.0], "damping_ratio": 0.999, "log_log": false}}),
+        )
+        .unwrap();
+        s.execute("sim.study.update", &json!({"id": "psd", "analysis": {"kind": "random_vibration", "psd_table": many, "max_modes": 60}})).unwrap();
+        let before = studies(&s);
+        let psd = |extra: Value| {
+            let mut a = json!({"kind": "random_vibration", "psd_table": [[20.0, 0.01], [2000.0, 0.01]]});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            json!({"analysis": a})
+        };
+        let too_many: Vec<[f64; 2]> = (0..201).map(|i| [f64::from(i) * 10.0, 0.01]).collect();
+        let hostile = [
+            psd(json!({"psd_table": []})),
+            psd(json!({"psd_table": [[20.0, 0.01]]})),
+            psd(json!({"psd_table": too_many})),
+            psd(json!({"psd_table": [[100.0, 0.01], [100.0, 0.01]]})),
+            psd(json!({"psd_table": [[200.0, 0.01], [100.0, 0.01]]})),
+            psd(json!({"psd_table": [[-1.0, 0.01], [100.0, 0.01]]})),
+            psd(json!({"psd_table": [[20.0, -0.01], [100.0, 0.01]]})),
+            psd(json!({"psd_table": [[20.0, 0.0], [100.0, 0.0]]})),
+            psd(json!({"psd_table": [[20.0], [100.0, 0.01]]})),
+            psd(json!({"direction": [0.0, 0.0, 0.0]})),
+            psd(json!({"damping_ratio": 0.0})),
+            psd(json!({"damping_ratio": 1.0})),
+            psd(json!({"max_modes": 0})),
+            psd(json!({"max_modes": 61})),
+            json!({"analysis": {"kind": "random_vibration"}}),
+        ];
+        for patch in hostile {
+            let mut params = patch.clone();
+            params["id"] = json!("psd");
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
+        }
+        for (i, table) in [vec![[f64::NAN, 0.01], [100.0, 0.01]], vec![[20.0, f64::INFINITY], [100.0, 0.01]]].into_iter().enumerate() {
+            let mut st = before[0].clone();
+            st.analysis = WireAnalysisType::random_vibration_default(table);
+            assert!(validate_study("t", &st).is_err(), "case {i}");
+        }
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+
+        // Ready with a structural support and a density; no loads needed.
+        let mut st = before[0].clone();
+        st.loads.clear();
+        st.constraints.clear();
+        st.material.density_kg_m3 = Some(2700.0);
+        assert_eq!(check_analysis_ready(&st, &st.material).unwrap_err().message, PSD_NEEDS_SUPPORTS);
+        st.constraints = serde_json::from_str(r#"[{"kind":"temperature","name":"Hot","face_names":["F1:-x"],"temperature_c":80.0}]"#).unwrap();
+        assert_eq!(check_analysis_ready(&st, &st.material).unwrap_err().message, PSD_NEEDS_SUPPORTS, "a temperature is no support");
+        st.constraints = serde_json::from_str(BASE_BC).unwrap();
+        assert!(check_analysis_ready(&st, &st.material).is_ok());
+        st.material.density_kg_m3 = Some(0.0);
+        assert!(check_analysis_ready(&st, &st.material).unwrap_err().message.contains("random vibration study needs a positive mass density"));
+
+        let analysis = WireAnalysisType::random_vibration_default(Vec::new());
+        assert_eq!(converge_refusal(&analysis), Some(CONVERGE_PSD_REFUSAL));
+        let err = s.execute("sim.converge", &json!({"study_id": "psd", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains(CONVERGE_PSD_REFUSAL), "{err}");
+    }
+
+    #[test]
+    fn arc_length_and_bolt_preload_validate_against_the_study_loads() {
+        let mut s = bar_session();
+        let loads = json!([
+            {"kind": "force_on_faces", "name": "Bolt", "face_names": ["F1:+x"], "force_n": [-500.0, 0.0, 0.0]},
+            {"kind": "force_on_faces", "name": "Service", "face_names": ["F1:+z"], "force_n": [0.0, 0.0, -50.0]}
+        ]);
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "nl", "name": "NL", "body": "Bar", "analysis": {"kind": "nonlinear_static"}, "constraints": serde_json::from_str::<Value>(BASE_BC).unwrap(), "loads": loads}),
+        )
+        .unwrap();
+        // A Phase 4A study stores no Phase 5B keys.
+        let stored = serde_json::to_value(&studies(&s)[0].analysis).unwrap();
+        assert!(stored.get("arc_length").is_none() && stored.get("preload_loads").is_none(), "{stored}");
+
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {"spherical": true, "max_load_factor": 100.0}}}),
+        )
+        .unwrap();
+        let WireAnalysisType::NonlinearStatic { arc_length, .. } = &studies(&s)[0].analysis else { panic!("nonlinear study") };
+        assert_eq!(arc_length.as_ref(), Some(&WireArcLength { spherical: true, max_load_factor: 100.0 }));
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {}}})).unwrap();
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "preload_loads": ["Bolt"]}})).unwrap();
+        let WireAnalysisType::NonlinearStatic { preload_loads, arc_length, .. } = &studies(&s)[0].analysis else { panic!("nonlinear study") };
+        assert_eq!((preload_loads.as_slice(), arc_length), (["Bolt".to_owned()].as_slice(), &None));
+        let before = studies(&s);
+        let hostile = [
+            json!({"kind": "nonlinear_static", "arc_length": {"max_load_factor": 0.0}}),
+            json!({"kind": "nonlinear_static", "arc_length": {"max_load_factor": -1.0}}),
+            json!({"kind": "nonlinear_static", "arc_length": {"max_load_factor": 100.5}}),
+            json!({"kind": "nonlinear_static", "arc_length": {"spherical": "yes"}}),
+            json!({"kind": "nonlinear_static", "arc_length": {}, "preload_loads": ["Bolt"]}),
+            json!({"kind": "nonlinear_static", "preload_loads": ["Nut"]}),
+            json!({"kind": "nonlinear_static", "preload_loads": ["Bolt", "Bolt"]}),
+            json!({"kind": "nonlinear_static", "preload_loads": [""]}),
+            json!({"kind": "nonlinear_static", "preload_loads": "Bolt"}),
+        ];
+        for analysis in hostile {
+            let params = json!({"id": "nl", "analysis": analysis});
+            assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {analysis}");
+        }
+        // An analysis naming a load the update removes is refused as given.
+        let gone = json!({"id": "nl", "loads": [], "analysis": {"kind": "nonlinear_static", "preload_loads": ["Bolt"]}});
+        assert!(s.execute("sim.study.update", &gone).is_err());
+        let mut nan = before[0].clone();
+        nan.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.25,
+            max_increments: 40,
+            line_search: false,
+            arc_length: Some(WireArcLength { spherical: false, max_load_factor: f64::NAN }),
+            preload_loads: Vec::new(),
+        };
+        assert!(validate_study("t", &nan).is_err());
+        assert_eq!(studies(&s), before, "refused updates leave the study unchanged");
+        let mut both = before[0].clone();
+        both.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.25,
+            max_increments: 40,
+            line_search: false,
+            arc_length: Some(WireArcLength::default()),
+            preload_loads: vec!["Bolt".into()],
+        };
+        let err = validate_study("t", &both).unwrap_err().to_string();
+        assert!(err.contains(ARC_LENGTH_WITH_PRELOAD), "{err}");
+
+        // Removing (or renaming) a preloaded load drops it from the sequence; the rest stay.
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "preload_loads": ["Bolt", "Service"]}})).unwrap();
+        let service_only = json!([{"kind": "force_on_faces", "name": "Service", "face_names": ["F1:+z"], "force_n": [0.0, 0.0, -50.0]}]);
+        s.execute("sim.study.update", &json!({"id": "nl", "loads": service_only})).unwrap();
+        let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &studies(&s)[0].analysis else { panic!("nonlinear study") };
+        assert_eq!(preload_loads, &vec!["Service".to_owned()]);
+        s.execute("sim.study.update", &json!({"id": "nl", "loads": []})).unwrap();
+        let stored = serde_json::to_value(&studies(&s)[0].analysis).unwrap();
+        assert!(stored.get("preload_loads").is_none(), "an emptied sequence leaves no key: {stored}");
     }
 }

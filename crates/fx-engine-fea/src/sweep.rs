@@ -178,6 +178,15 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         WireAnalysisType::Harmonic { .. } => {
             point.max_displacement_m = summary.harmonic.as_ref().and_then(|h| finite(h.peak_amplitude_m));
         }
+        WireAnalysisType::DropTest { .. } => {
+            point.max_displacement_m = summary.drop_test.as_ref().and_then(|d| finite(d.peak_displacement_m));
+            point.max_von_mises_pa = summary.drop_test.as_ref().and_then(|d| finite(d.peak_von_mises_pa));
+        }
+        WireAnalysisType::RandomVibration { .. } => {
+            // The conservative 3σ peak response.
+            point.max_displacement_m = summary.psd.as_ref().and_then(|p| finite(p.max_disp_3sigma_m));
+            point.max_von_mises_pa = summary.psd.as_ref().and_then(|p| finite(p.max_von_mises_3sigma_pa));
+        }
         WireAnalysisType::Modal { .. } | WireAnalysisType::Buckle { .. } | WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => {}
     }
     point.first_freq_hz = summary

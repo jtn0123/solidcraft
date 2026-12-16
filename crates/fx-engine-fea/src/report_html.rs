@@ -21,13 +21,19 @@
 //! idealization is noted in the mesh settings. A SIMP topology optimization result (Phase 5D)
 //! adds a Topology Optimization section (target against achieved volume fraction, initial against
 //! final compliance and the stiffness gain, iterations and convergence, and an inline SVG
-//! compliance against iteration chart) in place of the static stress results.
+//! compliance against iteration chart) in place of the static stress results. An explicit
+//! drop test (Phase 5B) adds a Drop Test Results section (impact velocity, duration, peak stress,
+//! deceleration and contact force, energy balance and inline SVG energy and stress against time
+//! charts); a random vibration result adds a Random Vibration (PSD) Results section (input RMS,
+//! modes superposed, 1σ and 3σ displacement and stress, and inline SVG input PSD and modal RMS
+//! charts); a nonlinear study notes arc-length (Riks) control and a bolt preload sequence.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireFatigueSummary,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireDropHistoryPoint,
+    WireDropSummary, WireFatigueSummary, WirePsdSummary,
     WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
     WireModeInfo, WireNonlinearSummary, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
 };
@@ -280,13 +286,22 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     let is_harmonic = harmonic.is_some() || study.analysis.is_harmonic();
     let topology = sum.topology.as_ref();
     let is_topology = topology.is_some() || study.analysis.is_topology();
+    let drop_test = sum.drop_test.as_ref();
+    let is_drop = drop_test.is_some() || study.analysis.is_drop_test();
+    let psd = sum.psd.as_ref();
+    let is_psd = psd.is_some() || study.analysis.is_random_vibration();
     // A pure thermal result (steady or transient) carries no stress field (no stress,
     // displacement or safety factor).
     let pure_thermal = study.analysis.is_thermal() || is_transient;
     // Mode shapes, temperatures and harmonic amplitudes carry no static stress field to check.
     // A topology layout's penalized stresses are not a design check either.
-    let mode_result = modal.is_some() || buckling.is_some() || is_harmonic || is_topology;
-    let analysis_label = if is_topology {
+    // Drop test and random vibration stresses are dynamic peaks and statistics, not a static check.
+    let mode_result = modal.is_some() || buckling.is_some() || is_harmonic || is_topology || is_drop || is_psd;
+    let analysis_label = if is_drop {
+        "Explicit dynamics drop test"
+    } else if is_psd {
+        "Random vibration (PSD) analysis"
+    } else if is_topology {
         "Topology optimization (SIMP)"
     } else if is_transient {
         "Transient thermal analysis"
@@ -321,7 +336,17 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         html_escape(input.solidcraft_version)
     );
 
-    if is_topology {
+    if is_drop {
+        match drop_test {
+            Some(d) => drop_results(&mut out, sum, d),
+            None => out.push_str("<h2>Drop Test Results</h2>\n<p class=\"sub\">The worker reported no drop test results.</p>\n"),
+        }
+    } else if is_psd {
+        match psd {
+            Some(p) => psd_results(&mut out, study, sum, p),
+            None => out.push_str("<h2>Random Vibration (PSD) Results</h2>\n<p class=\"sub\">The worker reported no random vibration results.</p>\n"),
+        }
+    } else if is_topology {
         match topology {
             Some(t) => topology_results(&mut out, sum, t),
             None => out.push_str("<h2>Topology Optimization</h2>\n<p class=\"sub\">The worker reported no topology optimization results.</p>\n"),
@@ -470,7 +495,11 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
             out.push_str("</table>\n");
         }
     }
-    if !pure_thermal {
+    if is_drop {
+        drop_setup(&mut out, study);
+    } else if is_psd {
+        psd_setup(&mut out, study);
+    } else if !pure_thermal {
         mechanical_setup(&mut out, study, modal.is_some() && !is_harmonic, buckling.is_some() && !is_harmonic);
     }
     if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
@@ -480,12 +509,30 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Highest frequency of interest", &max_hz.map_or_else(|| "—".to_owned(), |f| format!("{} Hz", fmt_sig(f))));
         out.push_str("</table>\n");
     }
-    if let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search } = &study.analysis {
+    if let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search, arc_length, preload_loads } =
+        &study.analysis
+    {
         out.push_str("<h2>Nonlinear settings</h2>\n<table id=\"nonlinear-settings\">\n");
         row(&mut out, "Large deformation", if *nonlinear_geometry { "On (total Lagrangian)" } else { "Off (small displacement)" });
         row(&mut out, "First load increment", &format!("{}% of the load", fmt_sig(initial_increment * 100.0)));
         row(&mut out, "Most increments", &max_increments.to_string());
         row(&mut out, "Line search", if *line_search { "On" } else { "Off" });
+        match arc_length {
+            Some(arc) => row(
+                &mut out,
+                "Load control",
+                &format!(
+                    "Arc-length (Riks), {} constraint, stops at λ = {}",
+                    if arc.spherical { "spherical" } else { "cylindrical" },
+                    fmt_sig(arc.max_load_factor)
+                ),
+            ),
+            None => row(&mut out, "Load control", "Load increments (Newton–Raphson)"),
+        }
+        if !preload_loads.is_empty() {
+            row(&mut out, "Bolt preload loads", &preload_loads.join(", "));
+            row(&mut out, "Preload sequence", "Preloads ramp 0 → 100% over λ 0 → 0.5, then hold while the service loads ramp over λ 0.5 → 1");
+        }
         out.push_str("</table>\n");
     }
     if !study.contacts.is_empty() {
@@ -574,7 +621,14 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     row(&mut out, "Solve hash", &done.staleness.solve_hash);
     row(&mut out, "Result source", if done.cached { "Cache" } else { "Fresh solve" });
     out.push_str("</table>\n");
-    out.push_str(if is_topology {
+    out.push_str(if is_drop {
+        "<footer>Generated by SolidCraft FEA. Explicit central-difference dynamics onto a rigid floor with penalty contact: \
+         check the energy balance, the time step and the mesh before relying on these peaks.</footer>\n</main>\n</body>\n</html>\n"
+    } else if is_psd {
+        "<footer>Generated by SolidCraft FEA. Linear random vibration by modal superposition with constant modal damping \
+         (Gaussian response, 3σ = 3 × RMS): check the modes included and the damping ratio before relying on these \
+         numbers.</footer>\n</main>\n</body>\n</html>\n"
+    } else if is_topology {
         "<footer>Generated by SolidCraft FEA. SIMP topology optimization (optimality criteria, filtered sensitivities): the \
          layout is a concept for the load path, not a checked design. Model the part it suggests and verify it with a Static \
          study before relying on it.</footer>\n</main>\n</body>\n</html>\n"
@@ -916,6 +970,336 @@ pub fn frf_amplitude_svg(sweep: &[WireHarmonicPoint], peak_frequency_hz: f64) ->
             fmt_sig(p.frequency_hz)
         );
     }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// The drop test setup: the supports (usually none: the part falls freely), a note that loads
+/// are not used, and the drop settings.
+fn drop_setup(out: &mut String, study: &FeaStudy) {
+    let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
+    if !supports.is_empty() {
+        out.push_str("<h2>Supports</h2>\n");
+        item_rows(out, &supports);
+    }
+    out.push_str("<h2>Loads</h2>\n<p class=\"sub\">A drop test needs no loads: the part falls under gravity onto a rigid floor.</p>\n");
+    if let WireAnalysisType::DropTest {
+        drop_height_m,
+        initial_velocity_m_s,
+        floor_normal,
+        floor_offset_m,
+        floor_friction,
+        duration_s,
+        frames,
+        dt_scale,
+        nonlinear_geometry,
+    } = &study.analysis
+    {
+        out.push_str("<h2>Drop test settings</h2>\n<table id=\"drop-settings\">\n");
+        row(out, "Drop height", &format!("{} m", fmt_sig(*drop_height_m)));
+        if initial_velocity_m_s.iter().any(|v| *v != 0.0) {
+            row(out, "Extra initial velocity", &vec3(*initial_velocity_m_s, "m/s"));
+        }
+        row(out, "Floor normal", &vec3(*floor_normal, ""));
+        row(out, "Floor clearance", &mm(*floor_offset_m));
+        row(out, "Floor friction μ", &fmt_sig(*floor_friction));
+        row(out, "Simulated time", &ms(*duration_s));
+        row(out, "Output frames", &frames.to_string());
+        row(out, "Time-step fraction (of critical)", &fmt_sig(*dt_scale));
+        row(out, "Large deformation", if *nonlinear_geometry { "On (total Lagrangian)" } else { "Off (small displacement)" });
+        out.push_str("</table>\n");
+    }
+}
+
+/// The random vibration setup: the supports (the shaker mounts), a note that loads are not used,
+/// and the PSD settings with the breakpoint table.
+fn psd_setup(out: &mut String, study: &FeaStudy) {
+    let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
+    out.push_str("<h2>Supports</h2>\n");
+    item_rows(out, &supports);
+    out.push_str("<h2>Loads</h2>\n<p class=\"sub\">A random vibration study needs no loads: the base acceleration PSD drives the supports.</p>\n");
+    if let WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, log_log, max_modes } = &study.analysis {
+        out.push_str("<h2>Random vibration settings</h2>\n<table id=\"psd-settings\">\n");
+        row(out, "Base direction", &vec3(*direction, ""));
+        row(out, "Damping ratio ζ", &pct(*damping_ratio));
+        row(out, "Most modes", &max_modes.to_string());
+        row(out, "Interpolation", if *log_log { "Log–log" } else { "Linear" });
+        out.push_str("</table>\n");
+        out.push_str("<table class=\"grid num\" id=\"psd-table\"><tr><th>Frequency</th><th>PSD</th></tr>\n");
+        for [f, g2] in psd_table {
+            let _ = writeln!(out, "<tr><td>{}</td><td>{} g²/Hz</td></tr>", hz(*f), fmt_sig(*g2));
+        }
+        out.push_str("</table>\n");
+    }
+}
+
+/// Seconds as milliseconds.
+fn ms(t: f64) -> String {
+    format!("{} ms", fmt_sig(t * 1e3))
+}
+
+/// The Drop Test Results section: impact velocity, duration, peak stress, deceleration and
+/// contact force, the energy balance and the energy and stress against time charts.
+fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &WireDropSummary) {
+    let balance_ok = d.energy_balance_rel.is_finite() && d.energy_balance_rel <= DROP_ENERGY_BALANCE_WARN;
+    let _ = writeln!(
+        out,
+        "<div class=\"banner {}\" id=\"drop-summary\"><strong>Peak von Mises {}</strong> at an impact of {} m/s: peak deceleration {} g, \
+         peak floor force {} N, energy balance {}.</div>",
+        if balance_ok { "ok" } else { "warn" },
+        mpa(d.peak_von_mises_pa),
+        fmt_sig(d.impact_velocity_m_s),
+        fmt_sig(d.peak_deceleration_g),
+        fmt_sig(d.peak_contact_force_n),
+        pct(d.energy_balance_rel)
+    );
+    out.push_str("<h2>Drop Test Results</h2>\n<table id=\"drop-results\">\n");
+    row(out, "Impact velocity", &format!("{} m/s", fmt_sig(d.impact_velocity_m_s)));
+    row(out, "Duration", &ms(d.duration_s));
+    row(out, "Time increments", &d.increments.to_string());
+    row(out, "Smallest time increment", &format!("{} µs", fmt_sig(d.min_dt_s * 1e6)));
+    row(out, "Peak von Mises stress", &mpa(d.peak_von_mises_pa));
+    row(out, "Peak displacement", &mm(d.peak_displacement_m));
+    row(out, "Peak deceleration", &format!("{} g", fmt_sig(d.peak_deceleration_g)));
+    row(out, "Peak contact force", &format!("{} N", fmt_sig(d.peak_contact_force_n)));
+    row(out, "Energy balance error", &pct(d.energy_balance_rel));
+    row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if !balance_ok {
+        out.push_str(
+            "<p class=\"sub\">The energy balance error is above 5%: try a smaller time-step fraction or a finer mesh before trusting the peaks.</p>\n",
+        );
+    }
+    if !d.history.is_empty() {
+        out.push_str("<p class=\"sub\">Kinetic (blue) and internal strain (red) energy against time:</p>\n");
+        out.push_str(&drop_energy_svg(&d.history));
+        out.push_str("<p class=\"sub\">Peak von Mises stress against time:</p>\n");
+        out.push_str(&drop_stress_svg(&d.history));
+    }
+}
+
+/// Energy balance error above which a drop test result is flagged.
+pub const DROP_ENERGY_BALANCE_WARN: f64 = 0.05;
+
+/// One series of a [`time_series_svg`] chart: its CSS class, colour and `(x, y)` points.
+struct Series<'a> {
+    class: &'a str,
+    colour: &'a str,
+    points: Vec<(f64, f64)>,
+}
+
+/// Inline SVG line chart of one or more series sharing linear axes from 0, labelled with
+/// `x_unit` and `y_unit`.
+fn time_series_svg(id: &str, aria: &str, x_unit: &str, y_unit: &str, series: &[Series<'_>]) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let all = || series.iter().flat_map(|s| s.points.iter());
+    let x_max = all().map(|p| finite(p.0).max(0.0)).fold(0.0, f64::max);
+    let y_max = all().map(|p| finite(p.1).max(0.0)).fold(0.0, f64::max);
+    let x_span = if x_max > 0.0 { x_max } else { 1.0 };
+    let y_span = if y_max > 0.0 { y_max } else { 1.0 };
+    let x_at = |x: f64| left + finite(x).clamp(0.0, x_span) / x_span * (w - left - right);
+    let y_at = |y: f64| base - finite(y).clamp(0.0, y_span) / y_span * (base - top);
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"{}\" id=\"{}\">\n",
+        html_escape(aria),
+        html_escape(id)
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {y_unit}</text>", left - 4.0, top + 4.0, fmt_sig(y_max));
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0, base);
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {x_unit}</text>", w - right, base + 16.0, fmt_sig(x_max));
+    for s in series {
+        let pts: Vec<String> = s.points.iter().map(|p| format!("{:.1},{:.1}", x_at(p.0), y_at(p.1))).collect();
+        let _ = writeln!(svg, "<polyline class=\"{}\" points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>", s.class, pts.join(" "), s.colour);
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Inline SVG chart of the kinetic (blue) and internal (red) energy in J against time in ms.
+#[must_use]
+pub fn drop_energy_svg(history: &[WireDropHistoryPoint]) -> String {
+    let kinetic = history.iter().map(|p| (p.time_s * 1e3, p.kinetic_energy_j)).collect();
+    let internal = history.iter().map(|p| (p.time_s * 1e3, p.internal_energy_j)).collect();
+    time_series_svg(
+        "drop-energy",
+        "Kinetic and internal energy against time",
+        "ms (time)",
+        "J",
+        &[Series { class: "kinetic", colour: "#1565c0", points: kinetic }, Series { class: "internal", colour: "#c62828", points: internal }],
+    )
+}
+
+/// Inline SVG chart of the peak von Mises stress in MPa against time in ms.
+#[must_use]
+pub fn drop_stress_svg(history: &[WireDropHistoryPoint]) -> String {
+    let stress = history.iter().map(|p| (p.time_s * 1e3, p.max_von_mises_pa * 1e-6)).collect();
+    time_series_svg("drop-stress", "Peak von Mises stress against time", "ms (time)", "MPa", &[Series {
+        class: "stress",
+        colour: "#6a1b9a",
+        points: stress,
+    }])
+}
+
+/// The Random Vibration (PSD) Results section: the input RMS, the modes superposed, the 1σ and
+/// 3σ displacement and stress, and the input PSD and modal RMS charts.
+fn psd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, p: &WirePsdSummary) {
+    let _ = writeln!(
+        out,
+        "<div class=\"banner ok\" id=\"psd-summary\"><strong>3σ peak von Mises {}</strong> (1σ RMS {}) under {} g RMS base input, {} \
+         mode{} superposed.</div>",
+        mpa(p.max_von_mises_3sigma_pa),
+        mpa(p.max_von_mises_1sigma_pa),
+        fmt_sig(p.input_rms_g),
+        p.modes_used,
+        if p.modes_used == 1 { "" } else { "s" }
+    );
+    out.push_str("<h2>Random Vibration (PSD) Results</h2>\n<table id=\"psd-results\">\n");
+    row(out, "Input RMS acceleration", &format!("{} g", fmt_sig(p.input_rms_g)));
+    row(out, "Base direction", &vec3(p.direction, ""));
+    row(out, "Modes superposed", &p.modes_used.to_string());
+    row(out, "Max displacement (1σ RMS)", &mm(p.max_disp_1sigma_m));
+    row(out, "Max displacement (3σ peak)", &mm(p.max_disp_3sigma_m));
+    row(out, "Max von Mises stress (1σ RMS)", &mpa(p.max_von_mises_1sigma_pa));
+    row(out, "Max von Mises stress (3σ peak)", &mpa(p.max_von_mises_3sigma_pa));
+    if let Some(y) = study.material.yield_pa.filter(|y| y.is_finite() && *y > 0.0)
+        && p.max_von_mises_3sigma_pa.is_finite()
+        && p.max_von_mises_3sigma_pa > 0.0
+    {
+        row(out, "3σ safety factor against yield", &fmt_sig(y / p.max_von_mises_3sigma_pa));
+    }
+    row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
+    row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
+    out.push_str("</table>\n");
+    if let WireAnalysisType::RandomVibration { psd_table, .. } = &study.analysis
+        && psd_table.len() >= 2
+    {
+        out.push_str("<p class=\"sub\">Input acceleration PSD (g²/Hz against Hz, log–log axes):</p>\n");
+        out.push_str(&psd_spectrum_svg(psd_table));
+    }
+    if !p.modal_frequencies_hz.is_empty() && !p.modal_rms.is_empty() {
+        out.push_str("<p class=\"sub\">RMS response of each superposed mode against its natural frequency:</p>\n");
+        out.push_str(&modal_rms_svg(&p.modal_frequencies_hz, &p.modal_rms));
+    }
+}
+
+/// Base-10 logarithm for chart placement only, from the float's exponent and an `atanh` series
+/// of its mantissa (plain arithmetic, so the same bits on every platform). `None` for values
+/// that are not finite and positive.
+fn chart_log10(v: f64) -> Option<f64> {
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    let mut m = v;
+    let mut e = 0.0;
+    while m >= 2.0 {
+        m *= 0.5;
+        e += 1.0;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1.0;
+    }
+    // ln(m) = 2 atanh((m - 1) / (m + 1)), |z| <= 1/3.
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let (mut term, mut sum) = (z, 0.0);
+    for k in 0..12 {
+        sum += term / f64::from(2 * k + 1);
+        term *= z2;
+    }
+    const LN_2: f64 = std::f64::consts::LN_2;
+    const LN_10: f64 = std::f64::consts::LN_10;
+    Some((2.0 * sum + e * LN_2) / LN_10)
+}
+
+/// Inline SVG log–log chart of the input acceleration PSD breakpoints (g²/Hz against Hz). Points
+/// at 0 Hz or 0 g²/Hz cannot sit on log axes and are left out.
+#[must_use]
+pub fn psd_spectrum_svg(table: &[[f64; 2]]) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
+    let pts: Vec<(f64, f64, f64, f64)> =
+        table.iter().filter_map(|[f, g]| Some((chart_log10(*f)?, chart_log10(*g)?, *f, *g))).collect();
+    let (fx_lo, fx_hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+    let (gy_lo, gy_hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+    let (fx_lo, fx_hi) = if fx_lo.is_finite() && fx_hi > fx_lo { (fx_lo, fx_hi) } else { (0.0, 1.0) };
+    let (gy_lo, gy_hi) = if gy_lo.is_finite() && gy_hi > gy_lo { (gy_lo, gy_hi) } else if gy_lo.is_finite() { (gy_lo - 0.5, gy_lo + 0.5) } else { (0.0, 1.0) };
+    let x_at = |lx: f64| left + (lx - fx_lo) / (fx_hi - fx_lo) * (w - left - right);
+    let y_at = |ly: f64| base - (ly - gy_lo) / (gy_hi - gy_lo) * (base - top);
+    let label = |vals: &[(f64, f64, f64, f64)], pick: fn(&(f64, f64, f64, f64)) -> f64, max: bool| {
+        let v = vals.iter().map(pick).fold(if max { f64::NEG_INFINITY } else { f64::INFINITY }, if max { f64::max } else { f64::min });
+        fmt_sig(v)
+    };
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Input acceleration PSD against frequency\" id=\"psd-spectrum\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    if !pts.is_empty() {
+        let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, top + 4.0, label(&pts, |p| p.3, true));
+        let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, base, label(&pts, |p| p.3, false));
+        let _ = writeln!(svg, "<text x=\"{left:.1}\" y=\"{:.1}\" font-size=\"11\">{} Hz</text>", base + 16.0, label(&pts, |p| p.2, false));
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} Hz (frequency)</text>",
+            w - right,
+            base + 16.0,
+            label(&pts, |p| p.2, true)
+        );
+    }
+    let line: Vec<String> = pts.iter().map(|p| format!("{:.1},{:.1}", x_at(p.0), y_at(p.1))).collect();
+    let _ = writeln!(svg, "<polyline points=\"{}\" fill=\"none\" stroke=\"#ef6c00\" stroke-width=\"2\"/>", line.join(" "));
+    for p in &pts {
+        let _ = writeln!(svg, "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"#ef6c00\"/>", x_at(p.0), y_at(p.1));
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Inline SVG bar chart of each superposed mode's RMS response (normalised to the largest),
+/// one bar per mode labelled with its frequency.
+#[must_use]
+pub fn modal_rms_svg(frequencies_hz: &[f64], modal_rms: &[f64]) -> String {
+    let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
+    let n = frequencies_hz.len().min(modal_rms.len());
+    let finite = |v: f64| if v.is_finite() { v.abs() } else { 0.0 };
+    let r_max = modal_rms.iter().take(n).map(|r| finite(*r)).fold(0.0, f64::max);
+    let r_span = if r_max > 0.0 { r_max } else { 1.0 };
+    let slot = (w - left - right) / n.max(1) as f64;
+    let bar = (slot * 0.7).max(1.0);
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" \
+         aria-label=\"Modal RMS response by mode\" id=\"psd-modal-rms\">\n"
+    );
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
+    let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">100%</text>", left - 4.0, top + 4.0);
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0, base);
+    for (i, (f, r)) in frequencies_hz.iter().zip(modal_rms).take(n).enumerate() {
+        let height = finite(*r) / r_span * (base - top);
+        let x = left + i as f64 * slot + (slot - bar) * 0.5;
+        let _ = writeln!(
+            svg,
+            "<rect class=\"mode\" x=\"{x:.1}\" y=\"{:.1}\" width=\"{bar:.1}\" height=\"{height:.1}\" fill=\"#00838f\"><title>{} Hz</title></rect>",
+            base - height,
+            fmt_sig(*f)
+        );
+        if n <= 12 {
+            let _ = writeln!(
+                svg,
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" text-anchor=\"middle\">{}</text>",
+                x + bar * 0.5,
+                base + 14.0,
+                fmt_sig(*f)
+            );
+        }
+    }
+    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">Hz (mode)</text>", w - right, base + 30.0);
     svg.push_str("</svg>\n");
     svg
 }
@@ -2199,6 +2583,8 @@ mod tests {
             initial_increment: 0.25,
             max_increments: 40,
             line_search: true,
+            arc_length: None,
+            preload_loads: Vec::new(),
         };
         st.material.hardening_modulus_pa = Some(2e9);
         st.contacts = vec![fx_fea_types::WireContact {
@@ -2539,5 +2925,188 @@ mod tests {
         let svg = compliance_history_svg(&[f64::NAN, f64::INFINITY, -1.0, 0.0]);
         assert!(svg.contains("<polyline") && !svg.contains("NaN") && !svg.contains("inf"));
         assert!(compliance_history_svg(&[]).contains("</svg>"));
+    }
+
+    fn drop_history() -> Vec<WireDropHistoryPoint> {
+        let p = |t: f64, s: f64, ke: f64, ie: f64, f: f64| WireDropHistoryPoint {
+            time_s: t,
+            max_displacement_m: 1e-5,
+            max_von_mises_pa: s,
+            kinetic_energy_j: ke,
+            internal_energy_j: ie,
+            contact_force_n: f,
+        };
+        vec![p(0.0, 0.0, 1.0, 0.0, 0.0), p(0.001, 180e6, 0.2, 0.75, 3200.0), p(0.002, 40e6, 0.6, 0.35, 0.0)]
+    }
+
+    #[test]
+    fn drop_report_shows_peaks_energy_balance_and_time_charts_instead_of_static_stress() {
+        let mut st = study();
+        st.analysis = WireAnalysisType::drop_test_default();
+        let mut done = completed();
+        done.summary.drop_test = Some(WireDropSummary {
+            impact_velocity_m_s: 4.43,
+            duration_s: 0.002,
+            increments: 1200,
+            min_dt_s: 1.6e-6,
+            peak_von_mises_pa: 180e6,
+            peak_displacement_m: 4e-5,
+            peak_contact_force_n: 3200.0,
+            peak_deceleration_g: 410.0,
+            energy_balance_rel: 0.012,
+            history: drop_history(),
+        });
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Explicit dynamics drop test",
+            "<h2>Drop Test Results</h2>",
+            "banner ok\" id=\"drop-summary\"",
+            "Peak von Mises 180 MPa",
+            "4.43 m/s",
+            "Duration</th><td>2 ms",
+            "410 g",
+            "3200 N",
+            "Energy balance error</th><td>1.2%",
+            "id=\"drop-energy\"",
+            "class=\"kinetic\"",
+            "class=\"internal\"",
+            "id=\"drop-stress\"",
+            "2 ms (time)",
+            "<h2>Drop test settings</h2>",
+            "Drop height</th><td>1 m",
+            "Floor clearance</th><td>0.5 mm",
+            "A drop test needs no loads",
+            "Explicit central-difference dynamics",
+        ] {
+            assert!(html.contains(needle), "drop report lacks `{needle}`");
+        }
+        for absent in ["Stress-jump error indicator", "id=\"sf-withheld\"", "Linear elastic, small-displacement analysis", "<td>Pull</td>"] {
+            assert!(!html.contains(absent), "drop report shows `{absent}`");
+        }
+        // A poor energy balance warns; no history draws no chart; no block says so.
+        if let Some(d) = done.summary.drop_test.as_mut() {
+            d.energy_balance_rel = 0.2;
+            d.history.clear();
+        }
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("banner warn\" id=\"drop-summary\"") && html.contains("energy balance error is above 5%"));
+        assert!(!html.contains("id=\"drop-energy\""));
+        done.summary.drop_test = None;
+        assert!(render_html_report(&input(&st, &done, None, &info)).contains("The worker reported no drop test results"));
+        // Hostile histories never panic and never print NaN.
+        let mut bad = drop_history();
+        bad[1].kinetic_energy_j = f64::NAN;
+        bad[2].time_s = f64::INFINITY;
+        bad[0].max_von_mises_pa = -5.0;
+        for svg in [drop_energy_svg(&bad), drop_stress_svg(&bad), drop_energy_svg(&[])] {
+            assert!(svg.contains("</svg>") && !svg.contains("NaN") && !svg.contains("inf"), "{svg}");
+        }
+    }
+
+    #[test]
+    fn psd_report_shows_sigma_levels_spectrum_and_modal_rms_instead_of_static_stress() {
+        let mut st = study();
+        st.analysis = WireAnalysisType::RandomVibration {
+            direction: [0.0, 0.0, 1.0],
+            damping_ratio: 0.02,
+            psd_table: vec![[20.0, 0.0053], [150.0, 0.04], [1000.0, 0.04], [2000.0, 0.01]],
+            log_log: true,
+            max_modes: 15,
+        };
+        let mut done = completed();
+        done.summary.psd = Some(WirePsdSummary {
+            direction: [0.0, 0.0, 1.0],
+            modes_used: 3,
+            input_rms_g: 6.06,
+            max_disp_1sigma_m: 1e-5,
+            max_disp_3sigma_m: 3e-5,
+            max_von_mises_1sigma_pa: 20e6,
+            max_von_mises_3sigma_pa: 60e6,
+            modal_frequencies_hz: vec![120.0, 480.0, 910.0],
+            modal_rms: vec![1e-5, 2e-6, 4e-7],
+        });
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Random vibration (PSD) analysis",
+            "<h2>Random Vibration (PSD) Results</h2>",
+            "id=\"psd-summary\"",
+            "3σ peak von Mises 60 MPa",
+            "1σ RMS 20 MPa",
+            "6.06 g RMS",
+            "3 modes superposed",
+            "Max displacement (1σ RMS)</th><td>0.01 mm",
+            "Max displacement (3σ peak)</th><td>0.03 mm",
+            "3σ safety factor against yield</th><td>4.1667",
+            "id=\"psd-spectrum\"",
+            "id=\"psd-modal-rms\"",
+            "class=\"mode\"",
+            "910 Hz",
+            "<h2>Random vibration settings</h2>",
+            "id=\"psd-table\"",
+            "0.0053 g²/Hz",
+            "Log–log",
+            "base acceleration PSD drives the supports",
+            "modal superposition",
+        ] {
+            assert!(html.contains(needle), "PSD report lacks `{needle}`");
+        }
+        for absent in ["Stress-jump error indicator", "Linear elastic, small-displacement analysis"] {
+            assert!(!html.contains(absent), "PSD report shows `{absent}`");
+        }
+        done.summary.psd = None;
+        assert!(render_html_report(&input(&st, &done, None, &info)).contains("The worker reported no random vibration results"));
+        // Hostile spectra and modal lists never panic and never print NaN.
+        for svg in [
+            psd_spectrum_svg(&[[0.0, 0.01], [f64::NAN, 1.0], [100.0, -1.0], [200.0, f64::INFINITY]]),
+            psd_spectrum_svg(&[[20.0, 0.01]]),
+            modal_rms_svg(&[1.0, f64::NAN], &[f64::INFINITY, 2.0, 3.0]),
+            modal_rms_svg(&[], &[]),
+        ] {
+            assert!(svg.contains("</svg>") && !svg.contains("NaN") && !svg.contains("inf"), "{svg}");
+        }
+    }
+
+    #[test]
+    fn chart_log10_matches_powers_of_ten_and_refuses_non_positive() {
+        for (v, want) in [(1.0, 0.0), (10.0, 1.0), (1e-3, -3.0), (2000.0, 3.301_029_995_663_981), (0.04, -1.397_940_008_672_037_6)] {
+            let got = chart_log10(v).unwrap();
+            assert!((got - want).abs() < 1e-9, "log10({v}) = {got}, want {want}");
+        }
+        for v in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(chart_log10(v), None);
+        }
+    }
+
+    #[test]
+    fn nonlinear_report_notes_arc_length_and_bolt_preload() {
+        let mut st = study();
+        st.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.1,
+            max_increments: 60,
+            line_search: false,
+            arc_length: Some(fx_fea_types::WireArcLength { spherical: true, max_load_factor: 2.5 }),
+            preload_loads: Vec::new(),
+        };
+        let done = completed();
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("Arc-length (Riks), spherical constraint, stops at λ = 2.5"), "riks not noted");
+        st.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.25,
+            max_increments: 40,
+            line_search: false,
+            arc_length: None,
+            preload_loads: vec!["Pull".into()],
+        };
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in ["Load increments (Newton–Raphson)", "Bolt preload loads</th><td>Pull", "Preloads ramp 0 → 100% over λ 0 → 0.5"] {
+            assert!(html.contains(needle), "preload report lacks `{needle}`");
+        }
+        st.analysis = WireAnalysisType::nonlinear_default();
+        assert!(!render_html_report(&input(&st, &done, None, &info)).contains("Bolt preload"));
     }
 }

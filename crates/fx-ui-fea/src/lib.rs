@@ -100,6 +100,10 @@ pub enum StudyKind {
     Harmonic,
     /// SIMP topology optimization: where material carries the load, at a kept volume fraction.
     Topology,
+    /// Explicit dynamics drop test: the part falls onto a rigid floor, stress over time.
+    DropTest,
+    /// Random vibration: the 1σ (RMS) and 3σ response to a base acceleration PSD.
+    RandomPsd,
 }
 
 impl StudyKind {
@@ -114,6 +118,8 @@ impl StudyKind {
         StudyKind::TransientThermal,
         StudyKind::Harmonic,
         StudyKind::Topology,
+        StudyKind::DropTest,
+        StudyKind::RandomPsd,
     ];
 
     /// The kind of `analysis`.
@@ -129,6 +135,8 @@ impl StudyKind {
             WireAnalysisType::TransientThermal { .. } => StudyKind::TransientThermal,
             WireAnalysisType::Harmonic { .. } => StudyKind::Harmonic,
             WireAnalysisType::TopologyOpt { .. } => StudyKind::Topology,
+            WireAnalysisType::DropTest { .. } => StudyKind::DropTest,
+            WireAnalysisType::RandomVibration { .. } => StudyKind::RandomPsd,
         }
     }
 
@@ -145,6 +153,8 @@ impl StudyKind {
             StudyKind::TransientThermal => 6,
             StudyKind::Harmonic => 7,
             StudyKind::Topology => 8,
+            StudyKind::DropTest => 9,
+            StudyKind::RandomPsd => 10,
         }
     }
 
@@ -178,6 +188,8 @@ impl StudyKind {
                 log_spacing: false,
             },
             StudyKind::Topology => WireAnalysisType::topology_default(),
+            StudyKind::DropTest => WireAnalysisType::drop_test_default(),
+            StudyKind::RandomPsd => WireAnalysisType::random_vibration_default(DEFAULT_PSD_TABLE.to_vec()),
         }
     }
 
@@ -196,6 +208,8 @@ pub const DEFAULT_TRANSIENT_DT_S: f64 = 10.0;
 pub const DEFAULT_HARMONIC_START_HZ: f64 = 10.0;
 /// A new harmonic study's last frequency.
 pub const DEFAULT_HARMONIC_STOP_HZ: f64 = 1000.0;
+/// A new random vibration study's input: a flat 0.01 g²/Hz from 20 to 2000 Hz.
+pub const DEFAULT_PSD_TABLE: [[f64; 2]; 2] = [[20.0, 0.01], [2000.0, 0.01]];
 
 /// A copy of one setup item being edited in place in the panel; Save sends it back with
 /// `sim.study.update`, Cancel drops it.
@@ -1068,12 +1082,38 @@ impl State {
         self.last_result.as_ref().is_some_and(is_topology_solve)
     }
 
+    /// The results on screen are an explicit dynamics drop test (one frame per output time).
+    #[must_use]
+    pub fn is_drop_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_drop_solve)
+    }
+
+    /// The results on screen are a random vibration (PSD) solve: frame 0 the 1σ (RMS) response,
+    /// frame 1 the 3σ peak. Its frames are statistics, not a sequence: nothing plays them.
+    #[must_use]
+    pub fn is_psd_result(&self) -> bool {
+        self.last_result.as_ref().is_some_and(is_psd_solve)
+    }
+
     /// The results on screen are a series of physical frames the scrubber steps through: a
-    /// nonlinear solve's increments, a transient solve's times, a harmonic solve's frequencies
-    /// or a topology optimization's iterations.
+    /// nonlinear solve's increments, a transient solve's times, a harmonic solve's frequencies,
+    /// a topology optimization's iterations or a drop test's output times; also a random
+    /// vibration solve's 1σ and 3σ frames, picked by their toggle (never played).
     #[must_use]
     pub fn is_frame_series_result(&self) -> bool {
-        self.is_nonlinear_result() || self.is_transient_result() || self.is_harmonic_result() || self.is_topology_result()
+        self.is_nonlinear_result()
+            || self.is_transient_result()
+            || self.is_harmonic_result()
+            || self.is_topology_result()
+            || self.is_drop_result()
+            || self.is_psd_result()
+    }
+
+    /// How many frames Play steps through (0 for none): every frame of a frame series but a
+    /// random vibration solve's two statistics.
+    #[must_use]
+    pub fn playable_frame_count(&self) -> usize {
+        if self.is_psd_result() { 0 } else { self.increment_frame_count() }
     }
 
     /// How many frames a frame-series result on screen carries (0 otherwise): converged
@@ -1086,12 +1126,19 @@ impl State {
         self.mode_frame_count()
     }
 
-    /// The frame a frame-series result opens on: a harmonic solve's resonance peak, else the
-    /// last frame (the final increment or the end time).
+    /// The frame a frame-series result opens on: a harmonic solve's resonance peak, a drop
+    /// test's peak stress, a random vibration solve's 3σ peak, else the last frame (the final
+    /// increment or the end time).
     #[must_use]
     pub fn default_increment_idx(&self) -> usize {
         let last = self.increment_frame_count().saturating_sub(1);
         let Some(res) = self.last_result.as_ref() else { return last };
+        if let Some(d) = res.summary.drop_test.as_ref() {
+            return res.surface_field.as_ref().map_or(last, |sf| drop_peak_frame(d, sf).min(last));
+        }
+        if res.summary.psd.is_some() {
+            return fx_fea_types::PSD_FRAME_3SIGMA.min(last);
+        }
         match (&res.summary.harmonic, &res.surface_field) {
             (Some(h), Some(sf)) => fx_engine_fea::export_vtu::harmonic_peak_frame(h, sf).map_or(last, |k| k.min(last)),
             _ => last,
@@ -1131,7 +1178,11 @@ impl State {
     pub fn section_cap_field(&self) -> Option<&fx_fea_types::WireVolumeField> {
         let res = self.last_result.as_ref()?;
         let volume = res.volume_field.as_deref()?;
-        if self.is_mode_result() || self.is_harmonic_result() || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available) {
+        if self.is_mode_result()
+            || self.is_harmonic_result()
+            || self.is_psd_result()
+            || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available)
+        {
             return None;
         }
         let final_frame = !self.is_frame_series_result() || self.active_increment_idx() + 1 >= self.increment_frame_count();
@@ -1155,6 +1206,15 @@ impl State {
         let present =
             self.last_result.as_ref().and_then(|r| r.surface_field.as_ref()).is_some_and(|sf| overlay::quantity_available(sf, frame, self.quantity));
         if present { self.quantity } else { fallback }
+    }
+
+    /// The drop test history point the shown frame stands for (surface frame `k` is history
+    /// point `k`).
+    #[must_use]
+    pub fn active_drop_history_index(&self) -> Option<usize> {
+        let drop = self.last_result.as_ref()?.summary.drop_test.as_ref()?;
+        let idx = self.active_increment_idx();
+        (idx < drop.history.len()).then_some(idx)
     }
 
     /// The history point the shown increment frame of a nonlinear result stands for.
@@ -1211,7 +1271,7 @@ impl State {
     pub fn is_animatable_result(&self) -> bool {
         (self.is_mode_result() && self.mode_frame_count() > 0)
             || self.is_load_ramp_result()
-            || self.increment_frame_count() > 1
+            || self.playable_frame_count() > 1
             || (self.harmonic_vibrate && self.is_harmonic_result() && self.mode_frame_count() > 0)
     }
 
@@ -1227,6 +1287,14 @@ impl State {
         }
         if self.is_harmonic_result() {
             // One scale for every frequency (the resonance peak's), so the response grows towards it.
+            return overlay::auto_deform_scale_physical(sf, self.default_increment_idx());
+        }
+        if self.is_drop_result() {
+            // A drop test moves the whole part: true scale shows the fall and the squash as they are.
+            return DROP_DEFORM_SCALE;
+        }
+        if self.is_psd_result() {
+            // One scale for both statistics (the 3σ peak's), so 1σ shows a third of it.
             return overlay::auto_deform_scale_physical(sf, self.default_increment_idx());
         }
         auto_deform_scale(sf)
@@ -1350,7 +1418,8 @@ impl State {
         let was_nonlinear = self.is_nonlinear_result();
         let (was_transient, was_harmonic) = (self.is_transient_result(), self.is_harmonic_result());
         let was_topology = self.is_topology_result();
-        let was_series = was_nonlinear || was_transient || was_harmonic || was_topology;
+        let (was_drop, was_psd) = (self.is_drop_result(), self.is_psd_result());
+        let was_series = was_nonlinear || was_transient || was_harmonic || was_topology || was_drop || was_psd;
         if is_topology_solve(completed) {
             // A topology result opens on its final layout, paused, coloured by density with
             // Isolate on (only the material past the solid threshold keeps its colour), undeformed.
@@ -1421,6 +1490,34 @@ impl State {
             }
             if !was_harmonic || !self.quantity.is_displacement() {
                 self.quantity = ResultQuantity::DisplacementMagMm;
+                self.scale_mode = ScaleMode::Auto;
+            }
+            return;
+        }
+        if is_drop_solve(completed) || is_psd_solve(completed) {
+            // A drop test opens on its peak stress frame at true scale, a random vibration solve
+            // on its 3σ peak (both paused), coloured by von Mises stress.
+            let drop = is_drop_solve(completed);
+            let was_same_kind = if drop { was_drop } else { was_psd };
+            if fresh || !same_study || !was_same_kind || self.anim_was_reset {
+                self.active_increment = None;
+                self.increment_clock = 0.0;
+                self.anim_playing = false;
+                self.anim_last_time = None;
+                self.anim_was_reset = false;
+                self.harmonic_vibrate = false;
+                self.anim_phase = STATIC_REST_PHASE;
+                self.deform_scale = if drop {
+                    DROP_DEFORM_SCALE
+                } else {
+                    overlay::auto_deform_scale_physical(sf, fx_fea_types::PSD_FRAME_3SIGMA.min(sf.frames.len().saturating_sub(1)))
+                };
+            }
+            let quantity_gone = self.quantity.is_thermal()
+                || self.quantity.is_topology()
+                || (self.quantity.is_field_gated() && !(0..sf.frames.len()).any(|k| overlay::quantity_available(sf, FrameSel::increment(k), self.quantity)));
+            if was_modal || was_harmonic || quantity_gone || (!same_study && !was_same_kind) {
+                self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.scale_mode = ScaleMode::Auto;
             }
             return;
@@ -2198,6 +2295,26 @@ pub fn study_readiness(study: &FeaStudy, density_kg_m3: Option<f64>) -> Result<(
             }
             return Ok(());
         }
+        WireAnalysisType::DropTest { .. } => {
+            // The floor stops the part: no supports or loads are needed, only its mass.
+            if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) {
+                return Err(format!("Drop test `{}` needs solid bodies (no shells)", study.name));
+            }
+            if !has_density {
+                return Err(format!("Drop test `{}` needs a material with a positive density", study.name));
+            }
+            return Ok(());
+        }
+        WireAnalysisType::RandomVibration { .. } => {
+            // The base excitation enters through the supports.
+            if !study.constraints.iter().any(|c| !c.is_thermal()) {
+                return Err(format!("Random vibration study `{}` needs at least one support (where the base shakes the part)", study.name));
+            }
+            if !has_density {
+                return Err(format!("Random vibration study `{}` needs a material with a positive density", study.name));
+            }
+            return Ok(());
+        }
         WireAnalysisType::Static => {}
     }
     if !has_structural_setup(study) {
@@ -2274,6 +2391,34 @@ fn is_nonlinear_solve(completed: &CompletedSolve) -> bool {
     completed.summary.nonlinear.is_some()
 }
 
+/// Whether `completed` is an explicit dynamics drop test (its frames are output times).
+fn is_drop_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.drop_test.is_some()
+}
+
+/// Whether `completed` is a random vibration solve (frame 0 the 1σ response, frame 1 the 3σ).
+fn is_psd_solve(completed: &CompletedSolve) -> bool {
+    completed.summary.psd.is_some()
+}
+
+/// The deformation scale a drop test opens with: true scale.
+pub const DROP_DEFORM_SCALE: f32 = 1.0;
+
+/// The surface frame of a drop test's largest stress: the frame with the largest von Mises
+/// value when the frames carry that field, else the history's peak point, else the last frame.
+#[must_use]
+pub fn drop_peak_frame(drop: &fx_fea_types::WireDropSummary, field: &fx_fea_types::WireSurfaceField) -> usize {
+    let last = field.frames.len().saturating_sub(1);
+    let peak = (0..field.frames.len())
+        .filter_map(|k| field.field(k, fx_fea_types::FIELD_VON_MISES_AVG).map(|f| (k, f.max_val)))
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((k, _)) = peak {
+        return k;
+    }
+    drop.peak_stress_index().map_or(last, |k| k.min(last))
+}
+
 /// The load factor λ in a nonlinear increment frame's label (`λ = 0.25`).
 #[must_use]
 pub fn frame_load_factor(label: &str) -> Option<f64> {
@@ -2344,7 +2489,7 @@ pub fn animation_active(st: &State) -> bool {
     let animatable = (st.is_mode_result() && st.mode_frame_count() > 0)
         || (st.is_load_ramp_result() && st.deform_scale.abs() > 1e-9)
         || (st.harmonic_vibrate && st.is_harmonic_result() && st.mode_frame_count() > 0 && st.deform_scale.abs() > 1e-9)
-        || (!(st.harmonic_vibrate && st.is_harmonic_result()) && st.increment_frame_count() > 1);
+        || (!(st.harmonic_vibrate && st.is_harmonic_result()) && st.playable_frame_count() > 1);
     st.anim_playing && st.show_overlay && st.is_overlay_valid() && animatable
 }
 
@@ -2371,7 +2516,7 @@ fn tick_animation(st: &mut State, ctx: &egui::Context) {
 /// Advance a frame-series result's playback by `steps` frames (fractions accumulate), wrapping
 /// from the last frame back to the first. Only whole steps redraw.
 fn step_increments(st: &mut State, steps: f32) {
-    let frames = st.increment_frame_count();
+    let frames = st.playable_frame_count();
     if frames < 2 || !steps.is_finite() || steps <= 0.0 {
         return;
     }
@@ -2928,6 +3073,8 @@ pub(crate) mod tests_support {
                 fatigue: None,
                 volume_field_file: None,
                 topology: None,
+                drop_test: None,
+                psd: None,
                 nonlinear: None,
                 transient_thermal: None,
                 harmonic: None,
@@ -3360,6 +3507,125 @@ pub(crate) mod tests_support {
         let mut st = armed_state(session, study_id, body);
         st.last_result = None;
         let done = sample_completed_topology(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A drop test field of the sample bar: five output times (0 … 2 ms) labelled the way the
+    /// worker labels them, the bar moving down and squashing; the largest stress is in frame 2
+    /// (the history's own peak is put at frame 3, so a test can tell the two apart).
+    pub(crate) fn sample_drop_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |k: u32, peak_mpa: f32| {
+            let dz = -1e-4 * k as f32;
+            SurfaceFrame {
+                label: format!("t = {:.4} s", 5e-4 * f64::from(k)),
+                displacements_m: vec![[0.0, 0.0, dz]; 4],
+                max_displacement_m: dz.abs(),
+                fields: vec![
+                    node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![peak_mpa * 0.2e6, peak_mpa * 1e6, peak_mpa * 0.5e6, peak_mpa * 0.7e6]),
+                    node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![dz.abs(); 4]),
+                ],
+            }
+        };
+        sf.frames = vec![frame(0, 0.0), frame(1, 40.0), frame(2, 120.0), frame(3, 90.0), frame(4, 30.0)];
+        sf
+    }
+
+    pub(crate) fn sample_drop_summary() -> fx_fea_types::WireDropSummary {
+        let point = |k: u32, mpa: f64, ke: f64, ie: f64, force: f64| fx_fea_types::WireDropHistoryPoint {
+            time_s: 5e-4 * f64::from(k),
+            max_displacement_m: 1e-4 * f64::from(k),
+            max_von_mises_pa: mpa * 1e6,
+            kinetic_energy_j: ke,
+            internal_energy_j: ie,
+            contact_force_n: force,
+        };
+        fx_fea_types::WireDropSummary {
+            impact_velocity_m_s: 4.43,
+            duration_s: 2e-3,
+            increments: 812,
+            min_dt_s: 2.4e-6,
+            peak_von_mises_pa: 125e6,
+            peak_displacement_m: 4e-4,
+            peak_contact_force_n: 5400.0,
+            peak_deceleration_g: 870.0,
+            energy_balance_rel: 0.012,
+            history: vec![
+                point(0, 0.0, 0.27, 0.0, 0.0),
+                point(1, 40.0, 0.2, 0.06, 2100.0),
+                point(2, 118.0, 0.05, 0.2, 5400.0),
+                point(3, 125.0, 0.08, 0.18, 4100.0),
+                point(4, 30.0, 0.22, 0.04, 300.0),
+            ],
+        }
+    }
+
+    pub(crate) fn sample_completed_drop(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.drop_test = Some(sample_drop_summary());
+        done.summary.max_von_mises_pa = 125e6;
+        done.summary.max_displacement_m = 4e-4;
+        done.surface_field = Some(sample_drop_field());
+        done
+    }
+
+    pub(crate) fn armed_drop_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_drop(study_id, body);
+        st.adopt_display_defaults(&done, true);
+        st.last_result = Some(done);
+        st.rebuild_overlay();
+        st
+    }
+
+    /// A random vibration field of the sample bar: frame 0 the 1σ (RMS) response, frame 1 the 3σ
+    /// peak (three times it).
+    pub(crate) fn sample_psd_field() -> WireSurfaceField {
+        let mut sf = sample_surface_field();
+        let frame = |label: &str, k: f32| SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0; 3], [0.0, 0.0, 2e-5 * k], [0.0; 3], [0.0, 0.0, 1.5e-5 * k]],
+            max_displacement_m: 2e-5 * k,
+            fields: vec![
+                node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![1e6 * k, 6e6 * k, 2e6 * k, 4e6 * k]),
+                node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![0.0, 2e-5 * k, 0.0, 1.5e-5 * k]),
+            ],
+        };
+        sf.frames = vec![frame("1 sigma RMS", 1.0), frame("3 sigma peak", 3.0)];
+        sf
+    }
+
+    pub(crate) fn sample_psd_summary() -> fx_fea_types::WirePsdSummary {
+        fx_fea_types::WirePsdSummary {
+            direction: [0.0, 0.0, 1.0],
+            modes_used: 3,
+            input_rms_g: 4.45,
+            max_disp_1sigma_m: 2e-5,
+            max_disp_3sigma_m: 6e-5,
+            max_von_mises_1sigma_pa: 6e6,
+            max_von_mises_3sigma_pa: 18e6,
+            modal_frequencies_hz: vec![410.0, 1250.0, 1890.0],
+            modal_rms: vec![3.1e-3, 4.0e-4, 1.2e-4],
+        }
+    }
+
+    pub(crate) fn sample_completed_psd(study_id: &str, body: &str) -> CompletedSolve {
+        let mut done = sample_completed_solve(study_id, body);
+        done.summary.psd = Some(sample_psd_summary());
+        done.summary.max_von_mises_pa = 18e6;
+        done.summary.max_displacement_m = 6e-5;
+        done.surface_field = Some(sample_psd_field());
+        done
+    }
+
+    pub(crate) fn armed_psd_state(session: &Session, study_id: &str, body: &str) -> State {
+        let mut st = armed_state(session, study_id, body);
+        st.last_result = None;
+        let done = sample_completed_psd(study_id, body);
         st.adopt_display_defaults(&done, true);
         st.last_result = Some(done);
         st.rebuild_overlay();
@@ -4281,8 +4547,8 @@ mod tests {
 
     #[test]
     fn study_kinds_include_nonlinear_and_its_readiness_needs_supports_and_loads() {
-        // Nonlinear joined as the sixth of what is now nine kinds (topology is the ninth).
-        assert_eq!(StudyKind::ALL.len(), 9);
+        // Nonlinear joined as the sixth of what is now eleven kinds (random PSD is the eleventh).
+        assert_eq!(StudyKind::ALL.len(), 11);
         for (i, &k) in StudyKind::ALL.iter().enumerate() {
             assert_eq!((k.index(), StudyKind::from_index(i)), (i, k));
             assert_eq!(StudyKind::of(&k.default_analysis()), k);
@@ -4748,7 +5014,7 @@ mod tests {
         let analysis = WireAnalysisType::topology_default();
         assert_eq!(StudyKind::of(&analysis), StudyKind::Topology);
         assert_eq!((StudyKind::Topology.index(), StudyKind::from_index(8)), (8, StudyKind::Topology));
-        assert_eq!(StudyKind::ALL.len(), 9);
+        assert_eq!(StudyKind::ALL.len(), 11, "drop test and random PSD follow topology");
         assert!(StudyKind::ALL.iter().enumerate().all(|(i, k)| k.index() == i));
         assert_eq!(StudyKind::Topology.default_analysis(), analysis);
         assert!(!StudyKind::Topology.uses_thermal());
@@ -4875,5 +5141,119 @@ mod tests {
         assert!(outcome.is_some_and(|o| o.is_err_and(|e| e.contains("could not be read"))));
         #[cfg(target_arch = "wasm32")]
         assert!(outcome.is_some_and(|o| o.is_err_and(|e| e == OPTIMIZE_BROWSER_REFUSAL)));
+    }
+
+    // ----- Phase 5B: drop test and random vibration -----
+
+    #[test]
+    fn drop_test_and_random_psd_are_study_kinds_with_their_own_readiness() {
+        assert_eq!((StudyKind::DropTest.index(), StudyKind::from_index(9)), (9, StudyKind::DropTest));
+        assert_eq!((StudyKind::RandomPsd.index(), StudyKind::from_index(10)), (10, StudyKind::RandomPsd));
+        assert_eq!(StudyKind::DropTest.default_analysis(), WireAnalysisType::drop_test_default());
+        let psd = StudyKind::RandomPsd.default_analysis();
+        assert_eq!(psd, WireAnalysisType::random_vibration_default(vec![[20.0, 0.01], [2000.0, 0.01]]));
+        assert_eq!((StudyKind::of(&psd), StudyKind::of(&WireAnalysisType::drop_test_default())), (StudyKind::RandomPsd, StudyKind::DropTest));
+        assert!(!StudyKind::DropTest.uses_thermal() && !StudyKind::RandomPsd.uses_thermal());
+        assert_eq!(panel::default_study_name(StudyKind::DropTest), "Drop Test");
+        assert_eq!(panel::default_study_name(StudyKind::RandomPsd), "Random Vibration Study");
+
+        // A drop test needs no supports or loads: only solid bodies and a density.
+        let mut drop = study_of(WireAnalysisType::drop_test_default());
+        assert!(drop.constraints.is_empty() && drop.loads.is_empty());
+        assert!(study_readiness(&drop, Some(2700.0)).is_ok());
+        assert!(study_readiness(&drop, None).unwrap_err().contains("density"));
+        assert!(study_readiness(&drop, Some(0.0)).unwrap_err().contains("density"));
+        drop.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        assert!(study_readiness(&drop, Some(2700.0)).unwrap_err().contains("solid"));
+
+        // A random vibration study needs a structural support (the base) and a density, no load.
+        let mut psd = study_of(psd);
+        assert!(study_readiness(&psd, Some(2700.0)).unwrap_err().contains("support"));
+        psd.constraints = serde_json::from_value(serde_json::json!([{"kind": "temperature", "name": "Hot", "face_names": ["F1:-x"], "temperature_c": 80.0}]))
+            .unwrap();
+        assert!(study_readiness(&psd, Some(2700.0)).unwrap_err().contains("support"), "a temperature is no support");
+        psd.constraints = serde_json::from_value(serde_json::json!([{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}])).unwrap();
+        assert!(study_readiness(&psd, Some(2700.0)).is_ok());
+        assert!(study_readiness(&psd, None).unwrap_err().contains("density"));
+    }
+
+    #[test]
+    fn a_drop_result_opens_paused_on_its_peak_stress_frame_at_true_scale_and_plays_through_time() {
+        use crate::tests_support::{armed_drop_state, sample_drop_field, sample_drop_summary};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_drop_state(&session, "d", "Bar");
+        assert!(st.is_drop_result() && st.is_frame_series_result() && st.is_animatable_result());
+        assert!(!st.is_psd_result() && !st.is_mode_result() && !st.is_load_ramp_result() && !st.is_nonlinear_result());
+        // Frame 2 has the field's largest stress (the history's own peak point is 3).
+        assert_eq!((st.increment_frame_count(), st.playable_frame_count(), st.active_increment_idx()), (5, 5, 2));
+        assert_eq!((st.active_increment, st.anim_playing, st.quantity), (None, false, ResultQuantity::VonMisesAvgMpa));
+        assert_eq!((st.deform_scale, st.display_deform_scale(), st.auto_deform_scale_now()), (1.0, 1.0, DROP_DEFORM_SCALE));
+        assert_eq!(st.cached_overlay.as_ref().map(|o| o.frame), Some(FrameSel::increment(2)));
+        assert_eq!(st.active_drop_history_index(), Some(2));
+        assert!(panel::offered_quantities(&st).contains(&ResultQuantity::VonMisesAvgMpa));
+
+        // Play steps through the output times, wrapping.
+        st.set_anim_playing(true);
+        step_increments(&mut st, 2.0);
+        assert_eq!((st.active_increment_idx(), st.active_drop_history_index()), (4, Some(4)));
+        step_increments(&mut st, 1.0);
+        assert_eq!(st.active_increment_idx(), 0);
+        st.set_active_increment(2);
+        assert_eq!(st.active_increment, None, "the peak frame stays the default");
+
+        // The peak frame: the field's largest stress, else the history's, else the last frame.
+        let summary = sample_drop_summary();
+        let mut field = sample_drop_field();
+        assert_eq!(drop_peak_frame(&summary, &field), 2);
+        for f in &mut field.frames {
+            f.fields.retain(|x| x.name != fx_fea_types::FIELD_VON_MISES_AVG);
+        }
+        assert_eq!(drop_peak_frame(&summary, &field), 3);
+        let empty = fx_fea_types::WireDropSummary { history: Vec::new(), ..summary };
+        assert_eq!(drop_peak_frame(&empty, &field), 4);
+    }
+
+    #[test]
+    fn a_psd_result_opens_on_its_3_sigma_frame_toggles_to_1_sigma_and_never_plays() {
+        use crate::tests_support::{armed_drop_state, armed_psd_state};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_psd_state(&session, "p", "Bar");
+        assert!(st.is_psd_result() && st.is_frame_series_result() && !st.is_drop_result());
+        assert_eq!((st.increment_frame_count(), st.playable_frame_count()), (2, 0));
+        assert_eq!(st.active_increment_idx(), fx_fea_types::PSD_FRAME_3SIGMA);
+        assert_eq!((st.active_increment, st.quantity), (None, ResultQuantity::VonMisesAvgMpa));
+        assert!(!st.is_animatable_result() && !st.is_load_ramp_result());
+        let ov = st.cached_overlay.clone().unwrap();
+        assert_eq!(ov.frame, FrameSel::increment(1));
+        let three_sigma_max = ov.field_max;
+        assert!(st.deform_scale > 0.0 && st.deform_scale == st.auto_deform_scale_now());
+
+        // The 1σ RMS toggle: frame 0, a third of the 3σ stress; back to 3σ stores the default.
+        st.set_active_increment(fx_fea_types::PSD_FRAME_1SIGMA);
+        assert_eq!(st.active_increment, Some(0));
+        let ov = st.cached_overlay.clone().unwrap();
+        assert!((ov.field_max * 3.0 - three_sigma_max).abs() < 1e-3 * three_sigma_max.abs(), "{} vs {three_sigma_max}", ov.field_max);
+        st.set_active_increment(fx_fea_types::PSD_FRAME_3SIGMA);
+        assert_eq!(st.active_increment, None);
+
+        // Play does nothing to the statistics, and the solid's caps are not drawn for them.
+        st.set_anim_playing(true);
+        assert!(!animation_active(&st));
+        step_increments(&mut st, 3.0);
+        assert_eq!(st.active_increment_idx(), 1);
+        assert!(st.section_cap_field().is_none());
+
+        // A drop result after it opens on its own defaults (and the other way round).
+        let mut st = armed_psd_state(&session, "d", "Bar");
+        let drop = crate::tests_support::sample_completed_drop("d", "Bar");
+        st.adopt_display_defaults(&drop, false);
+        assert_eq!(st.deform_scale, DROP_DEFORM_SCALE);
+        let mut st = armed_drop_state(&session, "p", "Bar");
+        st.set_quantity(ResultQuantity::DisplacementMagMm);
+        let psd = crate::tests_support::sample_completed_psd("p", "Bar");
+        st.adopt_display_defaults(&psd, true);
+        assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm, "a chosen structural quantity stays on the same study");
+        st.last_result = Some(psd);
+        assert_eq!(st.deform_scale, st.auto_deform_scale_now(), "the 3σ peak's automatic scale, not the drop's true scale");
     }
 }

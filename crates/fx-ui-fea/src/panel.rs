@@ -328,6 +328,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             StudyKind::TransientThermal => "Create a transient thermal study (temperatures over time) on the body, using its CAD material",
             StudyKind::Harmonic => "Create a harmonic study (vibration amplitude over a frequency sweep) on the body, using its CAD material",
             StudyKind::Topology => "Create a topology optimization study (where material carries the load) on the body, using its CAD material",
+            StudyKind::DropTest => "Create a drop test study (the part falls onto a rigid floor) on the body, using its CAD material",
+            StudyKind::RandomPsd => "Create a random vibration study (RMS response to a base PSD) on the body, using its CAD material",
         };
         if ui.add_enabled(can_create, egui::Button::new("+ New")).backing_on_hover_text(tip).clicked() {
             let mesh = WireMeshSettings { layers_through_thickness: Some(DEFAULT_LAYERS), ..WireMeshSettings::default() };
@@ -384,7 +386,8 @@ fn study_type_chips(ui: &mut egui::Ui, idx: &mut usize) -> bool {
 }
 
 /// The study type selector's choices, in [`StudyKind::ALL`]'s order.
-const STUDY_TYPES: &[&str] = &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology"];
+const STUDY_TYPES: &[&str] =
+    &["Static", "Modal", "Buckling", "Thermal", "Th.Stress", "Nonlinear", "Trans.Th", "Harmonic", "Topology", "Drop Test", "Random PSD"];
 /// Default names of a new study of each type.
 pub const STATIC_STUDY_NAME: &str = "Static Study";
 pub const MODAL_STUDY_NAME: &str = "Modal Study";
@@ -395,6 +398,8 @@ pub const NONLINEAR_STUDY_NAME: &str = "Nonlinear Study";
 pub const TRANSIENT_THERMAL_STUDY_NAME: &str = "Transient Thermal Study";
 pub const HARMONIC_STUDY_NAME: &str = "Harmonic Study";
 pub const TOPOLOGY_STUDY_NAME: &str = "Topology Study";
+pub const DROP_TEST_STUDY_NAME: &str = "Drop Test";
+pub const RANDOM_PSD_STUDY_NAME: &str = "Random Vibration Study";
 
 /// The default name of a new study of `kind`.
 #[must_use]
@@ -409,6 +414,8 @@ pub const fn default_study_name(kind: StudyKind) -> &'static str {
         StudyKind::TransientThermal => TRANSIENT_THERMAL_STUDY_NAME,
         StudyKind::Harmonic => HARMONIC_STUDY_NAME,
         StudyKind::Topology => TOPOLOGY_STUDY_NAME,
+        StudyKind::DropTest => DROP_TEST_STUDY_NAME,
+        StudyKind::RandomPsd => RANDOM_PSD_STUDY_NAME,
     }
 }
 /// Most modes the panel's stepper asks for (`sim.study.update` accepts up to 64).
@@ -1952,6 +1959,14 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
         show_topology_settings(study, ui, actions);
         return;
     }
+    if study.analysis.is_drop_test() {
+        show_drop_settings(session, study, ui, actions);
+        return;
+    }
+    if study.analysis.is_random_vibration() {
+        show_psd_settings(session, study, ui, actions);
+        return;
+    }
     if study.analysis.uses_thermal() {
         show_thermal_settings(study, ui, actions);
         return;
@@ -2256,13 +2271,19 @@ fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, value_color: 
 }
 
 /// The nonlinear static settings: large deformation, line search, the first load step (as a
-/// percentage of the full load) and the most increments.
+/// percentage of the full load), the most increments, the arc-length (Riks) continuation and the
+/// bolt preload sequence (the two exclude each other).
 fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search } = study.analysis else {
+    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search, arc_length, preload_loads } =
+        &study.analysis
+    else {
         return;
     };
+    let (nonlinear_geometry, initial_increment, max_increments, line_search) = (*nonlinear_geometry, *initial_increment, *max_increments, *line_search);
     let mut next = (nonlinear_geometry, initial_increment, max_increments, line_search);
+    let mut next_arc = arc_length.clone();
+    let mut next_preload = preload_loads.clone();
     ui.push_id(("fx_fea_nonlinear", &study.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut next.0, "Large Deform.")
@@ -2285,14 +2306,100 @@ fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Ve
                 next.2 = n.clamp(1, fx_engine_fea::MAX_NONLINEAR_INCREMENTS);
             }
         });
+        show_arc_length_row(ui, &mut next_arc, preload_loads.is_empty());
+        show_preload_row(study, ui, &mut next_preload, arc_length.is_none());
     });
-    if next != (nonlinear_geometry, initial_increment, max_increments, line_search) {
-        let analysis =
-            WireAnalysisType::NonlinearStatic { nonlinear_geometry: next.0, initial_increment: next.1, max_increments: next.2, line_search: next.3 };
+    if next != (nonlinear_geometry, initial_increment, max_increments, line_search) || next_arc != *arc_length || next_preload != *preload_loads {
+        let analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: next.0,
+            initial_increment: next.1,
+            max_increments: next.2,
+            line_search: next.3,
+            arc_length: next_arc,
+            preload_loads: next_preload,
+        };
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
     }
     if study.constraints.is_empty() || study.loads.is_empty() {
         hint(ui, "A nonlinear study needs supports and at least one load, applied in increments.");
+    }
+}
+
+/// The nearest arc-length stop load factor the engine accepts: `(0, 100]` (non-finite: 1).
+#[must_use]
+pub fn fit_arc_max_load_factor(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(MIN_ARC_LOAD_FACTOR, fx_engine_fea::MAX_ARC_LOAD_FACTOR) } else { fx_fea_types::default_arc_max_load_factor() }
+}
+
+/// Smallest stop load factor the panel offers an arc-length continuation.
+pub const MIN_ARC_LOAD_FACTOR: f64 = 0.01;
+
+/// The Arc-Length (Riks) row: the switch, then (on) the constraint's shape and the stop load
+/// factor. Off while a bolt preload sequence is set (`allowed` false).
+fn show_arc_length_row(ui: &mut egui::Ui, arc: &mut Option<fx_fea_types::WireArcLength>, allowed: bool) {
+    let t = Tokens::get();
+    ui.horizontal_wrapped(|ui| {
+        let mut on = arc.is_some();
+        let tip = if allowed {
+            "Follow the load past a peak (snap-through, collapse) by stepping along the curve, not the load"
+        } else {
+            "Not with a bolt preload sequence: clear the preload loads first"
+        };
+        if ui.add_enabled(allowed || on, egui::Checkbox::new(&mut on, "Arc-Length (Riks)")).backing_on_hover_text(tip).changed() {
+            *arc = on.then(fx_fea_types::WireArcLength::default);
+        }
+        let Some(a) = arc.as_mut() else { return };
+        for (spherical, label, tip) in [
+            (false, "Cylindrical", "Constrain the step's displacement only (the usual choice)"),
+            (true, "Spherical", "Constrain the step's displacement and load together"),
+        ] {
+            if ui.selectable_label(a.spherical == spherical, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                a.spherical = spherical;
+            }
+        }
+        let tip = "Stop once the load factor reaches this multiple of the full load";
+        if let Some(v) = settings_value(ui, "Max λ:", tip, a.max_load_factor, 0.05, MIN_ARC_LOAD_FACTOR..=fx_engine_fea::MAX_ARC_LOAD_FACTOR, "")
+        {
+            a.max_load_factor = fit_arc_max_load_factor(v);
+        }
+    });
+}
+
+/// The Bolt Preload Sequence row: a chip per mechanical load of the study; the chosen ones ramp
+/// to their full value first and hold while the others ramp. Off with arc-length (`allowed`).
+fn show_preload_row(study: &FeaStudy, ui: &mut egui::Ui, preload: &mut Vec<String>, allowed: bool) {
+    let t = Tokens::get();
+    let names: Vec<&str> = study.loads.iter().filter(|l| !l.is_thermal()).map(WireLoad::name).collect();
+    ui.horizontal_wrapped(|ui| {
+        let tip = if allowed {
+            "Loads tightened first: they ramp up and hold while the service loads ramp to full"
+        } else {
+            "Not with arc-length (Riks): turn it off first"
+        };
+        ui.label(RichText::new("Bolt Preload:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+        if names.is_empty() {
+            ui.label(RichText::new("no loads yet").size(t.font_small).color(t.text_dim));
+            return;
+        }
+        for name in names {
+            let on = preload.iter().any(|n| n == name);
+            let chip = egui::Button::selectable(on, RichText::new(name).size(t.font_small));
+            if ui.add_enabled(allowed || on, chip).backing_on_hover_text(tip).clicked() {
+                toggle_preload(preload, name);
+            }
+        }
+    });
+    if !preload.is_empty() {
+        hint(ui, "Preload loads ramp in over the first half of the run, then hold while the service loads ramp to full.");
+    }
+}
+
+/// Add `name` to the bolt preload sequence, or take it out when it is in.
+pub fn toggle_preload(preload: &mut Vec<String>, name: &str) {
+    if let Some(i) = preload.iter().position(|n| n == name) {
+        preload.remove(i);
+    } else {
+        preload.push(name.to_owned());
     }
 }
 
@@ -2491,6 +2598,340 @@ fn show_harmonic_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui
     }
     if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
         ui.label(RichText::new("The material has no density: set one to compute the inertia.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// The floor (up) directions the drop test's chips offer, by label; any other is Custom.
+pub const FLOOR_NORMAL_PRESETS: [(&str, [f64; 3]); 3] = [("+Z", [0.0, 0.0, 1.0]), ("+Y", [0.0, 1.0, 0.0]), ("+X", [1.0, 0.0, 0.0])];
+/// The floor normal Custom starts from: tilted 45° about X, for a corner-first drop.
+pub const CUSTOM_FLOOR_NORMAL: [f64; 3] = [0.0, 1.0, 1.0];
+/// Highest drop the panel offers (m).
+pub const MAX_PANEL_DROP_HEIGHT_M: f64 = 100.0;
+/// Largest floor clearance the panel offers (mm).
+pub const MAX_PANEL_FLOOR_CLEARANCE_MM: f64 = 1000.0;
+/// Shortest simulated drop span the panel offers (ms).
+pub const MIN_PANEL_DROP_DURATION_MS: f64 = 0.01;
+
+/// The drop test settings `(drop_height_m, floor_normal, floor_offset_m, floor_friction,
+/// duration_s, frames, nonlinear_geometry)` brought to the nearest values the engine accepts (a
+/// non-finite value takes the new-study default; a zero normal is `+Z`). The initial velocity and
+/// time-step fraction are kept from `current` (fitted the same way).
+#[must_use]
+pub fn fit_drop(current: &WireAnalysisType, next: DropEdit) -> WireAnalysisType {
+    let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let (velocity, dt_scale) = match current {
+        WireAnalysisType::DropTest { initial_velocity_m_s, dt_scale, .. } => (*initial_velocity_m_s, *dt_scale),
+        _ => ([0.0; 3], fx_fea_types::default_drop_dt_scale()),
+    };
+    let velocity = velocity.map(|v| if v.is_finite() { v } else { 0.0 });
+    let normal = next.floor_normal.map(|v| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 });
+    let normal = if normal.iter().all(|v| *v == 0.0) { fx_fea_types::default_floor_normal() } else { normal };
+    let mut height = or(next.drop_height_m, fx_fea_types::default_drop_height_m()).clamp(0.0, MAX_PANEL_DROP_HEIGHT_M);
+    if height == 0.0 && velocity.iter().all(|v| *v == 0.0) {
+        // Nothing would move: the engine needs a height or a start velocity.
+        height = fx_fea_types::default_drop_height_m();
+    }
+    let (f_lo, f_hi) = fx_engine_fea::DROP_FRICTION_RANGE;
+    let (n_lo, n_hi) = fx_engine_fea::DROP_FRAMES_RANGE;
+    let (dt_lo, dt_hi) = fx_engine_fea::DROP_DT_SCALE_RANGE;
+    let dt_scale = if dt_scale.is_finite() && dt_scale > dt_lo && dt_scale <= dt_hi { dt_scale } else { fx_fea_types::default_drop_dt_scale() };
+    WireAnalysisType::DropTest {
+        drop_height_m: height,
+        initial_velocity_m_s: velocity,
+        floor_normal: normal,
+        floor_offset_m: or(next.floor_offset_m, fx_fea_types::default_floor_offset_m()).clamp(0.0, MAX_PANEL_FLOOR_CLEARANCE_MM * 1e-3),
+        floor_friction: or(next.floor_friction, fx_fea_types::default_floor_friction()).clamp(f_lo, f_hi),
+        duration_s: or(next.duration_s, fx_fea_types::default_drop_duration_s())
+            .clamp(MIN_PANEL_DROP_DURATION_MS * 1e-3, fx_engine_fea::MAX_DROP_DURATION_S),
+        frames: next.frames.clamp(n_lo, n_hi),
+        dt_scale,
+        nonlinear_geometry: next.nonlinear_geometry,
+    }
+}
+
+/// The drop test settings the panel edits (see [`fit_drop`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropEdit {
+    pub drop_height_m: f64,
+    pub floor_normal: [f64; 3],
+    pub floor_offset_m: f64,
+    pub floor_friction: f64,
+    pub duration_s: f64,
+    pub frames: u32,
+    pub nonlinear_geometry: bool,
+}
+
+/// The floor normal preset `normal` is (its label), else `None` (Custom).
+#[must_use]
+pub fn floor_normal_preset(normal: [f64; 3]) -> Option<&'static str> {
+    FLOOR_NORMAL_PRESETS.iter().find(|(_, n)| *n == normal).map(|(label, _)| *label)
+}
+
+/// The drop test settings: height, the floor's up direction (presets or a custom vector), the
+/// start clearance, friction, the simulated span, the output frames and large deformation.
+fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry, .. } =
+        study.analysis
+    else {
+        return;
+    };
+    let now = DropEdit { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry };
+    let mut next = now;
+    ui.push_id(("fx_fea_drop", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Free-fall height of the part's lowest point above the floor";
+            if let Some(v) = settings_value(ui, "Drop Height:", tip, drop_height_m, 0.01, 0.0..=MAX_PANEL_DROP_HEIGHT_M, " m") {
+                next.drop_height_m = v;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Floor Normal:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("The floor's up direction: the part falls against it (model axes)");
+            let preset = floor_normal_preset(floor_normal);
+            for (label, n) in FLOOR_NORMAL_PRESETS {
+                if ui.selectable_label(preset == Some(label), RichText::new(label).size(t.font_small)).clicked() {
+                    next.floor_normal = n;
+                }
+            }
+            let tip = "Any up direction, for an edge- or corner-first drop";
+            if ui.selectable_label(preset.is_none(), RichText::new("Custom").size(t.font_small)).backing_on_hover_text(tip).clicked() && preset.is_some()
+            {
+                next.floor_normal = CUSTOM_FLOOR_NORMAL;
+            }
+        });
+        if floor_normal_preset(floor_normal).is_none() {
+            ui.horizontal_wrapped(|ui| {
+                for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    let tip = "Component of the floor's up direction (the length does not matter)";
+                    let value = floor_normal.get(k).copied().unwrap_or(0.0);
+                    if let Some(v) = settings_value(ui, &format!("{axis}:"), tip, value, 0.01, -1.0..=1.0, "")
+                        && let Some(slot) = next.floor_normal.get_mut(k)
+                    {
+                        *slot = v;
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Gap between the part and the floor when the simulation starts (just before impact)";
+            let mm = floor_offset_m * 1e3;
+            if let Some(v) = settings_value(ui, "Floor Clearance:", tip, mm, 0.05, 0.0..=MAX_PANEL_FLOOR_CLEARANCE_MM, " mm") {
+                next.floor_offset_m = v * 1e-3;
+            }
+            let (lo, hi) = fx_engine_fea::DROP_FRICTION_RANGE;
+            if let Some(v) = settings_value(ui, "Friction μ:", "Coulomb friction between the part and the floor", floor_friction, 0.01, lo..=hi, "") {
+                next.floor_friction = v;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let top_ms = fx_engine_fea::MAX_DROP_DURATION_S * 1e3;
+            let tip = "Simulated time from the start of contact (a few milliseconds covers the impact)";
+            if let Some(v) = settings_value(ui, "Duration:", tip, duration_s * 1e3, 0.05, MIN_PANEL_DROP_DURATION_MS..=top_ms, " ms") {
+                next.duration_s = v * 1e-3;
+            }
+            ui.label(RichText::new("Output Frames:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Moments saved over the span (the time scrubber's steps)");
+            let (lo, hi) = fx_engine_fea::DROP_FRAMES_RANGE;
+            let mut n = frames;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(lo..=hi));
+            if edit_done(&resp) && n != frames {
+                next.frames = n;
+            }
+        });
+        ui.checkbox(&mut next.nonlinear_geometry, "Nonlinear Geometry")
+            .backing_on_hover_text("Follow large displacements and rotations (off: small deformation, faster)");
+    });
+    if next != now {
+        let analysis = fit_drop(&study.analysis, next);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    hint(ui, "No supports or loads needed: the part falls freely and the floor stops it.");
+    if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) {
+        ui.label(RichText::new("A drop test needs solid bodies: turn the shell idealization off.").size(t.font_small).color(t.warning));
+    }
+    if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
+        ui.label(RichText::new("The material has no density: set one to give the part its mass.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// Input PSD presets: a label, a tip and the breakpoints `[Hz, g²/Hz]`.
+pub const PSD_PRESETS: &[(&str, &str, &[[f64; 2]])] = &[
+    ("Flat 0.01", "Flat 0.01 g²/Hz from 20 to 2000 Hz (4.4 g RMS)", &crate::DEFAULT_PSD_TABLE),
+    (
+        "NAVMAT P-9492",
+        "Navy screening profile: +3 dB/oct to 80 Hz, 0.04 g²/Hz to 350 Hz, −3 dB/oct to 2000 Hz (6.1 g RMS)",
+        &[[20.0, 0.01], [80.0, 0.04], [350.0, 0.04], [2000.0, 0.007]],
+    ),
+    (
+        "MIL-STD-810",
+        "Minimum integrity profile: 0.04 g²/Hz from 20 to 1000 Hz, −6 dB/oct to 2000 Hz (7.7 g RMS)",
+        &[[20.0, 0.04], [1000.0, 0.04], [2000.0, 0.01]],
+    ),
+];
+/// Highest PSD breakpoint frequency the panel offers (Hz).
+pub const MAX_PANEL_PSD_HZ: f64 = 1e5;
+/// Highest PSD level the panel offers (g²/Hz).
+pub const MAX_PANEL_PSD_LEVEL: f64 = 1e4;
+/// The base directions the PSD chips offer, by label.
+pub const PSD_DIRECTION_PRESETS: [(&str, [f64; 3]); 3] = [("Z", [0.0, 0.0, 1.0]), ("Y", [0.0, 1.0, 0.0]), ("X", [1.0, 0.0, 0.0])];
+
+/// The PSD breakpoints the engine accepts from the edited `rows`: each frequency and level
+/// clamped into the panel's range (non-finite to 0), sorted by frequency with repeated
+/// frequencies kept once (the first), at most the engine's limit of rows. `None` when fewer
+/// than two rows remain or every level is zero (the engine refuses both).
+#[must_use]
+pub fn fit_psd_table(rows: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
+    let fit = |v: f64, hi: f64| if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 };
+    let mut out: Vec<[f64; 2]> = rows.iter().map(|[f, l]| [fit(*f, MAX_PANEL_PSD_HZ), fit(*l, MAX_PANEL_PSD_LEVEL)]).collect();
+    out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    out.dedup_by(|later, earlier| later[0] == earlier[0]);
+    let (lo, hi) = fx_engine_fea::PSD_POINTS_RANGE;
+    out.truncate(hi);
+    (out.len() >= lo && out.iter().any(|[_, l]| *l > 0.0)).then_some(out)
+}
+
+/// The breakpoint Add Row appends after `table`: an octave above the last frequency (100 Hz for
+/// an empty or zero table), at the last level.
+#[must_use]
+pub fn next_psd_row(table: &[[f64; 2]]) -> [f64; 2] {
+    match table.last() {
+        Some([f, l]) if f.is_finite() && *f > 0.0 => [(f * 2.0).min(MAX_PANEL_PSD_HZ), if l.is_finite() { *l } else { 0.01 }],
+        Some([_, l]) => [100.0, if l.is_finite() { *l } else { 0.01 }],
+        None => [100.0, 0.01],
+    }
+}
+
+/// The random vibration analysis with `table`, `direction`, ζ, the interpolation and the most
+/// modes brought to what the engine accepts (ζ into `[0.001, 0.99]`, modes into `1..=60`; a
+/// table [`fit_psd_table`] refuses keeps `fallback_table`).
+#[must_use]
+pub fn fit_psd(direction: [f64; 3], damping_ratio: f64, table: &[[f64; 2]], log_log: bool, max_modes: u32, fallback_table: &[[f64; 2]]) -> WireAnalysisType {
+    let direction = direction.map(|v| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 });
+    let direction = if direction.iter().all(|v| *v == 0.0) { fx_fea_types::default_floor_normal() } else { direction };
+    let zeta = if damping_ratio.is_finite() { damping_ratio.clamp(MIN_PSD_DAMPING, MAX_PSD_DAMPING) } else { fx_fea_types::default_psd_damping() };
+    let psd_table = fit_psd_table(table).or_else(|| fit_psd_table(fallback_table)).unwrap_or_else(|| crate::DEFAULT_PSD_TABLE.to_vec());
+    WireAnalysisType::RandomVibration { direction, damping_ratio: zeta, psd_table, log_log, max_modes: max_modes.clamp(1, fx_engine_fea::MAX_PSD_MODES) }
+}
+
+/// Smallest modal damping ratio the PSD panel offers.
+pub const MIN_PSD_DAMPING: f64 = 0.001;
+/// Largest modal damping ratio the PSD panel offers.
+pub const MAX_PSD_DAMPING: f64 = 0.99;
+
+/// The random vibration settings: the base direction, ζ, the most modes, the interpolation and
+/// the editable input PSD table (presets, add and remove rows), then what the study lacks.
+fn show_psd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, log_log, max_modes } = &study.analysis else {
+        return;
+    };
+    let (direction, damping_ratio, log_log, max_modes) = (*direction, *damping_ratio, *log_log, *max_modes);
+    let mut next = (direction, damping_ratio, psd_table.clone(), log_log, max_modes);
+    ui.push_id(("fx_fea_psd", &study.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Base Direction:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("The axis the shaker table moves the supports along (model axes)");
+            for (label, d) in PSD_DIRECTION_PRESETS {
+                if ui.selectable_label(direction == d, RichText::new(label).size(t.font_small)).clicked() {
+                    next.0 = d;
+                }
+            }
+            if !PSD_DIRECTION_PRESETS.iter().any(|(_, d)| *d == direction) {
+                ui.label(RichText::new("Custom").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Set over MCP or the command line");
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Damping ratio ζ of every mode (0.02 = 2%, typical for metal parts)";
+            if let Some(v) = settings_value(ui, "Damping ζ:", tip, damping_ratio, 0.001, MIN_PSD_DAMPING..=MAX_PSD_DAMPING, "") {
+                next.1 = v;
+            }
+            ui.label(RichText::new("Max Modes:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Most modes combined (enough to cover the PSD's frequency range)");
+            let mut n = max_modes;
+            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_PSD_MODES));
+            if edit_done(&resp) && n != max_modes {
+                next.4 = n;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Interpolation:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("How the level runs between breakpoints");
+            for (on, label, tip) in [
+                (true, "Log-Log", "Straight lines on log–log axes (constant dB per octave), as specifications give them"),
+                (false, "Linear", "Straight lines on linear axes"),
+            ] {
+                if ui.selectable_label(log_log == on, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    next.3 = on;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Preset:").size(t.font_small).color(t.text_dim));
+            for &(label, tip, table) in PSD_PRESETS {
+                let on = psd_table.as_slice() == table;
+                if ui.selectable_label(on, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    next.2 = table.to_vec();
+                }
+            }
+        });
+        show_psd_table(ui, psd_table, &mut next.2);
+    });
+    if next != (direction, damping_ratio, psd_table.clone(), log_log, max_modes) {
+        let analysis = fit_psd(next.0, next.1, &next.2, next.3, next.4, psd_table);
+        if analysis != study.analysis {
+            actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
+        }
+    }
+    if !study.constraints.iter().any(|c| !c.is_thermal()) {
+        ui.label(RichText::new("Needs a support: the base shakes the part through it.").size(t.font_small).color(t.warning));
+    }
+    if !crate::solve_density(session, study).is_some_and(|d| d.is_finite() && d > 0.0) {
+        ui.label(RichText::new("The material has no density: set one to compute the modes.").size(t.font_small).color(t.warning));
+    }
+}
+
+/// The input PSD table: a Hz and a g²/Hz field per breakpoint, × to remove one (down to two),
+/// and Add Row. Edits land in `next`.
+fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]>) {
+    let t = Tokens::get();
+    let (lo, hi) = fx_engine_fea::PSD_POINTS_RANGE;
+    let mut remove = None;
+    egui::Grid::new("fx_fea_psd_table").num_columns(3).spacing([t.space_4, t.space_2]).show(ui, |ui| {
+        ui.label(RichText::new("Hz").size(t.font_small).strong().color(t.text_dim));
+        ui.label(RichText::new("g²/Hz").size(t.font_small).strong().color(t.text_dim));
+        ui.label("");
+        ui.end_row();
+        for (i, [f, level]) in table.iter().enumerate() {
+            let mut fv = if f.is_finite() { *f } else { 0.0 };
+            let resp = ui.add(egui::DragValue::new(&mut fv).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2));
+            if edit_done(&resp)
+                && fv != *f
+                && let Some(row) = next.get_mut(i)
+            {
+                row[0] = fv;
+            }
+            let mut lv = if level.is_finite() { *level } else { 0.0 };
+            let resp = ui.add(egui::DragValue::new(&mut lv).speed(0.0005).range(0.0..=MAX_PANEL_PSD_LEVEL).max_decimals(5));
+            if edit_done(&resp)
+                && lv != *level
+                && let Some(row) = next.get_mut(i)
+            {
+                row[1] = lv;
+            }
+            if ui.add_enabled(table.len() > lo, egui::Button::new("×").small()).backing_on_hover_text("Remove this breakpoint").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove.filter(|i| *i < next.len()) {
+        next.remove(i);
+    }
+    if ui.add_enabled(table.len() < hi, egui::Button::new("+ Row").small()).backing_on_hover_text("Add a breakpoint an octave above the last").clicked() {
+        next.push(next_psd_row(table));
     }
 }
 
@@ -2911,6 +3352,8 @@ fn show_solve_bar(
                 StudyKind::TransientThermal => "Mesh and solve heat conduction over time (temperatures at each time step) in fea-worker",
                 StudyKind::Harmonic => "Mesh and solve the steady vibration amplitude at each frequency of the sweep in fea-worker",
                 StudyKind::Topology => "Mesh and iterate SIMP topology optimization (material density per element) in fea-worker",
+                StudyKind::DropTest => "Mesh and simulate the impact on the floor in small explicit time steps in fea-worker",
+                StudyKind::RandomPsd => "Mesh, extract the modes and combine their response to the input PSD (1σ and 3σ) in fea-worker",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -2930,6 +3373,10 @@ fn show_solve_bar(
                         StudyKind::Harmonic => "Needs a material density",
                         StudyKind::Topology if !crate::is_single_solid(study) => "Needs one solid body",
                         StudyKind::Topology => "Add >=1 support & >=1 load",
+                        StudyKind::DropTest if study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some()) => "Needs solid bodies",
+                        StudyKind::DropTest => "Needs a material density",
+                        StudyKind::RandomPsd if !study.constraints.iter().any(|c| !c.is_thermal()) => "Add >=1 support",
+                        StudyKind::RandomPsd => "Needs a material density",
                     };
                     ui.label(RichText::new(why).size(t.font_small).color(t.text_dim));
                 }
@@ -3085,6 +3532,31 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         }
         return;
     }
+    if sum.drop_test.is_some() || sum.psd.is_some() {
+        if let Some(d) = &sum.drop_test {
+            show_drop_results(st, ui, d, value_color, scrub_field);
+        } else if let Some(p) = &sum.psd {
+            show_psd_results(st, ui, p, value_color, scrub_field.is_some());
+        }
+        ui.label(
+            RichText::new(format!(
+                "Mesh: {} nodes, {} Tet10 (min SJ {:.3})  |  {}+{} ms",
+                sum.node_count, sum.element_count, sum.min_scaled_jacobian, sum.mesh_elapsed_ms, sum.solve_elapsed_ms
+            ))
+            .size(t.font_small)
+            .color(t.text_dim),
+        );
+        show_body_results(ui, sum, value_color);
+        if let Some(sf) = scrub_field {
+            let tip = if sum.drop_test.is_some() {
+                "True scale: the fall and the squash as they are"
+            } else {
+                "The 3σ peak at the automatic scale, one scale for both levels"
+            };
+            show_series_view(st, ui, sf, tip, rebuild_overlay_needed);
+        }
+        return;
+    }
     if let Some(h) = &sum.harmonic {
         show_harmonic_results(st, ui, h, value_color, scrub_field);
         ui.label(
@@ -3097,7 +3569,7 @@ fn show_results_section(st: &mut State, ui: &mut egui::Ui, rebuild_overlay_neede
         );
         show_body_results(ui, sum, value_color);
         if let Some(sf) = scrub_field {
-            show_harmonic_view(st, ui, sf, rebuild_overlay_needed);
+            show_series_view(st, ui, sf, "The resonance peak's amplitude at the automatic scale", rebuild_overlay_needed);
         }
         return;
     }
@@ -3309,10 +3781,10 @@ fn show_mode_view(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurf
     show_inspect_tools(st, ui, !sf.frames.is_empty());
 }
 
-/// The 3D view controls of a harmonic result: view toggles, the displacement chips, the
-/// deformation scale (Auto: the resonance peak at the model's automatic scale, one scale for
-/// every frequency), the legend and the probe readout.
-fn show_harmonic_view(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, rebuild_overlay_needed: &mut bool) {
+/// The 3D view controls of a harmonic, drop test or random vibration result: view toggles, the
+/// field chips, the deformation scale (Auto as `auto_tip` says: one scale for every frame), the
+/// legend and the probe readout.
+fn show_series_view(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, auto_tip: &str, rebuild_overlay_needed: &mut bool) {
     let t = Tokens::get();
     ui.add_space(t.space_4);
     show_view_toggles(st, ui);
@@ -3320,7 +3792,7 @@ fn show_harmonic_view(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, 
         show_quantity_chips(st, ui, sf, rebuild_overlay_needed);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Deform:").size(t.font_small).color(t.text_dim));
-            if ui.small_button("Auto").backing_on_hover_text("The resonance peak's amplitude at the automatic scale").clicked() {
+            if ui.small_button("Auto").backing_on_hover_text(auto_tip).clicked() {
                 st.deform_scale = st.auto_deform_scale_now();
                 *rebuild_overlay_needed = true;
             }
@@ -3792,6 +4264,8 @@ pub enum SweepKind {
     Frequency,
     /// Density layouts of a topology optimization, one per iteration (frame 0: the uniform start).
     Iteration,
+    /// Output times of a drop test, shown in milliseconds.
+    DropTime,
 }
 
 /// The time (s) or frequency (Hz) frame `idx` of `sf` stands for, read from its label.
@@ -3812,6 +4286,7 @@ pub fn sweep_label(kind: SweepKind, idx: usize, frames: usize, value: Option<f64
             let it = value.filter(|v| v.is_finite() && *v >= 0.0).map_or(idx, |v| v.round() as usize);
             format!("Frame {}/{frames}  iteration {it}", idx + 1)
         }
+        SweepKind::DropTime => format!("Frame {}/{frames}  t = {v} ms", idx + 1),
     }
 }
 
@@ -3968,6 +4443,210 @@ fn show_harmonic_results(st: &mut State, ui: &mut egui::Ui, h: &WireHarmonicSumm
     }
 }
 
+/// Energy balance error above which the drop test card warns (5%, as the report).
+pub const DROP_ENERGY_WARN_REL: f64 = 0.05;
+
+/// The drop test card's lines and whether each is a warning: the peak stress (and when), the
+/// peak deceleration, contact force and displacement, the energy balance, the impact speed and
+/// the explicit steps taken.
+#[must_use]
+pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool)> {
+    let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+    let at = d.peak_stress_index().and_then(|i| d.history.get(i)).map_or_else(String::new, |p| format!(" at t = {} ms", num(p.time_s * 1e3)));
+    let balance = d.energy_balance_rel;
+    let off = !balance.is_finite() || balance > DROP_ENERGY_WARN_REL;
+    let pct = if balance.is_finite() { format!("{:.1}%", balance * 100.0) } else { "—".to_owned() };
+    let mut lines = vec![
+        (format!("Peak Stress: {} MPa{at}", num(d.peak_von_mises_pa * 1e-6)), false),
+        (format!("Peak Decel: {} g", num(d.peak_deceleration_g)), false),
+        (format!("Peak Contact Force: {} N", num(d.peak_contact_force_n)), false),
+        (format!("Peak Displacement: {} mm", num(d.peak_displacement_m * 1e3)), false),
+        (format!("Energy Balance: {pct}"), off),
+    ];
+    if off {
+        lines.push(("Energy drifted by more than 5%: refine the mesh or lower the time-step fraction".to_owned(), true));
+    }
+    lines.push((format!("Impact: {} m/s, {} ms simulated in {} steps", num(d.impact_velocity_m_s), num(d.duration_s * 1e3), d.increments), false));
+    lines
+}
+
+/// The drop test results card: its lines, the energy and stress chart (with the shown frame's
+/// time) and (when `sf`) the time scrubber.
+fn show_drop_results(st: &mut State, ui: &mut egui::Ui, d: &fx_fea_types::WireDropSummary, value_color: Color32, sf: Option<&WireSurfaceField>) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Drop Test").strong().size(t.font_small).color(t.text));
+    for (text, warn) in drop_result_lines(d) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    if !d.history.is_empty() {
+        let cursor = sf.and_then(|_| st.active_drop_history_index()).and_then(|i| d.history.get(i)).map(|p| p.time_s);
+        draw_drop_chart(ui, &d.history, cursor);
+    }
+    if let Some(sf) = sf {
+        show_sweep_bar(st, ui, sf, SweepKind::DropTime);
+    }
+}
+
+/// The drop test chart's three lines inside `rect`, over time: kinetic and internal energy (one
+/// shared scale from zero) and the peak von Mises stress (its own scale from zero). Points with
+/// a non-finite value are left out.
+#[must_use]
+pub fn drop_chart_points(history: &[fx_fea_types::WireDropHistoryPoint], rect: Rect) -> [Vec<egui::Pos2>; 3] {
+    let (t0, t1) = chart_range(history.iter().map(|p| p.time_s));
+    let top = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let e_hi = history.iter().flat_map(|p| [top(p.kinetic_energy_j), top(p.internal_energy_j)]).fold(0.0, f64::max);
+    let s_hi = history.iter().map(|p| top(p.max_von_mises_pa)).fold(0.0, f64::max);
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let line = |pick: fn(&fx_fea_types::WireDropHistoryPoint) -> f64, hi: f64| {
+        let span = if hi > 0.0 { hi } else { 1.0 };
+        history
+            .iter()
+            .filter(|p| p.time_s.is_finite() && pick(p).is_finite())
+            .map(|p| {
+                let fx = ((p.time_s - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+                let fy = (pick(p) / span).clamp(0.0, 1.0) as f32;
+                pos2(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height())
+            })
+            .collect::<Vec<_>>()
+    };
+    [line(|p| p.kinetic_energy_j, e_hi), line(|p| p.internal_energy_j, e_hi), line(|p| p.max_von_mises_pa, s_hi)]
+}
+
+/// The inline drop test chart (theme colours only): kinetic energy (accent), internal energy
+/// (warning), the peak stress (text) and a vertical cursor at the shown frame's time.
+fn draw_drop_chart(ui: &mut egui::Ui, history: &[fx_fea_types::WireDropHistoryPoint], cursor_time_s: Option<f64>) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(LOAD_CURVE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    let plot = rect.shrink(LOAD_CURVE_PAD);
+    let axis = Stroke::new(1.0, t.border);
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
+    painter.line_segment([plot.left_bottom(), plot.left_top()], axis);
+    let [kinetic, internal, stress] = drop_chart_points(history, rect);
+    for (points, colour) in [(kinetic, t.accent), (internal, t.warning), (stress, t.text)] {
+        if points.len() > 1 {
+            painter.add(egui::Shape::line(points, Stroke::new(1.5, colour)));
+        }
+    }
+    if let Some(time) = cursor_time_s.filter(|v| v.is_finite()) {
+        let (t0, t1) = chart_range(history.iter().map(|p| p.time_s));
+        let x = plot.left() + ((time - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32 * plot.width();
+        painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.text_dim));
+    }
+    resp.backing_on_hover_text("Over time: kinetic and internal (strain) energy on one scale, the peak stress on its own; the line marks the frame shown");
+    ui.horizontal_wrapped(|ui| {
+        for (label, colour) in [("— Kinetic", t.accent), ("— Internal", t.warning), ("— Stress", t.text)] {
+            ui.label(RichText::new(label).size(t.font_small).color(colour));
+        }
+    });
+}
+
+/// The random vibration card's lines and whether each is a warning: the input RMS, the modes
+/// combined, the 1σ and 3σ displacement and stress, and the 3σ safety factor against `yield_mpa`
+/// (a warning below one).
+#[must_use]
+pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, yield_mpa: Option<f64>) -> Vec<(String, bool)> {
+    let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+    let mut lines = vec![
+        (format!("Input RMS: {} g", num(p.input_rms_g)), false),
+        (format!("Modes Used: {}", p.modes_used), false),
+        (format!("1σ RMS: {} mm, {} MPa", num(p.max_disp_1sigma_m * 1e3), num(p.max_von_mises_1sigma_pa * 1e-6)), false),
+        (format!("3σ Peak: {} mm, {} MPa", num(p.max_disp_3sigma_m * 1e3), num(p.max_von_mises_3sigma_pa * 1e-6)), false),
+    ];
+    let peak_mpa = p.max_von_mises_3sigma_pa * 1e-6;
+    if let Some(y) = yield_mpa.filter(|y| y.is_finite() && *y > 0.0)
+        && peak_mpa.is_finite()
+        && peak_mpa > 0.0
+    {
+        let sf = y / peak_mpa;
+        lines.push((format!("3σ Safety Factor: {}", num(sf)), sf < 1.0));
+    }
+    if p.modes_used == 0 {
+        lines.push(("No mode lies in the PSD's band: widen the table or ask for more modes".to_owned(), true));
+    }
+    lines
+}
+
+/// The random vibration results card: its lines, the 1σ RMS / 3σ Peak toggle (when `toggle`, the
+/// frames are on screen) and the modal RMS bar chart.
+fn show_psd_results(st: &mut State, ui: &mut egui::Ui, p: &fx_fea_types::WirePsdSummary, value_color: Color32, toggle: bool) {
+    let t = Tokens::get();
+    ui.add_space(t.space_2);
+    ui.label(RichText::new("Random Vibration (PSD)").strong().size(t.font_small).color(t.text));
+    let yield_mpa = st.body_yields.min_mpa().map(f64::from);
+    for (text, warn) in psd_result_lines(p, yield_mpa) {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    if toggle && st.increment_frame_count() > fx_fea_types::PSD_FRAME_3SIGMA {
+        let shown = st.active_increment_idx();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Show:").size(t.font_small).color(t.text_dim));
+            for (frame, label, tip) in [
+                (fx_fea_types::PSD_FRAME_1SIGMA, "1σ RMS", "The RMS response: exceeded about a third of the time"),
+                (fx_fea_types::PSD_FRAME_3SIGMA, "3σ Peak", "Three times the RMS: exceeded about 0.3% of the time (the design value)"),
+            ] {
+                if ui.selectable_label(shown == frame, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    st.set_active_increment(frame);
+                }
+            }
+        });
+    }
+    if !p.modal_rms.is_empty() {
+        draw_modal_rms_chart(ui, p);
+    }
+}
+
+/// The modal RMS chart's bars inside `rect`: one per combined mode, its height the mode's RMS
+/// modal coordinate over the largest (a non-finite or negative value draws no bar).
+#[must_use]
+pub fn modal_rms_bars(modal_rms: &[f64], rect: Rect) -> Vec<Rect> {
+    let n = modal_rms.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let hi = modal_rms.iter().copied().filter(|v| v.is_finite() && *v > 0.0).fold(0.0, f64::max);
+    let plot = rect.shrink(SPARKLINE_PAD);
+    let slot = plot.width() / n as f32;
+    let width = (slot * 0.7).max(1.0);
+    modal_rms
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite() && **v > 0.0 && hi > 0.0)
+        .map(|(i, v)| {
+            let h = (v / hi).clamp(0.0, 1.0) as f32 * plot.height();
+            let left = plot.left() + slot * i as f32 + (slot - width) * 0.5;
+            Rect::from_min_max(pos2(left, plot.bottom() - h), pos2(left + width, plot.bottom()))
+        })
+        .collect()
+}
+
+/// The inline modal RMS bar chart (theme colours only), with each bar's mode and frequency on
+/// hover.
+fn draw_modal_rms_chart(ui: &mut egui::Ui, p: &fx_fea_types::WirePsdSummary) {
+    let t = Tokens::get();
+    let (rect, resp) = ui.allocate_exact_size(SPARKLINE_SIZE, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, t.radius_sm, t.panel_header);
+    for bar in modal_rms_bars(&p.modal_rms, rect) {
+        painter.rect_filled(bar, 1.0, t.accent);
+    }
+    let modes: Vec<String> = p
+        .modal_frequencies_hz
+        .iter()
+        .zip(&p.modal_rms)
+        .enumerate()
+        .take(8)
+        .map(|(i, (f, r))| {
+            let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
+            format!("Mode {}: {} Hz, RMS {}", i + 1, num(*f), num(*r))
+        })
+        .collect();
+    let more = if p.modal_rms.len() > 8 { "\n…" } else { "" };
+    resp.backing_on_hover_text(format!("Each mode's share of the response (RMS modal coordinate)\n{}{more}", modes.join("\n")));
+}
+
 /// The scrubber of a transient or harmonic result: Play / Pause, speed chips, (harmonic) the
 /// Vibrate toggle, the frame's time or frequency, and a slider over the frames.
 fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind: SweepKind) {
@@ -3985,6 +4664,7 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
                 (SweepKind::Frequency, false) => "Step through the swept frequencies",
                 (SweepKind::Frequency, true) => "Swing the response shape at this frequency",
                 (SweepKind::Iteration, _) => "Step through the layouts, iteration by iteration",
+                (SweepKind::DropTime, _) => "Play the impact, frame by frame",
             };
             let (label, tip) = if st.anim_playing { ("Pause", "Hold the frame shown") } else { ("Play", tip) };
             if ui.button(label).backing_on_hover_text(tip).clicked() {
@@ -4010,7 +4690,13 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
             }
         }
     });
-    ui.label(RichText::new(sweep_label(kind, idx, frames, frame_value(sf, idx))).size(t.font_small).color(t.text_dim));
+    let value = if kind == SweepKind::DropTime {
+        // A drop test's frame k is its history point k; the label shows milliseconds.
+        st.last_result.as_ref().and_then(|r| r.summary.drop_test.as_ref()).and_then(|d| d.history.get(idx)).map(|p| p.time_s * 1e3)
+    } else {
+        frame_value(sf, idx)
+    };
+    ui.label(RichText::new(sweep_label(kind, idx, frames, value)).size(t.font_small).color(t.text_dim));
     if frames < 2 {
         return;
     }
@@ -4021,6 +4707,7 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
             SweepKind::Time => "Time:",
             SweepKind::Frequency => "Frequency:",
             SweepKind::Iteration => "Iteration:",
+            SweepKind::DropTime => "Time:",
         };
         ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
         if solidcraft_ui_kit::slider(ui, &mut step, 1.0..=frames as f64, slider_opts).changed() && step.is_finite() {
@@ -6962,5 +7649,269 @@ mod tests {
         st.optimize_error = Some("no study".into());
         let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
         assert!(!texts.iter().any(|(t, _)| t == "Apply Optimal") && texts.iter().any(|(t, _)| t == "no study"));
+    }
+
+    // ----- Phase 5B: drop test, random vibration, arc-length and bolt preload -----
+
+    #[test]
+    fn drop_and_psd_settings_fit_what_the_engine_accepts() {
+        let d = WireAnalysisType::drop_test_default();
+        let edit = |f: &dyn Fn(&mut DropEdit)| {
+            let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry, .. } =
+                d.clone()
+            else {
+                panic!("drop default")
+            };
+            let mut e = DropEdit { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry };
+            f(&mut e);
+            fit_drop(&d, e)
+        };
+        assert_eq!(edit(&|_| {}), d, "the defaults are kept");
+        let wild = edit(&|e| {
+            e.drop_height_m = -3.0;
+            e.floor_normal = [0.0, 0.0, 0.0];
+            e.floor_offset_m = f64::NAN;
+            e.floor_friction = 9.0;
+            e.duration_s = 1e3;
+            e.frames = 500;
+        });
+        let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, dt_scale, .. } = wild else {
+            panic!("drop")
+        };
+        // A zero height with no start velocity would not move: the default height comes back.
+        assert_eq!((drop_height_m, floor_normal, floor_offset_m), (1.0, [0.0, 0.0, 1.0], fx_fea_types::default_floor_offset_m()));
+        assert_eq!((floor_friction, duration_s, frames, dt_scale), (2.0, fx_engine_fea::MAX_DROP_DURATION_S, 60, 0.85));
+        let tiny = edit(&|e| {
+            e.duration_s = 0.0;
+            e.frames = 0;
+            e.drop_height_m = 1e9;
+        });
+        assert!(matches!(tiny, WireAnalysisType::DropTest { duration_s, frames: 2, drop_height_m: MAX_PANEL_DROP_HEIGHT_M, .. } if duration_s > 0.0));
+        assert_eq!(floor_normal_preset([0.0, 1.0, 0.0]), Some("+Y"));
+        assert_eq!(floor_normal_preset(CUSTOM_FLOOR_NORMAL), None);
+
+        // PSD tables: clamped, sorted, repeated frequencies once; too short or all-zero refused.
+        assert_eq!(fit_psd_table(&[[2000.0, 0.01], [20.0, 0.01]]), Some(vec![[20.0, 0.01], [2000.0, 0.01]]));
+        assert_eq!(fit_psd_table(&[[20.0, 0.01], [20.0, 0.5], [80.0, -1.0]]), Some(vec![[20.0, 0.01], [80.0, 0.0]]));
+        assert_eq!(fit_psd_table(&[[f64::NAN, 0.02], [1e9, 0.02]]), Some(vec![[0.0, 0.02], [MAX_PANEL_PSD_HZ, 0.02]]));
+        assert_eq!(fit_psd_table(&[[20.0, 0.01]]), None);
+        assert_eq!(fit_psd_table(&[[20.0, 0.0], [40.0, 0.0]]), None);
+        assert_eq!(fit_psd_table(&[]), None);
+        let long: Vec<[f64; 2]> = (0..300).map(|i| [f64::from(i), 0.01]).collect();
+        assert_eq!(fit_psd_table(&long).map(|t| t.len()), Some(fx_engine_fea::PSD_POINTS_RANGE.1));
+        assert_eq!(next_psd_row(&[[20.0, 0.01], [2000.0, 0.007]]), [4000.0, 0.007]);
+        assert_eq!(next_psd_row(&[]), [100.0, 0.01]);
+        assert_eq!(next_psd_row(&[[MAX_PANEL_PSD_HZ, 0.3]]), [MAX_PANEL_PSD_HZ, 0.3]);
+        let fallback = crate::DEFAULT_PSD_TABLE;
+        let WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, max_modes, log_log } =
+            fit_psd([0.0; 3], 5.0, &[[20.0, 0.0]], false, 500, &fallback)
+        else {
+            panic!("psd")
+        };
+        assert_eq!((direction, damping_ratio, psd_table, max_modes, log_log), ([0.0, 0.0, 1.0], MAX_PSD_DAMPING, fallback.to_vec(), 60, false));
+
+        // Every preset is a table the engine takes as it is, ascending, with the RMS its tip says.
+        for &(label, tip, table) in PSD_PRESETS {
+            assert_eq!(fit_psd_table(table).as_deref(), Some(table), "{label}");
+            assert!(tip.contains("g RMS"), "{label}");
+        }
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "p", "name": "P", "body": "Bar", "analysis": StudyKind::RandomPsd.default_analysis()})).unwrap();
+        for &(_, _, table) in PSD_PRESETS {
+            let analysis = fit_psd([1.0, 0.0, 0.0], 0.05, table, true, 30, &fallback);
+            s.execute("sim.study.update", &json!({"id": "p", "analysis": analysis})).unwrap();
+        }
+        s.execute("sim.study.create", &json!({"id": "d", "name": "D", "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()})).unwrap();
+        for analysis in [wild, tiny, edit(&|e| e.floor_normal = CUSTOM_FLOOR_NORMAL)] {
+            s.execute("sim.study.update", &json!({"id": "d", "analysis": analysis})).unwrap();
+        }
+    }
+
+    #[test]
+    fn arc_length_and_bolt_preload_settings_edit_the_nonlinear_study() {
+        assert_eq!(fit_arc_max_load_factor(250.0), fx_engine_fea::MAX_ARC_LOAD_FACTOR);
+        assert_eq!(fit_arc_max_load_factor(0.0), MIN_ARC_LOAD_FACTOR);
+        assert_eq!(fit_arc_max_load_factor(f64::NAN), 1.0);
+        assert_eq!(fit_arc_max_load_factor(2.5), 2.5);
+        let mut preload = vec!["Bolt".to_owned()];
+        toggle_preload(&mut preload, "Nut");
+        assert_eq!(preload, ["Bolt", "Nut"]);
+        toggle_preload(&mut preload, "Bolt");
+        assert_eq!(preload, ["Nut"]);
+
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "nl", "name": NONLINEAR_STUDY_NAME, "body": "Bar", "analysis": StudyKind::Nonlinear.default_analysis(),
+                "constraints": [named_bc(0, "F1:-x")], "loads": [named_load(0, "F1:+x")]}),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        assert!(actions.is_empty(), "drawing alone sends nothing");
+        for want in ["Arc-Length (Riks)", "Bolt Preload:", "load0"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Max λ:" || t == "Spherical"), "the Riks options show once it is on: {texts:?}");
+
+        // With arc-length on, its options show and the preload chips stay put (exclusive).
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {"max_load_factor": 3.0}}})).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        assert!(actions.is_empty());
+        for want in ["Cylindrical", "Spherical", "Max λ:"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        // A preload sequence round-trips through the panel's update unchanged.
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "preload_loads": ["load0"]}})).unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        assert!(actions.is_empty() && texts.iter().any(|t| t.starts_with("Preload loads ramp in")), "{texts:?}");
+        let WireAnalysisType::NonlinearStatic { preload_loads, arc_length, .. } = &study.analysis else { panic!("nonlinear") };
+        assert_eq!((preload_loads.as_slice(), arc_length), (["load0".to_owned()].as_slice(), &None));
+    }
+
+    #[test]
+    fn drop_and_psd_card_lines_charts_and_labels() {
+        let d = crate::tests_support::sample_drop_summary();
+        let lines = drop_result_lines(&d);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Peak Stress: 125 MPa at t = 1.5 ms",
+                "Peak Decel: 870 g",
+                "Peak Contact Force: 5400 N",
+                "Peak Displacement: 0.4 mm",
+                "Energy Balance: 1.2%",
+                "Impact: 4.43 m/s, 2 ms simulated in 812 steps",
+            ]
+        );
+        assert!(lines.iter().all(|(_, warn)| !warn));
+        let drift = fx_fea_types::WireDropSummary { energy_balance_rel: 0.08, ..d.clone() };
+        assert!(drop_result_lines(&drift).iter().filter(|(_, warn)| *warn).count() == 2, "the balance and its advice warn");
+        let nan = fx_fea_types::WireDropSummary { energy_balance_rel: f64::NAN, peak_deceleration_g: f64::NAN, ..d.clone() };
+        let lines = drop_result_lines(&nan);
+        assert!(lines.iter().any(|(t, w)| t == "Energy Balance: —" && *w) && lines.iter().any(|(t, _)| t == "Peak Decel: — g"));
+        assert_eq!(sweep_label(SweepKind::DropTime, 2, 5, Some(1.0)), "Frame 3/5  t = 1 ms");
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), LOAD_CURVE_SIZE);
+        let [kinetic, internal, stress] = drop_chart_points(&d.history, rect);
+        assert_eq!((kinetic.len(), internal.len(), stress.len()), (5, 5, 5));
+        let plot = rect.shrink(LOAD_CURVE_PAD);
+        // The largest energy (kinetic at t = 0) and stress (t = 1.5 ms) touch the top.
+        assert!((kinetic[0].y - plot.top()).abs() < 1e-3 && (kinetic[0].x - plot.left()).abs() < 1e-3);
+        assert!((stress[3].y - plot.top()).abs() < 1e-3 && (stress[0].y - plot.bottom()).abs() < 1e-3);
+        assert!(internal.iter().all(|p| p.y >= plot.top() - 1e-3 && p.y <= plot.bottom() + 1e-3));
+        let mut gappy = d.history.clone();
+        gappy[1].kinetic_energy_j = f64::NAN;
+        assert_eq!(drop_chart_points(&gappy, rect)[0].len(), 4);
+        assert!(drop_chart_points(&[], rect).iter().all(Vec::is_empty));
+
+        let p = crate::tests_support::sample_psd_summary();
+        let lines = psd_result_lines(&p, Some(270.0));
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, ["Input RMS: 4.45 g", "Modes Used: 3", "1σ RMS: 0.02 mm, 6 MPa", "3σ Peak: 0.06 mm, 18 MPa", "3σ Safety Factor: 15"]);
+        assert!(lines.iter().all(|(_, warn)| !warn));
+        assert!(psd_result_lines(&p, Some(9.0)).last().is_some_and(|(t, w)| t == "3σ Safety Factor: 0.5" && *w));
+        assert_eq!(psd_result_lines(&p, None).len(), 4, "no yield, no safety factor");
+        let none = fx_fea_types::WirePsdSummary { modes_used: 0, ..p.clone() };
+        assert!(psd_result_lines(&none, None).last().is_some_and(|(_, w)| *w));
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), SPARKLINE_SIZE);
+        let bars = modal_rms_bars(&p.modal_rms, rect);
+        assert_eq!(bars.len(), 3);
+        let plot = rect.shrink(SPARKLINE_PAD);
+        assert!((bars[0].top() - plot.top()).abs() < 1e-3 && bars[0].height() > bars[1].height() && bars[1].height() > bars[2].height());
+        assert!(bars.windows(2).all(|w| w[0].right() < w[1].left()));
+        assert_eq!(modal_rms_bars(&[f64::NAN, -1.0, 0.0], rect).len(), 0);
+        assert!(modal_rms_bars(&[], rect).is_empty());
+    }
+
+    #[test]
+    fn drop_and_psd_study_cards_render_settings_and_results_without_actions() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "d", "name": DROP_TEST_STUDY_NAME, "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()}))
+            .unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "p", "name": RANDOM_PSD_STUDY_NAME, "body": "Bar", "analysis": StudyKind::RandomPsd.default_analysis(),
+                "constraints": [named_bc(0, "F1:-x")]}),
+        )
+        .unwrap();
+        let studies = fx_engine_fea::load_studies(&s.doc).studies;
+        let drop = studies.iter().find(|x| x.id == "d").cloned().unwrap();
+        let psd = studies.iter().find(|x| x.id == "p").cloned().unwrap();
+        let (actions, texts) = body_frame(|ui, actions| show_drop_settings(&s, &drop, ui, actions));
+        assert!(actions.is_empty(), "drawing alone sends nothing");
+        for want in ["Drop Height:", "Floor Normal:", "+Z", "+Y", "+X", "Custom", "Floor Clearance:", "Friction μ:", "Duration:", "Output Frames:", "Nonlinear Geometry"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "X:"), "the custom normal's fields show only for a custom normal");
+        let (actions, texts) = body_frame(|ui, actions| show_psd_settings(&s, &psd, ui, actions));
+        assert!(actions.is_empty());
+        for want in ["Base Direction:", "Damping ζ:", "Max Modes:", "Log-Log", "Linear", "Flat 0.01", "NAVMAT P-9492", "MIL-STD-810", "Hz", "g²/Hz", "+ Row"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.starts_with("Needs a support")), "{texts:?}");
+        for id in ["d", "p"] {
+            let mut st = State { open: true, selected_study_id: Some(id.into()), ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+        }
+        for kind in [StudyKind::DropTest, StudyKind::RandomPsd] {
+            let mut st = State { open: true, draft_kind: kind, ..Default::default() };
+            assert!(frame(&mut st, &s).is_empty());
+        }
+        assert_eq!(STUDY_TYPES.len(), StudyKind::ALL.len());
+        assert_eq!(STUDY_TYPES.get(StudyKind::DropTest.index()), Some(&"Drop Test"));
+        assert_eq!(STUDY_TYPES.get(StudyKind::RandomPsd.index()), Some(&"Random PSD"));
+
+        // Switching a shelled, contact-carrying nonlinear study to a drop test drops both.
+        let mut nl = drop.clone();
+        nl.analysis = WireAnalysisType::nonlinear_default();
+        nl.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let params = kind_switch_params(&nl, StudyKind::DropTest);
+        assert_eq!(params["analysis"], json!(WireAnalysisType::drop_test_default()));
+        assert_eq!(params["clear_shell"], json!(true));
+
+        // Results: the cards, charts, scrubber and toggle; scrubbing and toggling send nothing.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let draw = |st: &mut State| {
+            let mut actions = Vec::new();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    actions.extend(show_card(st, &s, ui, screen));
+                });
+                out.textures_delta.clear();
+                texts = painted_texts(&out).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+            }
+            (actions, texts)
+        };
+        let mut st = crate::tests_support::armed_drop_state(&s, "d", "Bar");
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty());
+        for want in ["Drop Test", "Peak Decel: 870 g", "Energy Balance: 1.2%", "— Kinetic", "Frame 3/5  t = 1 ms", "Play"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        st.set_active_increment(4);
+        st.set_anim_playing(true);
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty() && texts.iter().any(|t| t == "Frame 5/5  t = 2 ms") && texts.iter().any(|t| t == "Pause"), "{texts:?}");
+
+        let mut st = crate::tests_support::armed_psd_state(&s, "p", "Bar");
+        let (actions, texts) = draw(&mut st);
+        assert!(actions.is_empty());
+        for want in ["Random Vibration (PSD)", "Input RMS: 4.45 g", "Modes Used: 3", "1σ RMS", "3σ Peak"] {
+            assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Play" || t.starts_with("Frame ")), "statistics are not played: {texts:?}");
+        st.set_active_increment(fx_fea_types::PSD_FRAME_1SIGMA);
+        let (actions, _) = draw(&mut st);
+        assert!(actions.is_empty());
+        assert_eq!(st.active_increment, Some(0), "drawing keeps the 1σ choice");
     }
 }
