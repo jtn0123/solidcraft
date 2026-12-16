@@ -7,6 +7,10 @@ on:
     branches: [sim]
   workflow_dispatch:
 
+concurrency:
+  group: fx-fea-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -81,14 +85,26 @@ jobs:
 
       # Phases 0-4: wire protocol and FXSF goldens, exchange, study CRUD, assemblies and ties,
       # thermal, nonlinear, transient and harmonic contracts, mesh convergence, reports, VTU
-      # export and the Simulation panel. `fx-engine-fea`'s `tests/end_to_end.rs` drives a real
-      # `fea-worker` binary, which lives in a separate checkout: run it locally with
-      # `FX_FEA_WORKER_BIN=... cargo test -p fx-engine-fea --test end_to_end`.
+      # export and the Simulation panel.
       - name: FEA unit tests (Phases 0-4)
         run: |
           cargo test -p fx-fea-types -p fx-fea-exchange
           cargo test -p fx-engine-fea --lib
           cargo test -p fx-ui-fea
+
+      # `fx-engine-fea`'s `tests/end_to_end.rs` drives a real `fea-worker` binary from the
+      # separate jtn0123/fea-worker repository. It is cloned outside the workspace so the
+      # repository-wide xtask checks never see its files.
+      - name: Build fea-worker (release)
+        run: |
+          git clone --depth 1 https://github.com/jtn0123/fea-worker "$RUNNER_TEMP/fea-worker"
+          cd "$RUNNER_TEMP/fea-worker"
+          git log --oneline -1
+          cargo build --release
+          echo "FX_FEA_WORKER_BIN=$RUNNER_TEMP/fea-worker/target/release/fea-worker" >> "$GITHUB_ENV"
+
+      - name: Cross-repo end-to-end tests (SolidCraft CAD -> fea-worker)
+        run: cargo test -p fx-engine-fea --test end_to_end
 
       # The scalar-field (contour, isoline, safety factor, ghost) shader and its uniform layout:
       # naga validation, the OpenGL fragment-shader rules and the offscreen draws.
