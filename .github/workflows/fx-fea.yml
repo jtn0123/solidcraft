@@ -242,7 +242,8 @@ jobs:
       # cargo rebuilds a workspace crate when one of its files is newer than its last build, and a
       # checkout makes every file new. The folder records the commit it was built from (saved only
       # after a successful build, so every crate in it matches that commit); files that commit
-      # already had are dated 2000 and only the ones changed since then keep today's date.
+      # already had are dated 2000 (folders included) and only the ones changed since then, and
+      # their folders, keep today's date.
       - &date-sources
         name: Keep the crates this push did not change
         run: |
@@ -254,10 +255,16 @@ jobs:
                 echo "Cargo.lock or the toolchain changed since ${built:0:10}: starting a fresh build folder"
                 rm -rf target
               else
-                git ls-files -z | xargs -0 touch -h -d '2000-01-01 00:00:00 UTC'
+                # Folders too: several build scripts watch a whole folder, and cargo reads the
+                # folders' own dates as well as their files'.
+                find . \( -path ./target -o -path ./.git \) -prune -o -exec touch -h -t 200001010000 {} +
                 n=0
                 while IFS= read -r f; do
                   if [ -e "$f" ] || [ -L "$f" ]; then touch -h "$f"; n=$((n + 1)); fi
+                  # An added or deleted file changes its folder's listing.
+                  d="$(dirname "$f")"
+                  while [ ! -d "$d" ]; do d="$(dirname "$d")"; done
+                  touch -h "$d"
                 done < "$RUNNER_TEMP/since.txt"
                 echo "$n file(s) changed since ${built:0:10}; the crates that do not use them stay built"
               fi
