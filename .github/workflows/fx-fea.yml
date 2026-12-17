@@ -430,11 +430,12 @@ jobs:
 
       # Every command label (the FEA commands included) has an English catalog entry, read from
       # solidcraft-cli's command table. The cli needs five crates the tests above do not; the rest
-      # is already built here, so this costs a minute instead of a job that built it all again.
+      # is already built here, so this costs about two minutes instead of a job that built it all
+      # again. xtask builds alongside the cli (it compiles fresh every run) and runs directly.
       - name: Command labels are translatable
         run: |
-          cargo build --locked -p solidcraft-cli
-          cargo xtask i18n --check --cli target/debug/solidcraft-cli
+          cargo build --locked -p solidcraft-cli -p xtask
+          target/debug/xtask i18n --check --cli target/debug/solidcraft-cli
 
       - name: Compiler cache statistics
         if: always()
