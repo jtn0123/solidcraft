@@ -15,6 +15,7 @@ name: SolidCraft FEA Checks
 #   shared     `cargo xtask shared`, shared crates in scratch workspaces upstream     ~27 min
 #   viewport   viewport/viewport-gpu tests on lavapipe+llvmpipe          upstream     ~8 min
 #   ui-egui    the ui-egui seam tests (Simulate tab, hook, tab tables)   upstream, fx-ui-fea
+#              (ui-egui itself unoptimised: its test binary builds on every run)
 # A change to Cargo.toml, Cargo.lock, the toolchain or this file counts as upstream. Scheduled and
 # manual runs run everything; so does a push whose previous commit cannot be fetched.
 #
@@ -505,6 +506,7 @@ jobs:
       SOLIDCRAFT_GPU: software
       SOLIDCRAFT_REQUIRE_GPU: "1"
       RUSTC_WRAPPER: sccache
+      UI_EGUI_O0: profile.ci.package.solidcraft-ui-egui.opt-level=0
       SCCACHE_KEY: fx-sccache-ui-egui-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout
@@ -549,11 +551,15 @@ jobs:
       # tests cover crates/ui-egui/src/fx_fea_hook.rs and workspace.rs's tests: the Simulate tab,
       # the edited tab table and the contextual-tab expectations, where a hand-resolved upstream
       # merge breaks first.
+      # sccache keeps every crate below ui-egui, but not ui-egui's own test binary, which builds
+      # on every run. Unoptimised it builds about three times faster (113 s instead of 329 s on
+      # four cores, measured) and the seam tests run as fast (12 s instead of 11 s); the crates
+      # it uses keep the `ci` profile's optimisation.
       - name: Build the ui-egui tests
-        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib --no-run
+        run: cargo test --locked --profile ci --config "$UI_EGUI_O0" -p solidcraft-ui-egui --lib --no-run
 
       - name: ui-egui seam tests
-        run: cargo test --locked --profile ci -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
+        run: cargo test --locked --profile ci --config "$UI_EGUI_O0" -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
 
       - name: Compiler cache statistics
         if: always()
