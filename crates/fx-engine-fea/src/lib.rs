@@ -431,16 +431,28 @@ fn write_workspace_data(cmd: &str, s: &mut Session, data: &FeaDocumentData) -> R
 /// Keep [`assembly::SINGLE_BODY_KEYS_METADATA_KEY`] in step with `data`: bindings of studies that
 /// are gone or multi-body are dropped, and `changed` (when given) is bound to the placement its
 /// `body` names now when `rebind` is set or it has no binding yet. A body name that matches no live
-/// body leaves the study unbound (it then binds by name, as an older study does).
-fn sync_single_body_bindings(cmd: &str, s: &mut Session, data: &FeaDocumentData, changed: Option<(&FeaStudy, bool)>) -> Result<()> {
+/// body leaves the study unbound (it then binds by name, as an older study does). A `to_key`
+/// binds `changed` to that placement directly (a multi-body study made single-body again keeps
+/// its first body's placement, whatever its name).
+fn sync_single_body_bindings(
+    cmd: &str,
+    s: &mut Session,
+    data: &FeaDocumentData,
+    changed: Option<(&FeaStudy, bool)>,
+    to_key: Option<fx_fea_types::FeaBodyKey>,
+) -> Result<()> {
     let before = assembly::SingleBodyBindings::from_metadata(&s.doc.metadata);
     let mut next = before.clone();
     next.studies.retain(|id, _| data.studies.iter().any(|st| st.id == *id && !st.is_multibody()));
     if let Some((study, rebind)) = changed
         && !study.is_multibody()
-        && (rebind || next.key_for(study).is_none())
+        && (rebind || to_key.is_some() || next.key_for(study).is_none())
     {
-        match assembly::key_for_world_name(&s.doc, &s.model.state(), &study.body) {
+        let key = match to_key {
+            Some(key) => Some(key),
+            None => assembly::key_for_world_name(&s.doc, &s.model.state(), &study.body),
+        };
+        match key {
             Some(key) => {
                 next.studies.insert(study.id.clone(), assembly::SingleBodyBinding { body: study.body.clone(), key });
             }
@@ -1539,7 +1551,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
 
     data.studies.push(study.clone());
     let metadata_bytes = write_workspace_data(CREATE_CMD, s, &data)?;
-    sync_single_body_bindings(CREATE_CMD, s, &data, Some((&study, true)))?;
+    sync_single_body_bindings(CREATE_CMD, s, &data, Some((&study, true)), None)?;
     reply(CREATE_CMD, SimStudyCreateResult { study, study_count: data.studies.len(), metadata_bytes, param_warnings: Vec::new() })
 }
 
@@ -1555,7 +1567,14 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     // that is gone goes too (as the panel's body removal does). Items the update gives itself
     // replace the remapped ones below, so only the others are reported.
     let mut param_warnings = Vec::new();
+    // A multi-body study made single-body again (an empty `bodies`) without naming a body stays
+    // on its first body's placement, bound by key: its name may be a stale label or one another
+    // copy of the part also answers to.
+    let mut collapse_key = None;
     if let Some(bodies) = &params.bodies {
+        if bodies.is_empty() && params.body.is_none() {
+            collapse_key = updated.bodies.first().map(|b| b.key.clone());
+        }
         let removal = assembly::with_bodies(&updated, bodies.clone());
         let given = |what: &str| match what.split(' ').next().unwrap_or_default() {
             "support" | "temperature" => params.constraints.is_some(),
@@ -1571,6 +1590,11 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings.push(format!("the bodies that left the study took what was only on them: {}", list.join(", ")));
         }
         updated = removal.study;
+        if let Some(key) = &collapse_key
+            && let Some(name) = assembly::resolve_in(&assembly::list_live_bodies(&s.doc, &s.model.state()), key)
+        {
+            updated.body = name;
+        }
     }
     if let Some(name) = params.name {
         updated.name = name.trim().to_owned();
@@ -1645,7 +1669,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = updated.clone();
     }
     let metadata_bytes = write_workspace_data(UPDATE_CMD, s, &data)?;
-    sync_single_body_bindings(UPDATE_CMD, s, &data, Some((&updated, rebind)))?;
+    sync_single_body_bindings(UPDATE_CMD, s, &data, Some((&updated, rebind)), collapse_key)?;
     reply(UPDATE_CMD, SimStudyUpdateResult { study: updated, metadata_bytes, param_warnings })
 }
 
@@ -1659,7 +1683,7 @@ fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(DELETE_CMD, format!("no study `{}`", params.id)));
     }
     let _ = write_workspace_data(DELETE_CMD, s, &data)?;
-    sync_single_body_bindings(DELETE_CMD, s, &data, None)?;
+    sync_single_body_bindings(DELETE_CMD, s, &data, None, None)?;
     reply(DELETE_CMD, SimStudyDeleteResult { deleted: params.id, remaining: data.studies.len(), param_warnings: Vec::new() })
 }
 
@@ -2873,6 +2897,8 @@ struct ResultRead {
     /// Neither named nor solved with in this run: a solve recorded beside the cache
     /// ([`solve_tolerances`]) may say which tolerance the study was solved with.
     standard: bool,
+    /// The command named its tolerance; otherwise a named solve is read with its own recorded one.
+    named: bool,
     solve_hash: Option<String>,
 }
 
@@ -2884,15 +2910,16 @@ impl ResultRead {
         {
             return Err(bad(cmd, "`solve_hash` must be the hexadecimal `solve_hash` a solve returned"));
         }
-        Ok(Self { tolerance, standard, solve_hash })
+        Ok(Self { tolerance, standard, named: relative.is_some() || absolute_mm.is_some(), solve_hash })
     }
 
     /// Read `study` from the design with this tolerance. When the caller named a solve, a study
     /// that now keys another result is refused before anything is solved or written.
     ///
-    /// With the standard tolerance only by default (a restart forgot the solve's), the tolerance
-    /// recorded beside cache `cache_dir` is used instead: the named solve's, else the study's
-    /// newest solve's when the study, read with it, still keys that solve.
+    /// A named solve is read with the tolerance recorded for it beside cache `cache_dir` (unless
+    /// the command names one). Otherwise, with the standard tolerance only by default (a restart
+    /// forgot the solve's), the study's newest recorded solve's is used when the study, read with
+    /// it, still keys that solve.
     fn prepare(
         &self,
         doc_json: &str,
@@ -2902,19 +2929,21 @@ impl ResultRead {
         cancel: Option<&CancelHandle>,
     ) -> std::result::Result<PreparedStudy, SolveFailure> {
         let mut tolerance = self.tolerance;
-        if self.standard {
-            match self.solve_hash.as_deref() {
-                Some(expected) => tolerance = solve_tolerances::for_solve(cache_dir, expected).unwrap_or(tolerance),
-                None => {
-                    if let Some((recorded, hash)) = solve_tolerances::latest_for_study(cache_dir, &study.id)
-                        && recorded != tolerance
-                        && let Ok(prepared) = prepare_study(doc_json, study, recorded, worker_bin, cancel)
-                        && prepared.staleness(study).solve_hash == hash
-                    {
-                        return Ok(prepared);
-                    }
+        match self.solve_hash.as_deref() {
+            // A named solve is read with the tolerance recorded for it, unless the command names
+            // one: the study may have been solved since with another.
+            Some(expected) if !self.named => tolerance = solve_tolerances::for_solve(cache_dir, expected).unwrap_or(tolerance),
+            Some(_) => {}
+            None if self.standard => {
+                if let Some((recorded, hash)) = solve_tolerances::latest_for_study(cache_dir, &study.id)
+                    && recorded != tolerance
+                    && let Ok(prepared) = prepare_study(doc_json, study, recorded, worker_bin, cancel)
+                    && prepared.staleness(study).solve_hash == hash
+                {
+                    return Ok(prepared);
                 }
             }
+            None => {}
         }
         let prepared = prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
         if let Some(expected) = self.solve_hash.as_deref() {
@@ -3732,6 +3761,25 @@ mod tests {
         ));
         let err = s.execute("sim.solve", &json!({"study_id": "pair", "worker_bin": NO_WORKER})).unwrap_err().to_string();
         assert!(err.contains("no longer exists") && err.contains(&format!("instance path {first}")), "{err}");
+    }
+
+    /// A multi-body study made single-body again (an empty `bodies`) stays on its first body's
+    /// placement, never the copy that answers to that body's name or stale label.
+    #[test]
+    fn a_multibody_study_made_single_body_keeps_its_first_placement() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        // The copy comes first and has no label, so its stored `body` is the definition name,
+        // which the original answers to.
+        let bodies = json!([{"key": k2}, {"key": k1}]);
+        s.execute("sim.study.create", &json!({"id": "pair", "name": "Pair", "bodies": bodies})).unwrap();
+        assert_eq!(studies(&s)[0].body, "Block");
+        s.execute("sim.study.update", &json!({"id": "pair", "bodies": []})).unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        assert!(!study.is_multibody());
+        assert_eq!(study.body, "Block (Part:2)", "the study names its first body's placement");
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&study), Some(&k2));
+        assert!(matches!(study_world_names(&s.doc.to_json(), &study), Ok(n) if n == ["Block (Part:2)"]));
     }
 
     fn check_label(outcome: &CheckOutcome) -> String {

@@ -586,6 +586,13 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
         json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "tolerance_relative": 0.002, "worker_bin": bin, "cache_dir": cache}),
     );
     assert_eq!(explicit["solve_hash"].as_str(), Some(default_hash.as_str()), "an explicit tolerance reads its own solve");
+    // A named earlier solve reads with its own recorded tolerance, not the one solved last.
+    let earlier = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "solve_hash": default_hash, "worker_bin": bin, "cache_dir": cache}),
+    );
+    assert_eq!(earlier["solve_hash"].as_str(), Some(default_hash.as_str()), "a named solve reads with its own tolerance in-session too");
     for cmd in ["sim.export.vtu", "sim.report.html"] {
         let err = s
             .execute(
