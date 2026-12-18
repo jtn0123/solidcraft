@@ -30,6 +30,10 @@ pub mod units;
 
 use std::sync::Arc;
 
+pub use fx_engine_fea::material_needs::{
+    MaterialGap, heats_cfd_solid, material_gap, material_gap_of, needs_conductivity, needs_density, needs_expansion, needs_mass, needs_specific_heat,
+    reads_density,
+};
 use fx_engine_fea::optimize::OptimizeRequest;
 use fx_engine_fea::sweep::SweepRequest;
 use fx_engine_fea::worker::{CancelHandle, CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
@@ -2277,7 +2281,7 @@ pub fn body_yields_for(session: &Session, study: &FeaStudy, res: &CompletedSolve
         let fallback_mpa = if by_body.len() == 1 { by_body.first().and_then(|(_, y)| (y.is_finite() && *y > 0.0).then_some(*y)) } else { None };
         return BodyYields { by_body, fallback_mpa };
     }
-    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let cad = single_body_cad_material(session, study);
     let material = fx_engine_fea::cad_material::effective_material(study, cad.as_ref());
     BodyYields { by_body: Vec::new(), fallback_mpa: yield_mpa(material.yield_pa) }
 }
@@ -2652,7 +2656,7 @@ fn build_report_export_task(st: &State, session: &Session, cache_dir: Option<&st
         .into_iter()
         .find(|s| s.id == completed.study_id)
         .ok_or_else(|| "The study is no longer in the design".to_owned())?;
-    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let cad = single_body_cad_material(session, &study);
     let (material, material_from_cad) = fx_engine_fea::solved_material(&study, cad);
     let body_materials: Vec<(String, WireMaterial, bool)> = if study.is_multibody() {
         study
@@ -2720,7 +2724,7 @@ pub fn solve_selected(st: &mut State, session: &Session) -> Result<(), String> {
 /// it has elastic data, else the study's own.
 #[must_use]
 pub fn solve_material(session: &Session, study: &FeaStudy) -> fx_fea_types::WireMaterial {
-    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let cad = single_body_cad_material(session, study);
     fx_engine_fea::solved_material(study, cad).0
 }
 
@@ -2732,9 +2736,27 @@ pub fn fallback_material_note(session: &Session, study: &FeaStudy) -> Option<Str
     if study.is_multibody() || !study.use_cad_material || study.body.trim().is_empty() {
         return None;
     }
-    let cad = fx_engine_fea::cad_material::cad_material_for_body(session, &study.body);
+    let world = single_body_world(session, study);
+    let cad = world.as_deref().and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, w));
     let (material, from_cad) = fx_engine_fea::solved_material(study, cad);
-    (!from_cad).then(|| fx_engine_fea::fallback_material_warning(&study.body, &material))
+    (!from_cad).then(|| fx_engine_fea::fallback_material_warning(world.as_deref().unwrap_or(&study.body), &material))
+}
+
+/// The current world name of the placement single-body `study` is bound to (copies renamed or
+/// reordered keep it), else the body its `body` names; `None` when its bound placement is gone.
+#[must_use]
+pub fn single_body_world(session: &Session, study: &FeaStudy) -> Option<String> {
+    fx_engine_fea::assembly::single_body_world_name(&session.doc, &session.model.state(), study)
+}
+
+/// The CAD material of single-body `study`'s bound placement ([`single_body_world`]) when the
+/// study follows its CAD material, else `None`.
+#[must_use]
+pub fn single_body_cad_material(session: &Session, study: &FeaStudy) -> Option<WireMaterial> {
+    if !study.use_cad_material {
+        return None;
+    }
+    single_body_world(session, study).and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, &w))
 }
 
 /// The mass density (kg/m³) `study` would solve with ([`solve_material`]).
@@ -2798,112 +2820,9 @@ pub fn materials_readiness(study: &FeaStudy, materials: &[(String, WireMaterial)
     Ok(())
 }
 
-/// A material property a study's kind needs but its solved-with material lacks: what the panel's
-/// one-click "Apply … defaults" fills.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaterialGap {
-    /// A positive mass density (modal, harmonic, drop, random vibration, transient thermal, and
-    /// buckling with a gravity or centrifugal load).
-    Density,
-    /// A positive thermal conductivity (thermal, thermal stress, transient thermal, CFD with
-    /// conjugate heat transfer).
-    Conductivity,
-    /// A positive specific heat (transient thermal, and CFD heating the solid: the worker refuses
-    /// a heated part without one).
-    SpecificHeat,
-    /// A thermal expansion coefficient (thermal stress: the expansion is its load).
-    Expansion,
-}
-
-impl MaterialGap {
-    /// The missing property, in words for a sentence (`"a positive mass density"`).
-    #[must_use]
-    pub const fn property(self) -> &'static str {
-        match self {
-            MaterialGap::Density => "a positive mass density",
-            MaterialGap::Conductivity => "a positive thermal conductivity",
-            MaterialGap::SpecificHeat => "a positive specific heat",
-            MaterialGap::Expansion => "a thermal expansion coefficient",
-        }
-    }
-}
-
 /// Whether a material value is usable: finite and above zero.
 fn positive(v: Option<f64>) -> bool {
     v.is_some_and(|v| v.is_finite() && v > 0.0)
-}
-
-/// Whether `study`'s kind needs the material's mass density.
-#[must_use]
-pub fn needs_density(study: &FeaStudy) -> bool {
-    match study.analysis {
-        WireAnalysisType::Modal { .. }
-        | WireAnalysisType::TransientThermal { .. }
-        | WireAnalysisType::Harmonic { .. }
-        | WireAnalysisType::DropTest { .. }
-        | WireAnalysisType::RandomVibration { .. } => true,
-        WireAnalysisType::Buckle { .. } => needs_mass(study),
-        _ => false,
-    }
-}
-
-/// Whether `study` is airflow that heats its solid (conjugate heat transfer with a solid heat
-/// power): the worker then needs every heated body's density, conductivity and specific heat.
-#[must_use]
-pub fn heats_cfd_solid(study: &FeaStudy) -> bool {
-    matches!(study.analysis, WireAnalysisType::CfdFlow { thermal_coupling: true, solid_heat_power_w, .. } if solid_heat_power_w > 0.0)
-}
-
-/// Whether `study`'s kind stores heat, so needs the material's specific heat: a transient thermal
-/// study, or airflow heating the solid ([`heats_cfd_solid`]).
-#[must_use]
-pub fn needs_specific_heat(study: &FeaStudy) -> bool {
-    study.analysis.is_transient_thermal() || heats_cfd_solid(study)
-}
-
-/// Whether `study`'s kind loads the part by thermal expansion, so needs the material's expansion
-/// coefficient (thermal stress).
-#[must_use]
-pub fn needs_expansion(study: &FeaStudy) -> bool {
-    study.analysis.is_thermal_stress()
-}
-
-/// Whether `study`'s kind conducts heat through the solid, so needs its thermal conductivity.
-#[must_use]
-pub fn needs_conductivity(study: &FeaStudy) -> bool {
-    match study.analysis {
-        WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. } => true,
-        WireAnalysisType::CfdFlow { thermal_coupling, .. } => thermal_coupling,
-        _ => false,
-    }
-}
-
-/// The first material property `study` needs that `density_kg_m3` / `conductivity_w_m_k` (the
-/// solved-with material's) lack; density first.
-#[must_use]
-pub fn material_gap(study: &FeaStudy, density_kg_m3: Option<f64>, conductivity_w_m_k: Option<f64>) -> Option<MaterialGap> {
-    if needs_density(study) && !positive(density_kg_m3) {
-        return Some(MaterialGap::Density);
-    }
-    (needs_conductivity(study) && !positive(conductivity_w_m_k)).then_some(MaterialGap::Conductivity)
-}
-
-/// The first property `study`'s analysis needs that `material` lacks: [`material_gap`], then the
-/// specific heat ([`needs_specific_heat`]), the expansion coefficient ([`needs_expansion`]) and,
-/// for airflow heating the solid ([`heats_cfd_solid`]), the density.
-#[must_use]
-pub fn material_gap_of(study: &FeaStudy, material: &WireMaterial) -> Option<MaterialGap> {
-    material_gap(study, material.density_kg_m3, material.conductivity_w_m_k)
-        .or_else(|| (needs_specific_heat(study) && !positive(material.specific_heat_j_kg_k)).then_some(MaterialGap::SpecificHeat))
-        .or_else(|| (needs_expansion(study) && !material.thermal_expansion_1_k.is_some_and(f64::is_finite)).then_some(MaterialGap::Expansion))
-        .or_else(|| (heats_cfd_solid(study) && !positive(material.density_kg_m3)).then_some(MaterialGap::Density))
-}
-
-/// Whether `study` reads the material's mass density: [`needs_density`], or airflow heating the
-/// solid ([`heats_cfd_solid`]).
-#[must_use]
-pub fn reads_density(study: &FeaStudy) -> bool {
-    needs_density(study) || heats_cfd_solid(study)
 }
 
 /// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
@@ -3067,12 +2986,6 @@ fn has_structural_setup(study: &FeaStudy) -> bool {
     study.constraints.iter().any(|c| !c.is_thermal()) && study.loads.iter().any(|l| !l.is_thermal())
 }
 
-/// Whether `study` has a load that needs the material's mass (gravity or centrifugal).
-#[must_use]
-pub fn needs_mass(study: &FeaStudy) -> bool {
-    study.loads.iter().any(|l| matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }))
-}
-
 /// Whether `study` has somewhere for heat to go: a fixed temperature or a convection load.
 #[must_use]
 pub fn has_heat_sink(study: &FeaStudy) -> bool {
@@ -3157,9 +3070,11 @@ pub fn frame_load_factor(label: &str) -> Option<f64> {
 }
 
 /// The history point (of `history`) that surface frame `frame` of a nonlinear result shows. The
-/// worker may thin the increment frames, so the frames are matched by the load factor in their
-/// labels: the last frame is the last point, frames and points of equal count pair one to one,
-/// else the nearest load factor (spread by position when a label carries none).
+/// worker may thin the increment frames, so a frame naming its history point
+/// ([`fx_fea_types::SurfaceFrame::sample_index`]) is that point; otherwise (an older result) the
+/// last frame is the last point, frames and points of equal count pair one to one, else the
+/// nearest load factor (the frame's exact value, else its label's; spread by position when a
+/// frame carries none).
 #[must_use]
 pub fn history_index_of_frame(field: &fx_fea_types::WireSurfaceField, history: &[fx_fea_types::WireIncrementPoint], frame: usize) -> Option<usize> {
     let frames = field.frames.len();
@@ -3167,13 +3082,16 @@ pub fn history_index_of_frame(field: &fx_fea_types::WireSurfaceField, history: &
     if frame >= frames {
         return None;
     }
+    if let Some(i) = field.frame(frame).and_then(|f| f.sample_index).and_then(|i| usize::try_from(i).ok()).filter(|&i| i <= last_point) {
+        return Some(i);
+    }
     if frame + 1 == frames {
         return Some(last_point);
     }
     if frames == history.len() {
         return Some(frame);
     }
-    if let Some(lambda) = field.frame(frame).and_then(|f| frame_load_factor(&f.label)) {
+    if let Some(lambda) = field.frame(frame).and_then(|f| f.value.filter(|v| v.is_finite()).or_else(|| frame_load_factor(&f.label))) {
         let nearest = history
             .iter()
             .enumerate()
@@ -3801,7 +3719,7 @@ pub(crate) fn study_single_yield_pa(session: &Session, study: &FeaStudy) -> Opti
     if study.is_multibody() {
         return None;
     }
-    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let cad = single_body_cad_material(session, study);
     fx_engine_fea::cad_material::effective_material(study, cad.as_ref()).yield_pa.filter(|y| y.is_finite() && *y > 0.0)
 }
 
@@ -4003,6 +3921,8 @@ pub(crate) mod tests_support {
                     node(fx_fea_types::FIELD_PRINCIPAL_MAX, "Pa", vec![9e6, 13e6, 9.5e6, 11e6]),
                     node(fx_fea_types::FIELD_PRINCIPAL_MIN, "Pa", vec![-1e6, -2e6, -0.5e6, -1.5e6]),
                 ],
+                value: None,
+                sample_index: None,
             }],
         }
     }
@@ -4073,6 +3993,8 @@ pub(crate) mod tests_support {
             displacements_m,
             max_displacement_m: 1.0,
             fields: Vec::new(),
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![
             frame("Mode 1", vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]),
@@ -4183,6 +4105,7 @@ pub(crate) mod tests_support {
             total_heat_out_w: 12.4,
             heat_balance_error_rel: 0.008,
             reference_temp_c: stress.then_some(20.0),
+            body_reference_temps_c: Vec::new(),
         });
         if !stress {
             done.summary.max_von_mises_pa = 0.0;
@@ -4250,6 +4173,8 @@ pub(crate) mod tests_support {
                 displacements_m: vec![[0.0; 3], [lf * 1e-3, 0.0, 0.0], [0.0; 3], [lf * 8e-4, 0.0, 0.0]],
                 max_displacement_m: lf * 1e-3,
                 fields,
+                value: None,
+                sample_index: None,
             }
         };
         sf.frames = vec![frame(0.25, false), frame(0.75, false), frame(1.0, true)];
@@ -4318,7 +4243,14 @@ pub(crate) mod tests_support {
             if last {
                 fields.push(node_field(fx_fea_types::FIELD_HEAT_FLUX_MAG, "W/m^2", vec![0.0, 3e4, 1e4, 2e4]));
             }
-            SurfaceFrame { label: format!("t = {time:.2} s"), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }
+            SurfaceFrame {
+                label: format!("t = {time:.2} s"),
+                displacements_m: Vec::new(),
+                max_displacement_m: 0.0,
+                fields,
+                value: None,
+                sample_index: None,
+            }
         };
         sf.frames = vec![frame(0.0, 20.0, false), frame(30.0, 60.0, false), frame(60.0, 90.0, true)];
         sf
@@ -4337,6 +4269,9 @@ pub(crate) mod tests_support {
             min_temperature_c: 20.0,
             max_temperature_c: 90.0,
             history: (0..=6).map(point).collect(),
+            actual_dt_s: None,
+            overall_min_temperature_c: None,
+            overall_max_temperature_c: None,
         }
     }
 
@@ -4366,6 +4301,8 @@ pub(crate) mod tests_support {
             displacements_m: vec![[0.0; 3], [amp, 0.0, 0.0], [0.0; 3], [amp * 0.8, 0.0, 0.0]],
             max_displacement_m: amp,
             fields: vec![node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![0.0, amp, 0.0, amp * 0.8])],
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![frame(10.0, 1e-5), frame(100.0, 3e-5), frame(250.0, 4e-4), frame(500.0, 2e-6)];
         sf
@@ -4419,7 +4356,14 @@ pub(crate) mod tests_support {
             if last {
                 fields.push(node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![8e6, 12e6, 9e6, 10e6]));
             }
-            SurfaceFrame { label: format!("iter = {k}"), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }
+            SurfaceFrame {
+                label: format!("iter = {k}"),
+                displacements_m: Vec::new(),
+                max_displacement_m: 0.0,
+                fields,
+                value: None,
+                sample_index: None,
+            }
         };
         sf.frames = vec![
             frame(0, [0.4; 4], false),
@@ -4478,6 +4422,8 @@ pub(crate) mod tests_support {
                     node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![peak_mpa * 0.2e6, peak_mpa * 1e6, peak_mpa * 0.5e6, peak_mpa * 0.7e6]),
                     node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![dz.abs(); 4]),
                 ],
+                value: None,
+                sample_index: None,
             }
         };
         sf.frames = vec![frame(0, 0.0), frame(1, 40.0), frame(2, 120.0), frame(3, 90.0), frame(4, 30.0)];
@@ -4544,6 +4490,8 @@ pub(crate) mod tests_support {
                 node_field(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![1e6 * k, 6e6 * k, 2e6 * k, 4e6 * k]),
                 node_field(fx_fea_types::FIELD_DISP_MAG, "m", vec![0.0, 2e-5 * k, 0.0, 1.5e-5 * k]),
             ],
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![frame("1 sigma RMS", 1.0), frame("3 sigma peak", 3.0)];
         sf
@@ -4593,7 +4541,8 @@ pub(crate) mod tests_support {
         if thermal {
             fields.push(node_field(fx_fea_types::FIELD_TEMPERATURE, "degC", vec![31.0, 46.0, 35.0, 42.0]));
         }
-        sf.frames = vec![SurfaceFrame { label: "CFD".into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields }];
+        sf.frames =
+            vec![SurfaceFrame { label: "CFD".into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields, value: None, sample_index: None }];
         sf
     }
 
@@ -6523,6 +6472,8 @@ mod tests {
                 max_val: mpa * 1e6,
                 values: vec![mpa * 0.2e6, mpa * 1e6, mpa * 0.5e6, mpa * 0.4e6],
             }],
+            value: None,
+            sample_index: None,
         };
         if let Some(sf) = early_peak.surface_field.as_mut() {
             sf.frames = vec![

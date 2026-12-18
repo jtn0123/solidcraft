@@ -599,6 +599,28 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     }
     assert_eq!(entries(), 2);
 
+    // After a restart (a new session with the same design) the solve's tolerance is read back
+    // from beside the cache: the export still reads the last solve, and a named solve its own.
+    let mut reopened = solidcraft_engine_app::session();
+    reopened.param_check = ParamCheck::Strict;
+    reopened.doc = s.doc.clone();
+    let export = |s: &mut Session, extra: Value| {
+        let mut p = json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "worker_bin": bin, "cache_dir": cache});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "sim.export.vtu", p)["solve_hash"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(export(&mut reopened, json!({})), coarse_hash, "after a restart the export reads the last solve");
+    assert_eq!(export(&mut reopened, json!({"solve_hash": default_hash})), default_hash, "a named solve reads with its own tolerance");
+    assert_eq!(export(&mut reopened, json!({"solve_hash": coarse_hash})), coarse_hash);
+    assert_eq!(entries(), 2, "reading after a restart solves nothing new");
+    // Without the record only the standard tolerance is known.
+    std::fs::remove_file(cache_dir.join("solve-tolerances.json")).unwrap();
+    let mut forgetful = solidcraft_engine_app::session();
+    forgetful.doc = s.doc.clone();
+    assert_eq!(export(&mut forgetful, json!({})), default_hash);
+
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -2626,6 +2648,83 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
         run(&mut s, "sim.report.html", json!({"study_id": "cant-frf", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("Harmonic") && html.contains("<svg"), "harmonic HTML missing FRF SVG chart");
+
+        // --- Gate 3 (D1): a sweep 0.01 Hz apart (labels at one decimal would all read `100.0 Hz`)
+        // exports the true peak: the frames carry their exact frequency and sweep index (FXSF v3),
+        // which the app reads instead of the label.
+        let narrow = json!({"kind": "harmonic", "start_hz": 100.01, "stop_hz": 100.04, "points": 4, "damping_ratio": 0.05});
+        run(&mut s, "sim.study.update", json!({"id": "cant-frf", "analysis": narrow}));
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cant-frf", "worker_bin": wb, "cache_dir": cd}));
+        let sweep = res["summary"]["harmonic"]["sweep"].as_array().unwrap().clone();
+        assert_eq!(sweep.len(), 4);
+        let amp = |k: usize| sweep[k]["max_amplitude_m"].as_f64().unwrap();
+        let peak = (0..4).max_by(|a, b| amp(*a).total_cmp(&amp(*b))).unwrap();
+        // Below the first resonance the amplitude rises with frequency: the peak is the last point.
+        assert_eq!(peak, 3, "sweep amplitudes {:?}", (0..4).map(amp).collect::<Vec<_>>());
+        let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("harmonic FXSF v3");
+        let samples: Vec<Option<u32>> = sf.frames.iter().map(|f| f.sample_index).collect();
+        assert_eq!(samples, [Some(0), Some(1), Some(2), Some(3)]);
+        let values: Vec<f64> = sf.frames.iter().filter_map(|f| f.value).collect();
+        assert_eq!(values.len(), 4, "every frame carries its frequency");
+        assert!(values.iter().zip([100.01, 100.02, 100.03, 100.04]).all(|(v, want)| (v - want).abs() < 1e-9), "{values:?}");
+        let vtu_path = cache_dir.join("narrow.vtu");
+        run(&mut s, "sim.export.vtu", json!({"study_id": "cant-frf", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let vtu = std::fs::read_to_string(&vtu_path).unwrap();
+        assert!(vtu.contains("(index 3 of 4)."), "the export shows the true peak, frame 3");
+    }
+
+    // --- Gate 4 (D1, F1): a short transient (dt 0.5 ms) exports `.pvd` timesteps from the frames'
+    // exact times (not rounded labels), and a cooling part's report tells the
+    // hottest over all saved times (its start) from the end time's.
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let copper = json!({"name": "Copper", "young_pa": 117e9, "poisson": 0.34, "density_kg_m3": 8960.0, "conductivity_w_m_k": 385.0,
+            "specific_heat_j_kg_k": 385.0});
+        let cool = json!({"kind": "convection", "name": "AllFacesCool", "face_names": ["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", "F1:+z"],
+            "film_w_m2_k": 50.0, "ambient_temp_c": 20.0});
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({"id": "blink", "name": "Blink", "body": "Cube", "material": copper, "loads": [cool],
+                "analysis": {"kind": "transient_thermal", "end_time_s": 0.001, "dt_s": 0.0005, "initial_temp_c": 100.0, "theta": 1.0},
+                "mesh": {"target_size_m": 0.005, "quadratic": false, "max_tets": 20000}}),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": "blink", "worker_bin": wb, "cache_dir": cd}));
+        let tt = &res["summary"]["transient_thermal"];
+        assert_eq!(tt["step_count"].as_u64(), Some(2));
+        let pvd_path = cache_dir.join("blink.pvd");
+        let out = run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": "blink", "out_path": pvd_path.to_string_lossy(), "all_frames": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(out["frames"].as_u64(), Some(3));
+        let pvd = std::fs::read_to_string(&pvd_path).unwrap();
+        let steps: Vec<f64> = pvd.split("timestep=\"").skip(1).filter_map(|rest| rest.split('"').next()).map(|v| v.parse::<f64>().unwrap()).collect();
+        assert_eq!(steps, [0.0, 0.0005, 0.001], "{pvd}");
+
+        // Cooling from 100 °C for longer than the part's time constant (about 115 s): the hottest
+        // over all saved times is the start, the end time's is far below it.
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({"id": "cool", "name": "Cool", "body": "Cube", "material": copper, "loads": [cool],
+                "analysis": {"kind": "transient_thermal", "end_time_s": 200.0, "dt_s": 50.0, "initial_temp_c": 100.0, "theta": 1.0},
+                "mesh": {"target_size_m": 0.005, "quadratic": false, "max_tets": 20000}}),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cool", "worker_bin": wb, "cache_dir": cd}));
+        let tt = &res["summary"]["transient_thermal"];
+        let overall_max = tt["overall_max_temperature_c"].as_f64().expect("the pinned worker reports the all-time range");
+        let final_max = tt["max_temperature_c"].as_f64().unwrap();
+        assert!((overall_max - 100.0).abs() < 1e-3 && final_max < 50.0, "all-time {overall_max} °C, end {final_max} °C");
+        let html_path = cache_dir.join("cool.html");
+        run(&mut s, "sim.report.html", json!({"study_id": "cool", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("<th>Highest temperature (all saved times)</th><td>100"), "report lacks the all-time peak");
+        assert!(html.contains("<th>Highest temperature at the end time</th>"));
     }
 
     let _ = std::fs::remove_dir_all(&cache_dir);

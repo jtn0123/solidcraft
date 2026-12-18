@@ -1929,6 +1929,8 @@ mod tests {
                     max_val: 9e6,
                     values: vec![1e6, 2e6, 3e6, 9e6, 4e6, 5e6],
                 }],
+                value: None,
+                sample_index: None,
             }],
         }
     }
@@ -1973,6 +1975,8 @@ mod tests {
                 displacements_m: vec![[0.0, 0.0, 1e-6]; nv],
                 max_displacement_m: 1e-6,
                 fields: vec![node_field(FIELD_VON_MISES_AVG, vm_values)],
+                value: None,
+                sample_index: None,
             }],
         }
     }

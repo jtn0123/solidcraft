@@ -1035,7 +1035,14 @@ mod tests {
             tri_face: vec![0, 1],
             face_names: vec!["F1:base".into(), "F1:side".into()],
             element_edges: Vec::new(),
-            frames: vec![SurfaceFrame { label: "Static".into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields: vec![vm] }],
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0; 3]; 4],
+                max_displacement_m: 0.0,
+                fields: vec![vm],
+                value: None,
+                sample_index: None,
+            }],
         }
     }
 

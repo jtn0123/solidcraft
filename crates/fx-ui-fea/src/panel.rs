@@ -1311,7 +1311,9 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         )
     };
     if use_cad {
-        let info = fx_engine_fea::cad_material::cad_material_info(&session.doc, &study.body);
+        // The placement the study is bound to, not whichever body now has its name.
+        let world = crate::single_body_world(session, study).unwrap_or_default();
+        let info = fx_engine_fea::cad_material::cad_material_info_world(&session.doc, &session.model.state(), &world);
         let text = match (&info.assigned, &info.material) {
             (_, Some(m)) => format!("CAD: {}", describe(m)),
             (Some(name), None) => format!("CAD: {name} has no elastic data (using {})", study.material.name),
@@ -2015,126 +2017,7 @@ pub fn with_body_added(study: &FeaStudy, primary: Option<&LiveBodyEntry>, entry:
     next
 }
 
-/// What removing a body leaves of a study ([`without_body`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BodyRemoval {
-    /// The study without the body.
-    pub study: FeaStudy,
-    /// What went with the body because it was bound only there, described for the panel's notice
-    /// (`heat generation `Coil``, `support `Fixed 1``, ...), in study order.
-    pub dropped: Vec<String>,
-}
-
-impl BodyRemoval {
-    /// The panel's notice of what went with body `label`, if anything did.
-    #[must_use]
-    pub fn notice(&self, label: &str) -> Option<String> {
-        (!self.dropped.is_empty()).then(|| format!("Removing `{label}` also removed what was only on it: {}.", self.dropped.join(", ")))
-    }
-}
-
-/// `study` without its body `index`: references to it go, later bodies' references shift down
-/// (face references and body-only heat generation alike), and what was bound only to the removed
-/// body is dropped and listed: supports, loads, heat sources, refinements, ties, contact pairs and,
-/// with body 0, the airflow openings (named on body 0). Heat generation in every body stays.
-#[must_use]
-pub fn without_body(study: &FeaStudy, index: usize) -> BodyRemoval {
-    let mut next = study.clone();
-    let mut dropped = Vec::new();
-    if index >= next.bodies.len() {
-        return BodyRemoval { study: next, dropped };
-    }
-    next.bodies.remove(index);
-    let gone = u32::try_from(index).unwrap_or(u32::MAX);
-    let remap = |refs: &mut Vec<WireFaceRef>| {
-        refs.retain(|r| r.body != gone);
-        for r in refs.iter_mut() {
-            if r.body > gone {
-                r.body -= 1;
-            }
-        }
-    };
-    // An item bound only by names is on body 0: it goes with body 0.
-    let keep = |names: &mut Vec<String>, refs: &mut Vec<WireFaceRef>| -> bool {
-        if refs.is_empty() {
-            return !(gone == 0 && !names.is_empty());
-        }
-        remap(refs);
-        names.clear();
-        names.extend(refs.iter().map(|r| r.face.clone()));
-        !refs.is_empty()
-    };
-    next.constraints.retain_mut(|c| {
-        let (names, refs) = c.faces_mut();
-        let kept = keep(names, refs);
-        if !kept {
-            let what = if c.is_thermal() { "temperature" } else { "support" };
-            dropped.push(format!("{what} `{}`", c.name()));
-        }
-        kept
-    });
-    next.loads.retain_mut(|l| {
-        let kept = match &mut *l {
-            // Heat in one body follows that body's index; heat in every body (`None`) stays.
-            WireLoad::HeatGeneration { body: Some(b), .. } if *b == gone => false,
-            WireLoad::HeatGeneration { body: Some(b), .. } => {
-                if *b > gone {
-                    *b -= 1;
-                }
-                true
-            }
-            other => match other.faces_mut() {
-                Some((names, refs)) => keep(names, refs),
-                None => true,
-            },
-        };
-        if !kept {
-            let what = if matches!(l, WireLoad::HeatGeneration { .. }) { "heat generation" } else { "load" };
-            dropped.push(format!("{what} `{}`", l.name()));
-        }
-        kept
-    });
-    next.mesh.local_sizes.retain_mut(|l| {
-        let kept = keep(&mut l.face_names, &mut l.face_refs);
-        if !kept {
-            dropped.push(format!("refinement `{}`", l.name));
-        }
-        kept
-    });
-    next.ties.retain_mut(|tie| {
-        remap(&mut tie.main);
-        remap(&mut tie.secondary);
-        let kept = !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body));
-        if !kept {
-            dropped.push(format!("tie `{}`", tie.name));
-        }
-        kept
-    });
-    let two_bodies = next.bodies.len() >= 2;
-    next.contacts.retain_mut(|c| {
-        remap(&mut c.main);
-        remap(&mut c.secondary);
-        // Contact pairs need two bodies.
-        let kept = two_bodies && !c.main.is_empty() && !c.secondary.is_empty() && c.main.iter().all(|m| c.secondary.iter().all(|s| s.body != m.body));
-        if !kept {
-            dropped.push(format!("contact pair `{}`", c.name));
-        }
-        kept
-    });
-    // Airflow openings are named on body 0: they go with it rather than land on the next body.
-    if gone == 0
-        && let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &mut next.analysis
-        && !(inlet_faces.is_empty() && outlet_faces.is_empty())
-    {
-        inlet_faces.clear();
-        outlet_faces.clear();
-        dropped.push("the airflow inlet and outlet faces".to_owned());
-    }
-    if let Some(first) = next.bodies.first() {
-        next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.clone() };
-    }
-    BodyRemoval { study: next, dropped }
-}
+pub use fx_engine_fea::assembly::{BodyRemoval, without_body};
 
 /// A `sim.study.update` replacing a study's bodies and everything bound to them.
 fn bodies_update(next: &FeaStudy) -> (String, Value) {
@@ -2561,7 +2444,7 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui:
         return;
     }
     if study.analysis.uses_thermal() {
-        show_thermal_settings(study, ui, actions);
+        show_thermal_settings(session, study, ui, actions);
         return;
     }
     let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis else {
@@ -2846,8 +2729,14 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
 /// largest damage (past 1: fails before the design life) and the lowest fatigue safety factor.
 #[must_use]
 pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
-    let life = if f.infinite_life || !f.min_life_cycles.is_finite() || f.min_life_cycles >= 1e9 {
+    // Only the worker's flag says a life is infinite: `min_life_cycles` is capped at 10⁹ for
+    // display, so a finite life at the cap is "at least" that many cycles.
+    let life = if f.infinite_life {
         "Infinite (≥10⁹)".to_owned()
+    } else if !f.min_life_cycles.is_finite() {
+        "Unknown".to_owned()
+    } else if f.min_life_cycles >= fx_engine_fea::report_html::INFINITE_LIFE_CYCLES {
+        format!("≥{:.2e} cycles", fx_engine_fea::report_html::INFINITE_LIFE_CYCLES)
     } else {
         format!("{:.2e} cycles", f.min_life_cycles)
     };
@@ -3006,13 +2895,15 @@ pub fn toggle_preload(preload: &mut Vec<String>, name: &str) {
 
 /// The thermal settings: a thermal stress study's stress-free reference temperature, and what
 /// the study still lacks.
-fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_thermal_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     if let WireAnalysisType::ThermalStress { reference_temp_c } = study.analysis {
         ui.push_id(("fx_fea_reference_temp", &study.id), |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("T_ref:").size(t.font_small).color(t.text_dim))
-                    .backing_on_hover_text("Stress-free temperature: the part has no thermal stress where it sits at this temperature");
+                ui.label(RichText::new("T_ref:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(
+                    "Stress-free temperature: the part has no thermal stress where it sits at this temperature. A body whose \
+                     material sets its own reference temperature uses that one instead",
+                );
                 let mut v = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
                 let field = egui::DragValue::new(&mut v).speed(0.5).range(-273.15..=10_000.0).suffix(" °C");
                 let resp = unit_drag_value(ui, field, Some(FeaUnit::TempC), None);
@@ -3022,6 +2913,9 @@ fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                 }
             });
         });
+        for line in reference_setting_lines(reference_temp_c, &crate::solve_materials(session, study)) {
+            ui.label(RichText::new(line).size(t.font_small).color(t.text_dim));
+        }
         if !study.constraints.iter().any(|c| !c.is_thermal()) {
             hint(ui, "Thermal stress needs supports: the temperatures expand the part against them.");
         }
@@ -3029,6 +2923,24 @@ fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
     if !crate::has_heat_sink(study) {
         ui.label(RichText::new("Needs a fixed temperature or convection (somewhere for heat to go).").size(t.font_small).color(t.warning));
     }
+}
+
+/// The stress-free temperature each body will use when a material sets its own (`materials`: the
+/// bodies' labels and solved-with materials, as [`crate::solve_materials`] gives them), the
+/// study's `study_reference_c` being only the fallback; empty when every body follows the study.
+#[must_use]
+pub fn reference_setting_lines(study_reference_c: f64, materials: &[(String, WireMaterial)]) -> Vec<String> {
+    let bodies: Vec<(String, &WireMaterial)> = materials.iter().map(|(label, m)| (label.clone(), m)).collect();
+    let refs = fx_engine_fea::report_html::effective_reference_temps(study_reference_c, &[], &bodies);
+    if refs.iter().all(|(_, _, source)| *source == fx_engine_fea::report_html::ReferenceSource::Study) {
+        return Vec::new();
+    }
+    refs.iter()
+        .map(|(label, value, source)| {
+            let who = if refs.len() > 1 { format!(" ({label})") } else { String::new() };
+            format!("Stress-free{who}: {} ({})", fmt_temperature(*value as f32), source.label())
+        })
+        .collect()
 }
 
 /// Shortest time span the panel lets a transient thermal study simulate (s).
@@ -3404,6 +3316,11 @@ pub struct CfdEdit {
     pub inlet_faces: Vec<String>,
     /// Internal flow's outlet openings (face names); empty: the flow axis's downstream end.
     pub outlet_faces: Vec<String>,
+    /// The inlet openings as body-qualified references (a multi-body study's picks); when set
+    /// they replace [`Self::inlet_faces`], which only name faces on the first body.
+    pub inlet_face_refs: Vec<WireFaceRef>,
+    /// The outlet openings as body-qualified references (see [`Self::inlet_face_refs`]).
+    pub outlet_face_refs: Vec<WireFaceRef>,
 }
 
 impl CfdEdit {
@@ -3427,6 +3344,8 @@ impl CfdEdit {
             turbulence,
             ref inlet_faces,
             ref outlet_faces,
+            ref inlet_face_refs,
+            ref outlet_face_refs,
         } = *analysis
         else {
             return None;
@@ -3445,6 +3364,8 @@ impl CfdEdit {
             turbulence,
             inlet_faces: inlet_faces.clone(),
             outlet_faces: outlet_faces.clone(),
+            inlet_face_refs: inlet_face_refs.clone(),
+            outlet_face_refs: outlet_face_refs.clone(),
         })
     }
 }
@@ -3473,6 +3394,30 @@ pub fn fit_cfd_ports(mode: WireFlowMode, inlet: &[String], outlet: &[String]) ->
     (inlet, outlet)
 }
 
+/// [`fit_cfd_ports`] for body-qualified port references: none for an external wind tunnel; for
+/// internal flow each list without blank faces or repeats, at most
+/// [`fx_fea_types::MAX_FACES_PER_ITEM`] long, and an outlet reference that is also an inlet one
+/// dropped (the inlet keeps it).
+#[must_use]
+pub fn fit_cfd_port_refs(mode: WireFlowMode, inlet: &[WireFaceRef], outlet: &[WireFaceRef]) -> (Vec<WireFaceRef>, Vec<WireFaceRef>) {
+    if mode == WireFlowMode::External {
+        return (Vec::new(), Vec::new());
+    }
+    let tidy = |refs: &[WireFaceRef], taken: &[WireFaceRef]| {
+        let mut out: Vec<WireFaceRef> = Vec::new();
+        for r in refs {
+            let r = WireFaceRef { body: r.body, face: r.face.trim().to_owned() };
+            if !r.face.is_empty() && !out.contains(&r) && !taken.contains(&r) && out.len() < fx_fea_types::MAX_FACES_PER_ITEM {
+                out.push(r);
+            }
+        }
+        out
+    };
+    let inlet = tidy(inlet, &[]);
+    let outlet = tidy(outlet, &inlet);
+    (inlet, outlet)
+}
+
 /// The CFD analysis of `next`, every value brought to the nearest one the engine accepts: the
 /// inlet speed into `[0.001, 200]` m/s, the outlet pressure into `±1e7` Pa, each fluid property
 /// positive (a non-finite or non-positive one takes air's), the cell size `0` (Auto) or up to
@@ -3481,7 +3426,11 @@ pub fn fit_cfd_ports(mode: WireFlowMode, inlet: &[String], outlet: &[String]) ->
 #[must_use]
 pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
     let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let (inlet_face_refs, outlet_face_refs) = fit_cfd_port_refs(next.mode, &next.inlet_face_refs, &next.outlet_face_refs);
     let (inlet_faces, outlet_faces) = fit_cfd_ports(next.mode, &next.inlet_faces, &next.outlet_faces);
+    // A port bound by references names their faces (the same name may sit on two bodies).
+    let named = |refs: &[WireFaceRef], names: Vec<String>| if refs.is_empty() { names } else { refs.iter().map(|r| r.face.clone()).collect() };
+    let (inlet_faces, outlet_faces) = (named(&inlet_face_refs, inlet_faces), named(&outlet_face_refs, outlet_faces));
     let air = FLUID_PRESETS[0].2;
     let fluid: [f64; 4] = std::array::from_fn(|k| match (next.fluid.get(k), air.get(k), MAX_PANEL_FLUID.get(k)) {
         (Some(&v), _, Some(&hi)) if v.is_finite() && v > 0.0 => v.clamp(MIN_PANEL_FLUID, hi),
@@ -3513,6 +3462,8 @@ pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
         turbulence: next.turbulence,
         inlet_faces,
         outlet_faces,
+        inlet_face_refs,
+        outlet_face_refs,
     }
 }
 
@@ -3530,6 +3481,16 @@ pub const fn flow_mode_text(mode: WireFlowMode) -> (&'static str, &'static str) 
     match mode {
         WireFlowMode::External => ("External Wind Tunnel", "Air flows around the part inside a box several times its size: drag and lift"),
         WireFlowMode::Internal => ("Internal Duct", "Air flows through the part's passages from one end to the other: pressure drop"),
+    }
+}
+
+/// Bind `next`'s inlet (`inlet`) or outlet openings to `picks`: the face names and, in a
+/// multi-body study, the body-qualified references the worker resolves on the right body.
+pub fn set_cfd_port(next: &mut CfdEdit, inlet: bool, picks: &Picks) {
+    if inlet {
+        picks.apply(&mut next.inlet_faces, &mut next.inlet_face_refs);
+    } else {
+        picks.apply(&mut next.outlet_faces, &mut next.outlet_face_refs);
     }
 }
 
@@ -3551,29 +3512,34 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
             }
         });
         if now.mode == WireFlowMode::Internal {
-            let ports: [(&str, &str, &Vec<String>, bool); 2] = [
-                ("Inlet Faces:", "The openings the fluid enters through (empty: the flow direction's upstream end)", &now.inlet_faces, true),
-                ("Outlet Faces:", "The openings the fluid leaves through (empty: the flow direction's downstream end)", &now.outlet_faces, false),
+            let ports: [(&str, &str, &Vec<String>, &Vec<WireFaceRef>, bool); 2] = [
+                (
+                    "Inlet Faces:",
+                    "The openings the fluid enters through (empty: the flow direction's upstream end)",
+                    &now.inlet_faces,
+                    &now.inlet_face_refs,
+                    true,
+                ),
+                (
+                    "Outlet Faces:",
+                    "The openings the fluid leaves through (empty: the flow direction's downstream end)",
+                    &now.outlet_faces,
+                    &now.outlet_face_refs,
+                    false,
+                ),
             ];
-            for (label, tip, faces, inlet) in ports {
+            for (label, tip, faces, refs, inlet) in ports {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
-                    let shown = if faces.is_empty() { "Auto".to_owned() } else { faces.join(", ") };
+                    let empty = faces.is_empty() && refs.is_empty();
+                    let shown = if empty { "Auto".to_owned() } else { faces_text(faces, refs, &picks.labels) };
                     ui.label(RichText::new(shown).size(t.font_small).color(t.text));
                     let pick = format!("Use picked faces ({})", picks.len());
                     if ui.add_enabled(!picks.is_empty(), egui::Button::new(pick).small()).backing_on_hover_text(tip).clicked() {
-                        if inlet {
-                            next.inlet_faces.clone_from(&picks.names);
-                        } else {
-                            next.outlet_faces.clone_from(&picks.names);
-                        }
+                        set_cfd_port(&mut next, inlet, picks);
                     }
-                    if !faces.is_empty() && ui.small_button("Clear").backing_on_hover_text("Go back to the flow direction's end").clicked() {
-                        if inlet {
-                            next.inlet_faces.clear();
-                        } else {
-                            next.outlet_faces.clear();
-                        }
+                    if !empty && ui.small_button("Clear").backing_on_hover_text("Go back to the flow direction's end").clicked() {
+                        set_cfd_port(&mut next, inlet, &Picks::default());
                     }
                 });
             }
@@ -3678,7 +3644,7 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
         ui.label(RichText::new("A CFD study needs a solid body: turn the shell idealization off.").size(t.font_small).color(t.warning));
     }
     if now.thermal_coupling {
-        let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+        let cad = crate::single_body_cad_material(session, study);
         let solved = fx_engine_fea::solved_material(study, cad).0;
         if !solved.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
             let text = "The material has no thermal conductivity: set one to conduct heat through the part.";
@@ -4763,7 +4729,8 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         show_transient_results(st, ui, tr, value_color, scrub_field);
     }
     if let Some(thermal) = &sum.thermal {
-        show_thermal_results(ui, thermal, value_color);
+        let labels = study.map_or_else(Vec::new, |s| if s.is_multibody() { body_labels(s) } else { vec![s.body.clone()] });
+        show_thermal_results(ui, thermal, &labels, value_color);
     }
     if thermal_only {
         ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
@@ -4882,9 +4849,9 @@ pub fn is_stress_jump_warning(warning: &str) -> bool {
 pub const HEAT_BALANCE_WARN_REL: f64 = 0.05;
 
 /// The thermal results: temperature range, peak heat flux, heat in and out, and the balance.
-fn show_thermal_results(ui: &mut egui::Ui, thermal: &WireThermalSummary, value_color: Color32) {
+fn show_thermal_results(ui: &mut egui::Ui, thermal: &WireThermalSummary, labels: &[String], value_color: Color32) {
     let t = Tokens::get();
-    for line in thermal_result_lines(thermal) {
+    for line in thermal_result_lines(thermal).into_iter().chain(reference_result_lines(thermal, labels)) {
         ui.label(RichText::new(line).size(t.font_small).color(value_color));
     }
     let balance = thermal.heat_balance_error_rel;
@@ -4907,6 +4874,32 @@ pub fn thermal_result_lines(thermal: &WireThermalSummary) -> Vec<String> {
         format!("Max Heat Flux: {}", fmt_heat_flux(thermal.max_heat_flux_w_m2 as f32)),
         format!("Heat In / Out: {} / {}", watts(thermal.total_heat_in_w), watts(thermal.total_heat_out_w)),
     ]
+}
+
+/// A thermal-stress result's stress-free temperatures: each body's effective one as the worker
+/// reports it (`labels` name the bodies in order; one body needs no name), then the study's value
+/// labelled as the fallback for a material without its own. An older worker that does not report
+/// them per body says so. Empty for a result without a reference temperature.
+#[must_use]
+pub fn reference_result_lines(thermal: &WireThermalSummary, labels: &[String]) -> Vec<String> {
+    let Some(study_ref) = thermal.reference_temp_c else { return Vec::new() };
+    let reported = &thermal.body_reference_temps_c;
+    let mut lines: Vec<String> = if reported.is_empty() {
+        vec!["Stress-free: not reported per body".to_owned()]
+    } else if reported.len() == 1 {
+        vec![format!("Stress-free: {}", fmt_temperature(reported[0] as f32))]
+    } else {
+        reported
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let label = labels.get(i).cloned().unwrap_or_else(|| format!("body #{i}"));
+                format!("Stress-free ({label}): {}", fmt_temperature(*v as f32))
+            })
+            .collect()
+    };
+    lines.push(format!("Study T_ref (fallback): {}", fmt_temperature(study_ref as f32)));
+    lines
 }
 
 /// The 3D view controls of a mode result (modal or buckling): view toggles, the displacement
@@ -5435,10 +5428,11 @@ pub enum SweepKind {
     DropTime,
 }
 
-/// The time (s) or frequency (Hz) frame `idx` of `sf` stands for, read from its label.
+/// The time (s) or frequency (Hz) frame `idx` of `sf` stands for: the frame's exact value, or
+/// (an older result) what its label names.
 #[must_use]
 pub fn frame_value(sf: &WireSurfaceField, idx: usize) -> Option<f64> {
-    sf.frames.get(idx).and_then(|f| fx_engine_fea::export_vtu::frame_label_value(&f.label))
+    sf.frames.get(idx).and_then(fx_engine_fea::export_vtu::frame_series_value)
 }
 
 /// The sweep scrubber's label: `Frame 3/32  t = 120 s` or `Frame 3/32  f = 250 Hz`.
@@ -5478,11 +5472,26 @@ pub fn iteration_label(idx: usize, frames: usize, label: Option<&str>) -> String
 #[must_use]
 pub fn transient_result_lines(tr: &WireTransientThermalSummary) -> Vec<String> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
-    vec![
-        format!("Time: 0 … {} s, {} steps (dt {} s)", num(tr.end_time_s), tr.step_count, num(tr.dt_s)),
+    let range = |lo: f64, hi: f64| format!("{} … {}", fmt_temperature(lo as f32), fmt_temperature(hi as f32));
+    // The time step as asked and, when the solver evened it to equal steps, as it was taken.
+    let (requested, solved) = fx_engine_fea::report_html::transient_time_steps(tr);
+    let step = match solved {
+        Some(solved) if (solved - requested).abs() > 1e-9 * requested.abs().max(solved.abs()) => {
+            format!("dt {} s, evened to {} s", num(requested), num(solved))
+        }
+        _ => format!("dt {} s", num(requested)),
+    };
+    let mut lines = vec![
+        format!("Time: 0 … {} s, {} steps ({step})", num(tr.end_time_s), tr.step_count),
         format!("Start: {}", fmt_temperature(tr.initial_temp_c as f32)),
-        format!("Temperature (all times): {} … {}", fmt_temperature(tr.min_temperature_c as f32), fmt_temperature(tr.max_temperature_c as f32)),
-    ]
+    ];
+    // The summary's range is the end time's; the range over every saved time only when the
+    // worker reports it (never claimed for an older result).
+    if let Some((lo, hi)) = tr.overall_min_temperature_c.zip(tr.overall_max_temperature_c) {
+        lines.push(format!("Temperature (all saved times): {}", range(lo, hi)));
+    }
+    lines.push(format!("Temperature (end time): {}", range(tr.min_temperature_c, tr.max_temperature_c)));
+    lines
 }
 
 /// The transient thermal results card: its lines, the temperature–time chart (with the shown
@@ -5981,10 +5990,13 @@ fn show_sweep_bar(st: &mut State, ui: &mut egui::Ui, sf: &WireSurfaceField, kind
         }
     });
     let text = match kind {
-        // A drop test's frame k is its history point k; the label shows milliseconds.
+        // A drop test's frame carries its exact time (an older result's frame k is its history
+        // point k); the label shows milliseconds.
         SweepKind::DropTime => {
-            let ms = st.last_result.as_ref().and_then(|r| r.summary.drop_test.as_ref()).and_then(|d| d.history.get(idx)).map(|p| p.time_s * 1e3);
-            sweep_label(kind, idx, frames, ms)
+            let exact = sf.frames.get(idx).and_then(|f| f.value).filter(|t| t.is_finite());
+            let seconds = exact
+                .or_else(|| st.last_result.as_ref().and_then(|r| r.summary.drop_test.as_ref()).and_then(|d| d.history.get(idx)).map(|p| p.time_s));
+            sweep_label(kind, idx, frames, seconds.map(|t| t * 1e3))
         }
         // A topology frame names its own iteration (`iter 24`, `final`).
         SweepKind::Iteration => iteration_label(idx, frames, sf.frames.get(idx).map(|f| f.label.as_str())),
@@ -6332,18 +6344,20 @@ pub const SWEEP_CHART_SIZE: Vec2 = Vec2::new(240.0, 105.0);
 const SWEEP_CHART_PAD: f32 = 14.0;
 
 /// The headline result a sweep's table and chart show: the first one its points carry, in the
-/// order stress, first frequency, temperature, buckling load factor, displacement.
+/// order stress, first frequency, highest temperature, end-time temperature (a transient from a
+/// worker that did not report the all-time one), buckling load factor, displacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepMetric {
     Stress,
     Frequency,
     Temperature,
+    FinalTemperature,
     LoadFactor,
     Displacement,
 }
 
 impl SweepMetric {
-    const ORDER: [Self; 5] = [Self::Stress, Self::Frequency, Self::Temperature, Self::LoadFactor, Self::Displacement];
+    const ORDER: [Self; 6] = [Self::Stress, Self::Frequency, Self::Temperature, Self::FinalTemperature, Self::LoadFactor, Self::Displacement];
 
     /// The metric `report`'s points carry, if any point carries one.
     #[must_use]
@@ -6357,7 +6371,8 @@ impl SweepMetric {
         match self {
             Self::Stress => "Stress (MPa)",
             Self::Frequency => "Freq (Hz)",
-            Self::Temperature => "Temp (°C)",
+            Self::Temperature => "Max temp (°C)",
+            Self::FinalTemperature => "End temp (°C)",
             Self::LoadFactor => "Load factor",
             Self::Displacement => "Disp (mm)",
         }
@@ -6370,6 +6385,7 @@ impl SweepMetric {
             Self::Stress => point.max_von_mises_pa.map(|v| v / 1e6),
             Self::Frequency => point.first_freq_hz,
             Self::Temperature => point.max_temperature_c,
+            Self::FinalTemperature => point.final_temperature_c,
             Self::LoadFactor => point.critical_blf,
             Self::Displacement => point.max_displacement_m.map(|v| v * 1e3),
         }?;
@@ -7975,6 +7991,8 @@ mod tests {
                     max_val: 100e6,
                     values: vec![100e6; 8],
                 }],
+                value: None,
+                sample_index: None,
             }],
         };
 
@@ -8289,8 +8307,80 @@ mod tests {
         };
         let first_gone = without_body(&cfd, 0);
         assert_eq!(ports(&first_gone.study), (0, 0));
-        assert!(first_gone.dropped.contains(&"the airflow inlet and outlet faces".to_owned()));
+        assert_eq!(first_gone.dropped, vec!["load `Air A`".to_owned(), "the airflow inlet faces".to_owned(), "the airflow outlet faces".to_owned()]);
         assert_eq!(ports(&without_body(&cfd, 1).study), (1, 1));
+    }
+
+    #[test]
+    fn single_body_material_follows_the_bound_copy_not_its_old_name() {
+        let (mut s, live) = two_instance_session();
+        s.execute("material.assign", &json!({"bodies": [live[0].world_name], "material": "Aluminum"})).unwrap();
+        // Every placement of the part's body shares its material, as the solve reads it.
+        // Bound to the copy, which then takes over the name `Block` when the first is deleted.
+        s.execute("sim.study.create", &json!({"id": "copy", "name": "Copy", "body": live[1].world_name})).unwrap();
+        let study = first_study(&s);
+        assert!(study.use_cad_material);
+        let aluminium = crate::solve_material(&s, &study);
+        assert_eq!(crate::fallback_material_note(&s, &study), None);
+        let first = live[0].key.occurrence_path.last().copied().unwrap();
+        s.execute("selection.delete", &json!({"occurrences": [first]})).unwrap();
+        let study = first_study(&s);
+        assert_ne!(crate::single_body_world(&s, &study).as_deref(), Some(study.body.as_str()), "the copy was renamed");
+        // The preview and the fallback note read the bound copy's CAD material, as the solve does.
+        assert_eq!(crate::solve_material(&s, &study), aluminium);
+        assert_eq!(crate::single_body_cad_material(&s, &study).map(|m| m.name), Some(aluminium.name.clone()));
+        assert_eq!(crate::fallback_material_note(&s, &study), None, "no false fallback warning");
+    }
+
+    #[test]
+    fn airflow_ports_picked_on_two_copies_keep_their_own_body() {
+        let (mut s, live) = two_instance_session();
+        // A quarter turn: the copy's local face names match the original's, its faces do not.
+        let copy = live[1].key.occurrence_path.last().copied().unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": copy, "translate": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+        let live = fx_engine_fea::assembly::list_live_bodies(&s.doc, &s.model.state());
+        let duct = json!({"kind": "cfd_flow", "mode": "internal"});
+        s.execute("sim.study.create", &json!({"id": "duct", "name": "Duct", "body": live[0].world_name, "analysis": duct})).unwrap();
+        let single = first_study(&s);
+        let primary = fx_engine_fea::assembly::single_body_entry(&s.doc, &live, &single);
+        let (cmd, params) = bodies_update(&with_body_added(&single, primary, &live[1]));
+        s.execute(&cmd, &params).unwrap();
+        let study = first_study(&s);
+
+        // Pick the same local face on each copy: the inlet on the first, the outlet on the copy.
+        let picked = |i: usize| {
+            vec![PickedFace { body: live[i].world_name.clone(), face_name: "F3:-x".into(), inferred: false, body_key: Some(live[i].key.clone()) }]
+        };
+        let mut edit = CfdEdit::of(&study.analysis).unwrap();
+        set_cfd_port(&mut edit, true, &study_picks(&study, &study.body, &picked(0)));
+        set_cfd_port(&mut edit, false, &study_picks(&study, &study.body, &picked(1)));
+        s.execute("sim.study.update", &json!({"id": "duct", "analysis": fit_cfd(edit)})).unwrap();
+        let stored = first_study(&s);
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let refs = |st: &FeaStudy| match &st.analysis {
+            WireAnalysisType::CfdFlow { inlet_face_refs, outlet_face_refs, .. } => (inlet_face_refs.clone(), outlet_face_refs.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
+        assert_eq!(refs(&stored), (vec![r(0, "F3:-x")], vec![r(1, "F3:-x")]), "each opening on its own copy");
+        // The panel shows each opening with its body.
+        let picks = study_picks(&stored, &stored.body, &[]);
+        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &stored, &picks, ui, actions));
+        let outlet = format!("{} :: F3:-x", live[1].world_name);
+        assert!(texts.contains(&outlet), "`{outlet}` shows: {texts:?}");
+
+        // Removing the copy takes the outlet only; removing the first body moves the outlet down.
+        let copy_gone = without_body(&stored, 1);
+        assert_eq!(refs(&copy_gone.study), (vec![r(0, "F3:-x")], Vec::new()));
+        assert_eq!(copy_gone.dropped, vec!["the airflow outlet faces".to_owned()]);
+        let first_gone = without_body(&stored, 0);
+        assert_eq!(refs(&first_gone.study), (Vec::new(), vec![r(0, "F3:-x")]));
+        assert_eq!(first_gone.dropped, vec!["the airflow inlet faces".to_owned()]);
+        for removal in [copy_gone, first_gone] {
+            let (cmd, params) = bodies_update(&removal.study);
+            s.execute(&cmd, &params).unwrap();
+            assert_eq!(refs(&first_study(&s)), refs(&removal.study), "the engine stores what the panel sent");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
     }
 
     #[test]
@@ -8674,10 +8764,46 @@ mod tests {
             total_heat_out_w: 12.4,
             heat_balance_error_rel: 0.008,
             reference_temp_c: None,
+            body_reference_temps_c: Vec::new(),
         };
         assert_eq!(thermal_result_lines(&th), ["Temperature: 20.0 °C … 42.0 °C", "Max Heat Flux: 40.0 kW/m²", "Heat In / Out: 12.5 W / 12.4 W"]);
-        let bad = WireThermalSummary { total_heat_in_w: f64::NAN, max_heat_flux_w_m2: f64::INFINITY, ..th };
+        let bad = WireThermalSummary { total_heat_in_w: f64::NAN, max_heat_flux_w_m2: f64::INFINITY, ..th.clone() };
         assert_eq!(thermal_result_lines(&bad)[1..], ["Max Heat Flux: —".to_owned(), "Heat In / Out: — / 12.4 W".to_owned()]);
+        assert!(reference_result_lines(&th, &[]).is_empty(), "a plain thermal result has no stress-free temperature");
+    }
+
+    #[test]
+    fn conflicting_stress_free_temperatures_show_per_body_with_the_study_value_as_fallback() {
+        // One body's material sets 25 °C, the other follows the study's 20 °C.
+        let th = WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 42.0,
+            max_heat_flux_w_m2: 4e4,
+            total_heat_in_w: 12.5,
+            total_heat_out_w: 12.4,
+            heat_balance_error_rel: 0.008,
+            reference_temp_c: Some(20.0),
+            body_reference_temps_c: vec![25.0, 20.0],
+        };
+        let labels = ["Block".to_owned(), "Block (Part:2)".to_owned()];
+        assert_eq!(
+            reference_result_lines(&th, &labels),
+            ["Stress-free (Block): 25.0 °C", "Stress-free (Block (Part:2)): 20.0 °C", "Study T_ref (fallback): 20.0 °C"]
+        );
+        let older = WireThermalSummary { body_reference_temps_c: Vec::new(), ..th.clone() };
+        assert_eq!(reference_result_lines(&older, &labels), ["Stress-free: not reported per body", "Study T_ref (fallback): 20.0 °C"]);
+        let one = WireThermalSummary { body_reference_temps_c: vec![25.0], ..th };
+        assert_eq!(reference_result_lines(&one, &labels[..1])[0], "Stress-free: 25.0 °C");
+
+        // The settings predict the same from the materials, and say nothing when all follow T_ref.
+        let warm = WireMaterial { reference_temp_c: Some(25.0), ..preset_material(0) };
+        let plain = WireMaterial { reference_temp_c: None, ..preset_material(0) };
+        let materials = vec![(labels[0].clone(), warm), (labels[1].clone(), plain.clone())];
+        assert_eq!(
+            reference_setting_lines(20.0, &materials),
+            ["Stress-free (Block): 25.0 °C (body material)", "Stress-free (Block (Part:2)): 20.0 °C (study fallback)"]
+        );
+        assert!(reference_setting_lines(20.0, &[(labels[1].clone(), plain)]).is_empty());
     }
 
     #[test]
@@ -8978,9 +9104,29 @@ mod tests {
     fn transient_and_harmonic_result_lines_charts_and_scrubber_labels() {
         let close = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 1e-3;
         let tr = crate::tests_support::sample_transient_summary();
+        assert_eq!(transient_result_lines(&tr), ["Time: 0 … 60 s, 6 steps (dt 10 s)", "Start: 20.0 °C", "Temperature (end time): 20.0 °C … 90.0 °C"]);
+        // A cooling part (100 °C down to 46 °C): its hottest was the start, and a time step the
+        // solver evened to equal steps shows both values.
+        let cooling = WireTransientThermalSummary {
+            end_time_s: 120.0,
+            dt_s: 35.0,
+            step_count: 4,
+            initial_temp_c: 100.0,
+            min_temperature_c: 41.0,
+            max_temperature_c: 46.0,
+            actual_dt_s: Some(30.0),
+            overall_min_temperature_c: Some(41.0),
+            overall_max_temperature_c: Some(100.0),
+            ..tr.clone()
+        };
         assert_eq!(
-            transient_result_lines(&tr),
-            ["Time: 0 … 60 s, 6 steps (dt 10 s)", "Start: 20.0 °C", "Temperature (all times): 20.0 °C … 90.0 °C"]
+            transient_result_lines(&cooling),
+            [
+                "Time: 0 … 120 s, 4 steps (dt 35 s, evened to 30 s)",
+                "Start: 100.0 °C",
+                "Temperature (all saved times): 41.0 °C … 100.0 °C",
+                "Temperature (end time): 41.0 °C … 46.0 °C"
+            ]
         );
         let rect = Rect::from_min_size(pos2(0.0, 0.0), LOAD_CURVE_SIZE);
         let (max_line, min_line) = temperature_chart_points(&tr.history, rect);
@@ -9175,6 +9321,17 @@ mod tests {
             points: vec![point(10.0, 40.0), SweepPoint::failed(15.0, "15 mm", "rebuild failed"), point(20.0, 25.0)],
         };
         assert_eq!(SweepMetric::for_report(&report), Some(SweepMetric::Stress));
+        // A transient sweep heads with the hottest over all saved times; an older worker's
+        // points (end time only) head with the end-time temperature, never claimed as the peak.
+        let transient = |all_time: Option<f64>| {
+            let mut p = SweepPoint::new(10.0, "10 mm");
+            (p.max_temperature_c, p.final_temperature_c) = (all_time, Some(46.0));
+            SweepReport { points: vec![p], ..report.clone() }
+        };
+        assert_eq!(SweepMetric::for_report(&transient(Some(100.0))), Some(SweepMetric::Temperature));
+        let older = transient(None);
+        assert_eq!(SweepMetric::for_report(&older), Some(SweepMetric::FinalTemperature));
+        assert_eq!((SweepMetric::FinalTemperature.header(), SweepMetric::FinalTemperature.value(&older.points[0])), ("End temp (°C)", Some(46.0)));
         let mut st = State { open: true, sweep_report: Some(report.clone()), ..Default::default() };
 
         let ctx = egui::Context::default();
@@ -9355,6 +9512,11 @@ mod tests {
         let lines = fatigue_result_lines(&f);
         assert_eq!(lines[0], ("Min Life: Infinite (≥10⁹)".to_owned(), false));
         assert!(lines.iter().all(|(_, warn)| !warn), "{lines:?}");
+        // A finite life at the 10⁹ display cap is not infinite: only the flag says so.
+        (f.min_life_cycles, f.infinite_life) = (1e9, false);
+        assert_eq!(fatigue_result_lines(&f)[0].0, "Min Life: ≥1.00e9 cycles");
+        f.min_life_cycles = f64::NAN;
+        assert_eq!(fatigue_result_lines(&f)[0].0, "Min Life: Unknown");
     }
 
     // ----- Phase 5D: topology optimization and the design optimizer -----
@@ -9977,8 +10139,26 @@ mod tests {
             turbulence: true,
             inlet_faces: vec!["F1:-x".into(), " ".into(), "F1:-x".into()],
             outlet_faces: vec!["F1:+x".into(), "F1:-x".into()],
+            inlet_face_refs: Vec::new(),
+            outlet_face_refs: Vec::new(),
         };
         let fitted = fit_cfd(hostile);
+        // Port references are tidied the same way: trimmed, no blanks or repeats, an outlet that
+        // is also an inlet dropped; the same face name on another body is another opening.
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let (inlet_refs, outlet_refs) =
+            fit_cfd_port_refs(WireFlowMode::Internal, &[r(1, " F1:-x "), r(1, "F1:-x")], &[r(1, "F1:-x"), r(0, "F1:-x"), r(2, " ")]);
+        assert_eq!((inlet_refs, outlet_refs), (vec![r(1, "F1:-x")], vec![r(0, "F1:-x")]));
+        assert_eq!(fit_cfd_port_refs(WireFlowMode::External, &[r(1, "F1:-x")], &[]), (Vec::new(), Vec::new()));
+        // A port bound by references names their faces, even the same name for inlet and outlet.
+        let paired = fit_cfd(CfdEdit {
+            mode: WireFlowMode::Internal,
+            inlet_face_refs: vec![r(0, "F1:-x")],
+            outlet_face_refs: vec![r(1, "F1:-x")],
+            ..now.clone()
+        });
+        let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &paired else { panic!("{paired:?}") };
+        assert_eq!((inlet_faces.as_slice(), outlet_faces.as_slice()), (&["F1:-x".to_owned()][..], &["F1:-x".to_owned()][..]));
         let WireAnalysisType::CfdFlow {
             mode,
             flow_axis,

@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use fx_fea_types::{FeaBodyKey, FeaStudy};
+use fx_fea_types::{FeaBodyKey, FeaStudy, FeaStudyBody, WireAnalysisType, WireFaceRef, WireLoad};
 use serde::{Deserialize, Serialize};
 use solidcraft_doc::{Document, Metadata, Model, ModelState};
 
@@ -193,4 +193,164 @@ pub fn resolve_single_body_from_json(doc_json: &str, study: &FeaStudy) -> Result
     model.evaluate(&doc);
     let live = list_live_bodies(&doc, &model.state());
     Ok(resolve_in(&live, &key).ok_or(MissingBody { index: 0, label: study.body.clone(), key }))
+}
+
+/// What removing or replacing a multi-body study's bodies leaves of it ([`without_body`],
+/// [`with_bodies`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyRemoval {
+    /// The study with its new bodies.
+    pub study: FeaStudy,
+    /// What went with a removed body because it was bound only there, described for a notice
+    /// (`heat generation `Coil``, `support `Fixed 1``, ...), in study order.
+    pub dropped: Vec<String>,
+}
+
+impl BodyRemoval {
+    /// The notice of what went with body `label`, if anything did.
+    #[must_use]
+    pub fn notice(&self, label: &str) -> Option<String> {
+        (!self.dropped.is_empty()).then(|| format!("Removing `{label}` also removed what was only on it: {}.", self.dropped.join(", ")))
+    }
+}
+
+/// `study` without its body `index`: references to it go, later bodies' references shift down
+/// (face references and body-only heat generation alike), and what was bound only to the removed
+/// body is dropped and listed (see [`with_bodies`]). An `index` past the bodies changes nothing.
+#[must_use]
+pub fn without_body(study: &FeaStudy, index: usize) -> BodyRemoval {
+    if index >= study.bodies.len() {
+        return BodyRemoval { study: study.clone(), dropped: Vec::new() };
+    }
+    let mut bodies = study.bodies.clone();
+    bodies.remove(index);
+    with_bodies(study, bodies)
+}
+
+/// `study` with `bodies` in place of its own, everything bound to a body following it by stable
+/// key: face references, body-only heat generation, ties, contact pairs and airflow openings take
+/// the body's new index, and what was bound only to a body that is gone is dropped and listed
+/// (supports, loads, heat sources, refinements, ties, contact pairs, airflow openings). Plain face
+/// names are on the first body: when it moves they become references to it, and when it goes they
+/// go too. Heat generation in every body stays. A single-body study (no bodies yet) keeps its
+/// items as they are, and an empty `bodies` keeps only the first body's.
+#[must_use]
+pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
+    // An empty list makes the study single-body again, on its first body.
+    let map: Vec<Option<u32>> = study
+        .bodies
+        .iter()
+        .enumerate()
+        .map(
+            |(i, b)| {
+                if bodies.is_empty() && i == 0 { Some(0) } else { bodies.iter().position(|n| n.key == b.key).and_then(|i| u32::try_from(i).ok()) }
+            },
+        )
+        .collect();
+    let mut next = study.clone();
+    next.bodies = bodies;
+    if study.bodies.is_empty() || map.iter().enumerate().all(|(i, m)| u32::try_from(i).ok() == *m) {
+        return BodyRemoval { study: next, dropped: Vec::new() };
+    }
+    let mut dropped = Vec::new();
+    let to = |body: u32| usize::try_from(body).ok().and_then(|i| map.get(i).copied().flatten());
+    let remap = |refs: &mut Vec<WireFaceRef>| {
+        refs.retain_mut(|r| match to(r.body) {
+            Some(b) => {
+                r.body = b;
+                true
+            }
+            None => false,
+        });
+    };
+    // An item bound only by names is on the first body: it follows that body.
+    let first = to(0);
+    let keep = |names: &mut Vec<String>, refs: &mut Vec<WireFaceRef>| -> bool {
+        if refs.is_empty() {
+            return match first {
+                _ if names.is_empty() => true,
+                Some(0) => true,
+                Some(b) => {
+                    refs.extend(names.iter().map(|face| WireFaceRef { body: b, face: face.clone() }));
+                    true
+                }
+                None => false,
+            };
+        }
+        remap(refs);
+        names.clear();
+        names.extend(refs.iter().map(|r| r.face.clone()));
+        !refs.is_empty()
+    };
+    next.constraints.retain_mut(|c| {
+        let (names, refs) = c.faces_mut();
+        let kept = keep(names, refs);
+        if !kept {
+            let what = if c.is_thermal() { "temperature" } else { "support" };
+            dropped.push(format!("{what} `{}`", c.name()));
+        }
+        kept
+    });
+    next.loads.retain_mut(|l| {
+        let kept = match &mut *l {
+            // Heat in one body follows that body's index; heat in every body (`None`) stays.
+            WireLoad::HeatGeneration { body: Some(b), .. } => match to(*b) {
+                Some(n) => {
+                    *b = n;
+                    true
+                }
+                None => false,
+            },
+            other => match other.faces_mut() {
+                Some((names, refs)) => keep(names, refs),
+                None => true,
+            },
+        };
+        if !kept {
+            let what = if matches!(l, WireLoad::HeatGeneration { .. }) { "heat generation" } else { "load" };
+            dropped.push(format!("{what} `{}`", l.name()));
+        }
+        kept
+    });
+    next.mesh.local_sizes.retain_mut(|l| {
+        let kept = keep(&mut l.face_names, &mut l.face_refs);
+        if !kept {
+            dropped.push(format!("refinement `{}`", l.name));
+        }
+        kept
+    });
+    next.ties.retain_mut(|tie| {
+        remap(&mut tie.main);
+        remap(&mut tie.secondary);
+        let kept = !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body));
+        if !kept {
+            dropped.push(format!("tie `{}`", tie.name));
+        }
+        kept
+    });
+    let two_bodies = next.bodies.len() >= 2;
+    next.contacts.retain_mut(|c| {
+        remap(&mut c.main);
+        remap(&mut c.secondary);
+        // Contact pairs need two bodies.
+        let kept = two_bodies && !c.main.is_empty() && !c.secondary.is_empty() && c.main.iter().all(|m| c.secondary.iter().all(|s| s.body != m.body));
+        if !kept {
+            dropped.push(format!("contact pair `{}`", c.name));
+        }
+        kept
+    });
+    if let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, inlet_face_refs, outlet_face_refs, .. } = &mut next.analysis {
+        for (names, refs, what) in [(inlet_faces, inlet_face_refs, "inlet"), (outlet_faces, outlet_face_refs, "outlet")] {
+            if (!names.is_empty() || !refs.is_empty()) && !keep(names, refs) {
+                names.clear();
+                refs.clear();
+                dropped.push(format!("the airflow {what} faces"));
+            }
+        }
+    }
+    crate::prune_preload_loads(&mut next);
+    if let Some(first) = next.bodies.first() {
+        next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
+    }
+    BodyRemoval { study: next, dropped }
 }

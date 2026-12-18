@@ -2117,6 +2117,8 @@ mod tests {
                 displacements_m: vecs.clone(),
                 max_displacement_m: 1e-3,
                 fields: vec![comp(FIELD_HEAT_FLUX_X, 0), comp(FIELD_HEAT_FLUX_Y, 1), comp(FIELD_HEAT_FLUX_Z, 2)],
+                value: None,
+                sample_index: None,
             }],
         }
     }

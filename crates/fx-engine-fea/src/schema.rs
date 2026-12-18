@@ -165,7 +165,9 @@ pub struct SimStudyUpdateParams {
     /// analysis, or change their settings.
     #[serde(default)]
     pub analysis: Option<WireAnalysisType>,
-    /// Replace the multi-body study's bodies (an empty list makes it single-body again).
+    /// Replace the multi-body study's bodies (an empty list makes it single-body again). What is
+    /// bound to a body follows it by key; what was only on a body that leaves goes too (listed in
+    /// `param_warnings` unless this update gives those items itself).
     #[serde(default)]
     pub bodies: Option<Vec<FeaStudyBody>>,
     /// Replace the bonded ties.

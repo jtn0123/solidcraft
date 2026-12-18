@@ -13,9 +13,11 @@ pub mod export_iso;
 pub mod export_vtu;
 pub mod exports;
 pub mod jobs;
+pub mod material_needs;
 pub mod optimize;
 pub mod report_html;
 pub mod schema;
+pub mod solve_tolerances;
 pub mod sweep;
 pub mod worker;
 
@@ -355,7 +357,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SWEEP_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimSweepResult>>)
-        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
+        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c? (a transient's over all saved times), final_temperature_c? (a transient's at the end time), solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
     CommandSpec::new(optimize::OPTIMIZE_CMD, "Design Optimizer", solidcraft_engine::checked!("sim.optimize", optimize::run_optimize))
         .icon("draft_analysis")
         .read_only()
@@ -816,9 +818,6 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
             return validate_random_vibration(cmd, direction, *damping_ratio, psd_table, *max_modes);
         }
         WireAnalysisType::CfdFlow {
-            mode,
-            inlet_faces,
-            outlet_faces,
             inlet_velocity_m_s,
             outlet_pressure_pa,
             fluid_density_kg_m3,
@@ -845,7 +844,6 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
                 inlet_temp_c: *inlet_temp_c,
                 solid_heat_power_w: *solid_heat_power_w,
             };
-            validate_cfd_ports(cmd, *mode, inlet_faces, outlet_faces)?;
             return validate_cfd(cmd, &cfd);
         }
         WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
@@ -1073,35 +1071,56 @@ fn validate_cfd(cmd: &str, c: &CfdSettings) -> Result<()> {
 pub const CFD_PORTS_NEED_INTERNAL: &str = "`analysis.inlet_faces` and `analysis.outlet_faces` pick the openings of internal flow; an external \
      (wind tunnel) study takes its inlet and outlet from the flow axis: set `analysis.mode` to `internal` or clear the faces";
 
-/// The inlet and outlet faces of a CFD study: internal flow only, each list at most
-/// [`MAX_FACES_PER_ITEM`] non-empty names with none repeated, and no face both an inlet and an
-/// outlet.
-fn validate_cfd_ports(cmd: &str, mode: fx_fea_types::WireFlowMode, inlet_faces: &[String], outlet_faces: &[String]) -> Result<()> {
-    if inlet_faces.is_empty() && outlet_faces.is_empty() {
+/// The inlet and outlet openings of a CFD study (`analysis`, on a study of `n_bodies`): internal
+/// flow only; each port's list at most [`MAX_FACES_PER_ITEM`] non-empty names, or body-qualified
+/// references (which replace that port's names) each on one of the study's bodies, with none
+/// repeated; and no opening both an inlet and an outlet. The same face name on two bodies is two
+/// openings, so references compare body and face.
+fn validate_cfd_ports(cmd: &str, analysis: &WireAnalysisType, n_bodies: usize) -> Result<()> {
+    let WireAnalysisType::CfdFlow { mode, inlet_faces, outlet_faces, inlet_face_refs, outlet_face_refs, .. } = analysis else {
+        return Ok(());
+    };
+    if inlet_faces.is_empty() && outlet_faces.is_empty() && inlet_face_refs.is_empty() && outlet_face_refs.is_empty() {
         return Ok(());
     }
-    if mode == fx_fea_types::WireFlowMode::External {
+    if *mode == fx_fea_types::WireFlowMode::External {
         return Err(bad(cmd, CFD_PORTS_NEED_INTERNAL));
     }
-    for (field, faces) in [("analysis.inlet_faces", inlet_faces), ("analysis.outlet_faces", outlet_faces)] {
+    for (field, faces, refs_field, refs) in [
+        ("analysis.inlet_faces", inlet_faces, "analysis.inlet_face_refs", inlet_face_refs),
+        ("analysis.outlet_faces", outlet_faces, "analysis.outlet_face_refs", outlet_face_refs),
+    ] {
         if faces.len() > MAX_FACES_PER_ITEM {
             return Err(bad(cmd, format!("`{field}` may list at most {MAX_FACES_PER_ITEM} faces")));
         }
-        for (i, name) in faces.iter().enumerate() {
+        for name in faces {
             validate_non_empty_text(cmd, field, name)?;
-            if faces.iter().take(i).any(|other| other == name) {
-                return Err(bad(cmd, format!("`{field}` lists `{name}` twice")));
-            }
+        }
+        validate_face_refs(cmd, refs_field, refs, n_bodies)?;
+        if let Some(twice) = refs.iter().enumerate().find_map(|(i, r)| refs.iter().take(i).any(|o| o == r).then_some(r)) {
+            return Err(bad(cmd, format!("`{refs_field}` lists face `{}` on body #{} twice", twice.face, twice.body)));
+        }
+        // Names only count for a port without references (the worker resolves them on body 0).
+        if refs.is_empty()
+            && let Some(name) = faces.iter().enumerate().find_map(|(i, n)| faces.iter().take(i).any(|o| o == n).then_some(n))
+        {
+            return Err(bad(cmd, format!("`{field}` lists `{name}` twice")));
         }
     }
-    if let Some(both) = inlet_faces.iter().find(|f| outlet_faces.contains(f)) {
-        return Err(bad(cmd, format!("face `{both}` is both an inlet and an outlet: a face can only be one of them")));
+    // Each port's openings as the worker resolves them: references, else names on body 0.
+    let resolved = |faces: &[String], refs: &[WireFaceRef]| -> Vec<WireFaceRef> {
+        if refs.is_empty() { faces.iter().map(|f| WireFaceRef { body: 0, face: f.clone() }).collect() } else { refs.to_vec() }
+    };
+    let outlets = resolved(outlet_faces, outlet_face_refs);
+    if let Some(both) = resolved(inlet_faces, inlet_face_refs).into_iter().find(|f| outlets.contains(f)) {
+        let on = if n_bodies > 1 { format!(" on body #{}", both.body) } else { String::new() };
+        return Err(bad(cmd, format!("face `{}`{on} is both an inlet and an outlet: a face can only be one of them", both.face)));
     }
     Ok(())
 }
 
 /// Drop the bolt preload names of a nonlinear static study that no longer name one of its loads.
-fn prune_preload_loads(study: &mut FeaStudy) {
+pub(crate) fn prune_preload_loads(study: &mut FeaStudy) {
     let names: Vec<String> = study.loads.iter().map(|l| l.name().to_owned()).collect();
     if let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &mut study.analysis {
         preload_loads.retain(|n| names.iter().any(|m| m == n));
@@ -1225,6 +1244,7 @@ fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_loads(cmd, &study.loads, n_bodies)?;
     validate_limits(cmd, &study.limits)?;
     validate_analysis(cmd, &study.analysis)?;
+    validate_cfd_ports(cmd, &study.analysis, n_bodies)?;
     validate_study_bodies(cmd, &study.bodies)?;
     validate_ties(cmd, &study.ties, study.bodies.len())?;
     validate_contacts(cmd, &study.contacts, study.bodies.len(), &study.analysis)?;
@@ -1531,6 +1551,27 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut updated =
         data.studies.get(idx).cloned().ok_or_else(|| EngineError::Internal(UPDATE_CMD.to_owned(), "study index out of range".into()))?;
+    // New bodies first: what is bound to a body follows it by key, and what was only on a body
+    // that is gone goes too (as the panel's body removal does). Items the update gives itself
+    // replace the remapped ones below, so only the others are reported.
+    let mut param_warnings = Vec::new();
+    if let Some(bodies) = &params.bodies {
+        let removal = assembly::with_bodies(&updated, bodies.clone());
+        let given = |what: &str| match what.split(' ').next().unwrap_or_default() {
+            "support" | "temperature" => params.constraints.is_some(),
+            "load" | "heat" => params.loads.is_some(),
+            "refinement" => params.mesh.is_some(),
+            "tie" => params.ties.is_some(),
+            "contact" => params.contacts.is_some(),
+            _ => params.analysis.is_some(),
+        };
+        let dropped: Vec<&String> = removal.dropped.iter().filter(|d| !given(d)).collect();
+        if !dropped.is_empty() {
+            let list: Vec<&str> = dropped.iter().map(|d| d.as_str()).collect();
+            param_warnings.push(format!("the bodies that left the study took what was only on them: {}", list.join(", ")));
+        }
+        updated = removal.study;
+    }
     if let Some(name) = params.name {
         updated.name = name.trim().to_owned();
     }
@@ -1605,7 +1646,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let metadata_bytes = write_workspace_data(UPDATE_CMD, s, &data)?;
     sync_single_body_bindings(UPDATE_CMD, s, &data, Some((&updated, rebind)))?;
-    reply(UPDATE_CMD, SimStudyUpdateResult { study: updated, metadata_bytes, param_warnings: Vec::new() })
+    reply(UPDATE_CMD, SimStudyUpdateResult { study: updated, metadata_bytes, param_warnings })
 }
 
 fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1671,6 +1712,16 @@ fn study_face_bindings(study: &FeaStudy) -> Vec<(String, WireFaceRef)> {
     }
     for contact in &study.contacts {
         out.extend(contact.main.iter().chain(contact.secondary.iter()).map(|r| (contact.name.clone(), r.clone())));
+    }
+    // Airflow openings: references, else names on the first body (as the worker resolves them).
+    if let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, inlet_face_refs, outlet_face_refs, .. } = &study.analysis {
+        for (owner, faces, refs) in [("CFD inlet", inlet_faces, inlet_face_refs), ("CFD outlet", outlet_faces, outlet_face_refs)] {
+            if refs.is_empty() {
+                out.extend(faces.iter().map(|face| (owner.to_owned(), WireFaceRef { body: 0, face: face.clone() })));
+            } else {
+                out.extend(refs.iter().map(|r| (owner.to_owned(), r.clone())));
+            }
+        }
     }
     // Shell faces: the study's own name the single body, each body's its own.
     let shells = study
@@ -2226,7 +2277,9 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 /// modes); a linear buckling study needs at least one load (its preload) and a density only when
 /// a gravity or centrifugal load needs mass; a thermal or thermal-stress study needs a positive
 /// conductivity (and an expansion coefficient for thermal stress) and a temperature or convection
-/// condition; a transient thermal study needs a positive conductivity, density and specific heat
+/// condition; airflow heating its solid needs a conductivity, density and specific heat (see
+/// [`material_needs::material_gap_of`]); a transient thermal study needs a positive conductivity,
+/// density and specific heat
 /// but no heat sink (an insulated part heating up is a valid transient); a harmonic study needs a
 /// density and at least one mechanical load; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
@@ -2254,6 +2307,15 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
                 format!("conjugate heat transfer needs the solid's thermal conductivity, and material `{}` has none", material.name),
                 Some(&study.name),
                 "Set the material's thermal conductivity (W/(m*K)) on the study, assign a CAD material that has one, or turn off thermal coupling",
+            ));
+        }
+        // Airflow heating the solid stores heat in it: the same density and specific heat the
+        // panel's readiness check asks for ([`material_needs::material_gap_of`]).
+        if let Some(gap) = material_needs::material_gap_of(study, material) {
+            return Err(invalid_input(
+                format!("airflow heating the solid needs {}, and material `{}` has none", gap.property(), material.name),
+                Some(&study.name),
+                "Pick a material preset or set the missing property on the study, or set the solid heat power to 0",
             ));
         }
         return Ok(());
@@ -2538,7 +2600,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(progress),
             )
             .map_err(|fail| fail.to_string())?;
-            remember_solve_tolerance(session_uid, &study.id, tolerance);
+            remember_solve_tolerance(session_uid, &study.id, tolerance, cache_dir.as_deref(), &completed.staleness.solve_hash);
             let reply = serde_json::to_value(solve_result(&completed)).map_err(|e| e.to_string())?;
             Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(completed)) })
         });
@@ -2546,7 +2608,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     let completed =
         run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
             .map_err(|fail| solve_error(SOLVE_CMD, &fail))?;
-    remember_solve_tolerance(s.uid, &study.id, tolerance);
+    remember_solve_tolerance(s.uid, &study.id, tolerance, params.cache_dir.as_deref(), &completed.staleness.solve_hash);
     reply(SOLVE_CMD, solve_result(&completed))
 }
 
@@ -2767,12 +2829,15 @@ const MAX_REMEMBERED_SOLVES: usize = 256;
 /// The chord tolerance each study was last solved with, per open document ([`Session::uid`]). The
 /// tolerance keys a result (it changes the geometry the worker meshes) but is not part of the
 /// stored study, so exports and reports read it here to find that same result again instead of
-/// solving once more with the standard tolerance.
+/// solving once more with the standard tolerance. [`solve_tolerances`] keeps it beside the cache
+/// for after a restart.
 static LAST_SOLVE_TOLERANCE: std::sync::Mutex<Vec<((u64, String), Tolerance)>> = std::sync::Mutex::new(Vec::new());
 
-/// Remember that study `study_id` of document `session_uid` was solved with `tolerance` (a
-/// `sim.solve`, or the Simulation panel's solve): its exports and reports read with it.
-pub fn remember_solve_tolerance(session_uid: u64, study_id: &str, tolerance: Tolerance) {
+/// Remember that study `study_id` of document `session_uid` was solved to `solve_hash` with
+/// `tolerance` (a `sim.solve`, or the Simulation panel's solve) in cache `cache_dir`: its exports
+/// and reports read with it, in this run and (through [`solve_tolerances`]) after a restart.
+pub fn remember_solve_tolerance(session_uid: u64, study_id: &str, tolerance: Tolerance, cache_dir: Option<&str>, solve_hash: &str) {
+    solve_tolerances::record(cache_dir, study_id, solve_hash, tolerance);
     let mut last = LAST_SOLVE_TOLERANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     last.retain(|((uid, id), _)| !(*uid == session_uid && id == study_id));
     if last.len() >= MAX_REMEMBERED_SOLVES {
@@ -2789,13 +2854,14 @@ pub fn last_solve_tolerance(session_uid: u64, study_id: &str) -> Option<Toleranc
 }
 
 /// The tolerance a command reads a study's geometry with: the one it names (at most one of the
-/// two forms), else the one the study was last solved with in this document, else the standard one.
-fn command_tolerance(cmd: &str, session_uid: u64, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>) -> Result<Tolerance> {
+/// two forms), else the one the study was last solved with in this document, else the standard one
+/// (`true`: the caller may look for a recorded one, [`ResultRead::prepare`]).
+fn command_tolerance(cmd: &str, session_uid: u64, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>) -> Result<(Tolerance, bool)> {
     match (relative, absolute_mm) {
         (Some(_), Some(_)) => Err(bad(cmd, "specify at most one of `tolerance_relative` or `tolerance_absolute_mm`")),
-        (Some(rel), None) => Ok(Tolerance::Relative(rel)),
-        (None, Some(mm)) => Ok(Tolerance::Absolute(mm)),
-        (None, None) => Ok(last_solve_tolerance(session_uid, study_id).unwrap_or_else(default_exchange_tolerance)),
+        (Some(rel), None) => Ok((Tolerance::Relative(rel), false)),
+        (None, Some(mm)) => Ok((Tolerance::Absolute(mm), false)),
+        (None, None) => Ok(last_solve_tolerance(session_uid, study_id).map_or_else(|| (default_exchange_tolerance(), true), |t| (t, false))),
     }
 }
 
@@ -2804,30 +2870,53 @@ fn command_tolerance(cmd: &str, session_uid: u64, study_id: &str, relative: Opti
 #[derive(Debug, Clone)]
 struct ResultRead {
     tolerance: Tolerance,
+    /// Neither named nor solved with in this run: a solve recorded beside the cache
+    /// ([`solve_tolerances`]) may say which tolerance the study was solved with.
+    standard: bool,
     solve_hash: Option<String>,
 }
 
 impl ResultRead {
     fn new(cmd: &str, s: &Session, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>, solve_hash: Option<String>) -> Result<Self> {
-        let tolerance = command_tolerance(cmd, s.uid, study_id, relative, absolute_mm)?;
+        let (tolerance, standard) = command_tolerance(cmd, s.uid, study_id, relative, absolute_mm)?;
         if let Some(hash) = &solve_hash
             && (hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()))
         {
             return Err(bad(cmd, "`solve_hash` must be the hexadecimal `solve_hash` a solve returned"));
         }
-        Ok(Self { tolerance, solve_hash })
+        Ok(Self { tolerance, standard, solve_hash })
     }
 
     /// Read `study` from the design with this tolerance. When the caller named a solve, a study
     /// that now keys another result is refused before anything is solved or written.
+    ///
+    /// With the standard tolerance only by default (a restart forgot the solve's), the tolerance
+    /// recorded beside cache `cache_dir` is used instead: the named solve's, else the study's
+    /// newest solve's when the study, read with it, still keys that solve.
     fn prepare(
         &self,
         doc_json: &str,
         study: &FeaStudy,
         worker_bin: Option<&str>,
+        cache_dir: Option<&str>,
         cancel: Option<&CancelHandle>,
     ) -> std::result::Result<PreparedStudy, SolveFailure> {
-        let prepared = prepare_study(doc_json, study, self.tolerance, worker_bin, cancel)?;
+        let mut tolerance = self.tolerance;
+        if self.standard {
+            match self.solve_hash.as_deref() {
+                Some(expected) => tolerance = solve_tolerances::for_solve(cache_dir, expected).unwrap_or(tolerance),
+                None => {
+                    if let Some((recorded, hash)) = solve_tolerances::latest_for_study(cache_dir, &study.id)
+                        && recorded != tolerance
+                        && let Ok(prepared) = prepare_study(doc_json, study, recorded, worker_bin, cancel)
+                        && prepared.staleness(study).solve_hash == hash
+                    {
+                        return Ok(prepared);
+                    }
+                }
+            }
+        }
+        let prepared = prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
         if let Some(expected) = self.solve_hash.as_deref() {
             let actual = prepared.staleness(study).solve_hash;
             if actual != expected {
@@ -2835,7 +2924,7 @@ impl ResultRead {
                     format!(
                         "study `{}` no longer keys the solve `{expected}`: read with {} it keys `{actual}`, so the study, the design, the tolerance or the worker changed since that solve",
                         study.id,
-                        describe_tolerance(self.tolerance)
+                        describe_tolerance(tolerance)
                     ),
                     Some(&study.name),
                     "Pass the tolerance it was solved with (`tolerance_relative` or `tolerance_absolute_mm`), or solve again and export that solve",
@@ -2923,7 +3012,7 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     run_or_start(EXPORT_VTU_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
         let out_path = params.out_path.as_deref().map(std::path::Path::new);
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
         if params.all_frames {
             let series = export_vtu::export_prepared_vtu_series(&prepared, &study, worker_bin, cache_dir, out_path, cancel, progress)?;
             return Ok(SimExportVtuResult {
@@ -2977,7 +3066,7 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let study_id = study.id.clone();
     run_or_start(EXPORT_STL_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
         let done = solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, cancel, progress)?;
         let volume = done.volume_field.as_ref().ok_or_else(|| {
             ExportError::Refused("these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker".into())
@@ -3030,7 +3119,7 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     let study_id = study.id.clone();
     run_or_start(REPORT_HTML_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
         let (completed, convergence) = if params.include_convergence {
             let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, cancel, progress)?;
             (fine, Some(report))
@@ -3319,6 +3408,40 @@ mod tests {
         }
         assert_eq!(studies(&s), before, "refused updates leave the studies unchanged");
         assert!(s.execute("sim.study.update", &json!({"id": "modes", "analysis": {"kind": "modal", "modes": 64}})).is_ok());
+    }
+
+    #[test]
+    fn heated_airflow_needs_the_same_material_properties_as_the_panel() {
+        let mut s = bar_session();
+        let bare = json!({"name": "Bare", "young_pa": 7e10, "poisson": 0.33});
+        s.execute("sim.study.create", &json!({"id": "air", "name": "Air", "body": "Bar", "material": bare, "analysis": {"kind": "modal"}})).unwrap();
+        let mut study = studies(&s).into_iter().next().unwrap();
+        study.analysis = WireAnalysisType::cfd_default();
+        if let WireAnalysisType::CfdFlow { thermal_coupling, solid_heat_power_w, .. } = &mut study.analysis {
+            *thermal_coupling = true;
+            *solid_heat_power_w = 5.0;
+        }
+        let mut material = study.material.clone();
+        material.conductivity_w_m_k = Some(200.0);
+        material.density_kg_m3 = Some(2700.0);
+        material.specific_heat_j_kg_k = None;
+        let err = check_analysis_ready(&study, &material).unwrap_err().to_string();
+        assert!(err.contains("specific heat"), "{err}");
+        assert_eq!(material_needs::material_gap_of(&study, &material), Some(material_needs::MaterialGap::SpecificHeat));
+        material.specific_heat_j_kg_k = Some(900.0);
+        material.density_kg_m3 = None;
+        let err = check_analysis_ready(&study, &material).unwrap_err().to_string();
+        assert!(err.contains("density"), "{err}");
+        material.density_kg_m3 = Some(2700.0);
+        assert!(check_analysis_ready(&study, &material).is_ok());
+        assert_eq!(material_needs::material_gap_of(&study, &material), None);
+        // Unheated airflow (no solid heat power) needs none of them.
+        if let WireAnalysisType::CfdFlow { solid_heat_power_w, .. } = &mut study.analysis {
+            *solid_heat_power_w = 0.0;
+        }
+        material.specific_heat_j_kg_k = None;
+        material.density_kg_m3 = None;
+        assert!(check_analysis_ready(&study, &material).is_ok());
     }
 
     #[test]
@@ -3622,6 +3745,67 @@ mod tests {
     }
 
     #[test]
+    fn airflow_ports_bind_each_copy_of_a_part_by_its_own_body() {
+        let (mut s, first, second) = two_instance_session();
+        // A quarter turn: the copy's local face names match the original's, its faces do not.
+        s.execute("occurrence.move", &json!({"occurrence": second, "translate": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        let bodies = json!([{"key": k1, "label": "Block"}, {"key": k2, "label": "Block (Part:2)"}]);
+        let r = |body: u32, face: &str| json!({"body": body, "face": face});
+        let duct = |inlet: Value, outlet: Value| {
+            json!({"kind": "cfd_flow", "mode": "internal", "inlet_faces": ["F3:-x"], "outlet_faces": ["F3:-x"],
+                   "inlet_face_refs": inlet, "outlet_face_refs": outlet})
+        };
+        // The same local name on each copy is two openings: one inlet, one outlet.
+        let analysis = duct(json!([r(0, "F3:-x")]), json!([r(1, "F3:-x")]));
+        s.execute("sim.study.create", &json!({"id": "duct", "name": "Duct", "bodies": bodies, "analysis": analysis})).unwrap();
+        let study = studies(&s).into_iter().next().unwrap();
+        let WireAnalysisType::CfdFlow { inlet_face_refs, outlet_face_refs, .. } = &study.analysis else { panic!("{:?}", study.analysis) };
+        assert_eq!((inlet_face_refs[0].body, outlet_face_refs[0].body), (0, 1));
+        // The job carries the references as stored.
+        let job_analysis = serde_json::to_value(&study.analysis).unwrap();
+        assert_eq!(job_analysis["outlet_face_refs"], json!([r(1, "F3:-x")]));
+
+        // Refused: a body the study lacks, one opening on both ports, a repeat, a wind tunnel.
+        for bad_analysis in [
+            duct(json!([r(0, "F3:-x")]), json!([r(4, "F3:-x")])),
+            duct(json!([r(1, "F3:-x")]), json!([r(1, "F3:-x")])),
+            duct(json!([r(0, "F3:-x"), r(0, "F3:-x")]), json!([])),
+            json!({"kind": "cfd_flow", "mode": "external", "inlet_face_refs": [r(0, "F3:-x")]}),
+        ] {
+            let res = s.execute("sim.study.update", &json!({"id": "duct", "analysis": bad_analysis}));
+            assert!(res.is_err(), "{bad_analysis} must be refused");
+        }
+        assert_eq!(studies(&s)[0], study);
+
+        // The face check sees each opening on its own body.
+        let doc_json = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        assert!(matches!(check_study_status(&doc_json, &study, tol, Some(NO_WORKER), None), CheckOutcome::Stale { .. }));
+        let mut broken = study.clone();
+        if let WireAnalysisType::CfdFlow { outlet_face_refs, .. } = &mut broken.analysis {
+            outlet_face_refs[0].face = "F3:nowhere".into();
+        }
+        match check_study_status(&doc_json, &broken, tol, Some(NO_WORKER), None) {
+            CheckOutcome::BrokenBc { missing_faces } => assert_eq!(missing_faces, ["CFD outlet: Block (Part:2) :: F3:nowhere"]),
+            other => panic!("a port on a missing face is a broken binding: {}", check_label(&other)),
+        }
+
+        // Removing the inlet's body takes the inlet; the outlet follows its body to index 0.
+        let res = s.execute("sim.study.update", &json!({"id": "duct", "bodies": [{"key": k2, "label": "Block (Part:2)"}]})).unwrap();
+        let warning = res["param_warnings"][0].as_str().unwrap_or_default().to_owned();
+        assert!(warning.contains("the airflow inlet faces") && !warning.contains("outlet"), "{warning}");
+        let after = studies(&s).into_iter().next().unwrap();
+        let WireAnalysisType::CfdFlow { inlet_faces, inlet_face_refs, outlet_faces, outlet_face_refs, .. } = &after.analysis else {
+            panic!("{:?}", after.analysis)
+        };
+        assert!(inlet_faces.is_empty() && inlet_face_refs.is_empty());
+        assert_eq!(outlet_faces, &["F3:-x".to_owned()]);
+        assert_eq!(outlet_face_refs, &[WireFaceRef { body: 0, face: "F3:-x".into() }]);
+        assert_eq!(after.body, "Block (Part:2)");
+    }
+
+    #[test]
     fn multibody_studies_create_update_validate_and_check_bindings() {
         let (mut s, first, second) = two_instance_session();
         let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
@@ -3677,9 +3861,19 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "pair", "loads": []})).unwrap();
         assert_eq!(studies(&s)[0], study);
 
-        // Ties need two bodies; removing the bodies needs removing the ties too.
-        let res = s.execute("sim.study.update", &json!({"id": "pair", "bodies": []}));
+        // Ties need two bodies: an update giving ties without them is refused, while removing the
+        // second body takes the tie that was on it (as the panel's removal does) and says so.
+        let res = s.execute("sim.study.update", &json!({"id": "pair", "bodies": [], "ties": [tie.clone()]}));
         assert!(res.is_err(), "ties without two bodies are refused");
+        let res = s.execute("sim.study.update", &json!({"id": "pair", "bodies": []})).unwrap();
+        let warning = res["param_warnings"][0].as_str().unwrap_or_default().to_owned();
+        assert!(warning.contains("tie `Glue`") && !warning.contains("Clamp"), "{warning}");
+        let single = studies(&s).into_iter().next().unwrap();
+        assert!(!single.is_multibody() && single.ties.is_empty());
+        assert_eq!(single.constraints.len(), 1);
+        assert_eq!(single.constraints[0].resolved_face_refs(), study.constraints[0].resolved_face_refs(), "the clamp is on the body that stays");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(studies(&s)[0], study);
         assert!(s.execute("sim.study.create", &json!({"name": "Lonely", "body": "Block", "ties": [tie]})).is_err());
         assert!(s.execute("sim.study.create", &json!({"name": "Nameless"})).is_err(), "a study needs `body` or `bodies`");
 
@@ -4167,7 +4361,8 @@ mod tests {
         // Leaving the nonlinear kind (or the second body) with contact pairs is refused.
         let err = s.execute("sim.study.update", &json!({"id": "pair", "analysis": {"kind": "static"}})).unwrap_err().to_string();
         assert!(err.contains(CONTACTS_NEED_NONLINEAR), "{err}");
-        assert!(s.execute("sim.study.update", &json!({"id": "pair", "bodies": [], "constraints": []})).is_err());
+        let kept = serde_json::to_value(&study.contacts).unwrap();
+        assert!(s.execute("sim.study.update", &json!({"id": "pair", "bodies": [], "constraints": [], "contacts": kept})).is_err());
         let mut nan = study.clone();
         nan.contacts[0].friction = f64::NAN;
         assert!(validate_study("t", &nan).is_err());
@@ -5213,6 +5408,14 @@ mod tests {
         let err = check_analysis_ready(&st, &st.material).unwrap_err();
         assert!(err.message.contains("conjugate heat transfer needs the solid's thermal conductivity"), "{}", err.message);
         st.material.conductivity_w_m_k = Some(167.0);
+        // Heating the solid stores heat in it: a specific heat and a density too (as the panel asks).
+        let err = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert!(err.message.contains("density"), "{}", err.message);
+        st.material.density_kg_m3 = Some(2700.0);
+        st.material.specific_heat_j_kg_k = None;
+        let err = check_analysis_ready(&st, &st.material).unwrap_err();
+        assert!(err.message.contains("specific heat"), "{}", err.message);
+        st.material.specific_heat_j_kg_k = Some(896.0);
         assert!(check_analysis_ready(&st, &st.material).is_ok());
 
         // Fatigue needs a stress result a CFD study does not compute.

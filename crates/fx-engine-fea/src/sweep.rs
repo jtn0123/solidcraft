@@ -317,14 +317,20 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         }
         b.modes.iter().map(|m| m.load_factor).find(|lf| *lf > 0.0)
     });
-    point.max_temperature_c = summary
-        .thermal
-        .as_ref()
-        .map(|t| t.max_temperature_c)
-        .or_else(|| summary.transient_thermal.as_ref().map(|t| t.max_temperature_c))
-        // A conjugate heat transfer study's hottest point is in the solid.
-        .or_else(|| summary.cfd.as_ref().and_then(|c| c.max_solid_temperature_c))
-        .and_then(finite);
+    // A transient's summary maximum is the end time's: the hottest over all saved times only
+    // comes from a worker that reports it (a cooling part's is its start), never assumed.
+    let transient = summary.transient_thermal.as_ref();
+    point.final_temperature_c = transient.map(|t| t.max_temperature_c).and_then(finite);
+    point.max_temperature_c = match transient {
+        Some(t) => t.overall_max_temperature_c.and_then(finite),
+        None => summary
+            .thermal
+            .as_ref()
+            .map(|t| t.max_temperature_c)
+            // A conjugate heat transfer study's hottest point is in the solid.
+            .or_else(|| summary.cfd.as_ref().and_then(|c| c.max_solid_temperature_c))
+            .and_then(finite),
+    };
     if let Some(why) = load_factor_mismatch(study, summary) {
         // The load-dependent results are at another load than the other points': never rank
         // them as the full load. The mass does not depend on the load, so it stays.
@@ -880,6 +886,25 @@ mod tests {
         let mut point = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut point, &study, &prepared, &completed(thermal, &study));
         assert_eq!((point.max_temperature_c, point.max_displacement_m), (Some(85.0), None));
+        assert_eq!(point.final_temperature_c, None, "a steady study has no end time");
+
+        // Transient thermal: a cooling part's hottest over all saved times is its start, never
+        // the end time's maximum; an older worker's result gives the end time's only.
+        study.analysis = WireAnalysisType::TransientThermal { end_time_s: 120.0, dt_s: 30.0, initial_temp_c: 100.0, theta: 1.0 };
+        let mut cooling = summary();
+        cooling.transient_thermal = serde_json::from_value(json!({"end_time_s": 120.0, "dt_s": 30.0, "initial_temp_c": 100.0,
+            "step_count": 4, "min_temperature_c": 41.0, "max_temperature_c": 46.0, "history": [],
+            "overall_min_temperature_c": 41.0, "overall_max_temperature_c": 100.0}))
+        .unwrap();
+        let mut point = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut point, &study, &prepared, &completed(cooling.clone(), &study));
+        assert_eq!((point.max_temperature_c, point.final_temperature_c), (Some(100.0), Some(46.0)));
+        if let Some(t) = cooling.transient_thermal.as_mut() {
+            (t.overall_min_temperature_c, t.overall_max_temperature_c) = (None, None);
+        }
+        let mut point = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut point, &study, &prepared, &completed(cooling, &study));
+        assert_eq!((point.max_temperature_c, point.final_temperature_c), (None, Some(46.0)));
 
         // B5: a nonlinear design solved short of (or past) the requested load is not ranked as
         // the full load: its load-dependent metrics go, it carries why (with the worker's

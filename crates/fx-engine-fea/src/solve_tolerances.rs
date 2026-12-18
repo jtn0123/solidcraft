@@ -1,0 +1,148 @@
+//! The chord tolerance each cached solve read its study's geometry with, kept beside the result
+//! cache (`solve-tolerances.json`) so exports and reports find that solve again after a restart.
+//!
+//! The tolerance keys a result (it changes the geometry the worker meshes) but is not part of the
+//! stored study. This record is only a hint: a reader checks that the study, read with the
+//! recorded tolerance, still keys the recorded solve and that the solve is still cached before
+//! using it. A missing, unreadable or damaged record reads as empty.
+
+use serde::{Deserialize, Serialize};
+use solidcraft_exchange::Tolerance;
+use std::path::{Path, PathBuf};
+
+/// The record's file name in the cache root.
+const FILE_NAME: &str = "solve-tolerances.json";
+/// How many solves are remembered; the oldest go first.
+const MAX_ENTRIES: usize = 512;
+/// The longest study id or solve hash kept (longer ones are not recorded).
+const MAX_KEY_LEN: usize = 256;
+
+/// One remembered solve: which study, which result, and the tolerance it was read with (one of
+/// the two forms).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    solve_hash: String,
+    study_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    absolute_mm: Option<f64>,
+}
+
+impl Entry {
+    fn tolerance(&self) -> Option<Tolerance> {
+        match (self.relative, self.absolute_mm) {
+            (Some(rel), None) if rel.is_finite() && rel > 0.0 => Some(Tolerance::Relative(rel)),
+            (None, Some(mm)) if mm.is_finite() && mm > 0.0 => Some(Tolerance::Absolute(mm)),
+            _ => None,
+        }
+    }
+}
+
+/// Serialises read-modify-write of the record within this process.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn record_path(cache_dir: Option<&str>) -> Option<PathBuf> {
+    crate::worker::resolve_cache_root(cache_dir).ok().map(|root| root.join(FILE_NAME))
+}
+
+fn read_entries(path: &Path) -> Vec<Entry> {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes).ok()).unwrap_or_default()
+}
+
+/// Remember that study `study_id` solved to `solve_hash` reading its geometry with `tolerance`.
+/// Best effort: a cache folder that cannot be written only loses the hint.
+pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance) {
+    let (relative, absolute_mm) = match tolerance {
+        Tolerance::Relative(rel) => (Some(rel), None),
+        Tolerance::Absolute(mm) => (None, Some(mm)),
+        _ => return,
+    };
+    if study_id.len() > MAX_KEY_LEN || solve_hash.is_empty() || solve_hash.len() > MAX_KEY_LEN {
+        return;
+    }
+    let Some(path) = record_path(cache_dir) else { return };
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries = read_entries(&path);
+    entries.retain(|e| e.solve_hash != solve_hash);
+    entries.push(Entry { solve_hash: solve_hash.to_owned(), study_id: study_id.to_owned(), relative, absolute_mm });
+    let excess = entries.len().saturating_sub(MAX_ENTRIES);
+    entries.drain(..excess);
+    let Ok(json) = serde_json::to_vec(&entries) else { return };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    // Written beside and renamed over, so a reader never sees half a record.
+    let tmp = dir.join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// The tolerance solve `solve_hash` was recorded with.
+#[must_use]
+pub fn for_solve(cache_dir: Option<&str>, solve_hash: &str) -> Option<Tolerance> {
+    let path = record_path(cache_dir)?;
+    read_entries(&path).iter().rev().find(|e| e.solve_hash == solve_hash).and_then(Entry::tolerance)
+}
+
+/// Study `study_id`'s most recently recorded solve: its tolerance and its hash. Study ids repeat
+/// across designs, so the caller checks that the study still keys that solve.
+#[must_use]
+pub fn latest_for_study(cache_dir: Option<&str>, study_id: &str) -> Option<(Tolerance, String)> {
+    let path = record_path(cache_dir)?;
+    read_entries(&path).iter().rev().find(|e| e.study_id == study_id).and_then(|e| Some((e.tolerance()?, e.solve_hash.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fx-solve-tol-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn solve_tolerances_round_trip_stay_bounded_and_ignore_damage() {
+        let root = temp_root("rt");
+        let cd = root.to_string_lossy().into_owned();
+        let cd = Some(cd.as_str());
+        assert_eq!(for_solve(cd, "aa"), None, "no record yet");
+        assert_eq!(latest_for_study(cd, "s1"), None);
+
+        record(cd, "s1", "aa", Tolerance::Relative(0.01));
+        record(cd, "s1", "bb", Tolerance::Absolute(0.05));
+        record(cd, "s2", "cc", Tolerance::Relative(0.002));
+        assert_eq!(for_solve(cd, "aa"), Some(Tolerance::Relative(0.01)));
+        assert_eq!(for_solve(cd, "bb"), Some(Tolerance::Absolute(0.05)));
+        assert_eq!(latest_for_study(cd, "s1"), Some((Tolerance::Absolute(0.05), "bb".to_owned())), "the newest solve of the study");
+        // Solving to the same result again moves it to the newest, with the new tolerance.
+        record(cd, "s1", "aa", Tolerance::Relative(0.02));
+        assert_eq!(latest_for_study(cd, "s1"), Some((Tolerance::Relative(0.02), "aa".to_owned())));
+
+        // Hostile keys are not recorded; the record stays bounded, oldest first out.
+        record(cd, &"x".repeat(MAX_KEY_LEN + 1), "dd", Tolerance::Relative(0.01));
+        record(cd, "s3", "", Tolerance::Relative(0.01));
+        assert_eq!(for_solve(cd, "dd"), None);
+        for i in 0..MAX_ENTRIES {
+            record(cd, "bulk", &format!("h{i}"), Tolerance::Relative(0.01));
+        }
+        let path = root.join(FILE_NAME);
+        assert_eq!(read_entries(&path).len(), MAX_ENTRIES);
+        assert_eq!(for_solve(cd, "cc"), None, "the oldest went first");
+        assert_eq!(for_solve(cd, &format!("h{}", MAX_ENTRIES - 1)), Some(Tolerance::Relative(0.01)));
+
+        // A damaged record, or an entry with no usable tolerance, reads as nothing.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(for_solve(cd, "h1"), None);
+        record(cd, "s6", "gg", Tolerance::Relative(0.01));
+        assert_eq!(for_solve(cd, "gg"), Some(Tolerance::Relative(0.01)), "a damaged record is replaced");
+        std::fs::write(&path, br#"[{"solve_hash":"ee","study_id":"s4","relative":-1.0},{"solve_hash":"ff","study_id":"s5"}]"#).unwrap();
+        assert_eq!(for_solve(cd, "ee"), None);
+        assert_eq!(latest_for_study(cd, "s5"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

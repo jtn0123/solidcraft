@@ -1720,9 +1720,9 @@ impl FeaSolveJob {
                     Some(&cancel_bg),
                     Some(&progress_bg),
                 );
-                if outcome.is_ok() {
+                if let Ok(completed) = &outcome {
                     // The panel's exports and reports read this result with the same tolerance.
-                    crate::remember_solve_tolerance(session_uid, &study.id, tolerance);
+                    crate::remember_solve_tolerance(session_uid, &study.id, tolerance, cache_dir.as_deref(), &completed.staleness.solve_hash);
                 }
                 let _ = tx.send(outcome);
             });
@@ -3223,6 +3223,8 @@ exit 1",
             displacements_m: vec![[0.0; 3]; 3],
             max_displacement_m: 0.0,
             fields: Vec::new(),
+            value: None,
+            sample_index: None,
         };
         let series = WireSurfaceField {
             positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],

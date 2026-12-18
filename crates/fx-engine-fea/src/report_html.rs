@@ -382,7 +382,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         modal_results(&mut out, study, sum, modal);
     } else {
         if let Some(thermal) = thermal {
-            thermal_results(&mut out, study, sum, thermal);
+            thermal_results(&mut out, study, sum, thermal, &report_bodies(input));
         } else if pure_thermal {
             out.push_str("<h2>Thermal Results</h2>\n<p class=\"sub\">The worker reported no thermal results.</p>\n");
         }
@@ -502,8 +502,13 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         out.push_str("<h2>Thermal Loads</h2>\n");
         item_rows(&mut out, &to_values(study.loads.iter().filter(|l| l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect()));
         if let WireAnalysisType::ThermalStress { reference_temp_c } = &study.analysis {
+            // The study's value is only the fallback: a body whose material sets its own
+            // reference temperature is stress-free at that one (as the worker reports it).
             out.push_str("<h2>Thermal stress settings</h2>\n<table>\n");
-            row(&mut out, "Stress-free reference temperature", &celsius(*reference_temp_c));
+            row(&mut out, "Study reference temperature (fallback)", &celsius(*reference_temp_c));
+            let reported = sum.thermal.as_ref().map_or(&[][..], |t| t.body_reference_temps_c.as_slice());
+            let bodies = report_bodies(input);
+            reference_rows(&mut out, &effective_reference_temps(*reference_temp_c, reported, &bodies), bodies.len() > 1);
             out.push_str("</table>\n");
         }
         if let WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } = &study.analysis {
@@ -516,7 +521,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         }
     }
     if is_cfd {
-        cfd_setup(&mut out, study);
+        cfd_setup(&mut out, input);
     } else if is_drop {
         drop_setup(&mut out, study);
     } else if is_psd {
@@ -711,7 +716,8 @@ fn shell_label(shell: &fx_fea_types::WireShellSection) -> String {
     text
 }
 
-/// The worker reports this many cycles or more as infinite life.
+/// The worker caps `min_life_cycles` at this many cycles for display; only its `infinite_life`
+/// flag says a life is infinite (a finite life may sit at the cap).
 pub const INFINITE_LIFE_CYCLES: f64 = 1e9;
 
 fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
@@ -723,10 +729,15 @@ fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
     }
 }
 
-/// Cycles to failure: `Infinite (≥10⁹)` at or past [`INFINITE_LIFE_CYCLES`].
+/// Cycles to failure: `Infinite (≥10⁹)` when the worker says so (`infinite`), at least the
+/// [`INFINITE_LIFE_CYCLES`] display cap for a finite life at it, else the cycles.
 fn cycles_label(cycles: f64, infinite: bool) -> String {
-    if infinite || !cycles.is_finite() || cycles >= INFINITE_LIFE_CYCLES {
+    if infinite {
         "Infinite (≥10⁹)".to_owned()
+    } else if !cycles.is_finite() {
+        "Unknown".to_owned()
+    } else if cycles >= INFINITE_LIFE_CYCLES {
+        format!("≥{} cycles", fmt_sig(INFINITE_LIFE_CYCLES))
     } else {
         format!("{} cycles", fmt_sig(cycles))
     }
@@ -754,6 +765,68 @@ fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
     out.push_str("</table>\n");
 }
 
+/// Where a body's stress-free temperature in a thermal-stress study comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceSource {
+    /// The body's material sets its own `reference_temp_c`.
+    Material,
+    /// The study's reference temperature, the fallback for a material without one.
+    Study,
+}
+
+impl ReferenceSource {
+    /// In words, for a label: `body material` or `study fallback`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            ReferenceSource::Material => "body material",
+            ReferenceSource::Study => "study fallback",
+        }
+    }
+}
+
+/// Each body's effective stress-free temperature in a thermal-stress study (°C): the value the
+/// worker reports for it (`reported`, [`WireThermalSummary::body_reference_temps_c`], in body
+/// order), else what it uses: the body material's own `reference_temp_c`, else the study's
+/// `study_reference_c` (the fallback). `bodies` are the bodies' labels and solved-with materials,
+/// in order; a reported value past them is labelled `body #k`.
+#[must_use]
+pub fn effective_reference_temps(
+    study_reference_c: f64,
+    reported: &[f64],
+    bodies: &[(String, &WireMaterial)],
+) -> Vec<(String, f64, ReferenceSource)> {
+    let count = bodies.len().max(reported.len());
+    (0..count)
+        .map(|i| {
+            let (label, own) = bodies
+                .get(i)
+                .map_or_else(|| (format!("body #{i}"), None), |(label, m)| (label.clone(), m.reference_temp_c.filter(|t| t.is_finite())));
+            let source = if own.is_some() { ReferenceSource::Material } else { ReferenceSource::Study };
+            let value = reported.get(i).copied().filter(|t| t.is_finite()).or(own).unwrap_or(study_reference_c);
+            (label, value, source)
+        })
+        .collect()
+}
+
+/// The report's bodies with their solved-with materials: a multi-body study's, else the single
+/// body's.
+fn report_bodies<'a>(input: &'a HtmlReportInput<'_>) -> Vec<(String, &'a WireMaterial)> {
+    if input.body_materials.is_empty() {
+        vec![(input.completed.body.clone(), input.material)]
+    } else {
+        input.body_materials.iter().map(|(name, m, _)| (name.clone(), m)).collect()
+    }
+}
+
+/// One row per body's effective stress-free temperature, labelled with where it comes from.
+fn reference_rows(out: &mut String, refs: &[(String, f64, ReferenceSource)], several: bool) {
+    for (label, value, source) in refs {
+        let what = if several { format!("Stress-free temperature: {label}") } else { "Stress-free temperature".to_owned() };
+        row(out, &what, &format!("{} ({})", celsius(*value), source.label()));
+    }
+}
+
 fn celsius(t: f64) -> String {
     format!("{} °C", fmt_sig(t))
 }
@@ -779,29 +852,61 @@ fn theta_label(theta: f64) -> String {
 
 /// The Transient Thermal Results section: the time span, steps, the initial and final
 /// temperature range and the minimum/maximum temperature against time chart.
+/// A transient thermal study's time step as asked (`dt_s`) and as the solver took it: the end
+/// time in equal steps (`actual_dt_s`; an older worker that omits it stepped the same way, so it is
+/// the end time over the step count), `None` when neither is known.
+#[must_use]
+pub fn transient_time_steps(tr: &WireTransientThermalSummary) -> (f64, Option<f64>) {
+    let even = (tr.step_count > 0).then(|| tr.end_time_s / tr.step_count as f64).filter(|v| v.is_finite() && *v > 0.0);
+    (tr.dt_s, tr.actual_dt_s.filter(|v| v.is_finite() && *v > 0.0).or(even))
+}
+
 fn transient_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, tr: &WireTransientThermalSummary) {
     let first = tr.history.first();
     let last = tr.history.last();
     let range = |p: Option<&WireTimeTempPoint>| {
         p.map_or_else(|| "—".to_owned(), |p| format!("{} to {}", celsius(p.min_temperature_c), celsius(p.max_temperature_c)))
     };
-    let _ = writeln!(
-        out,
-        "<div class=\"banner ok\" id=\"transient-summary\"><strong>Temperature {} to {}</strong> over {} in {} time steps.</div>",
-        celsius(tr.min_temperature_c),
-        celsius(tr.max_temperature_c),
-        seconds(tr.end_time_s),
-        tr.step_count
-    );
+    // `min/max_temperature_c` are the end time's; the range over every saved time comes only
+    // from workers that report it, and is never claimed otherwise.
+    let all_time = tr.overall_min_temperature_c.zip(tr.overall_max_temperature_c);
+    let headline = match all_time {
+        Some((lo, hi)) => format!(
+            "<strong>Temperature {} to {}</strong> over all saved times up to {} ({} to {} at the end time), in {} time steps.",
+            celsius(lo),
+            celsius(hi),
+            seconds(tr.end_time_s),
+            celsius(tr.min_temperature_c),
+            celsius(tr.max_temperature_c),
+            tr.step_count
+        ),
+        None => format!(
+            "<strong>Temperature {} to {} at the end time</strong> ({}, {} time steps).",
+            celsius(tr.min_temperature_c),
+            celsius(tr.max_temperature_c),
+            seconds(tr.end_time_s),
+            tr.step_count
+        ),
+    };
+    let _ = writeln!(out, "<div class=\"banner ok\" id=\"transient-summary\">{headline}</div>");
     out.push_str("<h2>Transient Thermal Results</h2>\n<table id=\"transient-results\">\n");
     row(out, "End time", &seconds(tr.end_time_s));
-    row(out, "Time step", &seconds(tr.dt_s));
+    let (requested, solved) = transient_time_steps(tr);
+    row(out, "Time step (requested)", &seconds(requested));
+    match solved {
+        Some(solved) => row(out, "Time step (solved, equal steps)", &seconds(solved)),
+        None => row(out, "Time step (solved, equal steps)", "—"),
+    }
     row(out, "Time steps", &tr.step_count.to_string());
     row(out, "Initial temperature", &celsius(tr.initial_temp_c));
     row(out, "Temperature range at the start", &range(first));
     row(out, "Temperature range at the end", &range(last));
-    row(out, "Lowest temperature (all times)", &celsius(tr.min_temperature_c));
-    row(out, "Highest temperature (all times)", &celsius(tr.max_temperature_c));
+    row(out, "Lowest temperature at the end time", &celsius(tr.min_temperature_c));
+    row(out, "Highest temperature at the end time", &celsius(tr.max_temperature_c));
+    if let Some((lo, hi)) = all_time {
+        row(out, "Lowest temperature (all saved times)", &celsius(lo));
+        row(out, "Highest temperature (all saved times)", &celsius(hi));
+    }
     if let Some(th) = &sum.thermal {
         row(out, "Maximum heat flux (final time)", &heat_flux(th.max_heat_flux_w_m2));
     }
@@ -1088,7 +1193,8 @@ fn psd_setup(out: &mut String, study: &FeaStudy) {
 }
 
 /// The CFD setup: a note that supports and loads are not used, and the flow settings.
-fn cfd_setup(out: &mut String, study: &FeaStudy) {
+fn cfd_setup(out: &mut String, input: &HtmlReportInput<'_>) {
+    let study = input.study;
     out.push_str(
         "<h2>Supports and loads</h2>\n<p class=\"sub\">A CFD study needs no supports or loads: the flow domain and the solid heat \
          power are its boundary conditions.</p>\n",
@@ -1110,16 +1216,22 @@ fn cfd_setup(out: &mut String, study: &FeaStudy) {
         turbulence,
         inlet_faces,
         outlet_faces,
+        inlet_face_refs,
+        outlet_face_refs,
     } = &study.analysis
     {
         out.push_str("<h2>CFD settings</h2>\n<table id=\"cfd-settings\">\n");
         row(out, "Flow mode", flow_mode_label(*mode));
         row(out, "Flow direction", flow_axis.label());
-        if !inlet_faces.is_empty() {
-            row(out, "Inlet faces", &inlet_faces.join(", "));
+        // Body-qualified ports replace the plain names (which name faces of the first body).
+        let port = |refs: &[fx_fea_types::WireFaceRef], names: &[String]| {
+            if refs.is_empty() { names.join(", ") } else { refs.iter().map(|r| face_ref_label(input, r)).collect::<Vec<_>>().join(", ") }
+        };
+        if !inlet_faces.is_empty() || !inlet_face_refs.is_empty() {
+            row(out, "Inlet faces", &port(inlet_face_refs, inlet_faces));
         }
-        if !outlet_faces.is_empty() {
-            row(out, "Outlet faces", &outlet_faces.join(", "));
+        if !outlet_faces.is_empty() || !outlet_face_refs.is_empty() {
+            row(out, "Outlet faces", &port(outlet_face_refs, outlet_faces));
         }
         row(out, "Inlet velocity", &format!("{} m/s", fmt_sig(*inlet_velocity_m_s)));
         row(out, "Outlet gauge pressure", &format!("{} Pa", fmt_sig(*outlet_pressure_pa)));
@@ -1777,7 +1889,13 @@ fn heat_flux(q: f64) -> String {
 }
 
 /// The Thermal Results section: temperature range, peak heat flux and the heat balance.
-fn thermal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, thermal: &WireThermalSummary) {
+fn thermal_results(
+    out: &mut String,
+    study: &FeaStudy,
+    sum: &fx_fea_types::WireResultSummary,
+    thermal: &WireThermalSummary,
+    bodies: &[(String, &WireMaterial)],
+) {
     let balance = thermal.heat_balance_error_rel;
     let (class, verdict) = if !balance.is_finite() || balance > 0.05 {
         ("warn", "Heat balance error is above 5%: refine the mesh or check the thermal conditions")
@@ -1798,7 +1916,16 @@ fn thermal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireR
     row(out, "Total heat out", &format!("{} W", fmt_sig(thermal.total_heat_out_w)));
     row(out, "Heat balance error", &pct(balance));
     if let Some(t) = thermal.reference_temp_c {
-        row(out, "Reference temperature", &celsius(t));
+        row(out, "Study reference temperature (fallback)", &celsius(t));
+        if thermal.body_reference_temps_c.is_empty() {
+            row(out, "Stress-free temperature", "not reported per body by this worker");
+        } else {
+            reference_rows(
+                out,
+                &effective_reference_temps(t, &thermal.body_reference_temps_c, bodies),
+                bodies.len().max(thermal.body_reference_temps_c.len()) > 1,
+            );
+        }
     }
     if study.analysis.is_thermal() {
         row(
@@ -2734,6 +2861,7 @@ mod tests {
             total_heat_out_w: 12.25,
             heat_balance_error_rel: 0.02,
             reference_temp_c: reference,
+            body_reference_temps_c: Vec::new(),
         }
     }
 
@@ -2834,9 +2962,9 @@ mod tests {
         for needle in [
             "Thermal stress analysis",
             "<h2>Thermal Results</h2>",
-            "Reference temperature",
-            "22.5 °C",
-            "Stress-free reference temperature",
+            "<th>Study reference temperature (fallback)</th><td>22.5 °C</td>",
+            "<th>Stress-free temperature</th><td>not reported per body by this worker</td>",
+            "<th>Stress-free temperature</th><td>22.5 °C (study fallback)</td>",
             "<h2>Results</h2>",
             "Peak von Mises (nodal averaged)",
             "Safety factor",
@@ -2854,6 +2982,35 @@ mod tests {
         // Mechanical and thermal items each appear once, in their own table.
         assert_eq!(html.matches("Hot&lt;face&gt;").count(), 1);
         assert_eq!(html.matches("<td>Pull</td>").count(), 1);
+    }
+
+    #[test]
+    fn thermal_stress_report_shows_each_bodys_own_stress_free_temperature() {
+        // Two bodies disagree: one material sets 25 °C of its own, the other follows the
+        // study's 20 °C. The report shows each body's effective value, the study's as fallback.
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        thermal_items(&mut st);
+        let warm = WireMaterial { name: "Warm-set".into(), reference_temp_c: Some(25.0), ..st.material.clone() };
+        let plain = WireMaterial { reference_temp_c: None, ..st.material.clone() };
+        let materials = vec![("Block".to_owned(), warm, false), ("Block (Part:2)".to_owned(), plain, false)];
+        let mut done = completed();
+        done.summary.thermal = Some(fx_fea_types::WireThermalSummary { body_reference_temps_c: vec![25.0, 20.0], ..thermal_summary(Some(20.0)) });
+        let info = info();
+        let html = render_html_report(&HtmlReportInput { body_materials: &materials, ..input(&st, &done, None, &info) });
+        for needle in [
+            "<th>Study reference temperature (fallback)</th><td>20 °C</td>",
+            "<th>Stress-free temperature: Block</th><td>25 °C (body material)</td>",
+            "<th>Stress-free temperature: Block (Part:2)</th><td>20 °C (study fallback)</td>",
+        ] {
+            // Once in the settings, once in the results.
+            assert_eq!(html.matches(needle).count(), 2, "report shows `{needle}` twice: settings and results");
+        }
+        // Before a solve reports them, the settings predict the same from the materials.
+        let refs = effective_reference_temps(20.0, &[], &[("Block".to_owned(), &materials[0].1), ("Block (Part:2)".to_owned(), &materials[1].1)]);
+        assert_eq!(refs, [("Block".to_owned(), 25.0, ReferenceSource::Material), ("Block (Part:2)".to_owned(), 20.0, ReferenceSource::Study)]);
+        // The worker's value wins over the prediction.
+        assert_eq!(effective_reference_temps(20.0, &[30.0], &[("Block".to_owned(), &materials[0].1)])[0].1, 30.0);
     }
 
     #[test]
@@ -3020,6 +3177,9 @@ mod tests {
             min_temperature_c: 20.0,
             max_temperature_c: 95.5,
             history: vec![point(0.0, 20.0, 20.0), point(60.0, 21.0, 70.0), point(120.0, 24.0, 95.5)],
+            actual_dt_s: None,
+            overall_min_temperature_c: None,
+            overall_max_temperature_c: None,
         }
     }
 
@@ -3041,8 +3201,10 @@ mod tests {
             "<h2>Transient Thermal Results</h2>",
             "id=\"transient-results\"",
             "id=\"transient-summary\"",
-            "Temperature 20 °C to 95.5 °C",
-            "over 120 s in 60 time steps",
+            "Temperature 20 °C to 95.5 °C at the end time",
+            "(120 s, 60 time steps)",
+            "Time step (requested)",
+            "Time step (solved, equal steps)",
             "Temperature range at the start",
             "20 °C to 20 °C",
             "Temperature range at the end",
@@ -3063,10 +3225,55 @@ mod tests {
         for absent in ["Peak von Mises", "Safety factor", "No mesh convergence study was run", "Stress-jump error indicator", "<h2>Supports</h2>"] {
             assert!(!html.contains(absent), "transient report shows static `{absent}`");
         }
+        assert!(!html.contains("all saved times"), "an older worker's result never claims the range over all times");
         let mut bare = completed();
         bare.summary.transient_thermal = None;
         let html = render_html_report(&input(&st, &bare, None, &info));
         assert!(html.contains("The worker reported no transient thermal results") && !html.contains("Peak von Mises"));
+    }
+
+    #[test]
+    fn cooling_transient_report_tells_the_all_time_peak_from_the_end_time_one() {
+        // A part starting at 100 °C cools to about 46 °C: the hottest it ever was is the start.
+        let mut st = study();
+        st.analysis = WireAnalysisType::TransientThermal { end_time_s: 120.0, dt_s: 35.0, initial_temp_c: 100.0, theta: 1.0 };
+        st.loads.clear();
+        st.constraints.clear();
+        thermal_items(&mut st);
+        st.material.specific_heat_j_kg_k = Some(490.0);
+        let point = |t: f64, lo: f64, hi: f64| fx_fea_types::WireTimeTempPoint { time_s: t, min_temperature_c: lo, max_temperature_c: hi };
+        let cooling = fx_fea_types::WireTransientThermalSummary {
+            end_time_s: 120.0,
+            dt_s: 35.0,
+            initial_temp_c: 100.0,
+            step_count: 4,
+            min_temperature_c: 41.0,
+            max_temperature_c: 46.0,
+            history: vec![
+                point(0.0, 100.0, 100.0),
+                point(30.0, 70.0, 80.0),
+                point(60.0, 55.0, 62.0),
+                point(90.0, 46.0, 52.0),
+                point(120.0, 41.0, 46.0),
+            ],
+            actual_dt_s: Some(30.0),
+            overall_min_temperature_c: Some(41.0),
+            overall_max_temperature_c: Some(100.0),
+        };
+        let mut done = completed();
+        done.summary.transient_thermal = Some(cooling);
+        done.summary.stress_jump = None;
+        let info = info();
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Temperature 41 °C to 100 °C</strong> over all saved times up to 120 s (41 °C to 46 °C at the end time)",
+            "<th>Highest temperature (all saved times)</th><td>100 °C</td>",
+            "<th>Highest temperature at the end time</th><td>46 °C</td>",
+            "<th>Time step (requested)</th><td>35 s</td>",
+            "<th>Time step (solved, equal steps)</th><td>30 s</td>",
+        ] {
+            assert!(html.contains(needle), "cooling report lacks `{needle}`");
+        }
     }
 
     #[test]
@@ -3203,6 +3410,13 @@ mod tests {
         }
         let html = render_html_report(&input(&st, &done, None, &info));
         assert!(html.contains("Infinite (≥10⁹)") && html.contains("banner ok\" id=\"fatigue-summary"));
+        // A finite life at the 10⁹ display cap is not infinite: only the worker's flag says so.
+        if let Some(f) = done.summary.fatigue.as_mut() {
+            f.min_life_cycles = 1e9;
+            f.infinite_life = false;
+        }
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(!html.contains("Infinite (≥10⁹)") && html.contains("≥1.0000e9 cycles"), "a capped life is at least 10⁹ cycles");
         done.summary.fatigue = None;
         st.shell = None;
         let html = render_html_report(&input(&st, &done, None, &info));
@@ -3537,6 +3751,8 @@ mod tests {
             turbulence: true,
             inlet_faces: Vec::new(),
             outlet_faces: Vec::new(),
+            inlet_face_refs: Vec::new(),
+            outlet_face_refs: Vec::new(),
         };
         let mut done = completed();
         done.summary.cfd = Some(cfd_summary());

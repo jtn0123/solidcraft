@@ -8,8 +8,8 @@
 
 use fx_fea_exchange::{AdaptedBody, isotropic_conductivity, isotropic_expansion, usable_specific_heat};
 use fx_fea_types::{FeaStudy, WireMaterial};
-use solidcraft_doc::Document;
 use solidcraft_doc::physical_material::{Elasticity, PropertyData};
+use solidcraft_doc::{Document, ModelState};
 use solidcraft_engine::Session;
 use solidcraft_exchange::Snapshot;
 
@@ -85,7 +85,21 @@ pub struct CadMaterialInfo {
 /// The material assigned to `body` in `doc` (straight from the design, no evaluation).
 #[must_use]
 pub fn cad_material_info(doc: &Document, body: &str) -> CadMaterialInfo {
-    let Some(name) = doc.resolved_body_material(body).and_then(|m| doc.material_name(m)) else {
+    assigned_material_info(doc, doc.resolved_body_material(body))
+}
+
+/// The material of the body the world shows as `world` in `doc` evaluated to `model`, read as the
+/// solve's snapshot reads it: its definition's (every placement of a part's body shares it, so a
+/// copy named `Block (Part:2)` has `Block`'s), else its own name's.
+#[must_use]
+pub fn cad_material_info_world(doc: &Document, model: &ModelState, world: &str) -> CadMaterialInfo {
+    let definition = crate::assembly::list_live_bodies(doc, model).into_iter().find(|e| e.world_name == world).map(|e| e.key.definition);
+    let assigned = definition.as_deref().and_then(|d| doc.resolved_body_material(d)).or_else(|| doc.resolved_body_material(world));
+    assigned_material_info(doc, assigned)
+}
+
+fn assigned_material_info(doc: &Document, assigned: Option<&str>) -> CadMaterialInfo {
+    let Some(name) = assigned.and_then(|m| doc.material_name(m)) else {
         return CadMaterialInfo::default();
     };
     // g/cm³ to kg/m³, as the exchange snapshot reports it.
@@ -135,10 +149,11 @@ pub fn cad_material_info(doc: &Document, body: &str) -> CadMaterialInfo {
     CadMaterialInfo { assigned: Some(name), material }
 }
 
-/// The CAD material of `body` in the session's design, when it has isotropic elastic data.
+/// The CAD material of world body `body` in the session's design ([`cad_material_info_world`]),
+/// when it has isotropic elastic data.
 #[must_use]
 pub fn cad_material_for_body(session: &Session, body: &str) -> Option<WireMaterial> {
-    cad_material_info(&session.doc, body).material
+    cad_material_info_world(&session.doc, &session.model.state(), body).material
 }
 
 /// The CAD material of an adapted snapshot body: its card's elastic data, else the built-in

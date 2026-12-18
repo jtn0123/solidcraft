@@ -361,7 +361,7 @@ pub fn drop_volume_frame(drop: &WireDropSummary, field: &WireSurfaceField) -> Op
         return None;
     }
 
-    let parsed: Vec<Option<(f64, f64)>> = field.frames.iter().map(|f| frame_time_seconds_with_tol(&f.label)).collect();
+    let parsed: Vec<Option<(f64, f64)>> = field.frames.iter().map(frame_time_with_tol).collect();
     let matched_k = if parsed.iter().all(Option::is_some) {
         let times: Vec<(f64, f64)> = parsed.into_iter().flatten().collect();
         if n_frames == drop.history.len() {
@@ -498,7 +498,17 @@ fn frame_time_seconds_with_tol(label: &str) -> Option<(f64, f64)> {
     Some((seconds, tol))
 }
 
-/// The frame whose time label ([`frame_time_seconds_with_tol`]) is nearest `target_s`.
+/// A time frame's time in seconds and how far it may lie from the solver's time it shows: the
+/// exact [`SurfaceFrame::value`] (`FXSF` v3) with only a floating-point allowance, else its
+/// label ([`frame_time_seconds_with_tol`], an `FXSF` v2 result) with the label's rounding.
+fn frame_time_with_tol(frame: &SurfaceFrame) -> Option<(f64, f64)> {
+    match frame.value.filter(|v| v.is_finite()) {
+        Some(t) => Some((t, 1e-9 * t.abs() + 1e-15)),
+        None => frame_time_seconds_with_tol(&frame.label),
+    }
+}
+
+/// The frame whose time ([`frame_time_with_tol`]) is nearest `target_s`.
 fn nearest_time_frame(field: &WireSurfaceField, target_s: f64) -> Option<usize> {
     if !target_s.is_finite() {
         return None;
@@ -507,7 +517,7 @@ fn nearest_time_frame(field: &WireSurfaceField, target_s: f64) -> Option<usize> 
         .frames
         .iter()
         .enumerate()
-        .filter_map(|(k, f)| frame_time_seconds_with_tol(&f.label).map(|(t, _)| (k, (t - target_s).abs())))
+        .filter_map(|(k, f)| frame_time_with_tol(f).map(|(t, _)| (k, (t - target_s).abs())))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(k, _)| k)
 }
@@ -541,7 +551,16 @@ pub fn frame_timestep_value(label: &str) -> Option<f64> {
     frame_label_value(label)
 }
 
-/// The frame whose label value ([`frame_label_value`]) is nearest `target` (frames without one
+/// The exact position of `frame` in its series, in SI units: its [`SurfaceFrame::value`] (`FXSF`
+/// v3: seconds of a time frame, hertz of a sweep frequency or a mode, a load factor, an
+/// iteration), else (an `FXSF` v2 result, whose frames carry only text) what its label names as
+/// [`frame_timestep_value`] reads it. `None`: a single-state frame, or a label without a number.
+#[must_use]
+pub fn frame_series_value(frame: &SurfaceFrame) -> Option<f64> {
+    frame.value.filter(|v| v.is_finite()).or_else(|| frame_timestep_value(&frame.label))
+}
+
+/// The frame whose series value ([`frame_series_value`]) is nearest `target` (frames without one
 /// are skipped; `None`: no frame has one, or `target` is not finite).
 #[must_use]
 pub fn nearest_labelled_frame(field: &WireSurfaceField, target: f64) -> Option<usize> {
@@ -552,16 +571,29 @@ pub fn nearest_labelled_frame(field: &WireSurfaceField, target: f64) -> Option<u
         .frames
         .iter()
         .enumerate()
-        .filter_map(|(k, f)| frame_label_value(&f.label).map(|v| (k, (v - target).abs())))
+        .filter_map(|(k, f)| frame_series_value(f).map(|v| (k, (v - target).abs())))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(k, _)| k)
 }
 
+/// The surface frame showing sample `index` of the study's full series
+/// ([`SurfaceFrame::sample_index`], `FXSF` v3), when one does.
+#[must_use]
+pub fn frame_of_sample(field: &WireSurfaceField, index: usize) -> Option<usize> {
+    let index = u32::try_from(index).ok()?;
+    field.frames.iter().position(|f| f.sample_index == Some(index))
+}
+
 /// The surface frame of a harmonic result's resonance peak. The worker thins the sweep to at
-/// most 32 frames (always keeping the peak), so the frame is matched by the frequency in its
-/// label; frames without one fall back to the largest deflection.
+/// most 32 frames (always keeping the peak), so the frame is the one showing the peak's sweep
+/// point ([`frame_of_sample`]), else the one nearest the peak frequency ([`frame_series_value`]:
+/// the exact frequency, or the label's rounded one from an older result); frames without either
+/// fall back to the largest deflection.
 #[must_use]
 pub fn harmonic_peak_frame(summary: &fx_fea_types::WireHarmonicSummary, field: &WireSurfaceField) -> Option<usize> {
+    if let Some(k) = summary.peak_index().and_then(|i| frame_of_sample(field, i)) {
+        return Some(k);
+    }
     let peak_hz = if summary.peak_frequency_hz.is_finite() {
         summary.peak_frequency_hz
     } else {
@@ -896,13 +928,14 @@ pub fn surface_series_texts(field: &WireSurfaceField) -> Result<Vec<String>, Str
     (0..field.frames.len()).map(|k| surface_vtu_string_frame(field, VtuFrame::Single(k))).collect()
 }
 
-/// The ParaView timestep of each frame of `field`: its physical value ([`frame_timestep_value`] of
-/// its label: seconds for a time, a load factor, a frequency in Hz) when every frame has one and
-/// they strictly increase, else the frame index (0-based). Topology iterations (`iter 4`, `final`),
-/// mode shapes and PSD statistics have no such value, so they use the index.
+/// The ParaView timestep of each frame of `field`: its physical value ([`frame_series_value`]:
+/// the frame's exact value, else what an older result's label names; seconds for a time, a load
+/// factor, a frequency in Hz) when every frame has one and they strictly increase, else the frame
+/// index (0-based). A topology series (`iter 4` … `final`), the PSD statistics and an older
+/// result's mode shapes have no value on every frame, so they use the index.
 #[must_use]
 pub fn series_timesteps(field: &WireSurfaceField) -> Vec<f64> {
-    let physical: Option<Vec<f64>> = field.frames.iter().map(|f| frame_timestep_value(&f.label)).collect();
+    let physical: Option<Vec<f64>> = field.frames.iter().map(frame_series_value).collect();
     match physical {
         Some(values) if values.windows(2).all(|w| w[0] < w[1]) => values,
         _ => (0..field.frames.len()).map(|k| k as f64).collect(),
@@ -1160,6 +1193,8 @@ mod tests {
                         values: vec![7e6, 13e6, 9e6, 11e6, 10e6, 8.5e6],
                     },
                 ],
+                value: None,
+                sample_index: None,
             }],
         }
     }
@@ -1244,6 +1279,8 @@ mod tests {
                 Vec::new()
             },
             displacements_m: disp,
+            value: None,
+            sample_index: None,
         };
         let mut modal = field();
         modal.frames = vec![
@@ -1282,6 +1319,8 @@ mod tests {
                 values: vec![0.0, 1.0, 0.5, 0.0],
             }],
             displacements_m: disp,
+            value: None,
+            sample_index: None,
         };
         let mut buckle = field();
         buckle.frames = vec![
@@ -1428,7 +1467,14 @@ mod tests {
 
     #[test]
     fn frame_series_timesteps_are_physical_when_increasing_else_frame_indices() {
-        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let frame = |label: &str| SurfaceFrame {
+            label: label.into(),
+            displacements_m: Vec::new(),
+            max_displacement_m: 0.0,
+            fields: Vec::new(),
+            value: None,
+            sample_index: None,
+        };
         let mut sf = field();
         sf.frames = vec![frame("t = 0.5 s"), frame("t = 1.0 s"), frame("t = 1.5 s")];
         assert_eq!(series_timesteps(&sf), [0.5, 1.0, 1.5]);
@@ -1447,6 +1493,52 @@ mod tests {
     }
 
     #[test]
+    fn frame_values_not_rounded_labels_pick_peaks_and_timesteps() {
+        // A sweep from 100.01 to 100.04 Hz: every label rounds to `100.0 Hz`.
+        let frame = |hz: f64, a: f32, sample: u32| SurfaceFrame {
+            label: "100.0 Hz".into(),
+            displacements_m: Vec::new(),
+            max_displacement_m: a,
+            fields: Vec::new(),
+            value: Some(hz),
+            sample_index: Some(sample),
+        };
+        let mut sf = field();
+        sf.frames = vec![frame(100.01, 1e-5, 0), frame(100.02, 2e-5, 1), frame(100.03, 9e-5, 2), frame(100.04, 3e-5, 3)];
+        let point = |f: f64, a: f64| fx_fea_types::WireHarmonicPoint { frequency_hz: f, max_amplitude_m: a, phase_deg: -90.0 };
+        let h = fx_fea_types::WireHarmonicSummary {
+            start_hz: 100.01,
+            stop_hz: 100.04,
+            damping_ratio: 0.02,
+            peak_frequency_hz: 100.03,
+            peak_amplitude_m: 9e-5,
+            sweep: vec![point(100.01, 1e-5), point(100.02, 2e-5), point(100.03, 9e-5), point(100.04, 3e-5)],
+        };
+        assert_eq!(harmonic_peak_frame(&h, &sf), Some(2), "the peak's sweep point, not the first `100.0 Hz` label");
+        // Without sample indices the exact values still find it.
+        let mut no_index = sf.clone();
+        for f in &mut no_index.frames {
+            f.sample_index = None;
+        }
+        assert_eq!(harmonic_peak_frame(&h, &no_index), Some(2));
+        assert_eq!(series_timesteps(&sf), [100.01, 100.02, 100.03, 100.04], "a strictly rising series despite equal labels");
+        // An older (v2) result's equal labels give no series: the frame index.
+        let mut older = no_index;
+        for f in &mut older.frames {
+            f.value = None;
+        }
+        assert_eq!(series_timesteps(&older), [0.0, 1.0, 2.0, 3.0]);
+
+        // A short transient (dt 0.5 ms) whose labels all read `t = 0.00 s`.
+        let time = |t: f64| SurfaceFrame { label: "t = 0.00 s".into(), value: Some(t), ..frame(0.0, 0.0, 0) };
+        sf.frames = vec![time(0.0), time(0.0005), time(0.001)];
+        assert_eq!(series_timesteps(&sf), [0.0, 0.0005, 0.001]);
+        assert_eq!(nearest_labelled_frame(&sf, 0.0006), Some(1));
+        assert_eq!(frame_of_sample(&sf, 0), Some(0));
+        assert_eq!(frame_of_sample(&sf, 7), None);
+    }
+
+    #[test]
     fn pvd_collection_lists_every_frame_in_order_with_escaped_names() {
         let files = vec!["run&1_0000.vtu".to_owned(), "run&1_0001.vtu".to_owned()];
         let xml = pvd_collection_string(&files, &[0.0, 0.25]).unwrap();
@@ -1462,7 +1554,14 @@ mod tests {
     #[test]
     fn drop_test_timesteps_are_seconds_across_the_one_millisecond_label_boundary() {
         // The drop test's own labels (fea-worker `time_label`): µs below 1 ms, ms from 1 ms on.
-        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let frame = |label: &str| SurfaceFrame {
+            label: label.into(),
+            displacements_m: Vec::new(),
+            max_displacement_m: 0.0,
+            fields: Vec::new(),
+            value: None,
+            sample_index: None,
+        };
         let mut sf = field();
         sf.frames = vec![frame("t=263.16 µs"), frame("t=789.47 µs"), frame("t=1.053 ms"), frame("t=2.500 ms")];
         let steps = series_timesteps(&sf);
@@ -1496,7 +1595,14 @@ mod tests {
         assert_eq!(frame_timestep_value("final"), None);
         assert_eq!(frame_timestep_value("Mode 2 (48.20 Hz)"), None);
         assert_eq!(frame_timestep_value("1σ RMS"), None);
-        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let frame = |label: &str| SurfaceFrame {
+            label: label.into(),
+            displacements_m: Vec::new(),
+            max_displacement_m: 0.0,
+            fields: Vec::new(),
+            value: None,
+            sample_index: None,
+        };
         let mut sf = field();
         sf.frames = vec![frame("λ = 0.25"), frame("λ = 0.50"), frame("λ = 1.00")];
         assert_eq!(series_timesteps(&sf), [0.25, 0.5, 1.0]);
@@ -1525,7 +1631,14 @@ mod tests {
             sf.frames[0].label = "Thermal Stress".into();
             sf.frames[0].fields.extend(fields);
         } else {
-            sf.frames[0] = SurfaceFrame { label: "Thermal".into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields };
+            sf.frames[0] = SurfaceFrame {
+                label: "Thermal".into(),
+                displacements_m: vec![[0.0; 3]; 4],
+                max_displacement_m: 0.0,
+                fields,
+                value: None,
+                sample_index: None,
+            };
         }
         sf
     }
@@ -1576,6 +1689,8 @@ mod tests {
             displacements_m: vec![[0.0, 0.0, 0.0], [lf * 9e-4, 0.0, 0.0], [0.0; 3], [lf * 8e-4, 0.0, 0.0]],
             max_displacement_m: lf * 9e-4,
             fields: vec![node(FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, lf * 3e7, lf * 2e7])],
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![increment(0.25), increment(0.5), last];
         sf
@@ -1626,6 +1741,8 @@ mod tests {
                 node(FIELD_TEMPERATURE, "°C", vec![20.0, 20.0 + t, 20.0 + 2.0 * t, 20.0]),
                 node(FIELD_HEAT_FLUX_MAG, "W/m²", vec![0.0, 10.0 * t, 5.0 * t, 0.0]),
             ],
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![frame(0.0), frame(30.0), frame(60.0)];
         sf
@@ -1639,6 +1756,8 @@ mod tests {
             displacements_m: vec![[0.0; 3], [0.0, 0.0, a], [0.0; 3], [0.0, 0.0, a * 0.5]],
             max_displacement_m: a,
             fields: Vec::new(),
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![frame(10.0, 1e-5), frame(250.0, 4e-4), frame(500.0, 2e-6)];
         sf
@@ -1666,6 +1785,9 @@ mod tests {
             min_temperature_c: 20.0,
             max_temperature_c: 140.0,
             history: Vec::new(),
+            actual_dt_s: None,
+            overall_min_temperature_c: None,
+            overall_max_temperature_c: None,
         });
         assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(2));
         let xml = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
@@ -1751,6 +1873,8 @@ mod tests {
                 node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![1e6 * k, 7.641e6 * k, 3e6 * k, 5e6 * k]),
                 node_scalar(FIELD_DISP_MAG, "m", vec![0.0, 8.34e-5 * k, 0.0, 4.0e-5 * k]),
             ],
+            value: None,
+            sample_index: None,
         };
         sf.frames = vec![make("1σ RMS", 1.0), make("3σ Peak", 3.0)];
 
@@ -1816,6 +1940,8 @@ mod tests {
                 node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![mpa * 0.2e6, mpa * 1e6, mpa * 0.5e6, mpa * 0.4e6]),
                 node_scalar(FIELD_DISP_MAG, "m", vec![dz.abs(); 4]),
             ],
+            value: None,
+            sample_index: None,
         };
         drop_sf.frames = vec![
             drop_frame("t=0.00 µs", 0.0, 0.0),
@@ -1864,7 +1990,7 @@ mod tests {
             if with_vm {
                 fields.push(node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![8e6, 14e6, 9e6, 11e6]));
             }
-            SurfaceFrame { label: label.into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields }
+            SurfaceFrame { label: label.into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields, value: None, sample_index: None }
         };
         topo_sf.frames = vec![
             topo_frame("iter 0", vec![0.4; 4], false),
@@ -1915,6 +2041,8 @@ mod tests {
             displacements_m: vec![[0.0, 0.0, dz]; 4],
             max_displacement_m: dz.abs(),
             fields: vec![node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![0.0, mpa * 1e6, 0.0, 0.0])],
+            value: None,
+            sample_index: None,
         };
         let base_drop = WireDropSummary {
             impact_velocity_m_s: 4.43,
@@ -2047,12 +2175,16 @@ mod tests {
                 displacements_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], [0.5, 0.0, 0.0]],
                 max_displacement_m: 1.0,
                 fields: Vec::new(),
+                value: None,
+                sample_index: None,
             },
             SurfaceFrame {
                 label: "Mode 2 -- bend".into(),
                 displacements_m: vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0; 3], [0.0, 0.5, 0.0]],
                 max_displacement_m: 1.0,
                 fields: Vec::new(),
+                value: None,
+                sample_index: None,
             },
         ];
         let mut sum = summary_json();

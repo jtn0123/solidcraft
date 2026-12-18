@@ -1025,7 +1025,14 @@ mod tests {
             tri_face,
             face_names,
             element_edges: Vec::new(),
-            frames: vec![SurfaceFrame { label: "Static".into(), displacements_m: vec![[0.0; 3]; 9], max_displacement_m: 0.0, fields: vec![vm] }],
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0; 3]; 9],
+                max_displacement_m: 0.0,
+                fields: vec![vm],
+                value: None,
+                sample_index: None,
+            }],
         };
 
         let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
