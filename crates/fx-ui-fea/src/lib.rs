@@ -292,12 +292,97 @@ pub enum SetupEditItem {
     LocalSize(WireLocalMeshSize),
 }
 
-/// The item being edited: its study, its index in that study's list, and the working copy.
+impl SetupEditItem {
+    /// The row of `study` this kind of item sits at `index`, if there is one.
+    #[must_use]
+    pub fn row_in(&self, study: &FeaStudy, index: usize) -> Option<SetupEditItem> {
+        match self {
+            SetupEditItem::Constraint(_) => study.constraints.get(index).cloned().map(SetupEditItem::Constraint),
+            SetupEditItem::Load(_) => study.loads.get(index).cloned().map(SetupEditItem::Load),
+            SetupEditItem::LocalSize(_) => study.mesh.local_sizes.get(index).cloned().map(SetupEditItem::LocalSize),
+        }
+    }
+
+    /// The item's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            SetupEditItem::Constraint(c) => c.name(),
+            SetupEditItem::Load(l) => l.name(),
+            SetupEditItem::LocalSize(l) => &l.name,
+        }
+    }
+}
+
+/// The design a draft belongs to: its session (design tab) and the document revision the draft
+/// was last checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftOwner {
+    pub session_uid: u64,
+    pub doc_revision: u64,
+}
+
+impl DraftOwner {
+    /// The design open in `session` now.
+    #[must_use]
+    pub fn of(session: &Session) -> Self {
+        Self { session_uid: session.uid, doc_revision: session.doc_revision() }
+    }
+}
+
+/// The item being edited: its design, its study, its index in that study's list, the row as it
+/// was when editing began, and the working copy. Save writes the working copy back only while the
+/// study's row still equals `original` in the same design ([`SetupEdit::check`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetupEdit {
+    pub owner: DraftOwner,
     pub study_id: String,
     pub index: usize,
+    /// The row when editing began.
+    pub original: SetupEditItem,
     pub item: SetupEditItem,
+}
+
+impl SetupEdit {
+    /// A draft of `study`'s row `index` (`item`, as stored) in the design `owner`.
+    #[must_use]
+    pub fn new(owner: DraftOwner, study_id: &str, index: usize, item: SetupEditItem) -> Self {
+        Self { owner, study_id: study_id.to_owned(), index, original: item.clone(), item }
+    }
+
+    /// Whether the draft may still be saved over `study`'s row in the design `now`: the same
+    /// session and study, and the row still as it was when editing began (an undo or another
+    /// edit may have changed or removed it). A newer revision with the row unchanged moves the
+    /// draft to that revision.
+    ///
+    /// # Errors
+    /// Why the draft is stale, in words for the panel.
+    pub fn check(&mut self, now: DraftOwner, study: &FeaStudy) -> Result<(), String> {
+        let name = self.original.name().to_owned();
+        if self.owner.session_uid != now.session_uid {
+            return Err(format!("`{name}` belongs to another design"));
+        }
+        if self.study_id != study.id {
+            return Err(format!("`{name}` belongs to another study"));
+        }
+        match self.original.row_in(study, self.index) {
+            None => return Err(format!("`{name}` is no longer in the study")),
+            Some(row) if row != self.original => {
+                return Err(format!("`{name}` changed (by an undo or another edit) since you started editing it"));
+            }
+            Some(_) => {}
+        }
+        self.owner = now;
+        Ok(())
+    }
+}
+
+/// A one-off note at the top of a study's setup: what a body removal took with it, or why a draft
+/// was discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupNotice {
+    pub study_id: String,
+    pub text: String,
 }
 
 /// Persistent UI state kept between frames inside `SolveApp::plugins.fea`.
@@ -321,6 +406,8 @@ pub struct State {
     pub draft_local_size_mm: f64,
     /// The setup item being edited in place, if any.
     pub editing: Option<SetupEdit>,
+    /// A note at the top of the study's setup (dismissed with its `×`).
+    pub setup_notice: Option<SetupNotice>,
     /// Focus the new-study name field on the next frame (the ribbon's New Study).
     pub focus_new_study: bool,
     /// The new-study form is open (`+ New`); with no study at all it shows regardless.
@@ -889,6 +976,7 @@ impl Default for State {
             draft_load: panel::load_template(0),
             draft_local_size_mm: 1.0,
             editing: None,
+            setup_notice: None,
             focus_new_study: false,
             creating_study: false,
             show_overlay: true,
@@ -2655,13 +2743,59 @@ pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
     solve_material(session, study).density_kg_m3
 }
 
-/// [`study_readiness_with`] for the material `study` would solve with in `session`.
+/// Every body `study` analyses with the material it would solve with in `session`, labelled, in
+/// order: the one body of a single-body study, else each of [`FeaStudy::bodies`] (a body whose
+/// instance is gone keeps its own or the study's material).
+#[must_use]
+pub fn solve_materials(session: &Session, study: &FeaStudy) -> Vec<(String, WireMaterial)> {
+    if !study.is_multibody() {
+        return vec![(study.body.clone(), solve_material(session, study))];
+    }
+    let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
+    study
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| {
+            let world = live.iter().find(|e| e.key == body.key).map(|e| e.world_name.as_str());
+            let cad = world.filter(|_| body.use_cad_material).and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, w));
+            (fx_engine_fea::assembly::study_body_label(study, i), fx_engine_fea::body_solved_material(study, body, cad).0)
+        })
+        .collect()
+}
+
+/// [`study_readiness_with`] for the materials `study` would solve with in `session`, then
+/// [`materials_readiness`]: every property the analysis needs, on every body.
 ///
 /// # Errors
 /// What the study still lacks, in words for the panel.
 pub fn session_readiness(session: &Session, study: &FeaStudy) -> Result<(), String> {
-    let material = solve_material(session, study);
-    study_readiness_with(study, material.density_kg_m3, material.conductivity_w_m_k)
+    let materials = solve_materials(session, study);
+    // The setup checks see the body that lacks a property, if any (else the first body).
+    let worst = |get: fn(&WireMaterial) -> Option<f64>| {
+        materials.iter().map(|(_, m)| get(m)).find(|v| !positive(*v)).or_else(|| materials.first().map(|(_, m)| get(m))).flatten()
+    };
+    study_readiness_with(study, worst(|m| m.density_kg_m3), worst(|m| m.conductivity_w_m_k))?;
+    materials_readiness(study, &materials)
+}
+
+/// Whether every body's material in `materials` (labelled, as [`solve_materials`] gives them) has
+/// each property `study`'s analysis needs ([`MaterialGap`]).
+///
+/// # Errors
+/// The first body lacking a property, and which property, in words for the panel.
+pub fn materials_readiness(study: &FeaStudy, materials: &[(String, WireMaterial)]) -> Result<(), String> {
+    for (label, material) in materials {
+        if let Some(gap) = material_gap_of(study, material) {
+            return Err(format!(
+                "Study `{}` needs {} for body `{label}`, and its material `{}` has none: pick a material preset or set it",
+                study.name,
+                gap.property(),
+                material.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A material property a study's kind needs but its solved-with material lacks: what the panel's
@@ -2674,6 +2808,24 @@ pub enum MaterialGap {
     /// A positive thermal conductivity (thermal, thermal stress, transient thermal, CFD with
     /// conjugate heat transfer).
     Conductivity,
+    /// A positive specific heat (transient thermal, and CFD heating the solid: the worker refuses
+    /// a heated part without one).
+    SpecificHeat,
+    /// A thermal expansion coefficient (thermal stress: the expansion is its load).
+    Expansion,
+}
+
+impl MaterialGap {
+    /// The missing property, in words for a sentence (`"a positive mass density"`).
+    #[must_use]
+    pub const fn property(self) -> &'static str {
+        match self {
+            MaterialGap::Density => "a positive mass density",
+            MaterialGap::Conductivity => "a positive thermal conductivity",
+            MaterialGap::SpecificHeat => "a positive specific heat",
+            MaterialGap::Expansion => "a thermal expansion coefficient",
+        }
+    }
 }
 
 /// Whether a material value is usable: finite and above zero.
@@ -2695,6 +2847,27 @@ pub fn needs_density(study: &FeaStudy) -> bool {
     }
 }
 
+/// Whether `study` is airflow that heats its solid (conjugate heat transfer with a solid heat
+/// power): the worker then needs every heated body's density, conductivity and specific heat.
+#[must_use]
+pub fn heats_cfd_solid(study: &FeaStudy) -> bool {
+    matches!(study.analysis, WireAnalysisType::CfdFlow { thermal_coupling: true, solid_heat_power_w, .. } if solid_heat_power_w > 0.0)
+}
+
+/// Whether `study`'s kind stores heat, so needs the material's specific heat: a transient thermal
+/// study, or airflow heating the solid ([`heats_cfd_solid`]).
+#[must_use]
+pub fn needs_specific_heat(study: &FeaStudy) -> bool {
+    study.analysis.is_transient_thermal() || heats_cfd_solid(study)
+}
+
+/// Whether `study`'s kind loads the part by thermal expansion, so needs the material's expansion
+/// coefficient (thermal stress).
+#[must_use]
+pub fn needs_expansion(study: &FeaStudy) -> bool {
+    study.analysis.is_thermal_stress()
+}
+
 /// Whether `study`'s kind conducts heat through the solid, so needs its thermal conductivity.
 #[must_use]
 pub fn needs_conductivity(study: &FeaStudy) -> bool {
@@ -2713,6 +2886,24 @@ pub fn material_gap(study: &FeaStudy, density_kg_m3: Option<f64>, conductivity_w
         return Some(MaterialGap::Density);
     }
     (needs_conductivity(study) && !positive(conductivity_w_m_k)).then_some(MaterialGap::Conductivity)
+}
+
+/// The first property `study`'s analysis needs that `material` lacks: [`material_gap`], then the
+/// specific heat ([`needs_specific_heat`]), the expansion coefficient ([`needs_expansion`]) and,
+/// for airflow heating the solid ([`heats_cfd_solid`]), the density.
+#[must_use]
+pub fn material_gap_of(study: &FeaStudy, material: &WireMaterial) -> Option<MaterialGap> {
+    material_gap(study, material.density_kg_m3, material.conductivity_w_m_k)
+        .or_else(|| (needs_specific_heat(study) && !positive(material.specific_heat_j_kg_k)).then_some(MaterialGap::SpecificHeat))
+        .or_else(|| (needs_expansion(study) && !material.thermal_expansion_1_k.is_some_and(f64::is_finite)).then_some(MaterialGap::Expansion))
+        .or_else(|| (heats_cfd_solid(study) && !positive(material.density_kg_m3)).then_some(MaterialGap::Density))
+}
+
+/// Whether `study` reads the material's mass density: [`needs_density`], or airflow heating the
+/// solid ([`heats_cfd_solid`]).
+#[must_use]
+pub fn reads_density(study: &FeaStudy) -> bool {
+    needs_density(study) || heats_cfd_solid(study)
 }
 
 /// Whether `study` can be solved. A static study needs a support and a load; a modal study needs
@@ -3145,8 +3336,11 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.clear_sweep();
         st.clear_optimize();
         st.selected_study_id = None;
-        // Another design's study may share the id: never carry a delete confirmation across.
+        // Another design's study may share the id: never carry a delete confirmation, a draft
+        // or a note across.
         st.pending_delete_study = None;
+        st.editing = None;
+        st.setup_notice = None;
         st.clear_results();
         st.reset_document_view();
         st.last_seen_session_uid = Some(cur_uid);
