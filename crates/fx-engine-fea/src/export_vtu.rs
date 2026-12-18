@@ -19,15 +19,19 @@
 //!
 //! A transient thermal result (Phase 4C) writes its final time (the last frame) with
 //! `Temperature_C` and `HeatFlux_W_m2`; a harmonic result writes the frame of its resonance peak
-//! (displacement amplitude). Neither takes its frames for mode shapes.
+//! (displacement amplitude); a drop test writes its peak-stress frame; a random vibration (PSD)
+//! result writes its 3σ peak frame by default (or the UI-selected 1σ / 3σ frame); a topology
+//! optimization writes its final layout. None of these takes its frames for mode shapes, and
+//! every exported surface `.vtu` carries the exported frame's label and index explicitly.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_CONTACT_PRESSURE, FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN,
-    FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, SurfaceFrame, WireResultSummary, WireSurfaceField,
+    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z,
+    FIELD_PLASTIC_STRAIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, PSD_FRAME_3SIGMA, SurfaceFrame,
+    WireDropSummary, WireResultSummary, WireSurfaceField,
 };
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
@@ -181,29 +185,326 @@ pub fn surface_vtu_string_with(field: &WireSurfaceField, nonlinear: bool) -> Res
     surface_vtu_string_frame(field, frame)
 }
 
+fn open_field_array(out: &mut String, ty: &str, name: &str, tuples: usize) {
+    let _ = write!(out, "      <DataArray type=\"{ty}\" Name=\"{name}\" NumberOfTuples=\"{tuples}\" format=\"ascii\">\n        ");
+}
+
+fn close_field_array(out: &mut String) {
+    out.push_str("\n      </DataArray>\n");
+}
+
 /// Which frame(s) of a surface field a `.vtu` export writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VtuFrame {
-    /// The first frame, plus every frame of a multi-frame (modal or buckling) field as a mode
-    /// shape: the static, modal and buckling export.
+    /// Frame 0 as the primary arrays, plus every mode shape of a modal or linear buckling field.
     Modes,
-    /// This one frame only (a nonlinear final state, a transient final time or a harmonic peak).
+    /// Frame `idx` as the primary arrays, plus every mode shape of a modal or linear buckling
+    /// field (a UI-selected mode export).
+    Mode(usize),
+    /// This one frame only (never writes `Mode_*` arrays).
     Single(usize),
 }
 
-/// The frame a result's surface `.vtu` export writes: a nonlinear static or transient thermal
-/// result's last frame, a harmonic result's resonance peak frame, else the static / mode-shape
-/// export ([`VtuFrame::Modes`]).
+/// Whether `summary` carries a multi-frame physical or statistical series (nonlinear load
+/// increments, transient times, harmonic frequencies, topology iterations, drop-test times, or
+/// random-vibration 1σ/3σ responses) rather than mode shapes or a single static state.
 #[must_use]
-pub fn export_frame(summary: &WireResultSummary, field: &WireSurfaceField) -> VtuFrame {
+pub fn is_frame_series_summary(summary: &WireResultSummary) -> bool {
+    summary.nonlinear.is_some()
+        || summary.transient_thermal.is_some()
+        || summary.harmonic.is_some()
+        || summary.topology.is_some()
+        || summary.drop_test.is_some()
+        || summary.psd.is_some()
+}
+
+/// Whether `summary` is a mode-shape solve (modal or linear buckling): its frames are eigenmodes,
+/// never a time/load/frequency series or statistical response. Random vibration (PSD) solves also
+/// populate `summary.modal` with the superposed natural frequencies, so they are excluded here.
+#[must_use]
+pub fn is_mode_summary(summary: &WireResultSummary) -> bool {
+    !is_frame_series_summary(summary) && summary.cfd.is_none() && (summary.modal.is_some() || summary.buckling.is_some())
+}
+
+/// The default surface frame index for `summary` and `field`, shared by the UI and exports:
+/// - harmonic: resonance peak ([`harmonic_peak_frame`])
+/// - drop test: peak stress frame ([`drop_peak_frame`])
+/// - random vibration (PSD): 3σ peak ([`PSD_FRAME_3SIGMA`], clamped)
+/// - nonlinear static, transient thermal, topology optimization: final frame (last)
+/// - static, thermal, CFD, modal, buckling: frame 0
+#[must_use]
+pub fn default_frame_index(summary: &WireResultSummary, field: &WireSurfaceField) -> usize {
     let last = field.frames.len().saturating_sub(1);
     if let Some(h) = &summary.harmonic {
-        return VtuFrame::Single(harmonic_peak_frame(h, field).unwrap_or(0).min(last));
+        return harmonic_peak_frame(h, field).unwrap_or(0).min(last);
     }
-    if summary.nonlinear.is_some() || summary.transient_thermal.is_some() {
-        return VtuFrame::Single(last);
+    if let Some(d) = &summary.drop_test {
+        return drop_peak_frame(d, field).min(last);
     }
-    VtuFrame::Modes
+    if summary.psd.is_some() {
+        return PSD_FRAME_3SIGMA.min(last);
+    }
+    if summary.nonlinear.is_some() || summary.transient_thermal.is_some() || summary.topology.is_some() {
+        return last;
+    }
+    0
+}
+
+/// The command-default frame(s) a result's surface `.vtu` export writes:
+/// - modal or linear buckling: [`VtuFrame::Modes`]
+/// - every other study: [`VtuFrame::Single`] of [`default_frame_index`], never mislabelling
+///   frames as modes.
+#[must_use]
+pub fn export_frame(summary: &WireResultSummary, field: &WireSurfaceField) -> VtuFrame {
+    if is_mode_summary(summary) {
+        return VtuFrame::Modes;
+    }
+    VtuFrame::Single(default_frame_index(summary, field))
+}
+
+/// The frame(s) a surface `.vtu` export writes for a UI-selected frame index `selected`:
+/// - modal or linear buckling: [`VtuFrame::Modes`] when `selected` resolves to frame 0, else
+///   [`VtuFrame::Mode`] with the clamped index as the primary displacement array while still
+///   writing every mode shape.
+/// - every other study: [`VtuFrame::Single`] of `selected` clamped to `field.frames`, never
+///   mislabelling frames as modes.
+#[must_use]
+pub fn selected_export_frame(summary: &WireResultSummary, field: &WireSurfaceField, selected: usize) -> VtuFrame {
+    let idx = selected.min(field.frames.len().saturating_sub(1));
+    if is_mode_summary(summary) {
+        return if idx == 0 { VtuFrame::Modes } else { VtuFrame::Mode(idx) };
+    }
+    VtuFrame::Single(idx)
+}
+
+/// The surface frame of a drop test's largest stress: the frame with the largest finite von Mises
+/// value when the frames carry that field, else the history's peak point (matched by time label
+/// when thinned), else the last frame.
+#[must_use]
+pub fn drop_peak_frame(drop: &WireDropSummary, field: &WireSurfaceField) -> usize {
+    let last = field.frames.len().saturating_sub(1);
+    let peak = (0..field.frames.len())
+        .filter_map(|k| field.field(k, FIELD_VON_MISES_AVG).map(|f| (k, f.max_val)))
+        .filter(|(_, v)| v.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((k, _)) = peak {
+        return k;
+    }
+    if let Some(k) = drop_volume_frame(drop, field) {
+        return k.min(last);
+    }
+    if let Some(hist_idx) = drop.peak_stress_index() {
+        if let Some(target_t) = drop.history.get(hist_idx).map(|p| p.time_s).filter(|t| t.is_finite())
+            && let Some(matched) = nearest_time_frame(field, target_t)
+        {
+            return matched;
+        }
+        return hist_idx.min(last);
+    }
+    last
+}
+
+/// Whether surface frame `k` is physically consistent with whole-mesh history sample `point`
+/// (exterior surface stress and displacement cannot exceed the whole-mesh maxima for that step,
+/// allowing for `f32` surface storage rounding).
+fn frame_matches_history_point(field: &WireSurfaceField, k: usize, point: &fx_fea_types::WireDropHistoryPoint) -> bool {
+    if let Some(vm) = field.field(k, FIELD_VON_MISES_AVG)
+        && (!vm.max_val.is_finite() || !point.max_von_mises_pa.is_finite() || f64::from(vm.max_val) > point.max_von_mises_pa * (1.0 + 1e-4) + 1e-3)
+    {
+        return false;
+    }
+    if let Some(frame) = field.frame(k)
+        && frame.max_displacement_m.is_finite()
+        && point.max_displacement_m.is_finite()
+        && f64::from(frame.max_displacement_m) > point.max_displacement_m * (1.0 + 1e-4) + 1e-7
+    {
+        return false;
+    }
+    true
+}
+
+/// The surface frame index that a drop test's stored volume field (peak-stress interior) belongs
+/// to, or `None` when no stored surface frame unambiguously matches the real stored peak.
+///
+/// The worker saves `volume_field` at the whole-mesh peak-stress frame (`drop.peak_von_mises_pa`
+/// and the unique peak entry in `drop.history`). A section-cut cap is only valid on that exact
+/// stored time step: never on rebound / final frames, thinned-out peaks, tied peaks or
+/// inconsistent labels.
+#[must_use]
+pub fn drop_volume_frame(drop: &WireDropSummary, field: &WireSurfaceField) -> Option<usize> {
+    let n_frames = field.frames.len();
+    if n_frames == 0 || drop.history.is_empty() || !drop.peak_von_mises_pa.is_finite() || !drop.history.iter().all(|p| p.max_von_mises_pa.is_finite())
+    {
+        return None;
+    }
+    let (peak_hist_idx, hist_max) = drop
+        .history
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.max_von_mises_pa.total_cmp(&b.max_von_mises_pa))
+        .map(|(i, p)| (i, p.max_von_mises_pa))?;
+    // The real peak must actually be recorded in history.
+    if (hist_max - drop.peak_von_mises_pa).abs() > 1e-5 * drop.peak_von_mises_pa.abs().max(1.0) {
+        return None;
+    }
+    // Tied peak stresses across distinct time steps leave the stored volume state ambiguous.
+    let tie_tol = 1e-6 * hist_max.abs().max(1.0);
+    let tie_count = drop.history.iter().filter(|p| (hist_max - p.max_von_mises_pa).abs() <= tie_tol).count();
+    if tie_count != 1 {
+        return None;
+    }
+    let peak_point = drop.history.get(peak_hist_idx)?;
+    if !peak_point.time_s.is_finite() {
+        return None;
+    }
+
+    let parsed: Vec<Option<(f64, f64)>> = field.frames.iter().map(|f| frame_time_seconds_with_tol(&f.label)).collect();
+    let matched_k = if parsed.iter().all(Option::is_some) {
+        let times: Vec<(f64, f64)> = parsed.into_iter().flatten().collect();
+        if n_frames == drop.history.len() {
+            // Unthinned 1-to-1 output: every surface frame aligns chronologically with its history
+            // sample in time label and physical bounds, preserving exact matches even when two
+            // adjacent explicit steps >= 1 ms round to the same millisecond label.
+            let chronological = drop.history.iter().all(|p| p.time_s.is_finite()) && drop.history.windows(2).all(|w| w[0].time_s <= w[1].time_s);
+            let aligned = chronological
+                && times
+                    .iter()
+                    .zip(&drop.history)
+                    .enumerate()
+                    .all(|(k, ((t, tol), p))| (*t - p.time_s).abs() <= *tol && frame_matches_history_point(field, k, p));
+            if !aligned {
+                return None;
+            }
+            peak_hist_idx
+        } else {
+            if n_frames > drop.history.len() {
+                return None;
+            }
+            let mut matches = times.iter().enumerate().filter(|(_, (t, tol))| (*t - peak_point.time_s).abs() <= *tol).map(|(k, _)| k);
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            let (matched_t, matched_tol) = *times.get(first)?;
+            // When thinned, reject if another history sample also rounds into the same label bucket.
+            let bucket_hits = drop.history.iter().filter(|p| p.time_s.is_finite() && (p.time_s - matched_t).abs() <= matched_tol).count();
+            if bucket_hits != 1 {
+                return None;
+            }
+            first
+        }
+    } else if n_frames == 1 && drop.history.len() == 1 {
+        0
+    } else {
+        return None;
+    };
+
+    // Physical consistency: the exterior surface at the matched frame cannot exceed the whole-mesh
+    // peak stress or displacement recorded for that same state.
+    if !frame_matches_history_point(field, matched_k, peak_point) {
+        return None;
+    }
+    if let Some(vm) = field.field(matched_k, FIELD_VON_MISES_AVG)
+        && (!vm.max_val.is_finite() || f64::from(vm.max_val) > drop.peak_von_mises_pa * (1.0 + 1e-4) + 1e-3)
+    {
+        return None;
+    }
+    Some(matched_k)
+}
+
+/// The surface frame index that a result's stored `volume_field` belongs to, when a filled
+/// section cut can be drawn without combining two different states (`None` for mode shapes,
+/// harmonic responses, random-vibration statistics, empty fields, or an ambiguous drop-test
+/// peak).
+#[must_use]
+pub fn volume_field_frame(summary: &WireResultSummary, field: &WireSurfaceField) -> Option<usize> {
+    let last = field.frames.len().checked_sub(1)?;
+    if is_mode_summary(summary) || summary.harmonic.is_some() || summary.psd.is_some() {
+        return None;
+    }
+    if let Some(drop) = &summary.drop_test {
+        return drop_volume_frame(drop, field);
+    }
+    if summary.nonlinear.is_some() || summary.transient_thermal.is_some() || summary.topology.is_some() {
+        return Some(last);
+    }
+    Some(0)
+}
+
+/// The last-digit step of a decimal or scientific-notation number string (`"250.00"` -> `0.01`,
+/// `"1.500"` -> `0.001`, `"2.5e-4"` -> `1e-5`).
+fn number_decimal_step(num_str: &str) -> f64 {
+    let (mantissa, exp) = match num_str.find(['e', 'E']) {
+        Some(at) => (num_str.get(..at).unwrap_or(num_str), num_str.get(at + 1..).and_then(|e| e.parse::<i32>().ok()).unwrap_or(0)),
+        None => (num_str, 0),
+    };
+    let decimals = mantissa.split_once('.').map_or(0i32, |(_, frac)| i32::try_from(frac.len()).unwrap_or(12));
+    let p = exp.saturating_sub(decimals).clamp(-18, 18);
+    let mut scale = 1.0_f64;
+    for _ in 0..p.unsigned_abs() {
+        scale *= 10.0;
+    }
+    if p < 0 { 1.0 / scale } else { scale }
+}
+
+/// Parse a time frame label (`"t=250.00 µs"`, `"t=1.500 ms"`, `"t = 0.0015 s"`) into
+/// `(seconds, tolerance_s)`, where `tolerance_s` covers label rounding precision.
+fn frame_time_seconds_with_tol(label: &str) -> Option<(f64, f64)> {
+    let raw = label.trim();
+    let after_eq = match raw.split_once('=') {
+        Some((lhs, rhs)) => {
+            if !lhs.trim().eq_ignore_ascii_case("t") {
+                return None;
+            }
+            rhs.trim()
+        }
+        None => raw,
+    };
+    let mut parts = after_eq.split_whitespace();
+    let first = parts.next()?;
+    let (num_str, unit) = match parts.next() {
+        Some(u) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            (first, u)
+        }
+        None => {
+            let split = first.find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')))?;
+            (first.get(..split)?, first.get(split..)?)
+        }
+    };
+    let value = num_str.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let scale = match unit {
+        "s" | "sec" => 1.0,
+        "ms" => 1e-3,
+        "µs" | "μs" | "us" => 1e-6,
+        "ns" => 1e-9,
+        _ => return None,
+    };
+    let seconds = value * scale;
+    if !seconds.is_finite() {
+        return None;
+    }
+    let step = number_decimal_step(num_str) * scale;
+    // Exact decimal rounding error is at most half a last-digit step; keep epsilon tight so
+    // adjacent rounded labels (e.g. `1.125 ms` vs `1.126 ms`) never overlap across the midpoint.
+    let tol = 0.5 * step * (1.0 + 1e-9) + 1e-12 * seconds.abs();
+    Some((seconds, tol))
+}
+
+/// The frame whose time label ([`frame_time_seconds_with_tol`]) is nearest `target_s`.
+fn nearest_time_frame(field: &WireSurfaceField, target_s: f64) -> Option<usize> {
+    if !target_s.is_finite() {
+        return None;
+    }
+    field
+        .frames
+        .iter()
+        .enumerate()
+        .filter_map(|(k, f)| frame_time_seconds_with_tol(&f.label).map(|(t, _)| (k, (t - target_s).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, _)| k)
 }
 
 /// The time (s) or frequency (Hz) a transient or harmonic frame's label names: `t = 12.00 s`
@@ -253,6 +554,7 @@ pub fn harmonic_peak_frame(summary: &fx_fea_types::WireHarmonicSummary, field: &
 pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Result<String, String> {
     let (shown, write_modes) = match which {
         VtuFrame::Modes => (0, true),
+        VtuFrame::Mode(idx) => (idx.min(field.frames.len().saturating_sub(1)), true),
         VtuFrame::Single(idx) => (idx, false),
     };
     let nv = field.positions_m.len();
@@ -264,10 +566,15 @@ pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Re
         return Err("surface field triangle index out of bounds".into());
     }
     let frame = field.frame(shown);
+    let frame_label = frame.map(|f| {
+        let trimmed = f.label.trim();
+        if trimmed.is_empty() { format!("Frame {}", shown + 1) } else { trimmed.to_owned() }
+    });
     let node_fields: Vec<_> =
         frame.map(|f| f.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect()).unwrap_or_default();
     let has_vm = node_fields.iter().any(|f| f.name == FIELD_VON_MISES_AVG);
     let has_temperature = node_fields.iter().any(|f| f.name == FIELD_TEMPERATURE);
+    let has_density = node_fields.iter().any(|f| f.name == FIELD_DENSITY);
     let flux_components: Vec<_> = [FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z]
         .iter()
         .filter_map(|name| node_fields.iter().find(|f| f.name == *name).copied())
@@ -276,14 +583,26 @@ pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Re
 
     let mut out = String::with_capacity(64 + nv * 80 + nt * 40);
     out.push_str("<?xml version=\"1.0\"?>\n");
-    out.push_str(
-        "<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2. cad_face_id indexes these CAD faces:\n",
-    );
+    out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2.");
+    if let Some(label) = &frame_label {
+        let _ = write!(out, " Frame: {} (index {} of {}).", comment_text(label), shown, field.frames.len());
+    }
+    out.push_str(" cad_face_id indexes these CAD faces:\n");
     for (i, name) in field.face_names.iter().enumerate() {
         let _ = writeln!(out, "     {i}: {}", comment_text(name));
     }
     out.push_str("-->\n");
     out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n");
+    if frame.is_some() {
+        out.push_str("    <FieldData>\n");
+        open_field_array(&mut out, "Int32", "frame_index", 1);
+        let _ = write!(out, "{}", i32::try_from(shown).unwrap_or(-1));
+        close_field_array(&mut out);
+        open_field_array(&mut out, "Int32", "frame_count", 1);
+        let _ = write!(out, "{}", i32::try_from(field.frames.len()).unwrap_or(-1));
+        close_field_array(&mut out);
+        out.push_str("    </FieldData>\n");
+    }
     let _ = writeln!(out, "    <Piece NumberOfPoints=\"{nv}\" NumberOfCells=\"{nt}\">");
 
     // Point data: displacement vector and every nodal scalar.
@@ -292,6 +611,8 @@ pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Re
         out.push_str(" Scalars=\"von_mises_avg_pa\"");
     } else if has_temperature {
         let _ = write!(out, " Scalars=\"{VTU_TEMPERATURE}\"");
+    } else if has_density {
+        out.push_str(" Scalars=\"density\"");
     }
     out.push_str(">\n");
     open_array(&mut out, "Float32", "Displacement", 3);
@@ -367,10 +688,7 @@ pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Re
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<usize, String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create folder `{}`: {e}", parent.display()))?;
-    }
-    std::fs::write(path, bytes).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+    crate::exports::publish(None, Some(path), "", "", "", bytes)?;
     Ok(bytes.len())
 }
 
@@ -428,31 +746,38 @@ pub fn export_study_vtu(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuExport, SolveFailure> {
-    let path = match out_path {
-        Some(p) => p.to_path_buf(),
-        None => default_export_path(cache_dir, &study.id, "vtu").map_err(SolveFailure::plain)?,
-    };
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
     if volumetric {
         let solve_hash = prepared.staleness(study).solve_hash;
-        let cached = crate::worker::cached_volume_vtu(&solve_hash, cache_dir);
-        let src = match cached {
-            Some(src) => src,
-            None => {
-                let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, true, true, cancel, progress)?;
-                crate::worker::cached_volume_vtu(&done.staleness.solve_hash, cache_dir).ok_or_else(|| {
-                    SolveFailure::plain("fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export")
-                })?
+        let bytes = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(_) => {
+                let (done, fresh_bytes) = crate::solve_prepared_volume_vtu(&prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
+                if done.summary.volume_vtu_file.is_none() {
+                    return Err(SolveFailure::plain(
+                        "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export",
+                    ));
+                }
+                match fresh_bytes {
+                    Some(bytes) => bytes,
+                    None => {
+                        return Err(SolveFailure::plain(
+                            "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export",
+                        ));
+                    }
+                }
             }
         };
-        let bytes = std::fs::read(&src).map_err(|e| SolveFailure::plain(format!("read `{}`: {e}", src.display())))?;
-        let written = write_file(&path, &bytes).map_err(SolveFailure::plain)?;
+        let path = crate::exports::publish(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes).map_err(SolveFailure::plain)?;
+        let written = bytes.len();
         return Ok(VtuExport { path, bytes: written, volumetric: true, solve_hash });
     }
     let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
     let text = surface_vtu_string_frame(field, export_frame(&done.summary, field)).map_err(SolveFailure::plain)?;
-    let bytes = write_file(&path, text.as_bytes()).map_err(SolveFailure::plain)?;
+    let path =
+        crate::exports::publish(cache_dir, out_path, &study.id, &done.staleness.solve_hash, "vtu", text.as_bytes()).map_err(SolveFailure::plain)?;
+    let bytes = text.len();
     Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash })
 }
 
@@ -811,7 +1136,7 @@ mod tests {
     fn transient_vtu_writes_the_final_time_with_temperature_and_heat_flux() {
         let sf = transient_field();
         let mut sum = summary_json();
-        assert_eq!(export_frame(&sum, &sf), VtuFrame::Modes, "a plain result keeps the static / mode export");
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(0), "a plain static summary never mislabels extra frames as modes");
         sum.transient_thermal = Some(fx_fea_types::WireTransientThermalSummary {
             end_time_s: 60.0,
             dt_s: 1.0,
@@ -824,6 +1149,9 @@ mod tests {
         assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(2));
         let xml = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
         assert!(xml.contains("Scalars=\"Temperature_C\""), "{xml}");
+        assert!(xml.contains("Frame: t = 60 s (index 2 of 3)."), "{xml}");
+        assert_eq!(array(&xml, "frame_index"), ["2"]);
+        assert_eq!(array(&xml, "frame_count"), ["3"]);
         assert_eq!(array(&xml, VTU_TEMPERATURE), ["20", "80", "140", "20"], "the final time is written");
         assert_eq!(array(&xml, VTU_HEAT_FLUX), ["0", "600", "300", "0"]);
         assert!(!xml.contains("Mode_"), "time frames are not mode shapes");
@@ -864,6 +1192,7 @@ mod tests {
         nan_peak.peak_frequency_hz = f64::NAN;
         assert_eq!(harmonic_peak_frame(&nan_peak, &sf), Some(1));
         let xml = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
+        assert!(xml.contains("Frame: 250.0 Hz (index 1 of 3)."), "{xml}");
         assert_eq!(array(&xml, "Displacement")[3..6], ["0", "0", "0.0004"], "the peak frame's amplitude");
         assert!(!xml.contains("Mode_"), "frequency frames are not mode shapes");
         // A peak past the last frame is clamped, never out of bounds.
@@ -877,5 +1206,357 @@ mod tests {
         let text = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
         assert_eq!(write_file(&path, text.as_bytes()).unwrap(), text.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn node_scalar(name: &str, unit: &str, values: Vec<f32>) -> NamedScalarField {
+        NamedScalarField {
+            name: name.into(),
+            unit: unit.into(),
+            location: FieldLocation::Node,
+            min_val: values.iter().copied().fold(f32::INFINITY, f32::min),
+            max_val: values.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            values,
+        }
+    }
+
+    #[test]
+    fn psd_vtu_defaults_to_3sigma_respects_selection_and_never_mislabels_modes() {
+        let mut sf = field();
+        let make = |label: &str, k: f32| SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0; 3], [0.0, 8.34e-5 * k, 0.0], [0.0; 3], [0.0, 4.0e-5 * k, 0.0]],
+            max_displacement_m: 8.34e-5 * k,
+            fields: vec![
+                node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![1e6 * k, 7.641e6 * k, 3e6 * k, 5e6 * k]),
+                node_scalar(FIELD_DISP_MAG, "m", vec![0.0, 8.34e-5 * k, 0.0, 4.0e-5 * k]),
+            ],
+        };
+        sf.frames = vec![make("1σ RMS", 1.0), make("3σ Peak", 3.0)];
+
+        // Real worker PSD summaries also carry `modal: Some(...)` for the superposed modes.
+        let mut sum = summary_json();
+        sum.modal = Some(fx_fea_types::WireModalSummary {
+            total_mass_kg: 0.157,
+            total_mass_axis_kg: [0.157; 3],
+            center_of_mass_m: [0.1, 0.005, 0.005],
+            modes: Vec::new(),
+            cumulative_mass_ratio: [0.9; 3],
+            rigid_body_mode_count: 0,
+        });
+        sum.psd = Some(fx_fea_types::WirePsdSummary {
+            direction: [0.0, 1.0, 0.0],
+            modes_used: 10,
+            input_rms_g: 3.13,
+            max_disp_1sigma_m: 8.34e-5,
+            max_disp_3sigma_m: 2.502e-4,
+            max_von_mises_1sigma_pa: 7.641e6,
+            max_von_mises_3sigma_pa: 22.923e6,
+            modal_frequencies_hz: vec![204.2],
+            modal_rms: vec![1.6e-5],
+        });
+
+        assert!(is_frame_series_summary(&sum) && !is_mode_summary(&sum), "PSD with modal metadata is not a mode solve");
+        assert_eq!(default_frame_index(&sum, &sf), PSD_FRAME_3SIGMA);
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Single(PSD_FRAME_3SIGMA));
+        assert_eq!(volume_field_frame(&sum, &sf), None);
+
+        // Command default exports 3σ stress with explicit frame metadata and no Mode_ arrays.
+        let xml_3 = surface_vtu_string_frame(&sf, export_frame(&sum, &sf)).unwrap();
+        assert!(xml_3.contains("Frame: 3σ Peak (index 1 of 2)."), "{xml_3}");
+        assert_eq!(array(&xml_3, "frame_index"), ["1"]);
+        assert_eq!(array(&xml_3, "frame_count"), ["2"]);
+        assert_eq!(array(&xml_3, "von_mises_avg_pa")[1], "22923000");
+        assert!((array(&xml_3, "Displacement")[4].parse::<f64>().unwrap() - 2.502e-4).abs() < 1e-7);
+        assert!(!xml_3.contains("Mode_"), "PSD frames must never be labelled as modes");
+        assert_eq!(xml_3.matches("<FieldData>").count(), 1);
+        assert_eq!(xml_3.matches("</FieldData>").count(), 1);
+
+        // UI selection override exports 1σ RMS when selected, and clamps out-of-range selections.
+        let sel_1 = selected_export_frame(&sum, &sf, fx_fea_types::PSD_FRAME_1SIGMA);
+        assert_eq!(sel_1, VtuFrame::Single(0));
+        let xml_1 = surface_vtu_string_frame(&sf, sel_1).unwrap();
+        assert!(xml_1.contains("Frame: 1σ RMS (index 0 of 2)."), "{xml_1}");
+        assert_eq!(array(&xml_1, "frame_index"), ["0"]);
+        assert_eq!(array(&xml_1, "von_mises_avg_pa")[1], "7641000");
+        assert!((array(&xml_1, "Displacement")[4].parse::<f64>().unwrap() - 8.34e-5).abs() < 1e-7);
+        assert!(!xml_1.contains("Mode_"));
+        assert_eq!(selected_export_frame(&sum, &sf, 99), VtuFrame::Single(1));
+    }
+
+    #[test]
+    fn drop_and_topology_vtu_export_peak_and_final_frames_with_explicit_labels() {
+        // Drop test: early impact peak at frame 1, followed by rebound at frames 2 and 3.
+        let mut drop_sf = field();
+        let drop_frame = |label: &str, mpa: f32, dz: f32| SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0, 0.0, dz]; 4],
+            max_displacement_m: dz.abs(),
+            fields: vec![
+                node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![mpa * 0.2e6, mpa * 1e6, mpa * 0.5e6, mpa * 0.4e6]),
+                node_scalar(FIELD_DISP_MAG, "m", vec![dz.abs(); 4]),
+            ],
+        };
+        drop_sf.frames = vec![
+            drop_frame("t=0.00 µs", 0.0, 0.0),
+            drop_frame("t=250.00 µs", 120.0, -2e-4),
+            drop_frame("t=750.00 µs", 55.0, -1e-4),
+            drop_frame("t=1.500 ms", 15.0, 3e-4),
+        ];
+        let pt = |time_s: f64, mpa: f64, disp: f64| fx_fea_types::WireDropHistoryPoint {
+            time_s,
+            max_displacement_m: disp,
+            max_von_mises_pa: mpa * 1e6,
+            kinetic_energy_j: 0.1,
+            internal_energy_j: 0.1,
+            contact_force_n: 0.0,
+        };
+        let mut drop_sum = summary_json();
+        drop_sum.drop_test = Some(WireDropSummary {
+            impact_velocity_m_s: 4.43,
+            duration_s: 1.5e-3,
+            increments: 400,
+            min_dt_s: 2e-6,
+            peak_von_mises_pa: 120e6,
+            peak_displacement_m: 3e-4,
+            peak_contact_force_n: 5000.0,
+            peak_deceleration_g: 800.0,
+            energy_balance_rel: 0.01,
+            history: vec![pt(0.0, 0.0, 0.0), pt(2.5e-4, 120.0, 2e-4), pt(7.5e-4, 55.0, 1e-4), pt(1.5e-3, 15.0, 3e-4)],
+        });
+        assert_eq!(default_frame_index(&drop_sum, &drop_sf), 1);
+        assert_eq!(export_frame(&drop_sum, &drop_sf), VtuFrame::Single(1));
+        assert_eq!(volume_field_frame(&drop_sum, &drop_sf), Some(1));
+        let xml_peak = surface_vtu_string_frame(&drop_sf, export_frame(&drop_sum, &drop_sf)).unwrap();
+        assert!(xml_peak.contains("Frame: t=250.00 µs (index 1 of 4)."), "{xml_peak}");
+        assert_eq!(array(&xml_peak, "frame_index"), ["1"]);
+        assert_eq!(array(&xml_peak, "von_mises_avg_pa")[1], "120000000");
+        assert!(!xml_peak.contains("Mode_"), "drop-test frames are not modes");
+        let xml_rebound = surface_vtu_string_frame(&drop_sf, selected_export_frame(&drop_sum, &drop_sf, 3)).unwrap();
+        assert!(xml_rebound.contains("Frame: t=1.500 ms (index 3 of 4)."), "{xml_rebound}");
+        assert_eq!(array(&xml_rebound, "von_mises_avg_pa")[1], "15000000");
+        assert!(!xml_rebound.contains("Mode_"));
+
+        // Topology: command default writes the final layout (last frame), selected override writes an earlier iteration.
+        let mut topo_sf = field();
+        let topo_frame = |label: &str, rho: Vec<f32>, with_vm: bool| {
+            let mut fields = vec![node_scalar(FIELD_DENSITY, "", rho)];
+            if with_vm {
+                fields.push(node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![8e6, 14e6, 9e6, 11e6]));
+            }
+            SurfaceFrame { label: label.into(), displacements_m: vec![[0.0; 3]; 4], max_displacement_m: 0.0, fields }
+        };
+        topo_sf.frames = vec![
+            topo_frame("iter 0", vec![0.4; 4], false),
+            topo_frame("iter 1", vec![0.7, 0.2, 0.6, 0.3], false),
+            topo_frame("final", vec![1.0, 0.01, 0.95, 0.05], true),
+        ];
+        let mut topo_sum = summary_json();
+        topo_sum.topology = Some(fx_fea_types::WireTopologySummary {
+            volume_fraction_target: 0.4,
+            volume_fraction_achieved: 0.402,
+            penalty: 3.0,
+            filter_radius_m: 0.002,
+            compliance_initial_j: 2e-3,
+            compliance_final_j: 0.8e-3,
+            iterations: 10,
+            converged: true,
+            compliance_history_j: vec![2e-3, 1.1e-3, 0.8e-3],
+            grey_measure: Some(0.05),
+            projection_beta: Some(32.0),
+        });
+        assert_eq!(default_frame_index(&topo_sum, &topo_sf), 2);
+        assert_eq!(export_frame(&topo_sum, &topo_sf), VtuFrame::Single(2));
+        assert_eq!(volume_field_frame(&topo_sum, &topo_sf), Some(2));
+        let xml_final = surface_vtu_string_frame(&topo_sf, export_frame(&topo_sum, &topo_sf)).unwrap();
+        assert!(xml_final.contains("Frame: final (index 2 of 3)."), "{xml_final}");
+        assert_eq!(array(&xml_final, "density"), ["1", "0.01", "0.95", "0.05"]);
+        assert_eq!(array(&xml_final, "von_mises_avg_pa")[1], "14000000");
+        assert!(!xml_final.contains("Mode_"), "topology iterations are not modes");
+        let xml_iter1 = surface_vtu_string_frame(&topo_sf, selected_export_frame(&topo_sum, &topo_sf, 1)).unwrap();
+        assert!(xml_iter1.contains("Frame: iter 1 (index 1 of 3)."), "{xml_iter1}");
+        assert!(xml_iter1.contains("Scalars=\"density\""), "{xml_iter1}");
+        assert_eq!(array(&xml_iter1, "density"), ["0.7", "0.2", "0.6", "0.3"]);
+        assert!(!xml_iter1.contains("Mode_"));
+    }
+
+    #[test]
+    fn drop_volume_frame_matches_only_an_unambiguous_stored_peak() {
+        let pt = |time_s: f64, mpa: f64, disp: f64| fx_fea_types::WireDropHistoryPoint {
+            time_s,
+            max_displacement_m: disp,
+            max_von_mises_pa: mpa * 1e6,
+            kinetic_energy_j: 0.1,
+            internal_energy_j: 0.1,
+            contact_force_n: 0.0,
+        };
+        let frame = |label: &str, mpa: f32, dz: f32| SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0, 0.0, dz]; 4],
+            max_displacement_m: dz.abs(),
+            fields: vec![node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![0.0, mpa * 1e6, 0.0, 0.0])],
+        };
+        let base_drop = WireDropSummary {
+            impact_velocity_m_s: 4.43,
+            duration_s: 1.5e-3,
+            increments: 400,
+            min_dt_s: 2e-6,
+            peak_von_mises_pa: 120e6,
+            peak_displacement_m: 3e-4,
+            peak_contact_force_n: 5000.0,
+            peak_deceleration_g: 800.0,
+            energy_balance_rel: 0.01,
+            history: vec![pt(0.0, 0.0, 0.0), pt(1.0e-4, 40.0, 1e-4), pt(2.5e-4, 120.0, 2e-4), pt(7.5e-4, 55.0, 1.5e-4), pt(1.5e-3, 15.0, 3e-4)],
+        };
+        // Thinned surface field that retained the real peak at index 1.
+        let mut thinned_with_peak = field();
+        thinned_with_peak.frames = vec![frame("t=0.00 µs", 0.0, 0.0), frame("t=250.00 µs", 115.0, -2e-4), frame("t=1.500 ms", 15.0, 3e-4)];
+        assert_eq!(drop_volume_frame(&base_drop, &thinned_with_peak), Some(1));
+
+        // Thinned surface field that dropped the peak frame: must withhold.
+        let mut thinned_missing_peak = field();
+        thinned_missing_peak.frames = vec![
+            frame("t=0.00 µs", 0.0, 0.0),
+            frame("t=100.00 µs", 40.0, -1e-4),
+            frame("t=750.00 µs", 55.0, -1.5e-4),
+            frame("t=1.500 ms", 15.0, 3e-4),
+        ];
+        assert_eq!(drop_volume_frame(&base_drop, &thinned_missing_peak), None);
+
+        // Tied peak stresses in history: ambiguous, must withhold.
+        let mut tied = base_drop.clone();
+        tied.history[3].max_von_mises_pa = 120e6;
+        assert_eq!(drop_volume_frame(&tied, &thinned_with_peak), None);
+
+        // History peak lower than reported peak_von_mises_pa (peak not stored in history): withhold.
+        let mut unrecorded = base_drop.clone();
+        unrecorded.peak_von_mises_pa = 150e6;
+        assert_eq!(drop_volume_frame(&unrecorded, &thinned_with_peak), None);
+
+        // Empty history: withhold.
+        let mut empty_hist = base_drop.clone();
+        empty_hist.history.clear();
+        assert_eq!(drop_volume_frame(&empty_hist, &thinned_with_peak), None);
+
+        // Neighboring history point aliasing into the same rounded time label when thinned: withhold.
+        let mut aliased = base_drop.clone();
+        aliased.history.insert(3, pt(2.50002e-4, 80.0, 1.9e-4));
+        assert_eq!(drop_volume_frame(&aliased, &thinned_with_peak), None);
+
+        // Missing time labels on multi-frame drop result: withhold.
+        let mut unlabelled = thinned_with_peak.clone();
+        unlabelled.frames[1].label = "step 1".into();
+        assert_eq!(drop_volume_frame(&base_drop, &unlabelled), None);
+
+        // Surface stress exceeding peak_von_mises_pa at matched frame: inconsistent, withhold.
+        let mut inconsistent = thinned_with_peak;
+        inconsistent.frames[1] = frame("t=250.00 µs", 140.0, -2e-4);
+        assert_eq!(drop_volume_frame(&base_drop, &inconsistent), None);
+
+        // Adjacent ms labels near the 0.5 µs rounding midpoint (`1.125078 ms` -> `t=1.125 ms`,
+        // `1.125534 ms` -> `t=1.126 ms`): tight rounding tolerance prevents false bucket overlap
+        // in both unthinned and thinned outputs.
+        let adjacent_ms_drop = WireDropSummary {
+            duration_s: 1.5e-3,
+            peak_von_mises_pa: 98.11e6,
+            peak_displacement_m: 2.257e-3,
+            history: vec![
+                pt(0.0, 0.0, 0.0),
+                pt(7.502e-4, 0.001, 1.503e-3),
+                pt(1.125078149e-3, 93.64, 2.2562e-3),
+                pt(1.125534252e-3, 98.11, 2.2570e-3),
+                pt(1.5e-3, 28.24, 1.753e-3),
+            ],
+            ..base_drop.clone()
+        };
+        let mut adjacent_ms_sf = field();
+        adjacent_ms_sf.frames = vec![
+            frame("t=0.00 µs", 0.0, 0.0),
+            frame("t=750.20 µs", 0.001, -1.503e-3),
+            frame("t=1.125 ms", 93.64, -2.2562e-3),
+            frame("t=1.126 ms", 98.11, -2.2570e-3),
+            frame("t=1.500 ms", 28.24, -1.753e-3),
+        ];
+        assert_eq!(drop_volume_frame(&adjacent_ms_drop, &adjacent_ms_sf), Some(3));
+        let mut thinned_adjacent_ms = adjacent_ms_sf;
+        thinned_adjacent_ms.frames.remove(1);
+        assert_eq!(drop_volume_frame(&adjacent_ms_drop, &thinned_adjacent_ms), Some(2));
+
+        // Unthinned 1-to-1 worker output where two adjacent explicit steps >= 1 ms genuinely round
+        // to the same `t=1.125 ms` label: exact chronological alignment resolves the true peak,
+        // while swapping those two frames is rejected by physical consistency.
+        let same_ms_drop = WireDropSummary {
+            duration_s: 1.5e-3,
+            peak_von_mises_pa: 98.11e6,
+            peak_displacement_m: 2.256e-3,
+            history: vec![pt(0.0, 0.0, 0.0), pt(1.124539725e-3, 98.11, 2.2550e-3), pt(1.125065047e-3, 93.34, 2.2556e-3), pt(1.5e-3, 28.12, 1.750e-3)],
+            ..base_drop.clone()
+        };
+        let mut same_ms_sf = field();
+        same_ms_sf.frames = vec![
+            frame("t=0.00 µs", 0.0, 0.0),
+            frame("t=1.125 ms", 98.11, -2.2550e-3),
+            frame("t=1.125 ms", 93.34, -2.2556e-3),
+            frame("t=1.500 ms", 28.12, -1.750e-3),
+        ];
+        assert_eq!(drop_volume_frame(&same_ms_drop, &same_ms_sf), Some(1));
+        let mut swapped = same_ms_sf.clone();
+        swapped.frames.swap(1, 2);
+        assert_eq!(drop_volume_frame(&same_ms_drop, &swapped), None);
+
+        // Interior-only peak (surface stress lower than whole-mesh peak): still matches cleanly.
+        let mut interior_peak_sf = same_ms_sf;
+        interior_peak_sf.frames[1] = frame("t=1.125 ms", 72.0, -2.2550e-3);
+        assert_eq!(drop_volume_frame(&same_ms_drop, &interior_peak_sf), Some(1));
+
+        // More frames than history points or non-finite history stress: withhold.
+        let mut extra_frames = interior_peak_sf.clone();
+        extra_frames.frames.push(frame("t=2.000 ms", 5.0, -1.0e-3));
+        assert_eq!(drop_volume_frame(&same_ms_drop, &extra_frames), None);
+        let mut nan_hist = same_ms_drop;
+        nan_hist.history[2].max_von_mises_pa = f64::NAN;
+        assert_eq!(drop_volume_frame(&nan_hist, &interior_peak_sf), None);
+    }
+
+    #[test]
+    fn modal_selected_export_frame_uses_selected_primary_and_keeps_all_modes() {
+        let mut sf = field();
+        sf.frames = vec![
+            SurfaceFrame {
+                label: "Mode 1".into(),
+                displacements_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0; 3], [0.5, 0.0, 0.0]],
+                max_displacement_m: 1.0,
+                fields: Vec::new(),
+            },
+            SurfaceFrame {
+                label: "Mode 2 -- bend".into(),
+                displacements_m: vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0; 3], [0.0, 0.5, 0.0]],
+                max_displacement_m: 1.0,
+                fields: Vec::new(),
+            },
+        ];
+        let mut sum = summary_json();
+        sum.modal = Some(fx_fea_types::WireModalSummary {
+            total_mass_kg: 1.0,
+            total_mass_axis_kg: [1.0; 3],
+            center_of_mass_m: [0.0; 3],
+            modes: Vec::new(),
+            cumulative_mass_ratio: [1.0; 3],
+            rigid_body_mode_count: 0,
+        });
+        assert!(is_mode_summary(&sum) && !is_frame_series_summary(&sum));
+        assert_eq!(export_frame(&sum, &sf), VtuFrame::Modes);
+        assert_eq!(selected_export_frame(&sum, &sf, 0), VtuFrame::Modes);
+        assert_eq!(selected_export_frame(&sum, &sf, 1), VtuFrame::Mode(1));
+        assert_eq!(selected_export_frame(&sum, &sf, 9), VtuFrame::Mode(1));
+        assert_eq!(volume_field_frame(&sum, &sf), None);
+
+        let xml = surface_vtu_string_frame(&sf, selected_export_frame(&sum, &sf, 1)).unwrap();
+        assert_eq!(array(&xml, "Displacement")[3..6], ["0", "1", "0"], "primary displacement is the selected mode");
+        assert_eq!(array(&xml, "Mode_1_Shape")[3..6], ["1", "0", "0"]);
+        assert_eq!(array(&xml, "Mode_2_Shape")[3..6], ["0", "1", "0"]);
+        assert_eq!(array(&xml, "frame_index"), ["1"]);
+        assert_eq!(array(&xml, "frame_count"), ["2"]);
+        assert!(xml.contains("Frame: Mode 2 - - bend (index 1 of 2)."), "sanitized comment: {xml}");
+        assert_eq!(xml.matches("--").count(), 2, "comment delimiters remain balanced");
     }
 }

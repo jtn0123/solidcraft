@@ -11,6 +11,7 @@ pub mod cad_material;
 pub mod converge;
 pub mod export_iso;
 pub mod export_vtu;
+pub mod exports;
 pub mod jobs;
 pub mod optimize;
 pub mod report_html;
@@ -26,9 +27,9 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
-    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef,
+    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef,
     WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie,
-    WireArcLength, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -214,8 +215,7 @@ pub const PSD_POINTS_RANGE: (usize, usize) = (2, 200);
 /// Most modes a random vibration study may superpose.
 pub const MAX_PSD_MODES: u32 = 60;
 /// Message a random vibration solve returns when the study has no support.
-pub const PSD_NEEDS_SUPPORTS: &str =
-    "a random vibration study needs at least one support: the base excitation drives the part through its supports";
+pub const PSD_NEEDS_SUPPORTS: &str = "a random vibration study needs at least one support: the base excitation drives the part through its supports";
 /// Largest load factor an arc-length (Riks) continuation may stop at.
 pub const MAX_ARC_LOAD_FACTOR: f64 = 100.0;
 /// Message a nonlinear study combining arc-length control with a bolt preload sequence returns.
@@ -971,7 +971,10 @@ fn validate_cfd(cmd: &str, c: &CfdSettings) -> Result<()> {
         return Err(bad(cmd, format!("`analysis.inlet_velocity_m_s` must be finite and in (0, {MAX_CFD_INLET_VELOCITY_M_S}] m/s")));
     }
     if !c.outlet_pressure_pa.is_finite() || c.outlet_pressure_pa.abs() > MAX_CFD_OUTLET_PRESSURE_PA {
-        return Err(bad(cmd, format!("`analysis.outlet_pressure_pa` must be finite and in [-{MAX_CFD_OUTLET_PRESSURE_PA}, {MAX_CFD_OUTLET_PRESSURE_PA}] Pa")));
+        return Err(bad(
+            cmd,
+            format!("`analysis.outlet_pressure_pa` must be finite and in [-{MAX_CFD_OUTLET_PRESSURE_PA}, {MAX_CFD_OUTLET_PRESSURE_PA}] Pa"),
+        ));
     }
     if !c.fluid_density_kg_m3.is_finite() || c.fluid_density_kg_m3 <= 0.0 {
         return Err(bad(cmd, "`analysis.fluid_density_kg_m3` must be finite and > 0 kg/m^3"));
@@ -1710,12 +1713,16 @@ impl PreparedBody {
     }
 
     fn wire_body(&self) -> WireBody {
+        self.wire_body_with_mesh(self.mesh.clone())
+    }
+
+    fn wire_body_with_mesh(&self, mesh: Option<WireMeshSettings>) -> WireBody {
         WireBody {
             shell: self.shell.clone(),
             id: self.adapted.body_name.clone(),
             geometry: self.adapted.geometry.clone(),
             material: self.material.clone(),
-            mesh: self.mesh.clone(),
+            mesh,
         }
     }
 }
@@ -1793,6 +1800,127 @@ fn bodies_staleness(bodies: &[PreparedBody], study: &FeaStudy, solver_fingerprin
     compute_multibody_staleness_keys(&hashes, &materials, study, solver_fingerprint)
 }
 
+/// Presentation shared by the panel and reports. A probe is a convergence target,
+/// never the source of the whole-model factor. Only the actual solve supplies it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeadlineSafetyFactor {
+    None,
+    Value(f64),
+    Withheld,
+}
+
+fn valid_safety_factor(sf: Option<f64>) -> Option<f64> {
+    sf.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// True when a body carries stress (or non-finite stress) without a valid finite positive
+/// safety factor. An unstressed body (`max_von_mises_pa == 0.0`) is not missing strength coverage.
+fn body_missing_safety_factor(body: &fx_fea_types::WireBodySummary) -> bool {
+    let stressed = !body.max_von_mises_pa.is_finite() || body.max_von_mises_pa > 0.0;
+    stressed && valid_safety_factor(body.min_safety_factor).is_none()
+}
+
+/// Stressed assembly bodies in `summary` that lack a valid finite positive safety factor.
+#[must_use]
+pub fn missing_strength_bodies(summary: &fx_fea_types::WireResultSummary) -> Vec<&str> {
+    summary.body_summaries.iter().filter(|body| body_missing_safety_factor(body)).map(|body| body.id.as_str()).collect()
+}
+
+#[must_use]
+pub fn headline_safety_factor(
+    summary: &fx_fea_types::WireResultSummary,
+    convergence: Option<&fx_fea_types::ConvergenceReport>,
+) -> HeadlineSafetyFactor {
+    if convergence.is_some_and(|c| c.safety_factor_withheld) {
+        return HeadlineSafetyFactor::Withheld;
+    }
+    if summary.body_summaries.iter().any(body_missing_safety_factor) {
+        return HeadlineSafetyFactor::None;
+    }
+    let Some(mut sf) = valid_safety_factor(summary.min_safety_factor) else {
+        return HeadlineSafetyFactor::None;
+    };
+    for body in &summary.body_summaries {
+        if let Some(body_sf) = valid_safety_factor(body.min_safety_factor) {
+            sf = sf.min(body_sf);
+        }
+    }
+    HeadlineSafetyFactor::Value(sf)
+}
+
+fn push_missing_strength_warning(warnings: &mut Vec<String>, body_id: &str) {
+    let already_noted = warnings.iter().any(|w| {
+        let lower = w.to_ascii_lowercase();
+        w.contains(body_id) && (lower.contains("yield") || lower.contains("safety factor"))
+    });
+    if !already_noted {
+        warnings.push(format!("Safety factor unavailable. Check yield strength for stressed body '{body_id}'."));
+    }
+}
+
+/// Older protocol-compatible workers and stale cached results can report a partial or
+/// inconsistent aggregate minimum. Normalize safety factors before they reach optimizations,
+/// reports or cache restoration.
+fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
+    let body_specs: Vec<(&str, &str, Option<f64>)> = bodies.map(|b| (b.adapted.body_name.as_str(), b.label.as_str(), b.material.yield_pa)).collect();
+    normalize_safety_summary(summary, &study.analysis, &body_specs);
+}
+
+/// Normalize `summary.min_safety_factor` and `summary.body_summaries` against each solved body's
+/// `(body_name, label, yield_pa)` so partial or stale cached results from older workers never
+/// report an incomplete aggregate safety factor.
+fn normalize_safety_summary(summary: &mut fx_fea_types::WireResultSummary, analysis: &WireAnalysisType, bodies: &[(&str, &str, Option<f64>)]) {
+    let has_valid_yield = |yield_pa: Option<f64>| yield_pa.is_some_and(|y| y.is_finite() && y > 0.0);
+    summary.min_safety_factor = valid_safety_factor(summary.min_safety_factor);
+    for body in &mut summary.body_summaries {
+        body.min_safety_factor = valid_safety_factor(body.min_safety_factor);
+        if let Some(&(_, _, yield_pa)) = bodies.iter().find(|&&(name, label, _)| name == body.id || label == body.id)
+            && !has_valid_yield(yield_pa)
+        {
+            body.min_safety_factor = None;
+        }
+    }
+
+    let missing: Vec<String> = missing_strength_bodies(summary).into_iter().map(str::to_owned).collect();
+    if !missing.is_empty() {
+        summary.min_safety_factor = None;
+        for body_id in missing {
+            push_missing_strength_warning(&mut summary.warnings, &body_id);
+        }
+        return;
+    }
+
+    // Reconcile the aggregate with per-body minima if an older worker reported a higher value.
+    if let Some(mut sf) = summary.min_safety_factor {
+        for body in &summary.body_summaries {
+            if let Some(body_sf) = body.min_safety_factor {
+                sf = sf.min(body_sf);
+            }
+        }
+        summary.min_safety_factor = Some(sf);
+    }
+
+    // Cover stale/partial cached static results where per-body summaries are missing or fewer
+    // than the study's bodies, or where a single-body study has no yield strength.
+    let checks_strength = analysis.uses_structural() || summary.psd.is_some() || summary.drop_test.is_some();
+    let stressed = !summary.max_von_mises_pa.is_finite() || summary.max_von_mises_pa > 0.0;
+    if checks_strength && stressed {
+        if bodies.len() == 1 {
+            if bodies.first().is_some_and(|&(_, _, yield_pa)| !has_valid_yield(yield_pa)) {
+                summary.min_safety_factor = None;
+            }
+        } else if bodies.len() > 1 && summary.body_summaries.len() < bodies.len() {
+            for &(name, label, yield_pa) in bodies {
+                let summarized = summary.body_summaries.iter().any(|b| b.id == name || b.id == label);
+                if !summarized && !has_valid_yield(yield_pa) {
+                    summary.min_safety_factor = None;
+                    push_missing_strength_warning(&mut summary.warnings, name);
+                }
+            }
+        }
+    }
+}
+
 /// Lightweight off-thread check verifying body existence, persistent face bindings, and sidecar cache hits.
 #[must_use]
 pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance, worker_bin: Option<&str>, cache_dir: Option<&str>) -> CheckOutcome {
@@ -1817,9 +1945,12 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
         return CheckOutcome::BrokenBc { missing_faces };
     }
 
-    let fingerprint = worker::probe_worker_fingerprint(worker_bin).unwrap_or_default();
-    let staleness = bodies_staleness(&bodies, study, &fingerprint);
-    if let Some((mut summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir) {
+    let fingerprint = worker::probe_worker_fingerprint(worker_bin);
+    let staleness = bodies_staleness(&bodies, study, fingerprint.as_deref().unwrap_or_default());
+    if fingerprint.is_some()
+        && let Some((mut summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir)
+    {
+        require_complete_strength(&mut summary, study, bodies.iter());
         add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
         let names: Vec<String> = bodies.into_iter().map(|b| b.adapted.body_name).collect();
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
@@ -1881,13 +2012,15 @@ pub(crate) fn prepare_study(
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let worker_info = Some(worker::require_worker_info(worker_bin)?.1);
-    #[cfg(target_arch = "wasm32")]
-    let worker_info: Option<WireWorkerInfo> = {
-        let _ = worker_bin;
-        None
+    let (worker_info, solver_fingerprint) = {
+        let (_bin, info, fp) = worker::require_worker_identity(worker_bin)?;
+        (Some(info), fp)
     };
-    let solver_fingerprint = worker_info.as_ref().map(WireWorkerInfo::cache_fingerprint).unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let (worker_info, solver_fingerprint): (Option<WireWorkerInfo>, String) = {
+        let _ = worker_bin;
+        (None, String::new())
+    };
     Ok(PreparedStudy { primary, rest, inferred_face_warnings, solver_fingerprint, worker_info, body_size_m })
 }
 
@@ -1912,6 +2045,21 @@ impl PreparedStudy {
     /// The materials the bodies solve with, labelled, in order.
     pub(crate) fn body_materials(&self) -> Vec<(String, WireMaterial, bool)> {
         self.bodies().map(|b| (b.adapted.body_name.clone(), b.material.clone(), b.material_from_cad)).collect()
+    }
+
+    /// Multi-body wire payloads for `study` (empty for a single-body study), propagating each
+    /// body's mesh override from `study` so scaled convergence levels reach the worker.
+    pub(crate) fn wire_bodies(&self, study: &FeaStudy) -> Vec<WireBody> {
+        if !study.is_multibody() {
+            return Vec::new();
+        }
+        self.bodies()
+            .enumerate()
+            .map(|(i, b)| {
+                let mesh = study.bodies.get(i).map_or_else(|| b.mesh.clone(), |sb| sb.mesh.clone());
+                b.wire_body_with_mesh(mesh)
+            })
+            .collect()
     }
 }
 
@@ -2130,6 +2278,36 @@ pub(crate) fn solve_prepared(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> std::result::Result<CompletedSolve, SolveFailure> {
+    solve_prepared_inner(prepared, study, worker_bin, cache_dir, bypass_cache, export_volume_vtu, cancel, progress).map(|(done, _)| done)
+}
+
+/// Solve `study` on already prepared geometry requesting the worker's volume `.vtu` and returning
+/// its verified bytes alongside [`CompletedSolve`] so volumetric export never races a follow-up
+/// cache read against concurrent same-job writes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_prepared_volume_vtu(
+    prepared: &PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    bypass_cache: bool,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> std::result::Result<(CompletedSolve, Option<Vec<u8>>), SolveFailure> {
+    solve_prepared_inner(prepared, study, worker_bin, cache_dir, bypass_cache, true, cancel, progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_prepared_inner(
+    prepared: &PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    bypass_cache: bool,
+    export_volume_vtu: bool,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> std::result::Result<(CompletedSolve, Option<Vec<u8>>), SolveFailure> {
     let staleness = prepared.staleness(study);
     let job = WireJob {
         fatigue: study.fatigue.clone(),
@@ -2146,26 +2324,40 @@ pub(crate) fn solve_prepared(
         limits: study.limits.clone(),
         export_volume_vtu,
         analysis: study.analysis.clone(),
-        bodies: if study.is_multibody() { prepared.bodies().map(PreparedBody::wire_body).collect() } else { Vec::new() },
+        bodies: prepared.wire_bodies(study),
         ties: study.ties.clone(),
     };
 
-    let (mut summary, surface_field, cached) =
-        worker::execute_job(&job, &staleness.solve_hash, worker_bin, cache_dir, bypass_cache, cancel, progress)?;
+    let expected_fingerprint = (!prepared.solver_fingerprint.is_empty()).then_some(prepared.solver_fingerprint.as_str());
+    let executed = worker::execute_job_for_fingerprint(
+        &job,
+        &staleness.solve_hash,
+        expected_fingerprint,
+        worker_bin,
+        cache_dir,
+        bypass_cache,
+        cancel,
+        progress,
+    )?;
+    let mut summary = executed.summary;
+    require_complete_strength(&mut summary, study, prepared.bodies());
     add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
-    Ok(CompletedSolve {
-        volume_field,
-        study_id: study.id.clone(),
-        body: prepared.primary.adapted.body_name.clone(),
-        bodies: prepared.body_names(),
-        cached,
-        staleness,
-        inferred_face_warnings: prepared.inferred_face_warnings.clone(),
-        summary,
-        surface_field,
-    })
+    Ok((
+        CompletedSolve {
+            volume_field,
+            study_id: study.id.clone(),
+            body: prepared.primary.adapted.body_name.clone(),
+            bodies: prepared.body_names(),
+            cached: executed.cached,
+            staleness,
+            inferred_face_warnings: prepared.inferred_face_warnings.clone(),
+            summary,
+            surface_field: executed.surface_field,
+        },
+        executed.volume_vtu_bytes,
+    ))
 }
 
 /// Core study pipeline (safe to call off the window thread via [`worker::FeaSolveJob`]).
@@ -2338,14 +2530,6 @@ fn stored_study(cmd: &str, s: &Session, study_id: &str) -> Result<FeaStudy> {
     Ok(study)
 }
 
-/// The output path: the given one, else `<cache>/exports/<study>.<ext>`.
-fn output_path(cmd: &str, out_path: Option<&str>, cache_dir: Option<&str>, study_id: &str, ext: &str) -> Result<std::path::PathBuf> {
-    match out_path {
-        Some(p) => Ok(std::path::PathBuf::from(p)),
-        None => export_vtu::default_export_path(cache_dir, study_id, ext).map_err(|e| EngineError::Other(format!("{cmd}: {e}"))),
-    }
-}
-
 fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimConvergeParams = parse_params(CONVERGE_CMD, p)?;
     if let Some(face) = &params.face_name {
@@ -2463,7 +2647,6 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let study = stored_study(EXPORT_VTU_CMD, s, &params.study_id)?;
     let cache_dir = params.cache_dir.as_deref();
-    let path = output_path(EXPORT_VTU_CMD, params.out_path.as_deref(), cache_dir, &study.id, "vtu")?;
     let doc_json = s.doc.to_json();
     let export = export_vtu::export_study_vtu(
         &doc_json,
@@ -2471,7 +2654,7 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
         default_exchange_tolerance(),
         params.worker_bin.as_deref(),
         cache_dir,
-        Some(&path),
+        params.out_path.as_deref().map(std::path::Path::new),
         params.volumetric,
         None,
         None,
@@ -2513,7 +2696,6 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let cache_dir = params.cache_dir.as_deref();
-    let path = output_path(EXPORT_STL_CMD, params.out_path.as_deref(), cache_dir, &study.id, "stl")?;
     let doc_json = s.doc.to_json();
     let worker_bin = params.worker_bin.as_deref();
     let prepared =
@@ -2523,38 +2705,20 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let volume = done.volume_field.as_ref().ok_or_else(|| {
         bad(EXPORT_STL_CMD, "these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker")
     })?;
-    let export = write_topology_stl(volume, threshold, &study.name, &path).map_err(|e| bad(EXPORT_STL_CMD, e))?;
+    let (data, triangle_count) = export_iso::topology_stl_bytes(volume, threshold, &study.name).map_err(|e| bad(EXPORT_STL_CMD, e))?;
+    let path = exports::publish(cache_dir, params.out_path.as_deref().map(std::path::Path::new), &study.id, &done.staleness.solve_hash, "stl", &data)
+        .map_err(|e| bad(EXPORT_STL_CMD, e))?;
     reply(
         EXPORT_STL_CMD,
         SimExportStlResult {
-            path: export.path.to_string_lossy().into_owned(),
-            triangle_count: export.triangle_count,
-            threshold: export.threshold,
-            bytes: export.bytes,
+            path: path.to_string_lossy().into_owned(),
+            triangle_count,
+            threshold,
+            bytes: data.len(),
             solve_hash: done.staleness.solve_hash,
             param_warnings: Vec::new(),
         },
     )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_topology_stl(
-    volume: &fx_fea_types::WireVolumeField,
-    threshold: f32,
-    label: &str,
-    path: &std::path::Path,
-) -> std::result::Result<export_iso::StlExport, String> {
-    export_iso::export_topology_stl_to_path(volume, threshold, label, path)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn write_topology_stl(
-    _volume: &fx_fea_types::WireVolumeField,
-    _threshold: f32,
-    _label: &str,
-    _path: &std::path::Path,
-) -> std::result::Result<export_iso::StlExport, String> {
-    Err("writing an STL file needs the desktop app".into())
 }
 
 /// Read a PNG screenshot to embed: at most [`report_html::MAX_SCREENSHOT_BYTES`], PNG signature.
@@ -2586,7 +2750,6 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
     let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-    let path = output_path(REPORT_HTML_CMD, params.out_path.as_deref(), cache_dir, &study.id, "html")?;
 
     let doc_json = s.doc.to_json();
     let failed = |fail: SolveFailure| solve_error(REPORT_HTML_CMD, &fail);
@@ -2610,7 +2773,17 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         screenshot_png: screenshot.as_deref(),
     };
     let safety_factor_withheld = report_html::safety_factor_withheld(&input);
-    let bytes = report_html::write_html_report(&input, &path).map_err(|e| EngineError::Other(format!("{REPORT_HTML_CMD}: {e}")))?;
+    let html = report_html::render_html_report(&input);
+    let bytes = html.len();
+    let path = exports::publish(
+        cache_dir,
+        params.out_path.as_deref().map(std::path::Path::new),
+        &study.id,
+        &completed.staleness.solve_hash,
+        "html",
+        html.as_bytes(),
+    )
+    .map_err(|e| EngineError::Other(format!("{REPORT_HTML_CMD}: {e}")))?;
     reply(
         REPORT_HTML_CMD,
         SimReportHtmlResult {
@@ -4798,5 +4971,123 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(started, json!({"job_id": "job-1", "command": "sim.solve", "study_id": "bar", "status": "running"}));
+    }
+
+    /// Older protocol-compatible workers and stale cached results must never expose a partial or
+    /// inflated overall safety factor when a stressed body lacks yield strength (A1/B1/B3).
+    #[test]
+    fn safety_summary_normalization_covers_missing_strength_zero_stress_and_stale_caches() {
+        let base_summary = || -> fx_fea_types::WireResultSummary {
+            serde_json::from_value(json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "job_id": "job-b3",
+                "study_id": "asm",
+                "node_count": 100,
+                "element_count": 40,
+                "dof_count": 300,
+                "equation_count": 270,
+                "factor_entries": 1000,
+                "mesh_volume_m3": 1e-4,
+                "cad_volume_error_rel": 0.0,
+                "min_scaled_jacobian": 0.6,
+                "straightened_edges": 0,
+                "unsnapped_vertices": 0,
+                "max_displacement_m": 1e-5,
+                "max_von_mises_pa": 143.5e6,
+                "min_safety_factor": 1.7423,
+                "applied_force_n": [10000.0, 0.0, 0.0],
+                "reaction_force_n": [-10000.0, 0.0, 0.0],
+                "equilibrium_error_rel": 1e-9,
+                "strain_energy_j": 0.1,
+                "mesh_elapsed_ms": 10,
+                "solve_elapsed_ms": 20,
+                "warnings": []
+            }))
+            .unwrap()
+        };
+        let body = |id: &str, stress: f64, sf: Option<f64>| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 50,
+            element_count: 20,
+            max_displacement_m: 1e-5,
+            max_von_mises_pa: stress,
+            min_safety_factor: sf,
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+
+        // 1. Older worker partial aggregate: stressed second body missing yield withholds overall SF.
+        let mut partial = base_summary();
+        partial.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("AlBar", 105.0e6, None)];
+        assert_eq!(headline_safety_factor(&partial, None), HeadlineSafetyFactor::None);
+        assert_eq!(missing_strength_bodies(&partial), vec!["AlBar"]);
+        normalize_safety_summary(&mut partial, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("AlBar", "AlBar", None)]);
+        assert_eq!(partial.min_safety_factor, None);
+        assert_eq!(partial.warnings.len(), 1);
+        assert!(partial.warnings[0].contains("AlBar"));
+
+        // Idempotent and does not duplicate when a newer worker already emitted its own warning.
+        normalize_safety_summary(&mut partial, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("AlBar", "AlBar", None)]);
+        assert_eq!(partial.warnings.len(), 1);
+        let mut newer_worker = base_summary();
+        newer_worker.min_safety_factor = None;
+        newer_worker.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("AlBar", 105.0e6, None)];
+        newer_worker.warnings.push("Overall safety factor withheld: stressed body `AlBar` has no yield strength.".into());
+        normalize_safety_summary(&mut newer_worker, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("AlBar", "AlBar", None)]);
+        assert_eq!(newer_worker.warnings.len(), 1, "existing worker warning must not be duplicated");
+
+        // 2. Zero-stress body without yield strength does NOT withhold overall SF or emit a warning.
+        let mut zero_stress = base_summary();
+        zero_stress.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("IdleBar", 0.0, None)];
+        assert_eq!(headline_safety_factor(&zero_stress, None), HeadlineSafetyFactor::Value(1.7423));
+        assert!(missing_strength_bodies(&zero_stress).is_empty());
+        normalize_safety_summary(&mut zero_stress, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("IdleBar", "IdleBar", None)]);
+        assert_eq!(zero_stress.min_safety_factor, Some(1.7423));
+        assert!(zero_stress.warnings.is_empty());
+
+        // 3. Reconciles an aggregate that exceeds a weaker body's factor (B1).
+        let mut inflated = base_summary();
+        inflated.min_safety_factor = Some(1.7423);
+        inflated.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("WeakBar", 105.0e6, Some(0.4761))];
+        assert_eq!(headline_safety_factor(&inflated, None), HeadlineSafetyFactor::Value(0.4761));
+        normalize_safety_summary(
+            &mut inflated,
+            &WireAnalysisType::Static,
+            &[("SteelBar", "SteelBar", Some(250e6)), ("WeakBar", "WeakBar", Some(50e6))],
+        );
+        assert_eq!(inflated.min_safety_factor, Some(0.4761));
+
+        // 4. Stale/partial cached static result omitting body_summaries on a multi-body study.
+        let mut missing_breakdown = base_summary();
+        assert!(missing_breakdown.body_summaries.is_empty());
+        normalize_safety_summary(
+            &mut missing_breakdown,
+            &WireAnalysisType::Static,
+            &[("SteelBar", "SteelBar", Some(250e6)), ("AlBar", "AlBar", None)],
+        );
+        assert_eq!(missing_breakdown.min_safety_factor, None);
+        assert!(missing_breakdown.warnings.iter().any(|w| w.contains("AlBar")));
+
+        // 5. Stale cached body carrying a stray min_safety_factor even though yield_pa is None.
+        let mut stale_body_sf = base_summary();
+        stale_body_sf.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("AlBar", 105.0e6, Some(2.5))];
+        normalize_safety_summary(&mut stale_body_sf, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("AlBar", "AlBar", None)]);
+        assert_eq!(stale_body_sf.body_summaries[1].min_safety_factor, None);
+        assert_eq!(stale_body_sf.min_safety_factor, None);
+        assert!(stale_body_sf.warnings.iter().any(|w| w.contains("AlBar")));
+
+        // 6. Non-finite stress or safety factor is treated as incomplete, never finite.
+        let mut nan_stress = base_summary();
+        nan_stress.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("BadBar", f64::NAN, None)];
+        assert_eq!(headline_safety_factor(&nan_stress, None), HeadlineSafetyFactor::None);
+        assert_eq!(missing_strength_bodies(&nan_stress), vec!["BadBar"]);
+        normalize_safety_summary(&mut nan_stress, &WireAnalysisType::Static, &[("SteelBar", "SteelBar", Some(250e6)), ("BadBar", "BadBar", None)]);
+        assert_eq!(nan_stress.min_safety_factor, None);
+
+        // 7. Single-body study without yield strength clears any stray cached factor without warning.
+        let mut single_no_yield = base_summary();
+        normalize_safety_summary(&mut single_no_yield, &WireAnalysisType::Static, &[("Bar", "Bar", None)]);
+        assert_eq!(single_no_yield.min_safety_factor, None);
+        assert!(single_no_yield.warnings.is_empty());
     }
 }

@@ -32,9 +32,9 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 
 use crate::schema::{SimOptimizeParams, SimOptimizeResult};
-use crate::sweep::{SweepParameter, rebuild_errors, record_metrics, sweep_expression, tidy, user_parameter_values};
+use crate::sweep::{SweepParameter, rebuild_errors, record_metrics, solve_for_metrics, sweep_expression, tidy, user_parameter_values};
 use crate::worker::{CancelHandle, SolveFailure};
-use crate::{default_exchange_tolerance, load_studies, prepare_study, solve_error, solve_prepared, validate_path_text, validate_study};
+use crate::{load_studies, solve_error, validate_path_text, validate_study};
 
 /// The optimize command's id.
 pub(crate) const OPTIMIZE_CMD: &str = "sim.optimize";
@@ -102,31 +102,43 @@ pub fn ranks_better(a: &Merit, b: &Merit, maximize: bool) -> bool {
 }
 
 /// The relative violation of `constraints` by `point`'s metrics (`0` when every limit holds). A
-/// limit whose metric the study did not give counts as violated by [`MISSING_METRIC_PENALTY`].
+/// limit whose metric is absent, non-finite or outside its physical domain counts as violated by
+/// [`MISSING_METRIC_PENALTY`].
 #[must_use]
 pub fn constraint_violation(point: &OptimizePoint, constraints: &OptimizeConstraints) -> f64 {
-    let below = |target: f64, value: Option<f64>| match value.filter(|v| v.is_finite()) {
+    let below_positive = |target: f64, value: Option<f64>| match value.filter(|v| v.is_finite() && *v > 0.0) {
         Some(v) => ((target - v) / target.max(1e-6)).max(0.0),
         None => MISSING_METRIC_PENALTY,
     };
-    let above = |limit: f64, floor: f64, value: Option<f64>| match value.filter(|v| v.is_finite()) {
+    let above_non_negative = |limit: f64, floor: f64, value: Option<f64>| match value.filter(|v| v.is_finite() && *v >= 0.0) {
         Some(v) => ((v - limit) / limit.max(floor)).max(0.0),
         None => MISSING_METRIC_PENALTY,
     };
     let mut v = 0.0;
     if let Some(target) = constraints.min_safety_factor {
-        v += below(target, point.min_safety_factor);
+        v += below_positive(target, point.min_safety_factor);
     }
     if let Some(limit) = constraints.max_displacement_m {
-        v += above(limit, 1e-12, point.max_displacement_m);
+        v += above_non_negative(limit, 1e-12, point.max_displacement_m);
     }
     if let Some(limit) = constraints.max_von_mises_pa {
-        v += above(limit, 1e-6, point.max_von_mises_pa);
+        v += above_non_negative(limit, 1e-6, point.max_von_mises_pa);
     }
     if let Some(target) = constraints.min_first_freq_hz {
-        v += below(target, point.first_freq_hz);
+        v += below_positive(target, point.first_freq_hz);
     }
     v
+}
+
+/// Validated objective metric for `point`, failing closed (`None`) when absent, non-finite or
+/// outside the metric's physical domain (mass and first frequency must be positive; displacement
+/// and von Mises stress must be non-negative).
+fn valid_objective_metric(objective: OptimizeObjective, point: &OptimizePoint) -> Option<f64> {
+    let v = objective.metric(point)?;
+    match objective {
+        OptimizeObjective::MinimizeMass | OptimizeObjective::MaximizeFirstFrequency => (v > 0.0).then_some(v),
+        OptimizeObjective::MinimizeDisplacement | OptimizeObjective::MinimizeStress => (v >= 0.0).then_some(v),
+    }
 }
 
 /// Fill `point`'s objective, violation and feasibility from its metrics.
@@ -137,7 +149,7 @@ pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, cons
         point.feasible = false;
         return;
     }
-    point.objective_value = objective.metric(point);
+    point.objective_value = valid_objective_metric(objective, point);
     let mut violation = constraint_violation(point, constraints);
     if point.objective_value.is_none() {
         violation += MISSING_METRIC_PENALTY;
@@ -479,14 +491,11 @@ fn solve_design(
     }
     let doc_json = trial.doc.to_json();
     drop(trial);
-    let solved = prepare_study(&doc_json, &plan.study, default_exchange_tolerance(), worker_bin, cancel).and_then(|prepared| {
-        let completed = solve_prepared(&prepared, &plan.study, worker_bin, cache_dir, false, false, cancel, None)?;
-        Ok((prepared, completed))
-    });
+    let solved = solve_for_metrics(&doc_json, &plan.study, worker_bin, cache_dir, cancel);
     match solved {
-        Ok((prepared, completed)) => {
+        Ok((solve_study, prepared, completed)) => {
             let mut metrics = SweepPoint::new(0.0, "");
-            record_metrics(&mut metrics, &plan.study, &prepared, &completed);
+            record_metrics(&mut metrics, &solve_study, &prepared, &completed);
             let mut point = OptimizePoint::new(iteration, values, expressions);
             point.mass_kg = metrics.mass_kg;
             point.max_displacement_m = metrics.max_displacement_m;
@@ -721,9 +730,38 @@ mod tests {
         let freq = OptimizeConstraints { min_first_freq_hz: Some(100.0), ..Default::default() };
         let (p, _) = analytic(OptimizeObjective::MaximizeFirstFrequency, &freq, |p| p.first_freq_hz = Some(80.0));
         assert!((p.penalty - 0.2).abs() < 1e-12 && p.objective_value == Some(80.0));
-        // A missing objective is infeasible; a failed design carries the failure penalty.
+        // A missing fundamental frequency (e.g. not available unfiltered) is always infeasible.
+        let (p, _) = analytic(OptimizeObjective::MinimizeMass, &freq, |p| p.mass_kg = Some(1.0));
+        assert!(!p.feasible && (p.penalty - 1.0).abs() < 1e-12);
+        let (p, _) = analytic(OptimizeObjective::MaximizeFirstFrequency, &OptimizeConstraints::default(), |p| p.mass_kg = Some(1.0));
+        assert!(!p.feasible && (p.penalty - 1.0).abs() < 1e-12 && p.objective_value.is_none());
+        // A missing objective is infeasible; invalid/non-physical metrics fail closed too.
         let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |_| {});
         assert!(!p.feasible && (p.penalty - 1.0).abs() < 1e-12);
+        let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |p| p.mass_kg = Some(0.0));
+        assert!(!p.feasible && p.objective_value.is_none() && (p.penalty - 1.0).abs() < 1e-12);
+        let (p, _) = analytic(OptimizeObjective::MaximizeFirstFrequency, &OptimizeConstraints::default(), |p| p.first_freq_hz = Some(0.0));
+        assert!(!p.feasible && p.objective_value.is_none() && (p.penalty - 1.0).abs() < 1e-12);
+        let (p, _) = analytic(
+            OptimizeObjective::MinimizeMass,
+            &OptimizeConstraints { max_displacement_m: Some(1e-3), max_von_mises_pa: Some(1e8), ..Default::default() },
+            |p| {
+                p.mass_kg = Some(1.0);
+                p.max_displacement_m = Some(-1e-6);
+                p.max_von_mises_pa = Some(-10.0);
+            },
+        );
+        assert!(!p.feasible && (p.penalty - 2.0).abs() < 1e-12);
+        let (p, _) = analytic(
+            OptimizeObjective::MinimizeMass,
+            &OptimizeConstraints { min_safety_factor: Some(2.0), min_first_freq_hz: Some(100.0), ..Default::default() },
+            |p| {
+                p.mass_kg = Some(1.0);
+                p.min_safety_factor = Some(0.0);
+                p.first_freq_hz = Some(-50.0);
+            },
+        );
+        assert!(!p.feasible && (p.penalty - 2.0).abs() < 1e-12);
         let (p, _) = analytic(OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |p| {
             p.mass_kg = Some(1.0);
             p.error = Some("rebuild failed".into());
@@ -836,6 +874,11 @@ mod tests {
     fn optimize_refuses_hostile_params_without_touching_the_design() {
         let mut s = bar_session();
         s.execute("sim.study.create", &json!({"id": "modal", "name": "Modal", "body": "Bar", "analysis": {"kind": "modal"}})).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "modal-filtered", "name": "Modal Filtered", "body": "Bar", "analysis": {"kind": "modal", "modes": 6, "min_hz": 1200.0}}),
+        )
+        .unwrap();
         let (doc_before, undo_before, dirty_before) = (s.doc.to_json(), s.undo.len(), s.is_dirty());
         let var = |name: &str, min: f64, max: f64| json!({"name": name, "min": min, "max": max});
         let base = json!({"study_id": "bar", "variables": [var("width", 4.0, 20.0)], "worker_bin": NO_WORKER});
@@ -895,6 +938,8 @@ mod tests {
             json!({}),
             json!({"objective": "minimize_stress", "constraints": {"min_safety_factor": 2.0}, "max_evaluations": 8}),
             json!({"study_id": "modal", "objective": "maximize_first_frequency", "constraints": {"min_first_freq_hz": 50.0}}),
+            json!({"study_id": "modal-filtered", "objective": "minimize_mass", "constraints": {"min_first_freq_hz": 1200.0}}),
+            json!({"study_id": "modal-filtered", "objective": "maximize_first_frequency"}),
             json!({"variables": [var("width", 4.0, 20.0), {"name": "len", "min": 50.0, "max": 150.0, "initial": 100.0}]}),
         ] {
             let err = s.execute("sim.optimize", &with(patch)).unwrap_err().to_string();

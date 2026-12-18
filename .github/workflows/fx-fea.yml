@@ -6,11 +6,16 @@ name: SolidCraft FEA Checks
 # "upstream" means any other code, which is what an upstream merge or a seam edit changes):
 #   checks     seam ledger (against tangency-labs/solidcraft main), scripts, skills, layers,
 #              lists, translations (catalogs only)                       always       ~4 min
-#   fea        every FEA crate and engine-app in one build, then the     any code
-#              end-to-end tests against the pinned fea-worker; then
-#              solidcraft-cli, whose command table must have an English
-#              catalog entry for every label (the FEA commands included)
-#   clippy     FEA crates and every upstream crate that carries the seam any code
+#   fea          every FEA crate and engine-app in one build, then the   any code
+#                end-to-end tests against the pinned fea-worker; then
+#                solidcraft-cli, whose command table must have an English
+#                catalog entry for every label (the FEA commands included)
+#   macos-smoke  Apple Silicon macOS bundle smoke check: pinned worker,  any code
+#                genuine GUI SolidCraft-FEA.app packaging + codesign,
+#                sibling discovery, isolated Application Support, real
+#                solve and async cancellation, CLI-only smoke guard
+#                (`bundle-fea-macos.sh` + targeted `end_to_end` gates)
+#   clippy       FEA crates and every upstream crate that carries the seam any code
 #   wasm       `cargo xtask wasm`                                        any code
 #   shared     `cargo xtask shared`, shared crates in scratch workspaces upstream     ~27 min
 #   viewport   viewport/viewport-gpu tests on lavapipe+llvmpipe          upstream     ~8 min
@@ -21,8 +26,8 @@ name: SolidCraft FEA Checks
 #
 # Build caches. rust-cache keeps only third-party crates, never workspace crates, so every job
 # would recompile all of SolidCraft on every run. Two other caches keep them:
-# - fea and ui-egui build and link (tests), so they use sccache, which caches every crate it can
-#   (not test binaries, build scripts or proc macros) under `fx-sccache-<job>-<run>`.
+# - fea, macos-smoke and ui-egui build and link (tests), so they use sccache, which caches every
+#   crate it can (not test binaries, build scripts or proc macros) under `fx-sccache-<job>-<run>`.
 # - clippy and wasm only check (no code generated), which sccache cannot cache, so they keep their
 #   whole build folder under `fx-target-<job>-<run>` with the commit it was built from. The next
 #   run dates every file that commit already had to 2000, so cargo treats those crates as built,
@@ -455,6 +460,160 @@ jobs:
         run: |
           gh cache list -R "$GITHUB_REPOSITORY" --key fx-sccache-fea- --limit 100 --json id,key \
             -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+
+  macos-smoke:
+    name: macOS bundled solver smoke check
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write # deletes this job's older compiler caches
+    env:
+      WORKER_DIR: ${{ github.workspace }}/../fea-worker
+      SCCACHE_DIR: /Users/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 2G
+      RUSTC_WRAPPER: sccache
+      SCCACHE_KEY: fx-sccache-macos-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check out the pinned fea-worker
+        run: |
+          lines="$(grep -Ev '^[[:space:]]*(#|$)' crates/fx-engine-fea/fea-worker.rev || true)"
+          count="$(printf '%s\n' "$lines" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
+          rev="$(printf '%s' "$lines" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [[ "$count" != "1" ]] || ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=crates/fx-engine-fea/fea-worker.rev::expected one 40-character lowercase hex commit SHA on the only non-comment line, found count=$count rev='$rev'"
+            exit 1
+          fi
+          git init -q "$WORKER_DIR"
+          cd "$WORKER_DIR"
+          git remote add origin "$WORKER_URL"
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q --detach FETCH_HEAD
+          actual="$(git rev-parse --verify HEAD)"
+          if [[ "$actual" != "$rev" ]]; then
+            echo "::error file=crates/fx-engine-fea/fea-worker.rev::checked out '$actual', expected '$rev'"
+            exit 1
+          fi
+          git log --oneline -1
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cd "$WORKER_DIR" && (rustup show active-toolchain || rustup toolchain install)
+
+      - name: Cache the cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fx-macos-smoke
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+          restore-keys: fx-sccache-macos-
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        continue-on-error: true
+
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      - name: Build fea-worker (release, locked)
+        run: |
+          cd "$WORKER_DIR"
+          cargo build --locked --release --bin fea-worker
+
+      # Build the genuine desktop `solidcraft` app and `solidcraft-cli` in one invocation so shared
+      # crates compile once with one feature set. `solidcraft-ui-egui` and `solidcraft` build at
+      # opt-level=0 (as the `ui-egui` job does) so Apple Silicon builds them quickly while
+      # `solidcore`, `engine` and `fx-engine-fea` stay cached in sccache at dev's opt-level=1.
+      - name: Build solidcraft app and solidcraft-cli (locked)
+        run: >
+          cargo build --locked
+          --config 'profile.dev.package.solidcraft-ui-egui.opt-level=0'
+          --config 'profile.dev.package.solidcraft.opt-level=0'
+          -p solidcraft --bin solidcraft
+          -p solidcraft-cli --bin solidcraft-cli
+
+      - name: Package, sign and smoke-test SolidCraft-FEA.app
+        run: |
+          ./scripts/bundle-fea-macos.sh \
+            --worker-dir "$WORKER_DIR" \
+            --worker-bin "$WORKER_DIR/target/release/fea-worker" \
+            --app-bin target/debug/solidcraft \
+            --out "$RUNNER_TEMP/SolidCraft-FEA" \
+            --sign \
+            --skip-self-test
+          cat "$RUNNER_TEMP/SolidCraft-FEA/BUNDLE-INFO.txt"
+
+      - name: Verify CLI-only smoke path and GUI app guard
+        run: |
+          if ./scripts/bundle-fea-macos.sh \
+            --worker-dir "$WORKER_DIR" \
+            --worker-bin "$WORKER_DIR/target/release/fea-worker" \
+            --app-bin target/debug/solidcraft-cli \
+            --out "$RUNNER_TEMP/SolidCraft-FEA-reject-cli" \
+            --sign \
+            --skip-self-test; then
+            echo "::error::bundle-fea-macos.sh must refuse to package solidcraft-cli as SolidCraft-FEA.app"
+            exit 1
+          fi
+          ./scripts/bundle-fea-macos.sh \
+            --cli-smoke-only \
+            --worker-dir "$WORKER_DIR" \
+            --worker-bin "$WORKER_DIR/target/release/fea-worker" \
+            --cli-bin target/debug/solidcraft-cli \
+            --out "$RUNNER_TEMP/SolidCraft-FEA-CLI" \
+            --sign \
+            --skip-self-test
+          if [[ -e "$RUNNER_TEMP/SolidCraft-FEA-CLI/SolidCraft-FEA.app" ]]; then
+            echo "::error::--cli-smoke-only must not create SolidCraft-FEA.app"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/SolidCraft-FEA-CLI/BUNDLE-INFO.txt"
+
+      # Reuse the existing end-to-end axial bar and background progress/cancel tests against the
+      # signed fea-worker bundled inside SolidCraft-FEA.app.
+      - name: End-to-end solve and cancel gates against bundled worker
+        env:
+          FX_FEA_WORKER_BIN: ${{ runner.temp }}/SolidCraft-FEA/SolidCraft-FEA.app/Contents/MacOS/fea-worker
+        run: |
+          cargo test --locked -p fx-engine-fea --test end_to_end -- --exact \
+            cad_to_worker_axial_bar_exact_gate \
+            background_command_solve_reports_progress_completes_and_cancels
+
+      - name: Compiler cache statistics
+        if: always()
+        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "built without sccache"; fi
+
+      - name: Save the compiler cache
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ env.SCCACHE_KEY }}
+
+      - name: Delete this job's older compiler caches
+        if: always() && github.ref == 'refs/heads/main' && steps.sccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key fx-sccache-macos- --limit 100 --json id,key \
+            -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" \
+            | while IFS= read -r id; do if [ -n "$id" ]; then gh cache delete -R "$GITHUB_REPOSITORY" "$id"; fi; done
 
   viewport:
     name: Viewport shader and analysis tests

@@ -41,6 +41,93 @@ fn temp_cache_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Parse whitespace-separated finite numeric values inside `<DataArray ... Name="name" ...>...</DataArray>`.
+fn vtu_data_array_f64(xml: &str, name: &str) -> Vec<f64> {
+    let needle = format!("Name=\"{name}\"");
+    let mut rest = xml;
+    while let Some(tag_rel) = rest.find("<DataArray") {
+        let after_tag = &rest[tag_rel + "<DataArray".len()..];
+        let Some(first_ch) = after_tag.chars().next() else {
+            break;
+        };
+        if !first_ch.is_ascii_whitespace() {
+            rest = after_tag;
+            continue;
+        }
+        let tag_end = after_tag.find('>').expect("DataArray open tag end");
+        let attrs = &after_tag[..tag_end];
+        let body_and_rest = &after_tag[tag_end + 1..];
+        let has_name_attr = attrs.match_indices(&needle).any(|(pos, _)| pos == 0 || attrs[..pos].ends_with(|c: char| c.is_ascii_whitespace()));
+        if has_name_attr {
+            assert!(!attrs.trim_end().ends_with('/'), "VTU DataArray `{name}` must not be self-closing");
+            let close_rel = body_and_rest.find("</DataArray>").expect("DataArray close tag");
+            let body = &body_and_rest[..close_rel];
+            assert!(!body.contains('<'), "VTU DataArray `{name}` contains unexpected nested markup");
+            return body
+                .split_whitespace()
+                .map(|tok| {
+                    let v = tok.parse::<f64>().unwrap_or_else(|e| panic!("non-numeric VTU value `{tok}` in `{name}`: {e}"));
+                    assert!(v.is_finite(), "non-finite VTU value `{tok}` in `{name}`");
+                    v
+                })
+                .collect();
+        }
+        rest = body_and_rest;
+    }
+    panic!("VTU missing DataArray `{name}`");
+}
+
+/// Extract the `<td>...</td>` text of the `Safety factor` row in the `<h2>Results</h2>` table.
+/// Panics if the Results heading, table, `<th>Safety factor</th>` row, or `<td>...</td>` cell is
+/// missing, duplicated, empty, or malformed.
+fn html_results_safety_factor_cell(html: &str) -> String {
+    let results_start = html.find("<h2>Results</h2>").expect("HTML report missing `<h2>Results</h2>` section");
+    let after_heading = &html[results_start + "<h2>Results</h2>".len()..];
+    let table_open = after_heading.find("<table").expect("Results section missing `<table>`");
+    let after_table_tag = &after_heading[table_open..];
+    let table_body_start = after_table_tag.find('>').expect("Results `<table>` open tag malformed") + 1;
+    let table_body = &after_table_tag[table_body_start..];
+    let table_end = table_body.find("</table>").expect("Results section missing `</table>`");
+    let table = &table_body[..table_end];
+
+    let mut matched = Vec::new();
+    for raw_row in table.split("<tr>").skip(1) {
+        let row_end = raw_row.find("</tr>").expect("Results table row missing `</tr>`");
+        let row = &raw_row[..row_end];
+        let th_start = row.find("<th>").expect("Results table row missing `<th>`") + "<th>".len();
+        let th_end = th_start + row[th_start..].find("</th>").expect("Results table row missing `</th>`");
+        if row[th_start..th_end].trim() == "Safety factor" {
+            let td_start = row.find("<td>").expect("Safety factor row missing `<td>`") + "<td>".len();
+            let td_end = td_start + row[td_start..].find("</td>").expect("Safety factor row missing `</td>`");
+            matched.push(row[td_start..td_end].trim().to_owned());
+        }
+    }
+    assert_eq!(matched.len(), 1, "expected exactly one `Safety factor` row in Results table, found {}", matched.len());
+    let cell = matched.remove(0);
+    assert!(!cell.is_empty(), "Safety factor cell in Results table must not be empty");
+    cell
+}
+
+/// Parse the leading safety-factor number from the `Safety factor` row in the HTML Results table.
+/// Returns `None` ONLY when the row explicitly reports withheld/unavailable (`WITHHELD` or `—`).
+/// Panics if expected Results table markup is missing or malformed, or if a non-withheld cell is
+/// not a finite positive number.
+fn html_results_safety_factor(html: &str) -> Option<f64> {
+    let raw = html_results_safety_factor_cell(html);
+    let mut cell = raw.as_str();
+    while let Some(rest) = cell.strip_prefix('<') {
+        let close = rest.find('>').expect("malformed inline tag in Safety factor cell");
+        cell = rest[close + 1..].trim_start();
+    }
+    if cell.starts_with("WITHHELD") || cell.starts_with('—') {
+        return None;
+    }
+    let first = cell.split(|c: char| c.is_whitespace() || c == '<' || c == '(').next().expect("missing numeric safety factor token");
+    let sf = first.parse::<f64>().unwrap_or_else(|e| panic!("unexpected non-numeric Safety factor cell `{raw}`: {e}"));
+    assert!(sf.is_finite() && sf > 0.0, "Safety factor cell `{raw}` must be finite and positive");
+    Some(sf)
+}
+
 fn locate_fea_worker() -> PathBuf {
     if let Ok(env_bin) = std::env::var("FX_FEA_WORKER_BIN") {
         let pb = PathBuf::from(env_bin);
@@ -695,11 +782,9 @@ fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
         run(&mut s, "solid.extrude", json!({"distance": 6, "body_name": "Plate"}));
 
         let doc_json = s.doc.to_json();
-        let snap = solidcraft_exchange::snapshot(
-            doc_json.as_bytes(),
-            &Options::default().with_mass(true).with_bodies(vec![BodyName("Plate".into())]),
-        )
-        .expect("snapshot Plate");
+        let snap =
+            solidcraft_exchange::snapshot(doc_json.as_bytes(), &Options::default().with_mass(true).with_bodies(vec![BodyName("Plate".into())]))
+                .expect("snapshot Plate");
         let adapted = adapt_snapshot_body(&snap, Some("Plate")).expect("adapt Plate");
         let hole_face = adapted
             .geometry
@@ -762,9 +847,7 @@ fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
         // 3D finite-thickness (t/d = 0.5) raises mid-plane peak slightly (~34-36 MPa).
         eprintln!(
             "Phase 2C Plate-with-Hole Symmetry + LocalSize (SolidCraft -> fea-worker): elems={} p1_max={:.2} MPa (Peterson 2D ~33.7 MPa) eq_err={:.2e}",
-            res["summary"]["element_count"],
-            p1_max_mpa,
-            eq_err
+            res["summary"]["element_count"], p1_max_mpa, eq_err
         );
         assert!(
             (31.5..=37.5).contains(&p1_max_mpa),
@@ -822,6 +905,9 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
     let xml = std::fs::read_to_string(&vtu_path).unwrap();
     assert_eq!(vtu["bytes"].as_u64().unwrap() as usize, xml.len());
     assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\"") && xml.contains("Name=\"von_mises_avg_pa\"") && xml.contains("Name=\"cad_face_id\""));
+    let vm_vtu = vtu_data_array_f64(&xml, "von_mises_avg_pa");
+    assert!(!vm_vtu.is_empty() && vm_vtu.iter().all(|v| (v - 10e6).abs() / 10e6 < 1e-2), "unexpected bar VTU von_mises_avg_pa");
+    assert_eq!(vtu_data_array_f64("<Field Name=\"x\">99</Field><DataArray Name=\"x\">1.5 2.5</DataArray>", "x"), vec![1.5, 2.5]);
 
     // Default export folder: <cache>/exports/<study>.vtu.
     let vtu_default = run(&mut s, "sim.export.vtu", json!({"study_id": "trust-bar", "worker_bin": wb, "cache_dir": cd}));
@@ -832,9 +918,7 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
     assert_eq!(vol_vtu["volumetric"], true);
     let vol_text = std::fs::read_to_string(vol_vtu["path"].as_str().unwrap()).unwrap();
     assert!(
-        vol_text.contains("<VTKFile type=\"UnstructuredGrid\"")
-            && vol_text.contains("Name=\"von_mises_elem_max_pa\"")
-            && vol_text.contains("24"),
+        vol_text.contains("<VTKFile type=\"UnstructuredGrid\"") && vol_text.contains("Name=\"von_mises_elem_max_pa\"") && vol_text.contains("24"),
         "expected volumetric Tet10 VTU XML"
     );
 
@@ -865,6 +949,120 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
     assert!(s.execute("sim.report.html", &json!({"study_id": "trust-bar", "screenshot_path": bad_shot.to_string_lossy()})).is_err());
     assert!(s.execute("sim.converge", &json!({"study_id": "trust-bar", "probe_point_m": [f64::MAX, 0.0, 0.0]})).is_err());
     assert!(s.execute("sim.export.vtu", &json!({"study_id": "missing"})).is_err());
+
+    // Regression (B1 probe case, retained probe0.05/probe0.075 inputs): probing a lower-stress
+    // spot on an overstressed bent beam tracks the local probe stress, while the headline safety
+    // factor stays equal to the whole-model Fine minimum (< 1.0) in both convergence and HTML.
+    {
+        let mut sp = solidcraft_engine_app::session();
+        sp.param_check = ParamCheck::Strict;
+        run(&mut sp, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+        run(
+            &mut sp,
+            "sim.study.create",
+            json!({
+                "id": "probe-beam",
+                "name": "Beam",
+                "body": "Beam",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+                "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Push", "face_names": ["F1:+x"], "force_n": [0.0, -500.0, 0.0]}]
+            }),
+        );
+        let conv_50 =
+            run(&mut sp, "sim.converge", json!({"study_id": "probe-beam", "probe_point_m": [0.05, 0.01, 0.005], "worker_bin": wb, "cache_dir": cd}));
+        let conv_75 =
+            run(&mut sp, "sim.converge", json!({"study_id": "probe-beam", "probe_point_m": [0.075, 0.01, 0.005], "worker_bin": wb, "cache_dir": cd}));
+        let fine_sf_50 = conv_50["fine_summary"]["min_safety_factor"].as_f64().expect("fine min_safety_factor at 50 mm");
+        let fine_sf_75 = conv_75["fine_summary"]["min_safety_factor"].as_f64().expect("fine min_safety_factor at 75 mm");
+        assert!(fine_sf_50 < 1.0 && (fine_sf_50 - fine_sf_75).abs() < 1e-9, "same Fine solve: {fine_sf_50} vs {fine_sf_75}");
+        for (label, conv_p, fine_sf) in [("50 mm", &conv_50, fine_sf_50), ("75 mm", &conv_75, fine_sf_75)] {
+            let rep_p = &conv_p["report"];
+            assert_eq!(rep_p["verdict"], "converged", "probe {label} should converge: {rep_p}");
+            assert_eq!(rep_p["safety_factor_withheld"], false, "probe {label} must not withhold SF: {rep_p}");
+            let rep_sf = rep_p["safety_factor"].as_f64().expect("probe report safety_factor");
+            assert!(
+                (rep_sf - fine_sf).abs() < 1e-6 && rep_sf < 1.0,
+                "probe {label} headline safety factor {rep_sf} must equal whole-model Fine minimum {fine_sf}"
+            );
+        }
+        let tracked_50 = conv_50["report"]["levels"][2]["tracked_von_mises_pa"].as_f64().unwrap();
+        let tracked_75 = conv_75["report"]["levels"][2]["tracked_von_mises_pa"].as_f64().unwrap();
+        let fine_peak = conv_75["fine_summary"]["max_von_mises_pa"].as_f64().unwrap();
+        assert!(
+            tracked_75 < tracked_50 && tracked_50 < 0.7 * fine_peak,
+            "probes must still track local stresses ({tracked_75:.1} < {tracked_50:.1} < {fine_peak:.1} Pa)"
+        );
+
+        // Render the actual probed convergence report (75 mm probe) to HTML and confirm it shows
+        // the probed target while keeping the whole-model Fine minimum safety factor (< 1.0), not
+        // the higher local probe factor.
+        let probe_study = fx_engine_fea::load_studies(&sp.doc).studies.into_iter().find(|st| st.id == "probe-beam").unwrap();
+        let (probed_conv_report, probed_fine) = fx_engine_fea::converge::run_convergence_study(
+            &sp.doc.to_json(),
+            &probe_study,
+            fx_engine_fea::default_exchange_tolerance(),
+            Some(&wb),
+            Some(&cd),
+            None,
+            Some([0.075, 0.01, 0.005]),
+            None,
+            None,
+        )
+        .expect("probed convergence study for HTML render");
+        let tracked_label = probed_conv_report.tracked_target.as_deref().expect("probed convergence tracked_target");
+        assert!(tracked_label.contains("75"), "expected 75 mm probe target, got `{tracked_label}`");
+        let probed_input = fx_engine_fea::report_html::HtmlReportInput {
+            solidcraft_version: fx_engine_fea::SOLIDCRAFT_VERSION,
+            worker_info: None,
+            study: &probe_study,
+            material: &probe_study.material,
+            material_from_cad: false,
+            completed: &probed_fine,
+            body_materials: &[],
+            convergence: Some(&probed_conv_report),
+            screenshot_png: None,
+        };
+        assert!(!fx_engine_fea::report_html::safety_factor_withheld(&probed_input));
+        let probed_rendered_html = fx_engine_fea::report_html::render_html_report(&probed_input);
+        assert!(
+            probed_rendered_html.contains(&format!("Tracked: {}", fx_engine_fea::report_html::html_escape(tracked_label)))
+                && !probed_rendered_html.contains("Tracked: global peak von Mises"),
+            "probed convergence HTML must render the probed target `{tracked_label}`"
+        );
+        let probed_html_sf = html_results_safety_factor(&probed_rendered_html).expect("probed convergence HTML headline safety factor");
+        let local_probe_sf = 250e6 / tracked_75;
+        assert!(
+            (probed_html_sf - fine_sf_75).abs() < 1e-3 && probed_html_sf < 1.0 && local_probe_sf > 1.0,
+            "probed HTML headline safety factor {probed_html_sf} must match whole-model Fine minimum {fine_sf_75}, not local probe {local_probe_sf}"
+        );
+
+        // Also check the CLI HTML report path and confirm malformed Results markup fails loudly.
+        let probe_html_path = cache_dir.join("out").join("probe_beam.html");
+        let probe_rep = run(
+            &mut sp,
+            "sim.report.html",
+            json!({"study_id": "probe-beam", "out_path": probe_html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(probe_rep["safety_factor_withheld"], false);
+        let probe_html = std::fs::read_to_string(&probe_html_path).unwrap();
+        let html_sf = html_results_safety_factor(&probe_html).expect("CLI probe beam HTML headline safety factor");
+        assert!(
+            (html_sf - fine_sf_75).abs() < 1e-3 && html_sf < 1.0,
+            "CLI probe beam HTML headline safety factor {html_sf} must match Fine minimum {fine_sf_75}"
+        );
+        for bad_html in [
+            "<html><body>No results section</body></html>",
+            "<h2>Results</h2><table><tr><th>Peak von Mises</th><td>10 MPa</td></tr></table>",
+            "<h2>Results</h2><table><tr><th>Safety factor</th><td>not-a-number</td></tr></table>",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| html_results_safety_factor(bad_html)).is_err(),
+                "malformed/missing Results HTML must fail parsing: {bad_html}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -1045,7 +1243,10 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     assert_eq!(modes.len(), 6);
     let f1 = modes[0]["frequency_hz"].as_f64().unwrap();
     let f1_err = ((f1 - f1_cantilever) / f1_cantilever).abs();
-    eprintln!("Phase 3A Cantilever Modal (SolidCraft -> fea-worker): f1={f1:.3} Hz (Euler-Bernoulli {f1_cantilever:.3} Hz, err={:.3}%)", f1_err * 100.0);
+    eprintln!(
+        "Phase 3A Cantilever Modal (SolidCraft -> fea-worker): f1={f1:.3} Hz (Euler-Bernoulli {f1_cantilever:.3} Hz, err={:.3}%)",
+        f1_err * 100.0
+    );
     assert!(f1_err < 0.02, "cantilever mode 1 error > 2%: {:.2}%", f1_err * 100.0);
 
     // Multi-frame FXSF v2 surface field has all 6 frames.
@@ -1059,13 +1260,21 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
 
     // Modal HTML report and multi-mode VTU export.
     let html_path = cache_dir.join("modal_cantilever.html");
-    let rep = run(&mut s, "sim.report.html", json!({"study_id": "modal-cantilever", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let rep = run(
+        &mut s,
+        "sim.report.html",
+        json!({"study_id": "modal-cantilever", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+    );
     assert_eq!(rep["safety_factor_withheld"], false);
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("Modal") && html.contains("Hz") && html.contains("<svg"), "modal HTML report missing modal section/chart");
 
     let vtu_path = cache_dir.join("modal_cantilever.vtu");
-    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "modal-cantilever", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let vtu = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "modal-cantilever", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+    );
     assert_eq!(vtu["volumetric"], false);
     let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
     assert!(vtu_xml.contains("Mode_1_Shape") && vtu_xml.contains("Mode_6_Shape"), "modal surface VTU missing mode shape arrays");
@@ -1096,7 +1305,10 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     }
     let f7 = free_modes[6]["frequency_hz"].as_f64().unwrap();
     let f7_err = ((f7 - f1_free_free) / f1_free_free).abs();
-    eprintln!("Phase 3A Free-Free Modal (SolidCraft -> fea-worker): 6 rigid-body modes + f7={f7:.2} Hz (Euler-Bernoulli {f1_free_free:.2} Hz, err={:.2}%)", f7_err * 100.0);
+    eprintln!(
+        "Phase 3A Free-Free Modal (SolidCraft -> fea-worker): 6 rigid-body modes + f7={f7:.2} Hz (Euler-Bernoulli {f1_free_free:.2} Hz, err={:.2}%)",
+        f7_err * 100.0
+    );
     assert!(f7_err < 0.02, "free-free 1st elastic mode error > 2%: {:.2}%", f7_err * 100.0);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
@@ -1140,15 +1352,9 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     assert_eq!(modes.len(), 4);
     let blf1 = modes[0]["load_factor"].as_f64().unwrap();
     let blf_err = ((blf1 - expected_blf) / expected_blf).abs();
-    eprintln!(
-        "Phase 3B Euler Column Buckling (SolidCraft -> fea-worker): BLF1={blf1:.4} (Euler {expected_blf:.4}, err={:.3}%)",
-        blf_err * 100.0
-    );
+    eprintln!("Phase 3B Euler Column Buckling (SolidCraft -> fea-worker): BLF1={blf1:.4} (Euler {expected_blf:.4}, err={:.3}%)", blf_err * 100.0);
     assert!(blf_err < 0.02, "Euler column BLF1 error > 2%: {:.2}%", blf_err * 100.0);
-    assert!(
-        buckle["conservative_warning"].as_str().is_some_and(|w| !w.is_empty()),
-        "buckling summary must carry conservative upper-bound warning"
-    );
+    assert!(buckle["conservative_warning"].as_str().is_some_and(|w| !w.is_empty()), "buckling summary must carry conservative upper-bound warning");
 
     // Multi-frame FXSF v2 surface field has 4 buckling mode frames.
     let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
@@ -1160,14 +1366,19 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
 
     // Buckling HTML report (conservative banner + SVG chart) & multi-mode VTU export.
     let html_path = cache_dir.join("euler_buckling.html");
-    let rep = run(&mut s, "sim.report.html", json!({"study_id": "euler-column", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let rep = run(
+        &mut s,
+        "sim.report.html",
+        json!({"study_id": "euler-column", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+    );
     assert_eq!(rep["safety_factor_withheld"], false);
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("Linear Buckling") || html.contains("buckling"), "HTML report missing buckling section");
     assert!(html.contains("upper bound") && html.contains("<svg"), "HTML report missing conservative warning or SVG chart");
 
     let vtu_path = cache_dir.join("euler_buckling.vtu");
-    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "euler-column", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let vtu =
+        run(&mut s, "sim.export.vtu", json!({"study_id": "euler-column", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
     assert_eq!(vtu["volumetric"], false);
     let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
     assert!(vtu_xml.contains("Mode_1_Shape") && vtu_xml.contains("Mode_4_Shape"), "buckling VTU missing mode shape arrays");
@@ -1192,7 +1403,10 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     assert!(tb["modes"].as_array().unwrap().is_empty(), "tension column should have 0 positive buckling modes");
     let neg0 = tb["negative_load_factors"][0].as_f64().unwrap();
     let neg_err = ((neg0 + expected_blf) / expected_blf).abs();
-    eprintln!("Phase 3B Tension Column Reversal (SolidCraft -> fea-worker): neg_BLF1={neg0:.4} (expected -{expected_blf:.4}, err={:.3}%)", neg_err * 100.0);
+    eprintln!(
+        "Phase 3B Tension Column Reversal (SolidCraft -> fea-worker): neg_BLF1={neg0:.4} (expected -{expected_blf:.4}, err={:.3}%)",
+        neg_err * 100.0
+    );
     assert!(neg_err < 0.02, "tension negative BLF1 error > 2%: {:.2}%", neg_err * 100.0);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
@@ -1426,6 +1640,305 @@ fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
         assert!(drift < 1e-6, "reordered/renamed assembly solve drifted by {drift:.2e}");
     }
 
+    // --- Gate 4a (B1 + B2, retained clamped assembly.input.json): per-body mesh overrides refine
+    // across levels, the Fine summary reports the weakest body, the clamped Poisson corner
+    // singularity withholds the convergence safety factor, and the single-solve HTML report shows
+    // the weakest-body factor ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "AlBar"}));
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let weak_mat = json!({"name": "Test material", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 50e6});
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "pair-bar",
+                "name": "Series Bar",
+                "bodies": [
+                    {
+                        "key": {"definition": "SteelBar", "occurrence_path": []},
+                        "label": "SteelBar",
+                        "use_cad_material": false,
+                        "material": steel,
+                        "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 80000}
+                    },
+                    {
+                        "key": {"definition": "AlBar", "occurrence_path": []},
+                        "label": "AlBar",
+                        "use_cad_material": false,
+                        "material": weak_mat,
+                        "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000}
+                    }
+                ],
+                "constraints": [{"kind": "fixed", "name": "Wall", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [10000.0, 0.0, 0.0]}],
+                "ties": [{"name": "Joint", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}]
+            }),
+        );
+
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "pair-bar", "worker_bin": wb, "cache_dir": cd}));
+        let report = &conv["report"];
+        let levels = report["levels"].as_array().expect("convergence levels");
+        assert_eq!(levels.len(), 3);
+        let elems: Vec<u64> = levels.iter().map(|l| l["element_count"].as_u64().unwrap()).collect();
+        let nodes: Vec<u64> = levels.iter().map(|l| l["node_count"].as_u64().unwrap()).collect();
+        let hashes: Vec<&str> = levels.iter().map(|l| l["solve_hash"].as_str().unwrap()).collect();
+        assert!(elems[0] < elems[1] && elems[1] < elems[2], "per-body mesh overrides must actually refine elements: {elems:?}");
+        assert!(nodes[0] < nodes[1] && nodes[1] < nodes[2], "per-body mesh overrides must actually refine nodes: {nodes:?}");
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2], "levels must produce distinct solves: {hashes:?}");
+
+        let fine_summary = &conv["fine_summary"];
+        let body_summaries = fine_summary["body_summaries"].as_array().expect("fine body_summaries");
+        assert_eq!(body_summaries.len(), 2);
+        let steel_sf = body_summaries[0]["min_safety_factor"].as_f64().expect("SteelBar SF");
+        let weak_sf = body_summaries[1]["min_safety_factor"].as_f64().expect("AlBar SF");
+        let fine_min_sf = fine_summary["min_safety_factor"].as_f64().expect("fine assembly min_safety_factor");
+        assert!(steel_sf > 1.0 && weak_sf < 1.0, "expected SteelBar > 1 ({steel_sf}) and weak AlBar < 1 ({weak_sf})");
+        assert!((fine_min_sf - weak_sf.min(steel_sf)).abs() < 1e-6, "fine min SF {fine_min_sf} must match weakest body {weak_sf}");
+
+        // With realistic Poisson ratios + Fixed wall, per-body refinement reveals the true 3D
+        // clamped-corner singularity (stress climbs persistently while displacement settles), so
+        // convergence properly withholds the safety factor.
+        assert_eq!(report["verdict"], "probably_singular", "clamped Poisson corner should flag probably_singular: {report}");
+        assert_eq!(report["safety_factor_withheld"], true, "singular clamped assembly must withhold SF: {report}");
+        assert!(report["safety_factor"].is_null(), "withheld convergence safety_factor must be null: {report}");
+
+        let pair_conv_html_path = cache_dir.join("pair_bar_conv.html");
+        let conv_html_res = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "pair-bar", "out_path": pair_conv_html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(conv_html_res["safety_factor_withheld"], true);
+        let pair_conv_html = std::fs::read_to_string(&pair_conv_html_path).unwrap();
+        assert_eq!(html_results_safety_factor(&pair_conv_html), None);
+        assert!(html_results_safety_factor_cell(&pair_conv_html).contains("WITHHELD"), "singular convergence HTML Results row must say WITHHELD");
+
+        // Without convergence, the clamped assembly single-solve HTML report shows the weakest body
+        // (AlBar < 1), never the first body (SteelBar > 1).
+        let single_solve = run(&mut s, "sim.solve", json!({"study_id": "pair-bar", "worker_bin": wb, "cache_dir": cd}));
+        let single_bodies = single_solve["summary"]["body_summaries"].as_array().expect("single-solve body_summaries");
+        let single_steel_sf = single_bodies[0]["min_safety_factor"].as_f64().expect("single-solve SteelBar SF");
+        let single_weak_sf = single_bodies[1]["min_safety_factor"].as_f64().expect("single-solve AlBar SF");
+        let single_min_sf = single_solve["summary"]["min_safety_factor"].as_f64().expect("single-solve min SF");
+        assert!(single_steel_sf > 1.0 && single_weak_sf < 1.0 && (single_min_sf - single_weak_sf).abs() < 1e-6);
+        let pair_single_html_path = cache_dir.join("pair_bar_single.html");
+        let single_html_res = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "pair-bar", "out_path": pair_single_html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(single_html_res["safety_factor_withheld"], false);
+        let pair_single_html = std::fs::read_to_string(&pair_single_html_path).unwrap();
+        let single_html_sf = html_results_safety_factor(&pair_single_html).expect("single-solve assembly HTML SF");
+        assert!(
+            (single_html_sf - single_min_sf).abs() < 1e-3 && single_html_sf < 1.0,
+            "single-solve HTML SF {single_html_sf} must match weakest body {single_min_sf}, not first body {single_steel_sf}"
+        );
+    }
+
+    // --- Gate 4b (B1 + B2 smooth assembly): zero-Poisson two-material series bar has no corner
+    // singularity, refines across per-body mesh overrides, converges cleanly, and unconditionally
+    // reports the Fine weakest-body safety factor (< 1.0) in both convergence and HTML ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "AlBar"}));
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let weak_mat = json!({"name": "WeakAl", "young_pa": 70e9, "poisson": 0.0, "density_kg_m3": 2700.0, "yield_pa": 50e6});
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "smooth-pair-bar",
+                "name": "Smooth Series Bar",
+                "bodies": [
+                    {
+                        "key": {"definition": "SteelBar", "occurrence_path": []},
+                        "label": "SteelBar",
+                        "use_cad_material": false,
+                        "material": steel,
+                        "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 80000}
+                    },
+                    {
+                        "key": {"definition": "AlBar", "occurrence_path": []},
+                        "label": "AlBar",
+                        "use_cad_material": false,
+                        "material": weak_mat,
+                        "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000}
+                    }
+                ],
+                "constraints": [{"kind": "fixed", "name": "Wall", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [10000.0, 0.0, 0.0]}],
+                "ties": [{"name": "Joint", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}]
+            }),
+        );
+
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "smooth-pair-bar", "worker_bin": wb, "cache_dir": cd}));
+        let report = &conv["report"];
+        let levels = report["levels"].as_array().expect("smooth convergence levels");
+        assert_eq!(levels.len(), 3);
+        let elems: Vec<u64> = levels.iter().map(|l| l["element_count"].as_u64().unwrap()).collect();
+        let nodes: Vec<u64> = levels.iter().map(|l| l["node_count"].as_u64().unwrap()).collect();
+        let hashes: Vec<&str> = levels.iter().map(|l| l["solve_hash"].as_str().unwrap()).collect();
+        assert!(elems[0] < elems[1] && elems[1] < elems[2], "smooth per-body mesh overrides must refine elements: {elems:?}");
+        assert!(nodes[0] < nodes[1] && nodes[1] < nodes[2], "smooth per-body mesh overrides must refine nodes: {nodes:?}");
+        assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2], "smooth levels must be distinct: {hashes:?}");
+
+        let fine_summary = &conv["fine_summary"];
+        let body_summaries = fine_summary["body_summaries"].as_array().expect("smooth fine body_summaries");
+        assert_eq!(body_summaries.len(), 2);
+        let steel_sf = body_summaries[0]["min_safety_factor"].as_f64().expect("smooth SteelBar SF");
+        let weak_sf = body_summaries[1]["min_safety_factor"].as_f64().expect("smooth AlBar SF");
+        let fine_min_sf = fine_summary["min_safety_factor"].as_f64().expect("smooth fine assembly min_safety_factor");
+        assert!(steel_sf > 2.0 && weak_sf < 1.0, "expected SteelBar ~2.5 ({steel_sf}) and weak AlBar ~0.5 ({weak_sf})");
+        assert!((fine_min_sf - weak_sf.min(steel_sf)).abs() < 1e-6, "fine min SF {fine_min_sf} must match weakest body {weak_sf}");
+        assert_eq!(report["verdict"], "converged", "smooth series bar must converge cleanly: {report}");
+        assert_eq!(report["safety_factor_withheld"], false, "smooth series bar must not withhold SF: {report}");
+        let report_sf = report["safety_factor"].as_f64().expect("smooth convergence headline safety_factor");
+        assert!(
+            (report_sf - fine_min_sf).abs() < 1e-6 && report_sf < 1.0,
+            "smooth convergence headline SF {report_sf} must equal Fine weakest body {fine_min_sf}, not first body {steel_sf}"
+        );
+
+        let smooth_html_path = cache_dir.join("smooth_pair_bar.html");
+        let html_res = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "smooth-pair-bar", "out_path": smooth_html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(html_res["safety_factor_withheld"], false);
+        let smooth_html = std::fs::read_to_string(&smooth_html_path).unwrap();
+        let html_sf = html_results_safety_factor(&smooth_html).expect("smooth pair HTML Results safety factor");
+        assert!(
+            (html_sf - fine_min_sf).abs() < 1e-3 && html_sf < 1.0,
+            "smooth HTML headline safety factor {html_sf} must match Fine weakest body {fine_min_sf}, not first body {steel_sf}"
+        );
+    }
+
+    // --- Gate 5 (B3, retained missing.input.json): missing yield strength on a stressed body
+    // withholds the aggregate assembly safety factor across solve, HTML, sweep and optimize ---
+    {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        run(&mut s, "parameters.add", json!({"name": "bar_w", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": "bar_w", "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"}));
+        run(&mut s, "solid.box", json!({"length": 50, "width": "bar_w", "height": 10, "corner": [50, 0, 0], "body_name": "AlBar"}));
+
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let no_yield = json!({"name": "Test material", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0});
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "pair-missing-yield",
+                "name": "Series Bar Missing Yield",
+                "bodies": [
+                    {
+                        "key": {"definition": "SteelBar", "occurrence_path": []},
+                        "label": "SteelBar",
+                        "use_cad_material": false,
+                        "material": steel,
+                        "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 80000}
+                    },
+                    {
+                        "key": {"definition": "AlBar", "occurrence_path": []},
+                        "label": "AlBar",
+                        "use_cad_material": false,
+                        "material": no_yield,
+                        "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000}
+                    }
+                ],
+                "constraints": [{"kind": "fixed", "name": "Wall", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [10000.0, 0.0, 0.0]}],
+                "ties": [{"name": "Joint", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}]
+            }),
+        );
+
+        let res = run(&mut s, "sim.solve", json!({"study_id": "pair-missing-yield", "worker_bin": wb, "cache_dir": cd}));
+        let summary = &res["summary"];
+        let body_summaries = summary["body_summaries"].as_array().expect("missing-yield body_summaries");
+        assert_eq!(body_summaries.len(), 2);
+        assert!(body_summaries[0]["min_safety_factor"].as_f64().is_some_and(|sf| sf > 1.0), "SteelBar keeps its own factor: {body_summaries:?}");
+        assert!(body_summaries[1]["max_von_mises_pa"].as_f64().unwrap() > 1e6, "AlBar must be stressed: {body_summaries:?}");
+        assert!(body_summaries[1]["min_safety_factor"].is_null(), "AlBar has no yield strength: {body_summaries:?}");
+        assert!(
+            summary["min_safety_factor"].is_null(),
+            "aggregate assembly min_safety_factor must be null when stressed body AlBar has no yield strength: {summary}"
+        );
+        let warnings: Vec<&str> = summary["warnings"].as_array().expect("warnings").iter().filter_map(Value::as_str).collect();
+        assert!(
+            warnings.iter().any(|w| {
+                let lower = w.to_ascii_lowercase();
+                lower.contains("albar") && (lower.contains("yield") || lower.contains("strength") || lower.contains("safety"))
+            }),
+            "expected warning naming stressed body AlBar with missing strength: {warnings:?}"
+        );
+
+        let missing_html_path = cache_dir.join("pair_missing_yield.html");
+        run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "pair-missing-yield", "out_path": missing_html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
+        let missing_html = std::fs::read_to_string(&missing_html_path).unwrap();
+        assert_eq!(
+            html_results_safety_factor(&missing_html),
+            None,
+            "HTML report must not show a numeric overall safety factor when a stressed body lacks yield strength"
+        );
+        let missing_cell = html_results_safety_factor_cell(&missing_html);
+        assert!(
+            missing_cell.contains("missing yield strength") && missing_cell.contains("AlBar"),
+            "HTML Safety factor cell must explain missing yield strength for AlBar, got `{missing_cell}`"
+        );
+
+        // Sweeping the missing-yield assembly must never leak SteelBar's partial safety factor.
+        let sweep_res = run(
+            &mut s,
+            "sim.sweep",
+            json!({"study_id": "pair-missing-yield", "parameter": "bar_w", "values": [8.0, 12.0], "worker_bin": wb, "cache_dir": cd}),
+        );
+        let sweep_pts = sweep_res["report"]["points"].as_array().expect("missing-yield sweep points");
+        assert_eq!(sweep_pts.len(), 2);
+        for pt in sweep_pts {
+            assert!(pt["error"].is_null(), "missing-yield sweep point failed: {pt}");
+            assert!(pt["max_von_mises_pa"].as_f64().is_some_and(|v| v > 1e6), "missing stress: {pt}");
+            assert!(pt["mass_kg"].as_f64().is_some_and(|m| m > 0.0), "missing mass: {pt}");
+            assert!(pt["min_safety_factor"].is_null(), "sweep must withhold incomplete assembly safety factor: {pt}");
+        }
+
+        // Optimizing with a min_safety_factor limit must treat every missing-yield design as
+        // infeasible instead of using SteelBar's partial factor.
+        let opt_res = run(
+            &mut s,
+            "sim.optimize",
+            json!({
+                "study_id": "pair-missing-yield",
+                "variables": [{"name": "bar_w", "min": 8.0, "max": 12.0}],
+                "objective": "minimize_mass",
+                "constraints": {"min_safety_factor": 1.0},
+                "max_evaluations": 3,
+                "worker_bin": wb,
+                "cache_dir": cd
+            }),
+        );
+        let opt_evals = opt_res["report"]["evaluations"].as_array().expect("missing-yield opt evals");
+        assert_eq!(opt_evals.len(), 3);
+        for pt in opt_evals {
+            assert!(pt["error"].is_null(), "missing-yield opt point failed: {pt}");
+            assert!(pt["min_safety_factor"].is_null(), "optimizer must withhold incomplete assembly SF: {pt}");
+            assert_eq!(pt["feasible"], false, "missing-yield design must be infeasible under min_safety_factor: {pt}");
+            assert!(pt["penalty"].as_f64().is_some_and(|p| p >= 1.0), "missing SF must add full violation penalty: {pt}");
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -1477,7 +1990,9 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
         let q_max = th["max_heat_flux_w_m2"].as_f64().unwrap();
         let q_in = th["total_heat_in_w"].as_f64().unwrap();
         let bal = th["heat_balance_error_rel"].as_f64().unwrap();
-        eprintln!("Phase 3D 1D Conduction (SolidCraft -> fea-worker): T=[{t_min:.4}, {t_max:.4}] C, q_max={q_max:.2} W/m^2, Q_in={q_in:.6} W, bal={bal:.2e}");
+        eprintln!(
+            "Phase 3D 1D Conduction (SolidCraft -> fea-worker): T=[{t_min:.4}, {t_max:.4}] C, q_max={q_max:.2} W/m^2, Q_in={q_in:.6} W, bal={bal:.2e}"
+        );
         assert!((t_min - 20.0).abs() < 1e-4 && (t_max - 100.0).abs() < 1e-4);
         assert!(((q_max - 40_000.0) / 40_000.0).abs() < 0.001, "expected q'' = 40,000 W/m^2, got {q_max}");
         assert!(((q_in - 4.0) / 4.0).abs() < 0.001, "expected Q = 4.0 W, got {q_in}");
@@ -1495,9 +2010,16 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
 
         // Thermal HTML report and both surface & volumetric VTU exports.
         let html_path = cache_dir.join("thermal_slab.html");
-        run(&mut s, "sim.report.html", json!({"study_id": "thermal-slab", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "thermal-slab", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
         let html = std::fs::read_to_string(&html_path).unwrap();
-        assert!(html.contains("<h2>Thermal Results</h2>") && html.contains("100 °C") && html.contains("20 °C"), "thermal HTML missing thermal results");
+        assert!(
+            html.contains("<h2>Thermal Results</h2>") && html.contains("100 °C") && html.contains("20 °C"),
+            "thermal HTML missing thermal results"
+        );
 
         let surf_vtu = cache_dir.join("thermal_slab_surf.vtu");
         run(&mut s, "sim.export.vtu", json!({"study_id": "thermal-slab", "out_path": surf_vtu.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
@@ -1505,7 +2027,11 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
         assert!(surf_xml.contains("Temperature_C") && surf_xml.contains("HeatFlux_W_m2"), "surface thermal VTU missing thermal arrays");
 
         let vol_vtu = cache_dir.join("thermal_slab_vol.vtu");
-        run(&mut s, "sim.export.vtu", json!({"study_id": "thermal-slab", "out_path": vol_vtu.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}));
+        run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": "thermal-slab", "out_path": vol_vtu.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}),
+        );
         let vol_xml = std::fs::read_to_string(&vol_vtu).unwrap();
         assert!(vol_xml.contains("Temperature_C") && vol_xml.contains("HeatFlux_W_m2"), "volumetric thermal VTU missing thermal arrays");
 
@@ -1620,9 +2146,16 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
 
         // Coupled HTML report includes BOTH Thermal Results and Static Stress / Safety Factor.
         let html_path = cache_dir.join("constrained_ts.html");
-        run(&mut s, "sim.report.html", json!({"study_id": "constrained-ts", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "constrained-ts", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
         let html = std::fs::read_to_string(&html_path).unwrap();
-        assert!(html.contains("<h2>Thermal Results</h2>") && html.contains("120 °C") && html.contains("240 MPa"), "coupled HTML missing thermal or stress values");
+        assert!(
+            html.contains("<h2>Thermal Results</h2>") && html.contains("120 °C") && html.contains("240 MPa"),
+            "coupled HTML missing thermal or stress values"
+        );
     }
 
     // --- Gate 5: Multi-Body Tied Thermal Conduction (Steel k=50 tied to Copper k=385) ---
@@ -1663,7 +2196,11 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
 
         let sug = run(&mut s, "sim.ties.suggest", json!({"study_id": "tied-thermal", "tolerance_mm": 0.1, "worker_bin": wb}));
         let s0 = &sug["suggestions"].as_array().expect("suggestions")[0];
-        run(&mut s, "sim.study.update", json!({"id": "tied-thermal", "ties": [{"name": "ThermalBond", "main": [s0["main"]], "secondary": [s0["secondary"]]}]}));
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({"id": "tied-thermal", "ties": [{"name": "ThermalBond", "main": [s0["main"]], "secondary": [s0["secondary"]]}]}),
+        );
 
         let res = run(&mut s, "sim.solve", json!({"study_id": "tied-thermal", "worker_bin": wb, "cache_dir": cd}));
         let bs = res["summary"]["body_summaries"].as_array().expect("body_summaries");
@@ -1819,7 +2356,11 @@ fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
         );
         let sres = run(&mut s, "sim.solve", json!({"study_id": "contact-sep", "worker_bin": wb, "cache_dir": cd}));
         let sc0 = &sres["summary"]["nonlinear"]["contacts"][0];
-        eprintln!("Phase 4A Contact Separation (SolidCraft -> fea-worker): normal_force={:.3e} N, closed={}", sc0["normal_force_n"].as_f64().unwrap(), sc0["closed_nodes"]);
+        eprintln!(
+            "Phase 4A Contact Separation (SolidCraft -> fea-worker): normal_force={:.3e} N, closed={}",
+            sc0["normal_force_n"].as_f64().unwrap(),
+            sc0["closed_nodes"]
+        );
         assert_eq!(sc0["closed_nodes"].as_u64().unwrap(), 0);
         assert!(sc0["normal_force_n"].as_f64().unwrap().abs() < 1e-3);
     }
@@ -1935,7 +2476,11 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
         // tau = rho * c_p * V / (h * A) = 114.986667 s -> T(120) = 20 + 80 * exp(-120 / tau) = 48.17478 C.
         let exact_t = 48.17478_f64;
         let err = ((t_end - exact_t) / exact_t).abs();
-        eprintln!("Phase 4C Transient Cooling (SolidCraft -> fea-worker): T(120s)={t_end:.4} C (exact {exact_t:.4} C, err={:.3}%), steps={}", err * 100.0, tt["step_count"]);
+        eprintln!(
+            "Phase 4C Transient Cooling (SolidCraft -> fea-worker): T(120s)={t_end:.4} C (exact {exact_t:.4} C, err={:.3}%), steps={}",
+            err * 100.0,
+            tt["step_count"]
+        );
         assert!(err < 0.005, "transient cooling error > 0.5%: {:.3}%", err * 100.0);
         assert!(tt["history"].as_array().unwrap().len() >= 60);
 
@@ -2082,7 +2627,11 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
 
         // HTML report includes Fatigue section.
         let html_path = cache_dir.join("bar_fatigue.html");
-        run(&mut s, "sim.report.html", json!({"study_id": "bar-fatigue", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "bar-fatigue", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("Fatigue") && html.contains("Goodman"), "HTML report missing Fatigue summary");
 
@@ -2230,6 +2779,232 @@ fn phase5d_solidcraft_design_optimizer_gate() {
     assert!(m < m0, "the optimum is lighter: {m} vs {m0}");
     // Infeasible designs (too thin) were tried and rank below every feasible one.
     assert!(evals.iter().all(|p| p["feasible"].as_bool().unwrap() || p["penalty"].as_f64().unwrap() > 0.0));
+
+    // Regression (B4, retained modal.input.json): clamped and free-free modal studies must give
+    // identical metric cache keys, fundamental frequencies and optimization/sweep decisions across
+    // no-filter, min_hz, zero min_hz, and max_hz variants while preserving ordinary sim.solve
+    // display filters and stored study definitions.
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "modal-opt",
+            "name": "Modal beam",
+            "body": "Beam",
+            "analysis": {"kind": "modal", "modes": 6},
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 80000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F2:side:l4"]}]
+        }),
+    );
+    let modal_opt_params = json!({
+        "study_id": "modal-opt",
+        "variables": [{"name": "beam_h", "min": 9.0, "max": 11.0}],
+        "objective": "minimize_mass",
+        "constraints": {"min_first_freq_hz": 1200.0},
+        "max_evaluations": 3,
+        "worker_bin": wb,
+        "cache_dir": cd
+    });
+    let unfiltered_opt = run(&mut s, "sim.optimize", modal_opt_params.clone());
+    let unfilt_evals = unfiltered_opt["report"]["evaluations"].as_array().expect("unfiltered modal evals");
+    assert_eq!(unfilt_evals.len(), 3);
+    for pt in unfilt_evals {
+        let f1 = pt["first_freq_hz"].as_f64().expect("unfiltered first_freq_hz");
+        assert!(f1 > 500.0 && f1 < 1000.0, "expected fundamental ~800 Hz, got {f1} Hz");
+        assert_eq!(pt["feasible"], false, "beam below 1200 Hz limit must be infeasible: {pt}");
+    }
+    let unfilt_sweep =
+        run(&mut s, "sim.sweep", json!({"study_id": "modal-opt", "parameter": "beam_h", "values": [9.0, 10.0], "worker_bin": wb, "cache_dir": cd}));
+    let unfilt_sweep_pts = unfilt_sweep["report"]["points"].as_array().expect("unfiltered modal sweep points");
+    assert_eq!(unfilt_sweep_pts.len(), 2);
+
+    for (label, analysis_json, expected_analysis) in [
+        (
+            "min_hz=1200",
+            json!({"kind": "modal", "modes": 6, "min_hz": 1200.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: Some(1200.0), max_hz: None },
+        ),
+        (
+            "min_hz=0",
+            json!({"kind": "modal", "modes": 6, "min_hz": 0.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: Some(0.0), max_hz: None },
+        ),
+        (
+            "max_hz=500",
+            json!({"kind": "modal", "modes": 6, "max_hz": 500.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: Some(500.0) },
+        ),
+    ] {
+        run(&mut s, "sim.study.update", json!({"id": "modal-opt", "analysis": analysis_json}));
+        // Ordinary sim.solve preserves the stored study's display filter.
+        let disp_solve = run(&mut s, "sim.solve", json!({"study_id": "modal-opt", "worker_bin": wb, "cache_dir": cd}));
+        let disp_modes = disp_solve["summary"]["modal"]["modes"].as_array().expect("display modal modes");
+        match label {
+            "min_hz=1200" => {
+                let visible_f1 = disp_modes[0]["frequency_hz"].as_f64().unwrap();
+                assert!(visible_f1 >= 1200.0, "filtered sim.solve should still honor min_hz display filter: {visible_f1}");
+            }
+            "max_hz=500" => {
+                assert!(disp_modes.is_empty(), "max_hz=500 display solve must clip modes above 500 Hz: {disp_modes:?}");
+            }
+            _ => {
+                let visible_f1 = disp_modes[0]["frequency_hz"].as_f64().unwrap();
+                assert!(visible_f1 > 500.0 && visible_f1 < 1000.0, "min_hz=0 display solve keeps fundamental: {visible_f1}");
+            }
+        }
+
+        let filtered_opt = run(&mut s, "sim.optimize", modal_opt_params.clone());
+        let filt_evals = filtered_opt["report"]["evaluations"].as_array().expect("filtered modal evals");
+        assert_eq!(filt_evals.len(), unfilt_evals.len(), "{label}");
+        assert_eq!(filtered_opt["report"]["best_index"], unfiltered_opt["report"]["best_index"], "{label}");
+        for (u_pt, f_pt) in unfilt_evals.iter().zip(filt_evals.iter()) {
+            assert_eq!(f_pt["cached"], true, "clamped {label} should hit canonical unfiltered metric cache: {f_pt}");
+            assert_eq!(f_pt["feasible"], u_pt["feasible"], "clamped {label} flipped feasibility: {f_pt} vs {u_pt}");
+            let uf = u_pt["first_freq_hz"].as_f64().unwrap();
+            let ff = f_pt["first_freq_hz"].as_f64().unwrap();
+            assert!((ff - uf).abs() < 1e-6, "clamped {label} first_freq_hz {ff} diverged from unfiltered {uf}");
+            let up = u_pt["penalty"].as_f64().unwrap();
+            let fp = f_pt["penalty"].as_f64().unwrap();
+            assert!((fp - up).abs() < 1e-9, "clamped {label} penalty {fp} diverged from unfiltered {up}");
+        }
+
+        let modal_sweep = run(
+            &mut s,
+            "sim.sweep",
+            json!({"study_id": "modal-opt", "parameter": "beam_h", "values": [9.0, 10.0], "worker_bin": wb, "cache_dir": cd}),
+        );
+        let sweep_pts = modal_sweep["report"]["points"].as_array().expect("modal sweep points");
+        assert_eq!(sweep_pts.len(), unfilt_sweep_pts.len(), "{label}");
+        for (u_pt, f_pt) in unfilt_sweep_pts.iter().zip(sweep_pts.iter()) {
+            assert!(f_pt["error"].is_null(), "clamped {label} sweep point failed: {f_pt}");
+            assert_eq!(f_pt["solve_hash"], u_pt["solve_hash"], "clamped {label} sweep must share canonical metric cache key");
+            let uf = u_pt["first_freq_hz"].as_f64().unwrap();
+            let ff = f_pt["first_freq_hz"].as_f64().unwrap();
+            assert!((ff - uf).abs() < 1e-6, "clamped {label} sweep first_freq_hz {ff} diverged from {uf}");
+        }
+
+        let stored = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "modal-opt").unwrap();
+        assert_eq!(stored.analysis, expected_analysis, "neither optimize nor sweep may mutate stored study ({label})");
+    }
+
+    // Free-free modal study (`modes: 6`, no supports): ordinary `sim.solve` returns 6 rigid-body
+    // modes, while `sim.optimize` and `sim.sweep` retry past the all-rigid mode set identically
+    // across unfiltered, positive `min_hz`, zero `min_hz`, and upper `max_hz` variants.
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "modal-free-opt",
+            "name": "Free-Free Modal Beam",
+            "body": "Beam",
+            "analysis": {"kind": "modal", "modes": 6},
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 80000}
+        }),
+    );
+    let free_disp = run(&mut s, "sim.solve", json!({"study_id": "modal-free-opt", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(free_disp["summary"]["modal"]["rigid_body_mode_count"], 6, "unfiltered modes:6 free-free solve has 6 rigid modes");
+    assert_eq!(free_disp["summary"]["modal"]["modes"].as_array().unwrap().len(), 6);
+
+    let free_opt_params = json!({
+        "study_id": "modal-free-opt",
+        "variables": [{"name": "beam_h", "min": 9.0, "max": 11.0}],
+        "objective": "minimize_mass",
+        "constraints": {"min_first_freq_hz": 10000.0},
+        "max_evaluations": 2,
+        "worker_bin": wb,
+        "cache_dir": cd
+    });
+    let free_unfilt_opt = run(&mut s, "sim.optimize", free_opt_params.clone());
+    let free_unfilt_evals = free_unfilt_opt["report"]["evaluations"].as_array().expect("free-free unfiltered evals");
+    assert_eq!(free_unfilt_evals.len(), 2);
+    for pt in free_unfilt_evals {
+        let f1 = pt["first_freq_hz"].as_f64().expect("free-free unfiltered modes:6 must retry past 6 rigid modes");
+        assert!(f1 > 3000.0 && f1 < 8000.0, "expected free-free elastic fundamental ~5 kHz, got {f1} Hz");
+        assert_eq!(pt["feasible"], false, "free-free beam below 10 kHz limit must be infeasible: {pt}");
+    }
+    let free_unfilt_sweep = run(
+        &mut s,
+        "sim.sweep",
+        json!({"study_id": "modal-free-opt", "parameter": "beam_h", "values": [9.0, 10.0], "worker_bin": wb, "cache_dir": cd}),
+    );
+    let free_unfilt_sweep_pts = free_unfilt_sweep["report"]["points"].as_array().expect("free-free unfiltered sweep points");
+    assert_eq!(free_unfilt_sweep_pts.len(), 2);
+    for pt in free_unfilt_sweep_pts {
+        let f1 = pt["first_freq_hz"].as_f64().expect("free-free sweep elastic fundamental");
+        assert!(f1 > 3000.0 && f1 < 8000.0, "expected free-free sweep fundamental ~5 kHz, got {f1} Hz");
+    }
+
+    for (label, analysis_json, expected_analysis) in [
+        (
+            "min_hz=10000",
+            json!({"kind": "modal", "modes": 6, "min_hz": 10000.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: Some(10000.0), max_hz: None },
+        ),
+        (
+            "min_hz=0",
+            json!({"kind": "modal", "modes": 6, "min_hz": 0.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: Some(0.0), max_hz: None },
+        ),
+        (
+            "max_hz=2000",
+            json!({"kind": "modal", "modes": 6, "max_hz": 2000.0}),
+            fx_fea_types::WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: Some(2000.0) },
+        ),
+    ] {
+        run(&mut s, "sim.study.update", json!({"id": "modal-free-opt", "analysis": analysis_json}));
+        let disp = run(&mut s, "sim.solve", json!({"study_id": "modal-free-opt", "worker_bin": wb, "cache_dir": cd}));
+        let disp_modes = disp["summary"]["modal"]["modes"].as_array().expect("free-free display modes");
+        match label {
+            "min_hz=10000" => {
+                assert!(
+                    disp_modes.first().and_then(|m| m["frequency_hz"].as_f64()).is_some_and(|f| f >= 10000.0),
+                    "free-free min_hz=10000 display solve must honor filter: {disp_modes:?}"
+                );
+            }
+            "max_hz=2000" => {
+                assert!(
+                    disp_modes.iter().all(|m| m["frequency_hz"].as_f64().is_some_and(|f| f <= 2000.0)),
+                    "free-free max_hz=2000 display solve must honor upper bound: {disp_modes:?}"
+                );
+            }
+            _ => {}
+        }
+
+        let free_filt_opt = run(&mut s, "sim.optimize", free_opt_params.clone());
+        let free_filt_evals = free_filt_opt["report"]["evaluations"].as_array().expect("free-free filtered evals");
+        assert_eq!(free_filt_evals.len(), free_unfilt_evals.len(), "free-free {label}");
+        assert_eq!(free_filt_opt["report"]["best_index"], free_unfilt_opt["report"]["best_index"], "free-free {label}");
+        for (u_pt, f_pt) in free_unfilt_evals.iter().zip(free_filt_evals.iter()) {
+            assert_eq!(f_pt["cached"], true, "free-free {label} must hit canonical retried metric cache: {f_pt}");
+            assert_eq!(f_pt["feasible"], u_pt["feasible"], "free-free {label} flipped feasibility: {f_pt} vs {u_pt}");
+            let uf = u_pt["first_freq_hz"].as_f64().unwrap();
+            let ff = f_pt["first_freq_hz"].as_f64().unwrap();
+            assert!((ff - uf).abs() < 1e-6, "free-free {label} first_freq_hz {ff} diverged from {uf}");
+            let up = u_pt["penalty"].as_f64().unwrap();
+            let fp = f_pt["penalty"].as_f64().unwrap();
+            assert!((fp - up).abs() < 1e-9, "free-free {label} penalty {fp} diverged from {up}");
+        }
+
+        let free_filt_sweep = run(
+            &mut s,
+            "sim.sweep",
+            json!({"study_id": "modal-free-opt", "parameter": "beam_h", "values": [9.0, 10.0], "worker_bin": wb, "cache_dir": cd}),
+        );
+        let free_filt_sweep_pts = free_filt_sweep["report"]["points"].as_array().expect("free-free filtered sweep points");
+        assert_eq!(free_filt_sweep_pts.len(), free_unfilt_sweep_pts.len(), "free-free {label}");
+        for (u_pt, f_pt) in free_unfilt_sweep_pts.iter().zip(free_filt_sweep_pts.iter()) {
+            assert!(f_pt["error"].is_null(), "free-free {label} sweep point failed: {f_pt}");
+            assert_eq!(f_pt["solve_hash"], u_pt["solve_hash"], "free-free {label} sweep must share canonical metric cache key");
+            let uf = u_pt["first_freq_hz"].as_f64().unwrap();
+            let ff = f_pt["first_freq_hz"].as_f64().unwrap();
+            assert!((ff - uf).abs() < 1e-6, "free-free {label} sweep first_freq_hz {ff} diverged from {uf}");
+        }
+
+        let stored = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "modal-free-opt").unwrap();
+        assert_eq!(stored.analysis, expected_analysis, "stored free-free study must stay unchanged ({label})");
+    }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
@@ -2409,10 +3184,135 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
         assert!(ebal < 0.05, "drop energy balance error > 5%: {ebal}");
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
-        let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("drop FXSF v2");
+        let (summary, surf_opt) = fx_engine_fea::worker::load_cached_result(solve_hash, Some(&cd)).expect("drop cached result");
+        let surf = surf_opt.expect("drop FXSF v2");
         assert!(surf.frames.len() >= 5, "expected multi-frame drop playback, got {}", surf.frames.len());
         let vol = fx_engine_fea::worker::load_cached_volume_field(solve_hash, Some(&cd)).expect("drop FXVF v1");
         assert!(!vol.tet_corners.is_empty());
+
+        // Real-worker A1/C1/C3 drop frame logic: peak vs rebound, time-label matching, volume
+        // compatibility, thinning, and surface VTU export.
+        let drop_sum = summary.drop_test.as_ref().expect("drop_test summary");
+        let last_idx = surf.frames.len() - 1;
+        let peak_idx = fx_engine_fea::export_vtu::default_frame_index(&summary, &surf);
+        assert_eq!(peak_idx, fx_engine_fea::export_vtu::drop_peak_frame(drop_sum, &surf));
+        assert!(peak_idx > 0 && peak_idx < last_idx, "expected early impact peak before rebound frame {last_idx}, got {peak_idx}");
+        assert_eq!(
+            fx_engine_fea::export_vtu::volume_field_frame(&summary, &surf),
+            Some(peak_idx),
+            "UI volume section cap must resolve to the real worker's stored peak frame, not rebound"
+        );
+        assert_eq!(fx_engine_fea::export_vtu::export_frame(&summary, &surf), fx_engine_fea::export_vtu::VtuFrame::Single(peak_idx));
+        // Volume field stress and displacement match the peak frame, not the later rebound frame.
+        let vol_vm_max = vol
+            .fields
+            .iter()
+            .find(|f| f.name == fx_fea_types::FIELD_VON_MISES_AVG)
+            .map(|f| f.values.iter().copied().fold(0.0_f32, f32::max))
+            .expect("drop FXVF von_mises_avg");
+        let peak_pa = drop_sum.peak_von_mises_pa;
+        assert!(
+            ((f64::from(vol_vm_max) - peak_pa) / peak_pa).abs() < 1e-4,
+            "volume field peak stress {vol_vm_max} Pa must match summary peak {peak_pa} Pa"
+        );
+        let rebound_vm = surf.field(last_idx, fx_fea_types::FIELD_VON_MISES_AVG).expect("rebound stress").max_val;
+        assert!(f64::from(rebound_vm) < peak_pa * 0.75, "expected rebound stress {rebound_vm} Pa well below peak {peak_pa} Pa");
+
+        // Default drop surface VTU writes the peak frame with explicit frame metadata and no Mode_* arrays.
+        let drop_vtu_path = cache_dir.join("cube_drop.vtu");
+        let drop_vtu = run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": "cube-drop", "out_path": drop_vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(drop_vtu["volumetric"], false);
+        let drop_vtu_xml = std::fs::read_to_string(&drop_vtu_path).unwrap();
+        assert!(!drop_vtu_xml.contains("Mode_"), "drop surface VTU must not emit Mode_* arrays");
+        assert!(
+            drop_vtu_xml.contains(&format!("Frame: {} (index {peak_idx} of {}).", surf.frames[peak_idx].label, surf.frames.len())),
+            "drop VTU missing peak frame metadata"
+        );
+        let drop_vtu_vm_max = vtu_data_array_f64(&drop_vtu_xml, "von_mises_avg_pa").into_iter().fold(0.0_f64, f64::max);
+        assert!(
+            ((drop_vtu_vm_max - peak_pa) / peak_pa).abs() < 1e-3,
+            "default drop VTU peak stress {drop_vtu_vm_max} Pa must match peak {peak_pa} Pa"
+        );
+        // Selected rebound frame export writes the rebound state without Mode_* arrays.
+        let rebound_xml =
+            fx_engine_fea::export_vtu::surface_vtu_string_frame(&surf, fx_engine_fea::export_vtu::selected_export_frame(&summary, &surf, last_idx))
+                .unwrap();
+        assert!(!rebound_xml.contains("Mode_"));
+        let rebound_vtu_vm_max = vtu_data_array_f64(&rebound_xml, "von_mises_avg_pa").into_iter().fold(0.0_f64, f64::max);
+        assert!(
+            ((rebound_vtu_vm_max - f64::from(rebound_vm)) / f64::from(rebound_vm).max(1.0)).abs() < 1e-3,
+            "rebound VTU peak {rebound_vtu_vm_max} Pa must match rebound frame {rebound_vm} Pa"
+        );
+
+        // Thinned real worker output: retaining the peak still resolves its exact index; dropping
+        // the peak must withhold the volume interior rather than falsely matching rebound.
+        let mut thinned_keep_peak = surf.clone();
+        thinned_keep_peak.frames.remove(peak_idx + 1);
+        assert_eq!(fx_engine_fea::export_vtu::drop_volume_frame(drop_sum, &thinned_keep_peak), Some(peak_idx));
+        let mut thinned_drop_peak = surf.clone();
+        thinned_drop_peak.frames.remove(peak_idx);
+        assert_eq!(fx_engine_fea::export_vtu::drop_volume_frame(drop_sum, &thinned_drop_peak), None);
+
+        // Real-worker millisecond-label rounding regressions:
+        // (1) offset 2.250 mm puts the impact peak and next explicit step in the same `t=1.125 ms`
+        //     rounded label bucket (unthinned 1-to-1 must still match the true peak).
+        // (2) offset 2.252 mm places them across the 0.5 µs midpoint (`t=1.125 ms` vs `t=1.126 ms`,
+        //     which must match unambiguously both unthinned and when thinned with the peak kept).
+        for (id, offset, expect_same_label) in [("cube-drop-ms-same", 0.002250, true), ("cube-drop-ms-adj", 0.002252, false)] {
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": id,
+                    "name": id,
+                    "body": "DropBlock",
+                    "analysis": {
+                        "kind": "drop_test",
+                        "drop_height_m": 0.203943,
+                        "initial_velocity_m_s": [0.0, 0.0, -2.0],
+                        "floor_normal": [0.0, 0.0, 1.0],
+                        "floor_offset_m": offset,
+                        "floor_friction": 0.0,
+                        "duration_s": 0.0015,
+                        "frames": 5,
+                        "dt_scale": 0.85,
+                        "nonlinear_geometry": true
+                    },
+                    "material": steel,
+                    "mesh": {"target_size_m": 0.01, "quadratic": false, "max_tets": 20000},
+                    "constraints": [],
+                    "loads": []
+                }),
+            );
+            let r = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+            let sh = r["staleness"]["solve_hash"].as_str().unwrap();
+            let (ms_sum, ms_sf_opt) = fx_engine_fea::worker::load_cached_result(sh, Some(&cd)).unwrap();
+            let ms_sf = ms_sf_opt.unwrap();
+            let ms_drop = ms_sum.drop_test.as_ref().unwrap();
+            let ms_peak = fx_engine_fea::export_vtu::default_frame_index(&ms_sum, &ms_sf);
+            assert!(ms_sf.frames[ms_peak].label.ends_with(" ms"), "expected ms label, got {:?}", ms_sf.frames[ms_peak].label);
+            assert!(ms_peak < ms_sf.frames.len() - 1, "peak should precede final rebound frame");
+            assert_eq!(
+                fx_engine_fea::export_vtu::volume_field_frame(&ms_sum, &ms_sf),
+                Some(ms_peak),
+                "{id}: real worker ms-labelled peak must display volume interior"
+            );
+            if expect_same_label {
+                assert_eq!(ms_sf.frames[ms_peak].label, ms_sf.frames[ms_peak + 1].label, "{id}: expected adjacent same-ms label pair");
+            } else {
+                let mut thinned = ms_sf.clone();
+                thinned.frames.remove(1);
+                assert_eq!(
+                    fx_engine_fea::export_vtu::drop_volume_frame(ms_drop, &thinned),
+                    Some(ms_peak - 1),
+                    "{id}: thinned adjacent-ms peak must not falsely collide across the 0.5 µs midpoint"
+                );
+            }
+        }
 
         let html_path = cache_dir.join("cube_drop.html");
         run(&mut s, "sim.report.html", json!({"study_id": "cube-drop", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
@@ -2476,6 +3376,29 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
         run(&mut s, "sim.report.html", json!({"study_id": "cant-psd", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("Random Vibration") && html.contains("<svg"), "PSD HTML missing section or SVG chart");
+
+        // Regression (C1, retained vibration.input.json): default random vibration surface VTU
+        // must export the 3σ response values and never label 1σ/3σ frames as vibration modes.
+        let vtu_path = cache_dir.join("cant_psd.vtu");
+        let vtu =
+            run(&mut s, "sim.export.vtu", json!({"study_id": "cant-psd", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(vtu["volumetric"], false);
+        let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
+        assert!(!vtu_xml.contains("Mode_"), "random vibration surface VTU must not emit Mode_* arrays");
+        let vm_vals = vtu_data_array_f64(&vtu_xml, "von_mises_avg_pa");
+        assert!(!vm_vals.is_empty(), "random vibration VTU missing von_mises_avg_pa values");
+        let vtu_vm_max = vm_vals.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            ((vtu_vm_max - s3) / s3).abs() < 0.01,
+            "default random vibration surface VTU peak stress {vtu_vm_max:.1} Pa must match 3σ {s3:.1} Pa (1σ is {s1:.1} Pa)"
+        );
+        let disp_vals = vtu_data_array_f64(&vtu_xml, "Displacement");
+        assert!(!disp_vals.is_empty() && disp_vals.len().is_multiple_of(3), "random vibration VTU Displacement must be 3-component vectors");
+        let vtu_disp_max = disp_vals.as_chunks::<3>().0.iter().map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()).fold(0.0_f64, f64::max);
+        assert!(
+            ((vtu_disp_max - d3) / d3).abs() < 0.01,
+            "default random vibration surface VTU peak displacement {vtu_disp_max:.6e} m must match 3σ {d3:.6e} m (1σ is {d1:.6e} m)"
+        );
     }
 
     // --- Gate 3: Bolt Preload Sequence (load_paths) + Riks Arc-Length Control ---
@@ -2518,9 +3441,7 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
         let incs = nl["converged_increments"].as_u64().unwrap();
         let c0 = &nl["contacts"][0];
         let fn_total = c0["normal_force_n"].as_f64().unwrap();
-        eprintln!(
-            "Phase 5B Bolt Preload + Service (SolidCraft -> fea-worker): incs={incs}, total_contact_Fn={fn_total:.1} N (want ~1500 N)"
-        );
+        eprintln!("Phase 5B Bolt Preload + Service (SolidCraft -> fea-worker): incs={incs}, total_contact_Fn={fn_total:.1} N (want ~1500 N)");
         assert!(incs >= 2, "expected preload + service increments, got {incs}");
         assert!((fn_total - 1500.0).abs() / 1500.0 < 0.03, "expected ~1500 N total clamped force, got {fn_total}");
 

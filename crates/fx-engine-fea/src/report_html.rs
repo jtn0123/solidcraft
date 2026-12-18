@@ -1232,7 +1232,12 @@ raise. A finer grid or a slower flow needs less raise; size cooling from a hand 
             1 => (0, 2),
             _ => (0, 1),
         };
-        let _ = writeln!(out, "<p class=\"sub\">{} streamlines coloured by speed (blue slow → red fast), in two planes through the flow direction {}:</p>", c.streamlines.len(), axis.label());
+        let _ = writeln!(
+            out,
+            "<p class=\"sub\">{} streamlines coloured by speed (blue slow → red fast), in two planes through the flow direction {}:</p>",
+            c.streamlines.len(),
+            axis.label()
+        );
         out.push_str(&cfd_streamlines_svg("cfd-streamlines-top", &c.streamlines, along, first));
         out.push_str(&cfd_streamlines_svg("cfd-streamlines-side", &c.streamlines, along, second));
     }
@@ -1399,12 +1404,20 @@ fn time_series_svg(id: &str, aria: &str, x_unit: &str, y_unit: &str, series: &[S
     );
     let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
     let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
-    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {y_unit}</text>", left - 4.0, top + 4.0, fmt_sig(y_max));
+    let _ =
+        writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {y_unit}</text>", left - 4.0, top + 4.0, fmt_sig(y_max));
     let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">0</text>", left - 4.0, base);
-    let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {x_unit}</text>", w - right, base + 16.0, fmt_sig(x_max));
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{} {x_unit}</text>",
+        w - right,
+        base + 16.0,
+        fmt_sig(x_max)
+    );
     for s in series {
         let pts: Vec<String> = s.points.iter().map(|p| format!("{:.1},{:.1}", x_at(p.0), y_at(p.1))).collect();
-        let _ = writeln!(svg, "<polyline class=\"{}\" points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>", s.class, pts.join(" "), s.colour);
+        let _ =
+            writeln!(svg, "<polyline class=\"{}\" points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>", s.class, pts.join(" "), s.colour);
     }
     svg.push_str("</svg>\n");
     svg
@@ -1428,11 +1441,13 @@ pub fn drop_energy_svg(history: &[WireDropHistoryPoint]) -> String {
 #[must_use]
 pub fn drop_stress_svg(history: &[WireDropHistoryPoint]) -> String {
     let stress = history.iter().map(|p| (p.time_s * 1e3, p.max_von_mises_pa * 1e-6)).collect();
-    time_series_svg("drop-stress", "Peak von Mises stress against time", "ms (time)", "MPa", &[Series {
-        class: "stress",
-        colour: "#6a1b9a",
-        points: stress,
-    }])
+    time_series_svg(
+        "drop-stress",
+        "Peak von Mises stress against time",
+        "ms (time)",
+        "MPa",
+        &[Series { class: "stress", colour: "#6a1b9a", points: stress }],
+    )
 }
 
 /// The Random Vibration (PSD) Results section: the input RMS, the modes superposed, the 1σ and
@@ -1456,11 +1471,20 @@ fn psd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResul
     row(out, "Max displacement (3σ peak)", &mm(p.max_disp_3sigma_m));
     row(out, "Max von Mises stress (1σ RMS)", &mpa(p.max_von_mises_1sigma_pa));
     row(out, "Max von Mises stress (3σ peak)", &mpa(p.max_von_mises_3sigma_pa));
-    if let Some(y) = study.material.yield_pa.filter(|y| y.is_finite() && *y > 0.0)
-        && p.max_von_mises_3sigma_pa.is_finite()
-        && p.max_von_mises_3sigma_pa > 0.0
-    {
-        row(out, "3σ safety factor against yield", &fmt_sig(y / p.max_von_mises_3sigma_pa));
+    match crate::headline_safety_factor(sum, None) {
+        crate::HeadlineSafetyFactor::Value(sf) => row(out, "3σ safety factor against yield", &fmt_sig(sf)),
+        crate::HeadlineSafetyFactor::None => {
+            let missing = crate::missing_strength_bodies(sum);
+            if !missing.is_empty() {
+                let noun = if missing.len() == 1 { "body" } else { "bodies" };
+                row(
+                    out,
+                    "3σ safety factor against yield",
+                    &format!("— (withheld: missing yield strength for stressed {noun}: {})", missing.join(", ")),
+                );
+            }
+        }
+        crate::HeadlineSafetyFactor::Withheld => {}
     }
     row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
@@ -1512,12 +1536,17 @@ fn chart_log10(v: f64) -> Option<f64> {
 #[must_use]
 pub fn psd_spectrum_svg(table: &[[f64; 2]]) -> String {
     let (w, h, left, right, top, base) = (420.0_f64, 210.0_f64, 56.0_f64, 24.0_f64, 18.0_f64, 170.0_f64);
-    let pts: Vec<(f64, f64, f64, f64)> =
-        table.iter().filter_map(|[f, g]| Some((chart_log10(*f)?, chart_log10(*g)?, *f, *g))).collect();
+    let pts: Vec<(f64, f64, f64, f64)> = table.iter().filter_map(|[f, g]| Some((chart_log10(*f)?, chart_log10(*g)?, *f, *g))).collect();
     let (fx_lo, fx_hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
     let (gy_lo, gy_hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
     let (fx_lo, fx_hi) = if fx_lo.is_finite() && fx_hi > fx_lo { (fx_lo, fx_hi) } else { (0.0, 1.0) };
-    let (gy_lo, gy_hi) = if gy_lo.is_finite() && gy_hi > gy_lo { (gy_lo, gy_hi) } else if gy_lo.is_finite() { (gy_lo - 0.5, gy_lo + 0.5) } else { (0.0, 1.0) };
+    let (gy_lo, gy_hi) = if gy_lo.is_finite() && gy_hi > gy_lo {
+        (gy_lo, gy_hi)
+    } else if gy_lo.is_finite() {
+        (gy_lo - 0.5, gy_lo + 0.5)
+    } else {
+        (0.0, 1.0)
+    };
     let x_at = |lx: f64| left + (lx - fx_lo) / (fx_hi - fx_lo) * (w - left - right);
     let y_at = |ly: f64| base - (ly - gy_lo) / (gy_hi - gy_lo) * (base - top);
     let label = |vals: &[(f64, f64, f64, f64)], pick: fn(&(f64, f64, f64, f64)) -> f64, max: bool| {
@@ -1531,8 +1560,20 @@ pub fn psd_spectrum_svg(table: &[[f64; 2]]) -> String {
     let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{base}\" x2=\"{}\" y2=\"{base}\" stroke=\"#8a93a6\"/>", w - right);
     let _ = writeln!(svg, "<line x1=\"{left}\" y1=\"{top}\" x2=\"{left}\" y2=\"{base}\" stroke=\"#8a93a6\"/>");
     if !pts.is_empty() {
-        let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, top + 4.0, label(&pts, |p| p.3, true));
-        let _ = writeln!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>", left - 4.0, base, label(&pts, |p| p.3, false));
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>",
+            left - 4.0,
+            top + 4.0,
+            label(&pts, |p| p.3, true)
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{}</text>",
+            left - 4.0,
+            base,
+            label(&pts, |p| p.3, false)
+        );
         let _ = writeln!(svg, "<text x=\"{left:.1}\" y=\"{:.1}\" font-size=\"11\">{} Hz</text>", base + 16.0, label(&pts, |p| p.2, false));
         let _ = writeln!(
             svg,
@@ -1781,7 +1822,6 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     let study = input.study;
     let done = input.completed;
     let sum = &done.summary;
-    let withheld = safety_factor_withheld(input);
     // Verdict banner.
     match input.convergence {
         Some(c) if c.safety_factor_withheld => {
@@ -1823,14 +1863,22 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     let unavg = crate::converge::max_unaveraged_von_mises_pa(sum, done.surface_field.as_ref());
     row(out, "Peak von Mises (unaveraged, element)", &mpa(unavg));
     row(out, "Maximum displacement", &mm(sum.max_displacement_m));
-    let sf_text = if withheld {
-        "WITHHELD — probable stress singularity".to_owned()
-    } else if let Some(sf) = input.convergence.and_then(|c| c.safety_factor) {
-        format!("{} (yield / converged-study Fine stress)", fmt_sig(sf))
-    } else if let Some(sf) = sum.min_safety_factor {
-        format!("{} (yield / peak stress, single mesh)", fmt_sig(sf))
-    } else {
-        "— (no yield strength)".to_owned()
+    let sf_text = match crate::headline_safety_factor(sum, input.convergence) {
+        crate::HeadlineSafetyFactor::Withheld => "WITHHELD — probable stress singularity".to_owned(),
+        crate::HeadlineSafetyFactor::Value(sf) => format!("{} (minimum over the whole model)", fmt_sig(sf)),
+        crate::HeadlineSafetyFactor::None => {
+            let missing = crate::missing_strength_bodies(sum);
+            if !missing.is_empty() {
+                let noun = if missing.len() == 1 { "body" } else { "bodies" };
+                format!("— (withheld: missing yield strength for stressed {noun}: {})", missing.join(", "))
+            } else if sum.max_von_mises_pa.is_finite() && sum.max_von_mises_pa <= 0.0 {
+                "— (zero stress)".to_owned()
+            } else if sum.body_summaries.is_empty() && !input.material.yield_pa.is_some_and(|y| y.is_finite() && y > 0.0) {
+                "— (no yield strength)".to_owned()
+            } else {
+                "— (no complete safety factor available)".to_owned()
+            }
+        }
     };
     row(out, "Safety factor", &sf_text);
     row(out, "Applied force", &vec3(sum.applied_force_n, "N"));
@@ -1885,7 +1933,7 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
                 .iter()
                 .find(|(name, _, _)| *name == body.id)
                 .map_or_else(|| "—".to_owned(), |(_, m, from_cad)| if *from_cad { format!("{} (CAD)", m.name) } else { m.name.clone() });
-            let sf = body.min_safety_factor.map_or_else(|| "—".to_owned(), fmt_sig);
+            let sf = body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(|| "—".to_owned(), fmt_sig);
             let _ = write!(
                 out,
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
@@ -2211,10 +2259,7 @@ pub fn mode_frequency_svg(modes: &[WireModeInfo]) -> String {
 /// The file could not be written.
 pub fn write_html_report(input: &HtmlReportInput<'_>, path: &Path) -> Result<usize, String> {
     let html = render_html_report(input);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create folder `{}`: {e}", parent.display()))?;
-    }
-    std::fs::write(path, html.as_bytes()).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+    crate::exports::publish(None, Some(path), &input.study.id, &input.completed.staleness.solve_hash, "html", html.as_bytes())?;
     Ok(html.len())
 }
 
@@ -2466,7 +2511,7 @@ mod tests {
         assert!(html.contains("face F1:&lt;corner&gt;"));
         assert!(!html.contains("<script>") && !html.contains("<load>") && !html.contains("<corner>"));
         assert_eq!(html_escape("a&<>\"'\u{7}b"), "a&amp;&lt;&gt;&quot;&#39; b");
-        assert!(html.contains("1.37"), "a refining study keeps its safety factor");
+        assert!(html.contains("2.08 (minimum over the whole model)"), "a tracked local factor must not replace the actual solve minimum");
     }
 
     #[test]
@@ -3346,6 +3391,8 @@ mod tests {
             max_modes: 15,
         };
         let mut done = completed();
+        done.summary.min_safety_factor = Some(250.0 / 60.0);
+        st.material.yield_pa = Some(100e6); // the stored fallback differs from the solved material
         done.summary.psd = Some(WirePsdSummary {
             direction: [0.0, 0.0, 1.0],
             modes_used: 3,
@@ -3528,7 +3575,9 @@ mod tests {
         ] {
             assert!(html.contains(needle), "CFD report lacks `{needle}`");
         }
-        for absent in ["Stress-jump error indicator", "id=\"sf-withheld\"", "Linear elastic, small-displacement analysis", "<td>Pull</td>", "Peak von Mises"] {
+        for absent in
+            ["Stress-jump error indicator", "id=\"sf-withheld\"", "Linear elastic, small-displacement analysis", "<td>Pull</td>", "Peak von Mises"]
+        {
             assert!(!html.contains(absent), "CFD report shows `{absent}`");
         }
 
@@ -3596,5 +3645,107 @@ mod tests {
         ] {
             assert!(svg.contains("</svg>") && !svg.contains("NaN") && !svg.contains("inf"), "{svg}");
         }
+    }
+
+    #[test]
+    fn report_safety_factor_keeps_whole_model_minimum_and_withholds_incomplete_strength() {
+        let (st, mut done, info) = (study(), completed(), info());
+        let body = |id: &str, stress: f64, sf: Option<f64>| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 400,
+            element_count: 200,
+            max_displacement_m: 1e-5,
+            max_von_mises_pa: stress,
+            min_safety_factor: sf,
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+
+        // B1: Second body is weaker (0.4761 vs 1.7423) and convergence tracked a probe with higher
+        // candidate factor (3.2851). The headline safety factor must stay at the whole-model 0.4761.
+        done.summary.min_safety_factor = Some(0.4761);
+        done.summary.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("WeakBar", 105.0e6, Some(0.4761))];
+        let mut probe_conv = report(ConvergenceVerdict::Converged, false);
+        probe_conv.tracked_target = Some("probe at (75.000, 10.000, 5.000) mm".into());
+        probe_conv.safety_factor = Some(3.2851);
+        let html = render_html_report(&input(&st, &done, Some(&probe_conv), &info));
+        assert!(html.contains("<th>Safety factor</th><td>0.4761 (minimum over the whole model)</td>"), "whole-model SF expected: {html}");
+        assert!(!html.contains("3.2851"), "probe candidate factor must not leak into report");
+
+        // Body order reversal keeps the same whole-model minimum.
+        done.summary.body_summaries.reverse();
+        let reversed = render_html_report(&input(&st, &done, Some(&probe_conv), &info));
+        assert!(reversed.contains("<th>Safety factor</th><td>0.4761 (minimum over the whole model)</td>"));
+
+        // B3: A stressed body without yield strength withholds the headline safety factor even if
+        // an older summary still carried a partial aggregate, and names the missing body.
+        done.summary.min_safety_factor = Some(1.7423);
+        done.summary.body_summaries = vec![body("SteelBar", 143.5e6, Some(1.7423)), body("UnratedBar", 105.0e6, None)];
+        let missing_html = render_html_report(&input(&st, &done, None, &info));
+        assert!(
+            missing_html.contains("<th>Safety factor</th><td>— (withheld: missing yield strength for stressed body: UnratedBar)</td>"),
+            "missing coverage must withhold aggregate and name UnratedBar: {missing_html}"
+        );
+        assert!(!missing_html.contains("1.7423 (minimum over the whole model)"));
+
+        // B3 zero-stress distinction: an unstressed body without yield strength does NOT withhold
+        // the whole-model safety factor of the stressed body.
+        done.summary.body_summaries[1].max_von_mises_pa = 0.0;
+        let zero_stress_body_html = render_html_report(&input(&st, &done, None, &info));
+        assert!(
+            zero_stress_body_html.contains("<th>Safety factor</th><td>1.7423 (minimum over the whole model)</td>"),
+            "zero-stress body without yield must not withhold overall SF: {zero_stress_body_html}"
+        );
+
+        // Single-body zero stress vs missing yield strength are distinct.
+        let mut zero_single = completed();
+        zero_single.summary.max_von_mises_pa = 0.0;
+        zero_single.summary.min_safety_factor = None;
+        let zero_html = render_html_report(&input(&st, &zero_single, None, &info));
+        assert!(zero_html.contains("<th>Safety factor</th><td>— (zero stress)</td>"));
+
+        let mut no_yield_st = study();
+        no_yield_st.material.yield_pa = None;
+        let mut no_yield_done = completed();
+        no_yield_done.summary.min_safety_factor = None;
+        let no_yield_html = render_html_report(&input(&no_yield_st, &no_yield_done, None, &info));
+        assert!(no_yield_html.contains("<th>Safety factor</th><td>— (no yield strength)</td>"));
+
+        // PSD report also withholds 3σ safety factor when a stressed body lacks yield strength.
+        let mut psd_st = study();
+        psd_st.analysis = WireAnalysisType::RandomVibration {
+            direction: [0.0, 0.0, 1.0],
+            damping_ratio: 0.02,
+            psd_table: vec![[20.0, 0.01], [200.0, 0.01]],
+            log_log: true,
+            max_modes: 10,
+        };
+        let mut psd_done = completed();
+        psd_done.summary.min_safety_factor = Some(4.1667);
+        psd_done.summary.body_summaries = vec![body("SteelBar", 60e6, Some(4.1667)), body("UnratedBar", 30e6, None)];
+        psd_done.summary.psd = Some(WirePsdSummary {
+            direction: [0.0, 0.0, 1.0],
+            modes_used: 2,
+            input_rms_g: 5.0,
+            max_disp_1sigma_m: 1e-5,
+            max_disp_3sigma_m: 3e-5,
+            max_von_mises_1sigma_pa: 20e6,
+            max_von_mises_3sigma_pa: 60e6,
+            modal_frequencies_hz: vec![100.0, 250.0],
+            modal_rms: vec![1e-5, 2e-6],
+        });
+        let psd_html = render_html_report(&input(&psd_st, &psd_done, None, &info));
+        assert!(psd_html.contains("3σ safety factor against yield</th><td>— (withheld: missing yield strength for stressed body: UnratedBar)</td>"));
+        assert!(!psd_html.contains("3σ safety factor against yield</th><td>4.1667</td>"));
+
+        // Explicit write_html_report replaces atomically.
+        let dir = std::env::temp_dir().join(format!("fx-fea-report-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("explicit.html");
+        write_html_report(&input(&st, &zero_single, None, &info), &path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("— (zero stress)"));
+        write_html_report(&input(&no_yield_st, &no_yield_done, None, &info), &path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("— (no yield strength)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

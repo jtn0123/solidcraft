@@ -26,6 +26,11 @@ const MAX_SWEEP_MAGNITUDE: f64 = 1e9;
 const SWEEP_DECIMALS: usize = 9;
 /// Units that mean "no unit" in a parameter's unit field.
 const NO_UNIT: [&str; 2] = ["", "none"];
+/// Extra modes requested per retry when an unfiltered modal solve returns only rigid-body modes
+/// (each unconstrained rigid body contributes up to 6 rigid-body modes).
+const MODAL_RETRY_STEP: u32 = 6;
+/// Hard cap on modal all-rigid retry iterations (covers stepping from 1 up to [`crate::MAX_MODAL_MODES`]).
+const MAX_MODAL_RETRIES: usize = (crate::MAX_MODAL_MODES as usize).div_ceil(MODAL_RETRY_STEP as usize);
 
 /// One user parameter a sweep may drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,13 +149,17 @@ fn plan(doc: &Document, study_id: &str, parameter: &str) -> std::result::Result<
 }
 
 /// The design's mass over the prepared bodies: each body's CAD volume (a single body's meshed
-/// volume when the kernel gave none) times its density. `None` when a density or volume is unknown.
+/// volume when the kernel gave none) times its density. `None` when any density or volume is
+/// missing, non-finite or non-positive.
 pub(crate) fn study_mass_kg(prepared: &PreparedStudy, summary: &WireResultSummary) -> Option<f64> {
     let single = prepared.rest.is_empty();
     let mut total = 0.0;
     for body in prepared.bodies() {
         let volume = body.adapted.geometry.cad_volume_m3.or_else(|| single.then_some(summary.mesh_volume_m3))?;
         let density = body.material.density_kg_m3?;
+        if !volume.is_finite() || volume <= 0.0 || !density.is_finite() || density <= 0.0 {
+            return None;
+        }
         total += volume * density;
     }
     (total.is_finite() && total > 0.0).then_some(total)
@@ -159,6 +168,114 @@ pub(crate) fn study_mass_kg(prepared: &PreparedStudy, summary: &WireResultSummar
 /// A finite metric, else none.
 fn finite(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
+}
+
+/// A finite, non-negative metric (displacement magnitude or von Mises stress), else none.
+fn non_negative(v: f64) -> Option<f64> {
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+/// Copy of `study` prepared for extracting the unfiltered fundamental natural frequency: normalizes
+/// any modal frequency window (`min_hz`, including `+0.0` / `-0.0`, and `max_hz`) to `None` so
+/// display filters cannot hide low elastic modes, drop negative rigid-body eigenvalues, clip a
+/// rising fundamental, or split the metric cache key.
+pub(crate) fn unfiltered_modal_study(study: &FeaStudy) -> FeaStudy {
+    let mut solve_study = study.clone();
+    if let WireAnalysisType::Modal { min_hz, max_hz, .. } = &mut solve_study.analysis {
+        *min_hz = None;
+        *max_hz = None;
+    }
+    solve_study
+}
+
+/// First non-rigid elastic natural frequency (Hz) from an unfiltered modal summary. Fails closed
+/// (`None`) if `study` carries any modal frequency filter (`min_hz` or `max_hz`), if any returned
+/// mode frequency is non-finite, if no non-rigid mode is present, or if the first non-rigid mode
+/// is non-positive.
+fn unfiltered_first_freq_hz(study: &FeaStudy, summary: &WireResultSummary) -> Option<f64> {
+    if matches!(study.analysis, WireAnalysisType::Modal { min_hz: Some(_), .. } | WireAnalysisType::Modal { max_hz: Some(_), .. }) {
+        return None;
+    }
+    let modal = summary.modal.as_ref()?;
+    if modal.modes.iter().any(|mode| !mode.frequency_hz.is_finite()) {
+        return None;
+    }
+    let first_elastic = modal.modes.iter().find(|mode| !mode.is_rigid_body)?;
+    (first_elastic.frequency_hz > 0.0).then_some(first_elastic.frequency_hz)
+}
+
+/// When a modal result returned at least one mode and every returned mode is a finite rigid-body
+/// mode, returns how many modes were returned.
+fn all_rigid_mode_count(summary: &WireResultSummary) -> Option<usize> {
+    let modal = summary.modal.as_ref()?;
+    if modal.modes.is_empty() {
+        return None;
+    }
+    modal.modes.iter().all(|mode| mode.is_rigid_body && mode.frequency_hz.is_finite()).then_some(modal.modes.len())
+}
+
+/// Solve `solve_study` (already normalized by [`unfiltered_modal_study`]) and, when an unfiltered
+/// modal solve returns only rigid-body modes, step up the requested mode count in bounded,
+/// cancel-aware retries until an elastic mode is found, [`crate::MAX_MODAL_MODES`] is reached, or
+/// the solver makes no further mode-count progress.
+fn solve_modal_with_retries(
+    mut solve_study: FeaStudy,
+    cancel: Option<&CancelHandle>,
+    mut solve_once: impl FnMut(&FeaStudy) -> std::result::Result<CompletedSolve, SolveFailure>,
+) -> std::result::Result<(FeaStudy, CompletedSolve), SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
+    let mut completed = solve_once(&solve_study)?;
+    let mut prev_returned: Option<usize> = None;
+    let mut retries = 0usize;
+    while let WireAnalysisType::Modal { modes, min_hz: None, max_hz: None } = solve_study.analysis {
+        if unfiltered_first_freq_hz(&solve_study, &completed.summary).is_some() {
+            break;
+        }
+        let Some(returned) = all_rigid_mode_count(&completed.summary) else {
+            break;
+        };
+        let requested = usize::try_from(modes).unwrap_or(usize::MAX);
+        if returned < requested || prev_returned.is_some_and(|prev| returned <= prev) {
+            break;
+        }
+        let next_modes = modes.saturating_add(MODAL_RETRY_STEP).min(crate::MAX_MODAL_MODES);
+        if next_modes <= modes || retries >= MAX_MODAL_RETRIES {
+            break;
+        }
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(SolveFailure::cancelled());
+        }
+        prev_returned = Some(returned);
+        retries += 1;
+        solve_study.analysis = WireAnalysisType::Modal { modes: next_modes, min_hz: None, max_hz: None };
+        completed = solve_once(&solve_study)?;
+    }
+    Ok((solve_study, completed))
+}
+
+/// Prepare and solve `study` for sweep/optimization headline metrics, solving modal studies
+/// without frequency filters so `first_freq_hz` always reflects the true unfiltered fundamental.
+/// Independently of any display filters on the stored study, if a free or partly supported modal
+/// study returns only rigid-body modes, retries with larger mode counts up to
+/// [`crate::MAX_MODAL_MODES`] while making progress and not cancelled.
+pub(crate) fn solve_for_metrics(
+    doc_json: &str,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    cancel: Option<&CancelHandle>,
+) -> std::result::Result<(FeaStudy, PreparedStudy, CompletedSolve), SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
+    let solve_study = unfiltered_modal_study(study);
+    let prepared = prepare_study(doc_json, &solve_study, default_exchange_tolerance(), worker_bin, cancel)?;
+    let (solve_study, completed) = solve_modal_with_retries(solve_study, cancel, |candidate| {
+        solve_prepared(&prepared, candidate, worker_bin, cache_dir, false, false, cancel, None)
+    })?;
+    Ok((solve_study, prepared, completed))
 }
 
 /// Fill `point`'s headline metrics from a completed solve of `study`.
@@ -171,21 +288,21 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         | WireAnalysisType::ThermalStress { .. }
         | WireAnalysisType::NonlinearStatic { .. }
         | WireAnalysisType::TopologyOpt { .. } => {
-            point.max_displacement_m = finite(summary.max_displacement_m);
-            point.max_von_mises_pa = finite(summary.max_von_mises_pa);
-            point.min_safety_factor = summary.min_safety_factor.and_then(finite);
+            point.max_displacement_m = non_negative(summary.max_displacement_m);
+            point.max_von_mises_pa = non_negative(summary.max_von_mises_pa);
+            point.min_safety_factor = crate::converge::complete_fine_safety_factor(summary);
         }
         WireAnalysisType::Harmonic { .. } => {
-            point.max_displacement_m = summary.harmonic.as_ref().and_then(|h| finite(h.peak_amplitude_m));
+            point.max_displacement_m = summary.harmonic.as_ref().and_then(|h| non_negative(h.peak_amplitude_m));
         }
         WireAnalysisType::DropTest { .. } => {
-            point.max_displacement_m = summary.drop_test.as_ref().and_then(|d| finite(d.peak_displacement_m));
-            point.max_von_mises_pa = summary.drop_test.as_ref().and_then(|d| finite(d.peak_von_mises_pa));
+            point.max_displacement_m = summary.drop_test.as_ref().and_then(|d| non_negative(d.peak_displacement_m));
+            point.max_von_mises_pa = summary.drop_test.as_ref().and_then(|d| non_negative(d.peak_von_mises_pa));
         }
         WireAnalysisType::RandomVibration { .. } => {
             // The conservative 3σ peak response.
-            point.max_displacement_m = summary.psd.as_ref().and_then(|p| finite(p.max_disp_3sigma_m));
-            point.max_von_mises_pa = summary.psd.as_ref().and_then(|p| finite(p.max_von_mises_3sigma_pa));
+            point.max_displacement_m = summary.psd.as_ref().and_then(|p| non_negative(p.max_disp_3sigma_m));
+            point.max_von_mises_pa = summary.psd.as_ref().and_then(|p| non_negative(p.max_von_mises_3sigma_pa));
         }
         WireAnalysisType::Modal { .. }
         | WireAnalysisType::Buckle { .. }
@@ -193,12 +310,13 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         | WireAnalysisType::TransientThermal { .. }
         | WireAnalysisType::CfdFlow { .. } => {}
     }
-    point.first_freq_hz = summary
-        .modal
-        .as_ref()
-        .and_then(|m| m.modes.iter().find(|mode| !mode.is_rigid_body && mode.frequency_hz.is_finite() && mode.frequency_hz > 0.0))
-        .map(|mode| mode.frequency_hz);
-    point.critical_blf = summary.buckling.as_ref().and_then(|b| b.modes.iter().map(|m| m.load_factor).find(|lf| lf.is_finite() && *lf > 0.0));
+    point.first_freq_hz = unfiltered_first_freq_hz(study, summary);
+    point.critical_blf = summary.buckling.as_ref().and_then(|b| {
+        if b.modes.iter().any(|m| !m.load_factor.is_finite()) {
+            return None;
+        }
+        b.modes.iter().map(|m| m.load_factor).find(|lf| *lf > 0.0)
+    });
     point.max_temperature_c = summary
         .thermal
         .as_ref()
@@ -245,14 +363,11 @@ fn sweep_point(
     }
     let doc_json = trial.doc.to_json();
     drop(trial);
-    let solved = prepare_study(&doc_json, &plan.study, default_exchange_tolerance(), worker_bin, cancel).and_then(|prepared| {
-        let completed = solve_prepared(&prepared, &plan.study, worker_bin, cache_dir, false, false, cancel, None)?;
-        Ok((prepared, completed))
-    });
+    let solved = solve_for_metrics(&doc_json, &plan.study, worker_bin, cache_dir, cancel);
     match solved {
-        Ok((prepared, completed)) => {
+        Ok((solve_study, prepared, completed)) => {
             let mut point = SweepPoint::new(value, expression);
-            record_metrics(&mut point, &plan.study, &prepared, &completed);
+            record_metrics(&mut point, &solve_study, &prepared, &completed);
             Ok(point)
         }
         Err(fail) if fail.is_cancelled() => Err(fail),
@@ -592,8 +707,122 @@ mod tests {
              "effective_mass_kg": [0.0, 0.0, 0.0], "effective_mass_ratio": [0.0, 0.0, 0.0]}]}))
         .unwrap();
         let mut point = SweepPoint::new(100.0, "100 mm");
-        record_metrics(&mut point, &study, &prepared, &completed(modal, &study));
+        record_metrics(&mut point, &study, &prepared, &completed(modal.clone(), &study));
         assert_eq!((point.first_freq_hz, point.max_von_mises_pa, point.max_displacement_m), (Some(812.5), None, None));
+
+        // Any modal frequency filter (positive, +0.0, -0.0, max_hz, or non-finite) is normalized
+        // to `None` on the cloned metric study so all filter variants share the exact same metric
+        // cache key and solver behavior, and un-normalized studies fail closed in `record_metrics`.
+        let base_hash = prepared.staleness(&unfiltered_modal_study(&study)).solve_hash;
+        for filtered_analysis in [
+            WireAnalysisType::Modal { modes: 3, min_hz: Some(1200.0), max_hz: Some(5000.0) },
+            WireAnalysisType::Modal { modes: 3, min_hz: Some(0.0), max_hz: None },
+            WireAnalysisType::Modal { modes: 3, min_hz: Some(-0.0), max_hz: None },
+            WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: Some(500.0) },
+            WireAnalysisType::Modal { modes: 3, min_hz: Some(f64::NAN), max_hz: Some(f64::INFINITY) },
+        ] {
+            study.analysis = filtered_analysis;
+            let mut filtered_point = SweepPoint::new(100.0, "100 mm");
+            record_metrics(&mut filtered_point, &study, &prepared, &completed(modal.clone(), &study));
+            assert_eq!(filtered_point.first_freq_hz, None, "un-normalized modal study must fail closed");
+
+            let stripped = unfiltered_modal_study(&study);
+            assert_eq!(stripped.analysis, WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None });
+            assert_eq!(prepared.staleness(&stripped).solve_hash, base_hash, "all modal filter variants must share one canonical metric cache key");
+            let mut stripped_point = SweepPoint::new(100.0, "100 mm");
+            record_metrics(&mut stripped_point, &stripped, &prepared, &completed(modal.clone(), &stripped));
+            assert_eq!(stripped_point.first_freq_hz, Some(812.5));
+        }
+
+        // Invalid/corrupt modal summaries fail closed instead of skipping to a higher mode.
+        study.analysis = WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None };
+        for bad_freq in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let mut bad_modal = modal.clone();
+            let modes_vec = &mut bad_modal.modal.as_mut().unwrap().modes;
+            modes_vec[1].frequency_hz = bad_freq;
+            modes_vec.push(fx_fea_types::WireModeInfo {
+                mode_number: 3,
+                frequency_hz: 1500.0,
+                eigenvalue: 8.8e7,
+                is_rigid_body: false,
+                participation: [0.0; 3],
+                effective_mass_kg: [0.0; 3],
+                effective_mass_ratio: [0.0; 3],
+                rotation_participation: [0.0; 3],
+                rotation_effective_mass: [0.0; 3],
+            });
+            let mut pt = SweepPoint::new(100.0, "100 mm");
+            record_metrics(&mut pt, &study, &prepared, &completed(bad_modal, &study));
+            assert_eq!(pt.first_freq_hz, None, "invalid first elastic frequency {bad_freq:?} must fail closed");
+        }
+        let mut missing_modal = summary();
+        missing_modal.modal = None;
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &study, &prepared, &completed(missing_modal, &study));
+        assert_eq!(pt.first_freq_hz, None);
+
+        // Authoritative complete safety factor: a stressed body missing yield or carrying a
+        // non-finite / non-positive factor withholds the aggregate, an inflated aggregate is
+        // reconciled down to the weakest body, and an unstressed body without yield does not
+        // withhold it.
+        study.analysis = WireAnalysisType::Static;
+        let mut partial = summary();
+        partial.min_safety_factor = Some(1.74);
+        partial.body_summaries = vec![
+            fx_fea_types::WireBodySummary {
+                id: "SteelBar".into(),
+                node_count: 10,
+                element_count: 4,
+                max_displacement_m: 1e-5,
+                max_von_mises_pa: 140e6,
+                min_safety_factor: Some(1.74),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            fx_fea_types::WireBodySummary {
+                id: "AlBar".into(),
+                node_count: 10,
+                element_count: 4,
+                max_displacement_m: 2e-5,
+                max_von_mises_pa: 100e6,
+                min_safety_factor: None,
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        let mut point = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut point, &study, &prepared, &completed(partial.clone(), &study));
+        assert_eq!(point.min_safety_factor, None);
+        for bad_sf in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut bad_body = partial.clone();
+            bad_body.body_summaries[1].min_safety_factor = bad_sf;
+            let mut pt = SweepPoint::new(100.0, "100 mm");
+            record_metrics(&mut pt, &study, &prepared, &completed(bad_body, &study));
+            assert_eq!(pt.min_safety_factor, None, "non-positive/non-finite body SF {bad_sf:?} must fail closed");
+
+            let mut bad_overall = summary();
+            bad_overall.min_safety_factor = bad_sf;
+            let mut pt = SweepPoint::new(100.0, "100 mm");
+            record_metrics(&mut pt, &study, &prepared, &completed(bad_overall, &study));
+            assert_eq!(pt.min_safety_factor, None, "non-positive/non-finite overall SF {bad_sf:?} must fail closed");
+        }
+        let mut inflated = partial.clone();
+        inflated.body_summaries[1].min_safety_factor = Some(0.48);
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &study, &prepared, &completed(inflated, &study));
+        assert_eq!(pt.min_safety_factor, Some(0.48), "weakest body governs over inflated overall SF");
+        partial.body_summaries[1].max_von_mises_pa = 0.0;
+        let mut point = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut point, &study, &prepared, &completed(partial, &study));
+        assert_eq!(point.min_safety_factor, Some(1.74));
+
+        // Negative or non-finite displacement/stress fail closed.
+        let mut bad_static = summary();
+        bad_static.max_displacement_m = -1e-6;
+        bad_static.max_von_mises_pa = f64::NAN;
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &study, &prepared, &completed(bad_static, &study));
+        assert_eq!((pt.max_displacement_m, pt.max_von_mises_pa), (None, None));
 
         // Buckling: the lowest positive load factor.
         study.analysis = WireAnalysisType::Buckle { modes: 2, shift: None };
@@ -627,5 +856,177 @@ mod tests {
         assert_eq!(rebuild_errors(&json!({})), None);
         let why = rebuild_errors(&json!({"errors": [{"feature": "Fillet1", "error": "radius too large"}]})).unwrap();
         assert_eq!(why, "rebuild failed: Fillet1: radius too large");
+    }
+
+    #[test]
+    fn modal_retries_handle_single_and_multibody_all_rigid_sets_bounded_and_cancellable() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar", "analysis": {"kind": "modal", "modes": 6}})).unwrap();
+        let base_study = plan(&s.doc, "bar", "len").unwrap().study;
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &base_study, default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let prepared = PreparedStudy {
+            primary: bodies.remove(0),
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+
+        let make_mode = |n: usize, freq_hz: f64, rigid: bool| {
+            let omega = 2.0 * std::f64::consts::PI * freq_hz;
+            fx_fea_types::WireModeInfo {
+                mode_number: n,
+                frequency_hz: freq_hz,
+                eigenvalue: if freq_hz.is_finite() { omega * omega } else { f64::NAN },
+                is_rigid_body: rigid,
+                participation: [0.0; 3],
+                effective_mass_kg: [0.0; 3],
+                effective_mass_ratio: [0.0; 3],
+                rotation_participation: [0.0; 3],
+                rotation_effective_mass: [0.0; 3],
+            }
+        };
+        let make_completed = |study: &FeaStudy, modes: Vec<fx_fea_types::WireModeInfo>| {
+            let mut sum = summary();
+            let rigid_body_mode_count = modes.iter().filter(|m| m.is_rigid_body).count();
+            sum.modal = Some(fx_fea_types::WireModalSummary {
+                total_mass_kg: 0.0785,
+                total_mass_axis_kg: [0.0785; 3],
+                center_of_mass_m: [0.05, 0.005, 0.005],
+                cumulative_mass_ratio: [0.9; 3],
+                rigid_body_mode_count,
+                modes,
+            });
+            CompletedSolve {
+                volume_field: None,
+                study_id: study.id.clone(),
+                body: "Bar".into(),
+                bodies: vec!["Bar".into()],
+                cached: false,
+                staleness: prepared.staleness(study),
+                inferred_face_warnings: Vec::new(),
+                summary: sum,
+                surface_field: None,
+            }
+        };
+        let synthetic_modes =
+            |requested: u32, rigid_total: usize, max_available: usize| -> Vec<fx_fea_types::WireModeInfo> {
+                let count = (requested as usize).min(max_available);
+                (0..count)
+                    .map(|i| {
+                        if i < rigid_total {
+                            make_mode(i + 1, 1e-4, true)
+                        } else {
+                            make_mode(i + 1, 5100.0 + 100.0 * (i - rigid_total) as f64, false)
+                        }
+                    })
+                    .collect()
+            };
+
+        // 1. Free-free single body (6 rigid modes) retries independently of filter presence:
+        // unfiltered, min_hz=0, min_hz=-0, min_hz>0, and max_hz all follow the exact same sequence.
+        for analysis in [
+            WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None },
+            WireAnalysisType::Modal { modes: 6, min_hz: Some(0.0), max_hz: None },
+            WireAnalysisType::Modal { modes: 6, min_hz: Some(-0.0), max_hz: None },
+            WireAnalysisType::Modal { modes: 6, min_hz: Some(1200.0), max_hz: None },
+            WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: Some(500.0) },
+        ] {
+            let mut st = base_study.clone();
+            st.analysis = analysis;
+            let mut asked = Vec::new();
+            let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&st), None, |cand| {
+                let WireAnalysisType::Modal { modes, min_hz, max_hz } = cand.analysis else { panic!("expected modal") };
+                assert_eq!((min_hz, max_hz), (None, None));
+                asked.push(modes);
+                Ok(make_completed(cand, synthetic_modes(modes, 6, 64)))
+            })
+            .unwrap();
+            assert_eq!(asked, vec![6, 12]);
+            assert_eq!(solved_study.analysis, WireAnalysisType::Modal { modes: 12, min_hz: None, max_hz: None });
+            assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), Some(5100.0));
+        }
+
+        // 2. Multi-body free-free (2 untied bodies = 12 rigid modes) steps 6 -> 12 -> 18.
+        let mut asked = Vec::new();
+        let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&base_study), None, |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            Ok(make_completed(cand, synthetic_modes(modes, 12, 64)))
+        })
+        .unwrap();
+        assert_eq!(asked, vec![6, 12, 18]);
+        assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), Some(5100.0));
+
+        // 3. More rigid modes than MAX_MODAL_MODES stops at MAX_MODAL_MODES and fails closed.
+        let mut asked = Vec::new();
+        let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&base_study), None, |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            Ok(make_completed(cand, synthetic_modes(modes, 100, 100)))
+        })
+        .unwrap();
+        assert_eq!(*asked.last().unwrap(), crate::MAX_MODAL_MODES);
+        assert!(asked.len() <= MAX_MODAL_RETRIES + 1);
+        assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), None);
+
+        // 4. Exhausted model (fewer modes returned than requested) stops immediately with no retry.
+        let mut asked = Vec::new();
+        let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&base_study), None, |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            Ok(make_completed(cand, synthetic_modes(modes, 6, 4)))
+        })
+        .unwrap();
+        assert_eq!(asked, vec![6]);
+        assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), None);
+
+        // 5. No-progress worker (returns same count on retry) stops without looping.
+        let mut asked = Vec::new();
+        let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&base_study), None, |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            Ok(make_completed(cand, synthetic_modes(6, 6, 6)))
+        })
+        .unwrap();
+        assert_eq!(asked, vec![6, 12]);
+        assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), None);
+
+        // 6. Cancellation stops before launching a retry (or before the first solve).
+        let cancel = CancelHandle::new();
+        let mut asked = Vec::new();
+        let err = solve_modal_with_retries(unfiltered_modal_study(&base_study), Some(&cancel), |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            cancel.cancel();
+            Ok(make_completed(cand, synthetic_modes(modes, 6, 64)))
+        })
+        .unwrap_err();
+        assert!(err.is_cancelled());
+        assert_eq!(asked, vec![6], "must not launch a retry once cancelled");
+
+        let pre_cancelled = CancelHandle::new();
+        pre_cancelled.cancel();
+        let mut calls = 0usize;
+        let err = solve_modal_with_retries(unfiltered_modal_study(&base_study), Some(&pre_cancelled), |cand| {
+            calls += 1;
+            Ok(make_completed(cand, synthetic_modes(6, 0, 64)))
+        })
+        .unwrap_err();
+        assert!(err.is_cancelled() && calls == 0);
+
+        // 7. Invalid/corrupt elastic mode does not retry and fails closed.
+        let mut asked = Vec::new();
+        let (solved_study, completed) = solve_modal_with_retries(unfiltered_modal_study(&base_study), None, |cand| {
+            let WireAnalysisType::Modal { modes, .. } = cand.analysis else { panic!("expected modal") };
+            asked.push(modes);
+            Ok(make_completed(cand, vec![make_mode(1, f64::NAN, false)]))
+        })
+        .unwrap();
+        assert_eq!(asked, vec![6]);
+        assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), None);
     }
 }

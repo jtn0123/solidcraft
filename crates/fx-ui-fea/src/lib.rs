@@ -18,12 +18,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod export_job;
 pub mod glyphs;
 pub mod overlay;
 pub mod panel;
 pub mod pins;
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use fx_engine_fea::optimize::OptimizeRequest;
 use fx_engine_fea::sweep::SweepRequest;
@@ -37,6 +38,8 @@ use serde_json::Value;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_viewport::AnalysisMode;
 use solidcraft_viewport_gpu::view::GpuScene;
+
+use crate::export_job::{ExportKind, ExportOutcome, ExportTask, FeaExportJob, HtmlExportTask, MAX_CONCURRENT_EXPORTS};
 
 use crate::glyphs::{GlyphKey, Hovered, SetupGlyphs, build_from_world, draw_result_vectors, draw_setup_glyphs, draw_streamlines};
 use crate::overlay::{
@@ -261,11 +264,7 @@ impl StudyCategory {
     /// the group (the group's chips just show), else the group's first kind.
     #[must_use]
     pub fn pick(self, current: StudyKind) -> StudyKind {
-        if StudyCategory::of(current) == self {
-            current
-        } else {
-            self.kinds().first().copied().unwrap_or(current)
-        }
+        if StudyCategory::of(current) == self { current } else { self.kinds().first().copied().unwrap_or(current) }
     }
 }
 
@@ -384,8 +383,8 @@ pub struct State {
     glyph_key: Option<GlyphKey>,
     /// The floating card's last screen rectangle (probe clicks there are the panel's).
     pub panel_rect: Option<egui::Rect>,
-    pub last_result: Option<CompletedSolve>,
-    pub cached_overlay: Option<OverlayMesh>,
+    pub last_result: Option<Arc<CompletedSolve>>,
+    pub cached_overlay: Option<Arc<OverlayMesh>>,
     pub revision: u64,
     pub result_session_uid: Option<u64>,
     pub result_doc_revision: Option<u64>,
@@ -403,6 +402,10 @@ pub struct State {
     pub last_export_notice: Option<String>,
     /// `last_export_notice` reports a failure.
     pub export_notice_is_error: bool,
+    /// Optional cache folder override for UI exports (`None`: the default FEA cache folder).
+    pub export_cache_dir: Option<String>,
+    export_jobs: Vec<FeaExportJob>,
+    pending_export_completions: Vec<ExportOutcome>,
     /// The mode shown of a modal or buckling result (frame index: mode `active_mode_idx + 1`).
     pub active_mode_idx: usize,
     /// The mode shape is animating.
@@ -425,6 +428,8 @@ pub struct State {
     anim_was_reset: bool,
     job: Option<FeaSolveJob>,
     check_job: Option<FeaCheckJob>,
+    /// Only the latest hidden edit needs checking when the results become visible.
+    check_deferred: bool,
     converge_job: Option<FeaConvergeJob>,
     /// A `sim.solve` or `sim.converge` an agent started without waiting ([`fx_engine_fea::jobs`]):
     /// the panel shows its progress and Stop, then its results.
@@ -856,15 +861,7 @@ pub fn load_ramp(phase: f32) -> f32 {
     (0.5 * (1.0 - lut_sin(phase + 0.25))).clamp(0.0, 1.0)
 }
 
-/// What the panel's headline safety factor shows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum HeadlineSafetyFactor {
-    /// No yield strength, or no results.
-    None,
-    Value(f64),
-    /// The mesh study found a probable stress singularity: no safety factor is shown.
-    Withheld,
-}
+pub use fx_engine_fea::HeadlineSafetyFactor;
 
 impl Default for State {
     fn default() -> Self {
@@ -931,6 +928,9 @@ impl Default for State {
             last_converge_error: None,
             last_export_notice: None,
             export_notice_is_error: false,
+            export_cache_dir: None,
+            export_jobs: Vec::new(),
+            pending_export_completions: Vec::new(),
             active_mode_idx: 0,
             anim_playing: false,
             anim_phase: STATIC_REST_PHASE,
@@ -942,6 +942,7 @@ impl Default for State {
             harmonic_vibrate: false,
             job: None,
             check_job: None,
+            check_deferred: false,
             converge_job: None,
             command_job: None,
             hovered_tie_idx: None,
@@ -977,6 +978,68 @@ impl State {
     #[must_use]
     pub fn is_converging(&self) -> bool {
         self.converge_job.is_some() || self.command_job.as_ref().is_some_and(|j| j.converge)
+    }
+
+    /// Whether any background export is in flight.
+    #[must_use]
+    pub fn is_exporting(&self) -> bool {
+        !self.export_jobs.is_empty()
+    }
+
+    /// Whether a background export of `kind` is in flight.
+    #[must_use]
+    pub fn is_exporting_kind(&self, kind: ExportKind) -> bool {
+        self.export_jobs.iter().any(|j| j.kind == kind)
+    }
+
+    /// Short progress label for any running background export(s).
+    #[must_use]
+    pub fn export_progress_label(&self) -> Option<String> {
+        match self.export_jobs.as_slice() {
+            [] => None,
+            [single] => Some(single.kind.progress_label().to_owned()),
+            many => Some(format!("Exporting {} files…", many.len())),
+        }
+    }
+
+    /// Drain newly completed export outcomes for the host status bar / toast.
+    pub fn take_export_completions(&mut self) -> Vec<ExportOutcome> {
+        std::mem::take(&mut self.pending_export_completions)
+    }
+
+    fn record_export_outcome(&mut self, outcome: ExportOutcome) {
+        self.export_notice_is_error = outcome.is_err();
+        self.last_export_notice = Some(match &outcome {
+            Ok(done) => done.notice(),
+            Err(why) => why.clone(),
+        });
+        if self.pending_export_completions.len() >= MAX_CONCURRENT_EXPORTS {
+            let _ = self.pending_export_completions.remove(0);
+        }
+        self.pending_export_completions.push(outcome);
+    }
+
+    fn start_export_task(&mut self, task: ExportTask) -> Result<(), String> {
+        if self.export_jobs.len() >= MAX_CONCURRENT_EXPORTS {
+            return Err("Too many exports are already running; wait for one to finish".to_owned());
+        }
+        self.export_jobs.push(FeaExportJob::start(task, self.last_seen_session_uid));
+        self.last_export_notice = None;
+        self.export_notice_is_error = false;
+        self.bump_revision();
+        Ok(())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn start_export_task_with_hook(&mut self, task: ExportTask, before_work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        if self.export_jobs.len() >= MAX_CONCURRENT_EXPORTS {
+            return Err("Too many exports are already running; wait for one to finish".to_owned());
+        }
+        self.export_jobs.push(FeaExportJob::start_with_hook(task, self.last_seen_session_uid, before_work));
+        self.last_export_notice = None;
+        self.export_notice_is_error = false;
+        self.bump_revision();
+        Ok(())
     }
 
     /// A parametric design sweep is running.
@@ -1057,7 +1120,12 @@ impl State {
     #[must_use]
     pub fn current_convergence(&self) -> Option<&ConvergenceReport> {
         let study = self.result_study_id.as_deref()?;
-        self.last_convergence.as_ref().filter(|c| c.study_id == study && self.selected_study_id.as_deref() == Some(study))
+        let result = self.last_result.as_ref()?;
+        self.last_convergence.as_ref().filter(|c| {
+            c.study_id == study
+                && self.selected_study_id.as_deref() == Some(study)
+                && c.levels.last().is_none_or(|level| level.solve_hash == result.staleness.solve_hash)
+        })
     }
 
     /// Forget the mesh study and the export notice (their results changed).
@@ -1085,6 +1153,7 @@ impl State {
     pub fn start_converge(&mut self, session: &Session, study: FeaStudy, request: ConvergeRequest) {
         self.cancel_job();
         self.check_job = None;
+        self.check_deferred = false;
         self.last_converge_error = None;
         self.selected_study_id = Some(study.id.clone());
         self.last_seen_session_uid = Some(session.uid);
@@ -1120,14 +1189,14 @@ impl State {
     /// buckling solve (load factors). Both share the mode table, switching and animation.
     #[must_use]
     pub fn is_mode_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_mode_solve)
+        self.last_result.as_deref().is_some_and(is_mode_solve)
     }
 
     /// The results on screen are a pure (steady) thermal solve: temperatures and heat flux, no
     /// stress or displacement.
     #[must_use]
     pub fn is_thermal_only_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_thermal_only_solve)
+        self.last_result.as_deref().is_some_and(is_thermal_only_solve)
     }
 
     /// The results on screen carry thermal results (a thermal or thermal stress solve).
@@ -1145,46 +1214,46 @@ impl State {
     /// The results on screen are a nonlinear static solve (one frame per converged increment).
     #[must_use]
     pub fn is_nonlinear_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_nonlinear_solve)
+        self.last_result.as_deref().is_some_and(is_nonlinear_solve)
     }
 
     /// The results on screen are a transient thermal solve (one frame per saved time).
     #[must_use]
     pub fn is_transient_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_transient_solve)
+        self.last_result.as_deref().is_some_and(is_transient_solve)
     }
 
     /// The results on screen are a harmonic frequency response solve (one frame per saved
     /// frequency of the sweep).
     #[must_use]
     pub fn is_harmonic_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_harmonic_solve)
+        self.last_result.as_deref().is_some_and(is_harmonic_solve)
     }
 
     /// The results on screen are a SIMP topology optimization (one density frame per iteration).
     #[must_use]
     pub fn is_topology_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_topology_solve)
+        self.last_result.as_deref().is_some_and(is_topology_solve)
     }
 
     /// The results on screen are an explicit dynamics drop test (one frame per output time).
     #[must_use]
     pub fn is_drop_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_drop_solve)
+        self.last_result.as_deref().is_some_and(is_drop_solve)
     }
 
     /// The results on screen are a random vibration (PSD) solve: frame 0 the 1σ (RMS) response,
     /// frame 1 the 3σ peak. Its frames are statistics, not a sequence: nothing plays them.
     #[must_use]
     pub fn is_psd_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_psd_solve)
+        self.last_result.as_deref().is_some_and(is_psd_solve)
     }
 
     /// The results on screen are a CFD airflow solve: velocity and pressure at the walls (and,
     /// with conjugate heat transfer, the solid's temperature), plus streamlines. Nothing moves.
     #[must_use]
     pub fn is_cfd_result(&self) -> bool {
-        self.last_result.as_ref().is_some_and(is_cfd_solve)
+        self.last_result.as_deref().is_some_and(is_cfd_solve)
     }
 
     /// The results on screen are a CFD result showing streamlines: Play glides their arrowheads
@@ -1216,12 +1285,7 @@ impl State {
     /// vibration solve's 1σ and 3σ frames, picked by their toggle (never played).
     #[must_use]
     pub fn is_frame_series_result(&self) -> bool {
-        self.is_nonlinear_result()
-            || self.is_transient_result()
-            || self.is_harmonic_result()
-            || self.is_topology_result()
-            || self.is_drop_result()
-            || self.is_psd_result()
+        self.last_result.as_ref().is_some_and(|r| fx_engine_fea::export_vtu::is_frame_series_summary(&r.summary))
     }
 
     /// How many frames Play steps through (0 for none): every frame of a frame series but a
@@ -1243,21 +1307,13 @@ impl State {
 
     /// The frame a frame-series result opens on: a harmonic solve's resonance peak, a drop
     /// test's peak stress, a random vibration solve's 3σ peak, else the last frame (the final
-    /// increment or the end time).
+    /// increment, layout or end time).
     #[must_use]
     pub fn default_increment_idx(&self) -> usize {
         let last = self.increment_frame_count().saturating_sub(1);
         let Some(res) = self.last_result.as_ref() else { return last };
-        if let Some(d) = res.summary.drop_test.as_ref() {
-            return res.surface_field.as_ref().map_or(last, |sf| drop_peak_frame(d, sf).min(last));
-        }
-        if res.summary.psd.is_some() {
-            return fx_fea_types::PSD_FRAME_3SIGMA.min(last);
-        }
-        match (&res.summary.harmonic, &res.surface_field) {
-            (Some(h), Some(sf)) => fx_engine_fea::export_vtu::harmonic_peak_frame(h, sf).map_or(last, |k| k.min(last)),
-            _ => last,
-        }
+        let Some(sf) = res.surface_field.as_ref() else { return last };
+        fx_engine_fea::export_vtu::default_frame_index(&res.summary, sf).min(last)
     }
 
     /// The frame shown of a frame-series result: the chosen one (clamped), else the default
@@ -1286,22 +1342,21 @@ impl State {
         self.rebuild_overlay();
     }
 
-    /// The solid's volume field when the frame on screen is the state it holds (a static result,
-    /// or the final frame of a nonlinear or transient one) and the overlay plots a field: the
-    /// section plane then fills its cut with caps. Mode shapes and harmonic responses have none.
+    /// The solid's volume field when the frame on screen is the state it holds (a static or CFD
+    /// result, the final frame of a nonlinear, transient or topology one, or the proven stored
+    /// peak-stress frame of a drop test) and the overlay plots a field: the section plane then
+    /// fills its cut with caps. Mode shapes, harmonic responses, random vibration statistics and
+    /// ambiguous drop-test peaks return `None`.
     #[must_use]
     pub fn section_cap_field(&self) -> Option<&fx_fea_types::WireVolumeField> {
         let res = self.last_result.as_ref()?;
         let volume = res.volume_field.as_deref()?;
-        if self.is_mode_result()
-            || self.is_harmonic_result()
-            || self.is_psd_result()
-            || !self.cached_overlay.as_ref().is_some_and(|o| o.field_available)
-        {
+        let surface = res.surface_field.as_ref()?;
+        if !self.cached_overlay.as_ref().is_some_and(|o| o.field_available) {
             return None;
         }
-        let final_frame = !self.is_frame_series_result() || self.active_increment_idx() + 1 >= self.increment_frame_count();
-        final_frame.then_some(volume)
+        let target = fx_engine_fea::export_vtu::volume_field_frame(&res.summary, surface)?;
+        (self.active_frame().idx == target).then_some(volume)
     }
 
     /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear or
@@ -1531,6 +1586,12 @@ impl State {
     /// animation was reset.
     fn adopt_display_defaults(&mut self, completed: &CompletedSolve, fresh: bool) {
         let same_study = self.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
+        if self.last_result.as_ref().is_none_or(|prior| !same_study || prior.staleness.mesh_hash != completed.staleness.mesh_hash) {
+            // Node numbers have no meaning across studies or remeshing.
+            self.probe = None;
+            self.clear_path();
+            self.cached_overlay = None;
+        }
         let was_modal = self.is_mode_result();
         let was_thermal_only = self.is_thermal_only_result();
         let kind_changed = self.is_buckling_result() != completed.summary.buckling.is_some();
@@ -1625,13 +1686,7 @@ impl State {
             // A harmonic result opens on its resonance peak, paused, showing the response
             // amplitude over the undeformed ghost.
             if fresh || !same_study || !was_harmonic || self.anim_was_reset {
-                let peak = completed
-                    .summary
-                    .harmonic
-                    .as_ref()
-                    .and_then(|h| fx_engine_fea::export_vtu::harmonic_peak_frame(h, sf))
-                    .unwrap_or(0)
-                    .min(sf.frames.len().saturating_sub(1));
+                let peak = fx_engine_fea::export_vtu::default_frame_index(&completed.summary, sf);
                 self.active_increment = None;
                 self.increment_clock = 0.0;
                 self.anim_playing = false;
@@ -1664,12 +1719,13 @@ impl State {
                 self.deform_scale = if drop {
                     DROP_DEFORM_SCALE
                 } else {
-                    overlay::auto_deform_scale_physical(sf, fx_fea_types::PSD_FRAME_3SIGMA.min(sf.frames.len().saturating_sub(1)))
+                    overlay::auto_deform_scale_physical(sf, fx_engine_fea::export_vtu::default_frame_index(&completed.summary, sf))
                 };
             }
             let quantity_gone = self.quantity.is_thermal()
                 || self.quantity.is_topology()
-                || (self.quantity.is_field_gated() && !(0..sf.frames.len()).any(|k| overlay::quantity_available(sf, FrameSel::increment(k), self.quantity)));
+                || (self.quantity.is_field_gated()
+                    && !(0..sf.frames.len()).any(|k| overlay::quantity_available(sf, FrameSel::increment(k), self.quantity)));
             if was_modal || was_harmonic || quantity_gone || (!same_study && !was_same_kind) {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
                 self.scale_mode = ScaleMode::Auto;
@@ -1688,7 +1744,7 @@ impl State {
                 self.anim_last_time = None;
                 self.anim_was_reset = false;
                 self.anim_phase = STATIC_REST_PHASE;
-                self.deform_scale = overlay::auto_deform_scale_physical(sf, sf.frames.len().saturating_sub(1));
+                self.deform_scale = overlay::auto_deform_scale_physical(sf, fx_engine_fea::export_vtu::default_frame_index(&completed.summary, sf));
             }
             if was_modal || quantity_gone || (!same_study && !was_nonlinear) {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
@@ -1762,6 +1818,7 @@ impl State {
     pub fn start_job(&mut self, session: &Session, study: FeaStudy) {
         self.cancel_job();
         self.check_job = None;
+        self.check_deferred = false;
         self.active_progress = None;
         self.selected_study_id = Some(study.id.clone());
         self.last_seen_session_uid = Some(session.uid);
@@ -1795,6 +1852,7 @@ impl State {
 
     /// Clear all cached results and identity stamps (used on session switch).
     fn clear_results(&mut self) {
+        self.check_deferred = false;
         // Rewind while the cleared result's kind still decides the rest phase.
         self.reset_animation();
         self.last_result = None;
@@ -1848,6 +1906,7 @@ impl State {
     }
 
     fn start_check_job(&mut self, session: &Session, study: FeaStudy) {
+        self.check_deferred = false;
         let doc_json = session.doc.to_json();
         self.check_job =
             Some(FeaCheckJob::start(doc_json, study, session.doc_revision(), session.uid, fx_engine_fea::default_exchange_tolerance(), None, None));
@@ -1874,7 +1933,7 @@ impl State {
             self.bump_revision();
             return;
         };
-        let prev = self.cached_overlay.as_ref();
+        let prev = self.cached_overlay.as_deref();
         let request = OverlayRequest {
             frame: self.active_frame(),
             quantity: self.drawn_quantity(),
@@ -1882,7 +1941,7 @@ impl State {
             yields: &self.body_yields,
         };
         let overlay = build_overlay_with(result_bodies(res), sf, request, prev.map(|o| o.normals.as_slice()), prev);
-        self.cached_overlay = Some(overlay);
+        self.cached_overlay = Some(Arc::new(overlay));
         let prev = self.probe.take();
         self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
         self.resample_path();
@@ -1987,9 +2046,14 @@ impl State {
         self.is_overlay_valid() && (self.show_minmax_pins || self.probe_mode || self.probe.is_some() || self.path_mode || self.path_start.is_some())
     }
 
+    /// Whether `body_yields` has been synchronised from the session for the current result.
+    pub(crate) fn has_synced_yields(&self) -> bool {
+        self.yields_key.is_some()
+    }
+
     /// Re-read the result bodies' yield strengths when the session, revision or study changed;
-    /// a changed safety factor is redrawn.
-    fn refresh_yields(&mut self, session: &Session) {
+    /// a changed safety factor is redrawn and any standing probe is refreshed.
+    pub(crate) fn refresh_yields(&mut self, session: &Session) {
         let Some(res) = self.last_result.as_ref() else {
             self.yields_key = None;
             if self.body_yields != BodyYields::default() {
@@ -2003,6 +2067,7 @@ impl State {
         }
         let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == res.study_id);
         let yields = study.map(|s| body_yields_for(session, &s, res)).unwrap_or_default();
+        let was_unsynced = self.yields_key.is_none();
         self.yields_key = Some(key);
         if yields != self.body_yields {
             self.body_yields = yields;
@@ -2010,8 +2075,13 @@ impl State {
             if self.quantity == ResultQuantity::SafetyFactor {
                 self.rebuild_overlay();
             } else {
+                let prev = self.probe.take();
+                self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
                 self.bump_revision();
             }
+        } else if was_unsynced && self.probe.is_some() {
+            let prev = self.probe.take();
+            self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
         }
     }
 
@@ -2052,22 +2122,27 @@ fn yield_mpa(yield_pa: Option<f64>) -> Option<f32> {
     yield_pa.filter(|y| y.is_finite() && *y > 0.0).map(|y| (y * 1e-6) as f32)
 }
 
-/// The yield strengths `res`'s bodies solved with: each body's own in a multi-body study (the
-/// lowest stands for faces that name no body), else the study's material.
+/// The yield strengths `res`'s bodies solved with: each body's own in a multi-body study (0 MPa
+/// when a body lacks a yield strength, with no cross-body fallback when more than one body is
+/// solved), else the single body's effective material.
 #[must_use]
 pub fn body_yields_for(session: &Session, study: &FeaStudy, res: &CompletedSolve) -> BodyYields {
     if study.is_multibody() {
-        let by_body: Vec<(String, f32)> = study
-            .bodies
-            .iter()
-            .zip(res.bodies.iter())
-            .filter_map(|(body, name)| {
-                let cad = body.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, name)).flatten();
-                let (m, _) = fx_engine_fea::body_solved_material(study, body, cad);
-                yield_mpa(m.yield_pa).map(|y| (name.clone(), y))
-            })
-            .collect();
-        let fallback_mpa = by_body.iter().map(|(_, y)| *y).reduce(f32::min);
+        let count = study.bodies.len().max(res.bodies.len());
+        let mut by_body = Vec::with_capacity(count);
+        for i in 0..count {
+            let (Some(body), Some(name)) = (study.bodies.get(i), res.bodies.get(i)) else {
+                let name = res.bodies.get(i).cloned().unwrap_or_default();
+                by_body.push((name, 0.0));
+                continue;
+            };
+            let cad = body.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, name)).flatten();
+            let (m, _) = fx_engine_fea::body_solved_material(study, body, cad);
+            by_body.push((name.clone(), yield_mpa(m.yield_pa).unwrap_or(0.0)));
+        }
+        // A 1-body assembly keeps unqualified CAD face names from the worker; 2+ bodies always
+        // qualify faces as `<body>::<face>` and must never borrow another body's yield.
+        let fallback_mpa = if by_body.len() == 1 { by_body.first().and_then(|(_, y)| (y.is_finite() && *y > 0.0).then_some(*y)) } else { None };
         return BodyYields { by_body, fallback_mpa };
     }
     let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
@@ -2135,6 +2210,7 @@ fn adopt_command_job(st: &mut State, session: &Session, reply: &Value, converge:
     st.command_job = None;
     st.cancel_job();
     st.check_job = None;
+    st.check_deferred = false;
     if let Some(study_id) = reply.get("study_id").and_then(Value::as_str) {
         st.selected_study_id = Some(study_id.to_owned());
         st.last_seen_study_id = st.selected_study_id.clone();
@@ -2175,6 +2251,7 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
 
     st.cancel_job();
     st.check_job = None;
+    st.check_deferred = false;
     if st.last_convergence.as_ref().is_some_and(|c| c.study_id != study_id) || st.result_doc_revision != Some(session.doc_revision()) {
         st.clear_trust();
     }
@@ -2196,7 +2273,7 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     // A command reply is a fresh result: reset the view as a new solve does.
     st.last_result = None;
     st.adopt_display_defaults(&completed, true);
-    st.last_result = Some(completed);
+    st.last_result = Some(Arc::new(completed));
     st.show_overlay = true;
     st.open = true;
     st.rebuild_overlay();
@@ -2223,22 +2300,10 @@ pub fn load_converge_result(st: &mut State, session: &Session, reply: &Value) {
     }
 }
 
-/// The panel's headline safety factor: withheld when the mesh study found a probable singularity,
-/// the converged study's when it ran, else the single solve's.
+/// The whole-model safety factor for the displayed result.
 #[must_use]
 pub fn headline_safety_factor(st: &State) -> HeadlineSafetyFactor {
-    if let Some(conv) = st.current_convergence() {
-        if conv.safety_factor_withheld {
-            return HeadlineSafetyFactor::Withheld;
-        }
-        if let Some(sf) = conv.safety_factor.filter(|v| v.is_finite()) {
-            return HeadlineSafetyFactor::Value(sf);
-        }
-    }
-    match st.last_result.as_ref().and_then(|r| r.summary.min_safety_factor).filter(|v| v.is_finite()) {
-        Some(sf) => HeadlineSafetyFactor::Value(sf),
-        None => HeadlineSafetyFactor::None,
-    }
+    st.last_result.as_ref().map_or(HeadlineSafetyFactor::None, |r| fx_engine_fea::headline_safety_factor(&r.summary, st.current_convergence()))
 }
 
 /// The ribbon's and panel's Mesh Study: run the selected study on Coarse, Medium and Fine meshes
@@ -2312,40 +2377,49 @@ pub fn optimize_selected(st: &mut State, session: &Session) -> Result<(), String
     Ok(())
 }
 
-/// The results on screen, when they are current for the selected study.
-fn current_result(st: &State) -> Result<&CompletedSolve, String> {
+/// The results on screen as a shared handle, when they are current for the selected study.
+fn current_result_arc(st: &State) -> Result<Arc<CompletedSolve>, String> {
     let res = st.last_result.as_ref().ok_or_else(|| "Solve the study first".to_owned())?;
     if st.status != ResultStatus::UpToDate || st.selected_study_id.as_deref() != Some(res.study_id.as_str()) {
         return Err("The results are out of date: solve the study again first".to_owned());
     }
-    Ok(res)
+    Ok(Arc::clone(res))
 }
 
-fn note_export(st: &mut State, outcome: &Result<PathBuf, String>) {
-    st.export_notice_is_error = outcome.is_err();
-    st.last_export_notice = Some(match outcome {
-        Ok(path) => format!("Saved {}", path.display()),
-        Err(why) => why.clone(),
-    });
+fn note_export_error(st: &mut State, why: &str) {
+    st.export_notice_is_error = true;
+    st.last_export_notice = Some(why.to_owned());
     st.bump_revision();
 }
 
-/// The ribbon's and panel's Export VTU: write the surface results on screen to
-/// `<cache>/exports/<study>.vtu` (no new solve).
+fn build_vtu_export_task(st: &State, cache_dir: Option<&str>) -> Result<ExportTask, String> {
+    let completed = current_result_arc(st)?;
+    if completed.surface_field.is_none() {
+        return Err("These results carry no surface field to export".to_owned());
+    }
+    let cache_dir = cache_dir.or(st.export_cache_dir.as_deref()).map(str::to_owned);
+    Ok(ExportTask::Vtu { completed, selected_frame: st.active_frame().idx, cache_dir })
+}
+
+/// The ribbon's and panel's Export VTU: snapshot the displayed surface results and write them off
+/// the window thread to `<cache>/exports/` without overwriting an earlier design or export.
 ///
 /// # Errors
-/// No current results, or the file could not be written.
-pub fn export_vtu_selected(st: &mut State) -> Result<PathBuf, String> {
-    let outcome = (|| {
-        let res = current_result(st)?;
-        let field = res.surface_field.as_ref().ok_or_else(|| "These results carry no surface field to export".to_owned())?;
-        let path = fx_engine_fea::export_vtu::default_export_path(None, &res.study_id, "vtu")?;
-        let frame = fx_engine_fea::export_vtu::export_frame(&res.summary, field);
-        fx_engine_fea::export_vtu::write_surface_vtu_frame(field, frame, &path)?;
-        Ok(path)
-    })();
-    note_export(st, &outcome);
-    outcome
+/// No current results, no surface field, or too many exports already running.
+pub fn export_vtu_selected(st: &mut State) -> Result<(), String> {
+    export_vtu_selected_in(st, None)
+}
+
+/// [`export_vtu_selected`] into `cache_dir`'s `exports` folder (`None`: the FEA cache folder).
+///
+/// # Errors
+/// As [`export_vtu_selected`].
+pub fn export_vtu_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result<(), String> {
+    let started = build_vtu_export_task(st, cache_dir).and_then(|task| st.start_export_task(task));
+    if let Err(why) = &started {
+        note_export_error(st, why);
+    }
+    started
 }
 
 /// The density threshold the topology Export Sculpted STL cuts at: the Solid Threshold while
@@ -2358,15 +2432,34 @@ pub fn stl_export_threshold(st: &State) -> f32 {
     t.clamp(lo, hi)
 }
 
-/// The topology results' Export Sculpted STL: write the solid region (density at or above
-/// [`stl_export_threshold`]) of the results on screen to `<cache>/exports/<study>.stl` in
-/// millimetres (no new solve). Returns the path and the triangle count; the panel's export
-/// notice reports both.
+fn build_stl_export_task(st: &State, cache_dir: Option<&str>) -> Result<ExportTask, String> {
+    let completed = current_result_arc(st)?;
+    if !is_topology_solve(&completed) {
+        return Err("Export Sculpted STL needs topology optimization results".to_owned());
+    }
+    if completed.volume_field.is_none() {
+        return Err("These results carry no volume field to sculpt (solve the study again)".to_owned());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (completed, cache_dir);
+        Err("Saving an STL needs the desktop app".to_owned())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cache_dir = cache_dir.or(st.export_cache_dir.as_deref()).map(str::to_owned);
+        Ok(ExportTask::Stl { completed, threshold: stl_export_threshold(st), cache_dir })
+    }
+}
+
+/// The topology results' Export Sculpted STL: snapshot the displayed solid region (density at or
+/// above [`stl_export_threshold`]) and write it off the window thread to `<cache>/exports/` in
+/// millimetres without overwriting an earlier design or export.
 ///
 /// # Errors
-/// No current topology results with a volume field, no solid at the threshold, the browser
-/// build (no file system), or the file could not be written.
-pub fn export_stl_selected(st: &mut State) -> Result<(PathBuf, usize), String> {
+/// No current topology results with a volume field, the browser build (no file system), or too
+/// many exports already running.
+pub fn export_stl_selected(st: &mut State) -> Result<(), String> {
     export_stl_selected_in(st, None)
 }
 
@@ -2374,85 +2467,62 @@ pub fn export_stl_selected(st: &mut State) -> Result<(PathBuf, usize), String> {
 ///
 /// # Errors
 /// As [`export_stl_selected`].
-pub fn export_stl_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
-    let threshold = stl_export_threshold(st);
-    let outcome = (|| {
-        let res = current_result(st)?;
-        if !is_topology_solve(res) {
-            return Err("Export Sculpted STL needs topology optimization results".to_owned());
-        }
-        let vol = res.volume_field.as_deref().ok_or_else(|| "These results carry no volume field to sculpt (solve the study again)".to_owned())?;
-        write_topology_stl(vol, threshold, &res.study_id, cache_dir)
-    })();
-    st.export_notice_is_error = outcome.is_err();
-    st.last_export_notice = Some(match &outcome {
-        Ok((path, tris)) => format!("Saved {} ({tris} triangles, ρ >= {threshold:.2})", path.display()),
-        Err(why) => why.clone(),
-    });
-    st.bump_revision();
-    outcome
+pub fn export_stl_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result<(), String> {
+    let started = build_stl_export_task(st, cache_dir).and_then(|task| st.start_export_task(task));
+    if let Err(why) = &started {
+        note_export_error(st, why);
+    }
+    started
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn write_topology_stl(vol: &fx_fea_types::WireVolumeField, threshold: f32, study_id: &str, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
-    let path = fx_engine_fea::export_vtu::default_export_path(cache_dir, study_id, "stl")?;
-    let done = fx_engine_fea::export_iso::export_topology_stl_to_path(vol, threshold, study_id, &path)?;
-    Ok((done.path, done.triangle_count))
+fn build_report_export_task(st: &State, session: &Session, cache_dir: Option<&str>) -> Result<ExportTask, String> {
+    let completed = current_result_arc(st)?;
+    let study = fx_engine_fea::load_studies(&session.doc)
+        .studies
+        .into_iter()
+        .find(|s| s.id == completed.study_id)
+        .ok_or_else(|| "The study is no longer in the design".to_owned())?;
+    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    let (material, material_from_cad) = fx_engine_fea::solved_material(&study, cad);
+    let body_materials: Vec<(String, WireMaterial, bool)> = if study.is_multibody() {
+        study
+            .bodies
+            .iter()
+            .zip(completed.bodies.iter())
+            .map(|(body, name)| {
+                let cad = fx_engine_fea::cad_material::cad_material_for_body(session, name);
+                let (m, from_cad) = fx_engine_fea::body_solved_material(&study, body, cad);
+                (name.clone(), m, from_cad)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let convergence = st.current_convergence().cloned();
+    let cache_dir = cache_dir.or(st.export_cache_dir.as_deref()).map(str::to_owned);
+    Ok(ExportTask::Html(Box::new(HtmlExportTask { completed, study, material, material_from_cad, body_materials, convergence, cache_dir })))
 }
 
-#[cfg(target_arch = "wasm32")]
-fn write_topology_stl(vol: &fx_fea_types::WireVolumeField, threshold: f32, study_id: &str, cache_dir: Option<&str>) -> Result<(PathBuf, usize), String> {
-    let _ = (vol, threshold, study_id, cache_dir);
-    Err("Saving an STL needs the desktop app".to_owned())
-}
-
-/// The ribbon's and panel's HTML Report: write the results on screen (with their mesh study when
-/// one ran) to `<cache>/exports/<study>.html` (no new solve).
+/// The ribbon's and panel's HTML Report: snapshot the displayed results (with their study,
+/// materials and mesh study) and render/write off the window thread (including worker info probe)
+/// to `<cache>/exports/` without overwriting an earlier design or export.
 ///
 /// # Errors
-/// No current results or study, or the file could not be written.
-pub fn export_report_selected(st: &mut State, session: &Session) -> Result<PathBuf, String> {
-    let outcome = (|| {
-        let res = current_result(st)?;
-        let study = fx_engine_fea::load_studies(&session.doc)
-            .studies
-            .into_iter()
-            .find(|s| s.id == res.study_id)
-            .ok_or_else(|| "The study is no longer in the design".to_owned())?;
-        let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
-        let (material, material_from_cad) = fx_engine_fea::solved_material(&study, cad);
-        let worker_info = fx_engine_fea::worker::probe_runtime(None).worker_info;
-        let body_materials: Vec<(String, WireMaterial, bool)> = if study.is_multibody() {
-            study
-                .bodies
-                .iter()
-                .zip(res.bodies.iter())
-                .map(|(body, name)| {
-                    let cad = fx_engine_fea::cad_material::cad_material_for_body(session, name);
-                    let (m, from_cad) = fx_engine_fea::body_solved_material(&study, body, cad);
-                    (name.clone(), m, from_cad)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let input = fx_engine_fea::report_html::HtmlReportInput {
-            solidcraft_version: fx_engine_fea::SOLIDCRAFT_VERSION,
-            worker_info: worker_info.as_ref(),
-            study: &study,
-            material: &material,
-            material_from_cad,
-            completed: res,
-            body_materials: &body_materials,
-            convergence: st.current_convergence(),
-            screenshot_png: None,
-        };
-        let path = fx_engine_fea::export_vtu::default_export_path(None, &study.id, "html")?;
-        fx_engine_fea::report_html::write_html_report(&input, &path)?;
-        Ok(path)
-    })();
-    note_export(st, &outcome);
-    outcome
+/// No current results or study, or too many exports already running.
+pub fn export_report_selected(st: &mut State, session: &Session) -> Result<(), String> {
+    export_report_selected_in(st, session, None)
+}
+
+/// [`export_report_selected`] into `cache_dir`'s `exports` folder (`None`: the FEA cache folder).
+///
+/// # Errors
+/// As [`export_report_selected`].
+pub fn export_report_selected_in(st: &mut State, session: &Session, cache_dir: Option<&str>) -> Result<(), String> {
+    let started = build_report_export_task(st, session, cache_dir).and_then(|task| st.start_export_task(task));
+    if let Err(why) = &started {
+        note_export_error(st, why);
+    }
+    started
 }
 
 /// The ribbon's New Study: open the panel with its study name field focused.
@@ -2754,10 +2824,10 @@ fn is_thermal_only_solve(completed: &CompletedSolve) -> bool {
     }
 }
 
-/// Whether `completed` holds mode shapes (a modal or a linear buckling solve; a harmonic solve's
-/// frames are forced responses, not mode shapes).
+/// Whether `completed` holds mode shapes (a modal or a linear buckling solve; harmonic, random
+/// vibration and other non-mode solves are excluded even when they carry modal metadata).
 fn is_mode_solve(completed: &CompletedSolve) -> bool {
-    !is_harmonic_solve(completed) && (completed.summary.modal.is_some() || completed.summary.buckling.is_some())
+    fx_engine_fea::export_vtu::is_mode_summary(&completed.summary)
 }
 
 /// Whether `completed` is a transient thermal solve (its frames are saved times).
@@ -2803,15 +2873,7 @@ pub const DROP_DEFORM_SCALE: f32 = 1.0;
 /// value when the frames carry that field, else the history's peak point, else the last frame.
 #[must_use]
 pub fn drop_peak_frame(drop: &fx_fea_types::WireDropSummary, field: &fx_fea_types::WireSurfaceField) -> usize {
-    let last = field.frames.len().saturating_sub(1);
-    let peak = (0..field.frames.len())
-        .filter_map(|k| field.field(k, fx_fea_types::FIELD_VON_MISES_AVG).map(|f| (k, f.max_val)))
-        .filter(|(_, v)| v.is_finite())
-        .max_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((k, _)) = peak {
-        return k;
-    }
-    drop.peak_stress_index().map_or(last, |k| k.min(last))
+    fx_engine_fea::export_vtu::drop_peak_frame(drop, field)
 }
 
 /// The load factor λ in a nonlinear increment frame's label (`λ = 0.25`).
@@ -2874,7 +2936,9 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
     // A window draws the app: long `sim.*` commands start background jobs instead of waiting.
     fx_engine_fea::jobs::set_window_present(true);
     tick_jobs(st, session, ctx);
-    st.refresh_yields(session);
+    if st.open || st.show_overlay && st.status == ResultStatus::UpToDate {
+        st.refresh_yields(session);
+    }
     tick_animation(st, ctx);
     st.refresh_glyphs(session);
 }
@@ -2944,6 +3008,9 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.command_job = None;
         st.cancel_job();
         st.check_job = None;
+        st.check_deferred = false;
+        st.export_jobs.clear();
+        st.pending_export_completions.clear();
         st.clear_tie_suggestions();
         st.clear_sweep();
         st.clear_optimize();
@@ -2979,6 +3046,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             st.cancel_converge();
         }
         st.check_job = None;
+        st.check_deferred = false;
         // Suggestions, a mesh study and an export describe the old revision.
         st.clear_tie_suggestions();
         st.clear_trust();
@@ -2989,10 +3057,11 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.last_seen_study_id = st.selected_study_id.clone();
 
         if let Some(study) = active_study {
-            if st.open || had_result {
+            if st.open || (st.show_overlay && had_result) {
                 st.start_check_job(session, study);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            } else if st.status == ResultStatus::UpToDate {
+            } else if had_result {
+                st.check_deferred = true;
                 st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
                 st.bump_revision();
             }
@@ -3005,6 +3074,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     if st.last_seen_study_id != st.selected_study_id {
         st.last_seen_study_id = st.selected_study_id.clone();
         st.check_job = None;
+        st.check_deferred = false;
         st.clear_tie_suggestions();
         st.clear_trust();
         st.reset_animation();
@@ -3013,12 +3083,27 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
             st.bump_revision();
             if let Some(study) = active_study {
                 if !st.is_running() {
-                    st.start_check_job(session, study);
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    if st.open || st.show_overlay {
+                        st.start_check_job(session, study);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    } else {
+                        st.check_deferred = true;
+                        if st.status == ResultStatus::UpToDate {
+                            st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
+                        }
+                    }
                 }
             } else {
                 st.clear_results();
             }
+        }
+    }
+
+    if st.check_deferred && (st.open || st.show_overlay) && !st.is_running() {
+        st.check_deferred = false;
+        if let Some(study) = find_selected_study(st, session) {
+            st.start_check_job(session, study);
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -3041,7 +3126,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                     st.result_session_uid = Some(cur_uid);
                     st.result_doc_revision = Some(cur_rev);
                     st.result_study_id = Some(completed.study_id.clone());
-                    st.last_result = Some(completed);
+                    st.last_result = Some(Arc::new(completed));
                     st.status = ResultStatus::UpToDate;
                     st.rebuild_overlay();
                 }
@@ -3139,7 +3224,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                     st.result_session_uid = Some(cur_uid);
                     st.result_doc_revision = Some(cur_rev);
                     st.result_study_id = Some(completed.study_id.clone());
-                    st.last_result = Some(completed);
+                    st.last_result = Some(Arc::new(completed));
                     st.status = ResultStatus::UpToDate;
                     st.show_overlay = true;
                     st.rebuild_overlay();
@@ -3183,7 +3268,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                     st.result_session_uid = Some(cur_uid);
                     st.result_doc_revision = Some(cur_rev);
                     st.result_study_id = Some(completed.study_id.clone());
-                    st.last_result = Some(completed);
+                    st.last_result = Some(Arc::new(completed));
                     st.last_convergence = Some(report);
                     st.last_converge_error = None;
                     st.status = ResultStatus::UpToDate;
@@ -3213,6 +3298,36 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
     tick_sweep(st, cur_uid, ctx);
     // 8. Poll the design optimization (a snapshot too, like the sweep).
     tick_optimize(st, cur_uid, ctx);
+    // 9. Poll background exports of immutable displayed snapshots (edits preserve current state).
+    tick_export(st, cur_uid, ctx);
+}
+
+/// Poll in-flight background exports: report completion or error without mutating displayed results.
+fn tick_export(st: &mut State, cur_uid: u64, ctx: &egui::Context) {
+    if st.export_jobs.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::with_capacity(st.export_jobs.len());
+    let mut finished_any = false;
+    for mut job in std::mem::take(&mut st.export_jobs) {
+        match job.try_poll() {
+            None => remaining.push(job),
+            Some(outcome) => {
+                finished_any = true;
+                if job.session_uid.is_none_or(|uid| uid == cur_uid) {
+                    st.record_export_outcome(outcome);
+                }
+            }
+        }
+    }
+    st.export_jobs = remaining;
+    if !st.export_jobs.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    if finished_any {
+        st.bump_revision();
+        ctx.request_repaint();
+    }
 }
 
 /// Follow the job an agent's `sim.solve`/`sim.converge` started: its progress while it runs, then
@@ -3239,7 +3354,6 @@ fn tick_command_job(st: &mut State, cur_uid: u64, cur_rev: u64, ctx: &egui::Cont
                 st.bump_revision();
                 return;
             }
-            let completed = (*completed).clone();
             let report = job
                 .converge
                 .then(|| serde_json::from_value::<ConvergenceReport>(done.reply.get("report").cloned().unwrap_or(Value::Null)).ok())
@@ -3355,10 +3469,21 @@ pub fn picked_faces(session: &Session) -> Vec<PickedFace> {
     out
 }
 
-/// Yield strength of the selected study's material.
+/// Positive yield strength (Pa) of a single-body study's effective material, or `None` for a
+/// multi-body study (whose bodies resolve their own yield strengths via `body_yields`).
+pub(crate) fn study_single_yield_pa(session: &Session, study: &FeaStudy) -> Option<f64> {
+    if study.is_multibody() {
+        return None;
+    }
+    let cad = study.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &study.body)).flatten();
+    fx_engine_fea::cad_material::effective_material(study, cad.as_ref()).yield_pa.filter(|y| y.is_finite() && *y > 0.0)
+}
+
+/// Yield strength of the selected single-body study's effective material.
 fn active_yield_pa(st: &State, session: &Session) -> Option<f64> {
     let id = st.selected_study_id.as_deref()?;
-    fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == id)?.material.yield_pa
+    let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == id)?;
+    study_single_yield_pa(session, &study)
 }
 
 /// Show the viewport pins/probe and the floating Simulation panel; return command actions to
@@ -3381,6 +3506,7 @@ pub fn show(
                 && !st.panel_rect.is_some_and(|r| r.contains(at))
                 && !st.legend_rect.is_some_and(|r| r.contains(at))
             {
+                st.refresh_yields(session);
                 st.yield_pa = active_yield_pa(st, session);
                 if let Some(hit) = probe_at_screen_pos(st, at, project) {
                     st.probe = Some(hit);
@@ -3442,7 +3568,7 @@ pub fn draw(st: &State, sc: &mut GpuScene) {
         let iso_clip = st.resolved_scale().and_then(|scale| overlay::IsoClip::of(&scale, st.palette()));
         draw_overlay(overlay, sc, DrawOptions { show_edges: st.show_wireframe, show_ghost: ghost, section, iso_clip });
         if let (Some(plane), Some(volume)) = (section.as_ref(), st.section_cap_field()) {
-            let yield_mpa = st.body_yields.fallback_mpa.or_else(|| st.body_yields.min_mpa());
+            let yield_mpa = st.body_yields.section_yield_mpa(overlay.bodies.len());
             let caps = overlay::section_caps(volume, overlay.quantity, overlay.deform_scale, yield_mpa, plane);
             overlay::draw_section_caps(&caps, sc);
         }
@@ -3683,7 +3809,7 @@ pub(crate) mod tests_support {
         let mut st = armed_state(session, study_id, body);
         let done = sample_completed_buckling(study_id, body, factors, negative);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -3693,7 +3819,7 @@ pub(crate) mod tests_support {
         let mut st = armed_state(session, study_id, body);
         let done = sample_completed_modal(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -3751,7 +3877,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_thermal(study_id, body, stress);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -3768,7 +3894,7 @@ pub(crate) mod tests_support {
             last_seen_doc_revision: Some(session.doc_revision()),
             last_seen_study_id: Some(study_id.to_owned()),
             status: ResultStatus::UpToDate,
-            last_result: Some(sample_completed_solve(study_id, body)),
+            last_result: Some(Arc::new(sample_completed_solve(study_id, body))),
             ..Default::default()
         };
         st.rebuild_overlay();
@@ -3845,7 +3971,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_nonlinear(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -3900,7 +4026,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_transient(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -3953,7 +4079,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_harmonic(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -4006,7 +4132,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_topology(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -4075,7 +4201,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_drop(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -4125,7 +4251,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_psd(study_id, body);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -4199,7 +4325,7 @@ pub(crate) mod tests_support {
         st.last_result = None;
         let done = sample_completed_cfd(study_id, body, thermal);
         st.adopt_display_defaults(&done, true);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         st.rebuild_overlay();
         st
     }
@@ -4653,6 +4779,132 @@ mod tests {
     }
 
     #[test]
+    fn multibody_body_yields_and_safety_section_caps_withhold_mixed_or_unknown_strengths() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        use fx_fea_types::{FeaStudyBody, WireVolumeField, WireVolumeScalar};
+
+        let mat = |name: &str, yield_pa: Option<f64>| WireMaterial {
+            name: name.into(),
+            young_pa: 200e9,
+            poisson: 0.3,
+            density_kg_m3: Some(7850.0),
+            yield_pa,
+            conductivity_w_m_k: None,
+            thermal_expansion_1_k: None,
+            reference_temp_c: None,
+            hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
+        };
+        let body = |name: &str, yield_pa: Option<f64>| FeaStudyBody {
+            key: FeaBodyKey { definition: name.into(), occurrence_path: Vec::new() },
+            label: name.into(),
+            use_cad_material: false,
+            material: Some(mat(name, yield_pa)),
+            mesh: None,
+            shell: None,
+        };
+        let make_study = |bodies: Vec<FeaStudyBody>| FeaStudy {
+            fatigue: None,
+            shell: None,
+            contacts: Vec::new(),
+            bodies,
+            ties: Vec::new(),
+            id: "joint".into(),
+            name: "Joint".into(),
+            body: "SteelBar".into(),
+            material: mat("StudySteel", Some(250e6)),
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: WireAnalysisType::Static,
+        };
+
+        let session = Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let mut res = crate::tests_support::sample_completed_solve("joint", "SteelBar");
+        res.bodies = vec!["SteelBar".into(), "AlBar".into()];
+
+        // Mixed-material assembly: per-body yields recorded, no cross-body fallback, volume
+        // safety fill suppressed.
+        let mixed_study = make_study(vec![body("SteelBar", Some(250e6)), body("AlBar", Some(50e6))]);
+        let mixed = body_yields_for(&session, &mixed_study, &res);
+        assert_eq!(mixed.by_body, vec![("SteelBar".into(), 250.0), ("AlBar".into(), 50.0)]);
+        assert_eq!(mixed.fallback_mpa, None);
+        assert_eq!(mixed.for_face("SteelBar::F1:+x"), Some(250.0));
+        assert_eq!(mixed.for_face("AlBar::F2:-x"), Some(50.0));
+        assert_eq!(mixed.for_face("F1:+x"), None);
+        assert_eq!(mixed.section_yield_mpa(2), None);
+        assert_eq!(study_single_yield_pa(&session, &mixed_study), None);
+
+        // Partial-yield assembly: body without yield is recorded as 0.0 and never borrows the
+        // other body's strength.
+        let partial_study = make_study(vec![body("SteelBar", Some(250e6)), body("AlBar", None)]);
+        let partial = body_yields_for(&session, &partial_study, &res);
+        assert_eq!(partial.by_body, vec![("SteelBar".into(), 250.0), ("AlBar".into(), 0.0)]);
+        assert_eq!(partial.fallback_mpa, None);
+        assert_eq!(partial.for_face("SteelBar::F1:+x"), Some(250.0));
+        assert_eq!(partial.for_face("AlBar::F2:-x"), None);
+        assert_eq!(partial.section_yield_mpa(2), None);
+
+        // Uniform-yield multi-body assembly: volume safety fill is unambiguous.
+        let uniform_study = make_study(vec![body("SteelBar", Some(250e6)), body("AlBar", Some(250e6))]);
+        let uniform = body_yields_for(&session, &uniform_study, &res);
+        assert_eq!(uniform.section_yield_mpa(2), Some(250.0));
+
+        // 1-body assembly keeps fallback_mpa for unqualified face names.
+        let mut res_one = res.clone();
+        res_one.bodies = vec!["SteelBar".into()];
+        let one_body_study = make_study(vec![body("SteelBar", Some(250e6))]);
+        let one_body = body_yields_for(&session, &one_body_study, &res_one);
+        assert_eq!(one_body.fallback_mpa, Some(250.0));
+        assert_eq!(one_body.for_face("F1:+x"), Some(250.0));
+
+        // Drawing section caps on a 2-body volume: suppressed for mixed or partial SafetyFactor,
+        // drawn for uniform SafetyFactor and for mixed VonMisesAvgMpa.
+        let mut st = armed_state(&session, "joint", "SteelBar");
+        if let Some(done) = st.last_result.as_mut().map(Arc::make_mut) {
+            done.bodies = vec!["SteelBar".into(), "AlBar".into()];
+            if let Some(sf) = done.surface_field.as_mut() {
+                sf.face_names = vec!["SteelBar::F1:base".into(), "AlBar::F2:end".into()];
+            }
+            done.volume_field = Some(Arc::new(WireVolumeField {
+                positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+                displacements_m: vec![[0.0; 3]; 4],
+                tet_corners: vec![[0, 1, 2, 3]],
+                fields: vec![WireVolumeScalar { name: fx_fea_types::FIELD_VON_MISES_AVG.into(), values: vec![100e6; 4] }],
+            }));
+        }
+        st.set_section(SectionCut { axis: SectionAxis::X, fraction: 0.5, flip: false });
+        let tri = solidcraft_viewport_gpu::view::TRI_SIZE;
+        let drawn_tris = |st: &State| {
+            let mut sc = GpuScene::default();
+            draw(st, &mut sc);
+            sc.tris.len() / tri
+        };
+
+        st.body_yields = mixed.clone();
+        st.set_quantity(ResultQuantity::SafetyFactor);
+        let mixed_sf_tris = drawn_tris(&st);
+
+        st.body_yields = partial;
+        st.rebuild_overlay();
+        let partial_sf_tris = drawn_tris(&st);
+
+        st.body_yields = uniform;
+        st.rebuild_overlay();
+        let uniform_sf_tris = drawn_tris(&st);
+
+        st.body_yields = mixed;
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        let mixed_vm_tris = drawn_tris(&st);
+
+        assert_eq!(mixed_sf_tris, partial_sf_tris, "mixed and partial safety cuts both suppress volume caps");
+        assert!(uniform_sf_tris > mixed_sf_tris, "uniform multi-body safety cut draws volume cap ({uniform_sf_tris} vs {mixed_sf_tris})");
+        assert!(mixed_vm_tris > mixed_sf_tris, "mixed-material stress cut still draws volume cap ({mixed_vm_tris} vs {mixed_sf_tris})");
+    }
+
+    #[test]
     fn the_section_plane_changes_the_scene_key_and_redraws_cut() {
         use crate::overlay::{SectionAxis, SectionCut};
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
@@ -4749,7 +5001,7 @@ mod tests {
     fn hides_body_hides_every_body_of_a_multibody_result() {
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
         let mut st = armed_state(&session, "study-1", "Block");
-        if let Some(res) = st.last_result.as_mut() {
+        if let Some(res) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
             res.bodies = vec!["Block".into(), "Block (Part:2)".into()];
         }
         st.rebuild_overlay();
@@ -4764,7 +5016,7 @@ mod tests {
         assert!(!hides_body(&st, "Block (Part:2)"));
         // A single-body result still names just its body.
         st.status = ResultStatus::UpToDate;
-        if let Some(res) = st.last_result.as_mut() {
+        if let Some(res) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
             res.bodies.clear();
         }
         st.rebuild_overlay();
@@ -4902,6 +5154,21 @@ mod tests {
         assert_eq!(st.status, ResultStatus::Checking, "doc_revision change must flip UpToDate -> Checking immediately");
         assert!(!hides_body(&st, "Bar"), "live CAD body must be revealed immediately on doc_revision change");
 
+        // With both consumers hidden, edits must not serialize a design or spawn a checker.
+        st.open = false;
+        st.show_overlay = false;
+        for name in ["second edit", "third edit"] {
+            s1.doc_mut().name = name.into();
+            tick(&mut st, &s1, &ctx);
+            assert!(st.check_job.is_none() && st.check_deferred);
+            assert!(matches!(st.status, ResultStatus::Stale { .. }));
+            assert!(!st.is_overlay_valid());
+        }
+        st.open = true;
+        tick(&mut st, &s1, &ctx);
+        assert!(!st.check_deferred);
+        assert_eq!(st.check_job.as_ref().unwrap().doc_revision, s1.doc_revision());
+
         // Switching to a different session clears results and sets Empty.
         let s2 = Session::new(solidcraft_engine::doc::Document::new("Part2"));
         assert_ne!(s1.uid, s2.uid);
@@ -4959,7 +5226,7 @@ mod tests {
         assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
 
         st.last_convergence = Some(report("study-1", fx_fea_types::ConvergenceVerdict::Converged, false));
-        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(19.5), "a converged study's safety factor wins");
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(20.8), "a local factor must never replace the whole-model minimum");
 
         // Another study's report never speaks for these results.
         st.last_convergence = Some(report("study-2", fx_fea_types::ConvergenceVerdict::ProbablySingular, true));
@@ -5097,7 +5364,7 @@ mod tests {
         st.quantity = ResultQuantity::TemperatureC;
         let done = sample_completed_solve("ts", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!(st.quantity, ResultQuantity::VonMisesAvgMpa);
         assert!(panel::offered_quantities(&st).iter().all(|q| q.is_structural()));
 
@@ -5319,7 +5586,7 @@ mod tests {
         st.set_active_increment(0);
         let done = crate::tests_support::sample_completed_solve("nl", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!((st.quantity, st.active_increment), (ResultQuantity::VonMisesAvgMpa, None));
         assert_eq!(st.active_frame(), FrameSel::STATIC);
     }
@@ -5355,7 +5622,7 @@ mod tests {
         }
         assert!(moved, "playback advances the increment");
         // A single-frame nonlinear result has nothing to play.
-        if let Some(sf) = st.last_result.as_mut().and_then(|r| r.surface_field.as_mut()) {
+        if let Some(sf) = st.last_result.as_mut().map(std::sync::Arc::make_mut).and_then(|r| r.surface_field.as_mut()) {
             sf.frames.drain(..2);
         }
         assert_eq!(st.increment_frame_count(), 1);
@@ -5484,7 +5751,7 @@ mod tests {
         st.set_active_increment(0);
         let done = crate::tests_support::sample_completed_solve("tr", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!((st.quantity, st.active_increment), (ResultQuantity::VonMisesAvgMpa, None));
         assert_eq!(st.active_frame(), FrameSel::STATIC);
         assert!(st.deform_scale > 0.0);
@@ -5561,7 +5828,7 @@ mod tests {
         // Moving on to a static result: von Mises, the static frame, a static deformation.
         let done = crate::tests_support::sample_completed_solve("h", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!((st.quantity, st.active_increment, st.harmonic_vibrate), (ResultQuantity::VonMisesAvgMpa, None, false));
         assert_eq!(st.active_frame(), FrameSel::STATIC);
     }
@@ -5601,7 +5868,7 @@ mod tests {
         assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()), "no fatigue field, no fatigue chip");
         assert!(st.section_cap_field().is_none(), "no volume field, no cap");
 
-        st.last_result = Some(fatigue_solve("study-1", "Bar"));
+        st.last_result = Some(Arc::new(fatigue_solve("study-1", "Bar")));
         st.rebuild_overlay();
         let offered = panel::offered_quantities(&st);
         assert!(offered.contains(&ResultQuantity::FatigueLogLife));
@@ -5622,7 +5889,7 @@ mod tests {
         let mut with_caps = GpuScene::default();
         draw(&st, &mut with_caps);
         let mut without = GpuScene::default();
-        st.last_result.as_mut().unwrap().volume_field = None;
+        st.last_result.as_mut().map(std::sync::Arc::make_mut).unwrap().volume_field = None;
         assert!(st.section_cap_field().is_none());
         draw(&st, &mut without);
         assert_eq!(with_caps.tris.len() / tri, without.tris.len() / tri + 3, "one cap triangle for the one cut tet");
@@ -5631,7 +5898,7 @@ mod tests {
         let mut modal = crate::tests_support::sample_completed_modal("study-1", "Bar");
         modal.volume_field = fatigue_solve("study-1", "Bar").volume_field;
         st.adopt_display_defaults(&modal, false);
-        st.last_result = Some(modal);
+        st.last_result = Some(Arc::new(modal));
         st.rebuild_overlay();
         assert!(st.section_cap_field().is_none());
         assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue()));
@@ -5655,13 +5922,15 @@ mod tests {
         st.iso_clip = false;
 
         let dir = std::env::temp_dir().join(format!("fx-ui-fea-stl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let dir_s = dir.to_string_lossy().into_owned();
         // No volume field: refused, and the notice says why.
         assert!(export_stl_selected_in(&mut st, Some(&dir_s)).is_err());
         assert!(st.export_notice_is_error && st.last_export_notice.as_deref().is_some_and(|n| n.contains("volume field")));
 
         // One solid tetrahedron: its four faces.
-        if let Some(r) = st.last_result.as_mut() {
+        if let Some(r) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
+            r.staleness.solve_hash = "topo-hash-1".into();
             r.volume_field = Some(std::sync::Arc::new(WireVolumeField {
                 positions_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
                 displacements_m: vec![[0.0; 3]; 4],
@@ -5669,13 +5938,24 @@ mod tests {
                 fields: vec![WireVolumeScalar { name: fx_fea_types::FIELD_DENSITY.into(), values: vec![1.0; 4] }],
             }));
         }
-        let (path, tris) = export_stl_selected_in(&mut st, Some(&dir_s)).unwrap();
+        export_stl_selected_in(&mut st, Some(&dir_s)).unwrap();
+        assert!(st.is_exporting() && st.is_exporting_kind(ExportKind::Stl));
+        let ctx = egui::Context::default();
+        let done = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        let tris = done.triangle_count.unwrap();
         assert!(tris >= 4, "{tris} triangles");
-        assert!(path.extension().is_some_and(|e| e == "stl") && path.starts_with(&dir));
-        let bytes = std::fs::read(&path).unwrap();
+        assert!(done.path.extension().is_some_and(|e| e == "stl") && done.path.starts_with(&dir));
+        let bytes = std::fs::read(&done.path).unwrap();
         assert_eq!(bytes.len(), fx_engine_fea::export_iso::STL_HEADER_BYTES + 4 + tris * fx_engine_fea::export_iso::STL_TRIANGLE_BYTES);
         let notice = st.last_export_notice.clone().unwrap_or_default();
         assert!(!st.export_notice_is_error && notice.contains(&format!("{tris} triangles")) && notice.contains("Saved"), "{notice}");
+
+        // A second export of the same study never overwrites the first file.
+        export_stl_selected_in(&mut st, Some(&dir_s)).unwrap();
+        let second = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        assert_ne!(second.path, done.path, "default STL exports must never overwrite an existing file");
+        assert_eq!(std::fs::read(&done.path).unwrap(), bytes);
+        assert!(second.path.exists());
         let _ = std::fs::remove_dir_all(&dir);
 
         // A static result is no topology layout.
@@ -5754,7 +6034,7 @@ mod tests {
         // Moving on to a static result drops the density view and Isolate.
         let done = crate::tests_support::sample_completed_solve("t", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!((st.quantity, st.iso_clip, st.active_frame()), (ResultQuantity::VonMisesAvgMpa, false, FrameSel::STATIC));
         assert!(!panel::offered_quantities(&st).contains(&ResultQuantity::Density), "no density field, no density chip");
     }
@@ -5845,8 +6125,9 @@ mod tests {
         // A random vibration study needs a structural support (the base) and a density, no load.
         let mut psd = study_of(psd);
         assert!(study_readiness(&psd, Some(2700.0)).unwrap_err().contains("support"));
-        psd.constraints = serde_json::from_value(serde_json::json!([{"kind": "temperature", "name": "Hot", "face_names": ["F1:-x"], "temperature_c": 80.0}]))
-            .unwrap();
+        psd.constraints =
+            serde_json::from_value(serde_json::json!([{"kind": "temperature", "name": "Hot", "face_names": ["F1:-x"], "temperature_c": 80.0}]))
+                .unwrap();
         assert!(study_readiness(&psd, Some(2700.0)).unwrap_err().contains("support"), "a temperature is no support");
         psd.constraints = serde_json::from_value(serde_json::json!([{"kind": "fixed", "name": "Base", "face_names": ["F1:-x"]}])).unwrap();
         assert!(study_readiness(&psd, Some(2700.0)).is_ok());
@@ -5890,6 +6171,95 @@ mod tests {
     }
 
     #[test]
+    fn drop_section_cap_matches_only_the_real_stored_peak_frame_and_withholds_when_ambiguous() {
+        use crate::tests_support::{armed_drop_state, sample_completed_drop};
+        use fx_fea_types::{FieldLocation, NamedScalarField, SurfaceFrame, WireVolumeField, WireVolumeScalar};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let volume = std::sync::Arc::new(WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+            displacements_m: vec![[0.0; 3]; 4],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![WireVolumeScalar { name: fx_fea_types::FIELD_VON_MISES_AVG.into(), values: vec![20e6, 120e6, 50e6, 70e6] }],
+        });
+
+        // Early impact peak at frame 1 (t=250.00 µs), followed by rebound at frames 2 and 3 (last frame).
+        let mut st = armed_drop_state(&session, "d-cap", "Bar");
+        let mut early_peak = sample_completed_drop("d-cap", "Bar");
+        let make_frame = |label: &str, mpa: f32, dz: f32| SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0, 0.0, dz]; 4],
+            max_displacement_m: dz.abs(),
+            fields: vec![NamedScalarField {
+                name: fx_fea_types::FIELD_VON_MISES_AVG.into(),
+                unit: "Pa".into(),
+                location: FieldLocation::Node,
+                min_val: 0.0,
+                max_val: mpa * 1e6,
+                values: vec![mpa * 0.2e6, mpa * 1e6, mpa * 0.5e6, mpa * 0.4e6],
+            }],
+        };
+        if let Some(sf) = early_peak.surface_field.as_mut() {
+            sf.frames = vec![
+                make_frame("t=0.00 µs", 0.0, 0.0),
+                make_frame("t=250.00 µs", 120.0, -2e-4),
+                make_frame("t=750.00 µs", 55.0, -1e-4),
+                make_frame("t=1.500 ms", 15.0, 3e-4),
+            ];
+        }
+        let pt = |time_s: f64, mpa: f64, disp: f64| fx_fea_types::WireDropHistoryPoint {
+            time_s,
+            max_displacement_m: disp,
+            max_von_mises_pa: mpa * 1e6,
+            kinetic_energy_j: 0.1,
+            internal_energy_j: 0.1,
+            contact_force_n: 0.0,
+        };
+        if let Some(drop) = early_peak.summary.drop_test.as_mut() {
+            drop.peak_von_mises_pa = 120e6;
+            drop.history = vec![pt(0.0, 0.0, 0.0), pt(2.5e-4, 120.0, 2e-4), pt(7.5e-4, 55.0, 1e-4), pt(1.5e-3, 15.0, 3e-4)];
+        }
+        early_peak.volume_field = Some(volume.clone());
+        st.adopt_display_defaults(&early_peak, true);
+        st.last_result = Some(Arc::new(early_peak));
+        st.rebuild_overlay();
+        assert_eq!(st.active_increment_idx(), 1, "opens on the early impact peak");
+        assert!(st.section_cap_field().is_some(), "volume cap matches the stored impact peak");
+        for other in [0, 2, 3] {
+            st.set_active_increment(other);
+            assert!(st.section_cap_field().is_none(), "no cap on non-peak / rebound frame {other}");
+        }
+        st.set_active_increment(1);
+        assert!(st.section_cap_field().is_some(), "returning to the impact peak restores the cap");
+
+        // Ambiguous peak (thinned out of stored surface frames): withheld on every frame.
+        if let Some(res) = st.last_result.as_mut()
+            && let Some(sf) = Arc::make_mut(res).surface_field.as_mut()
+        {
+            sf.frames.remove(1);
+        }
+        st.active_increment = None;
+        st.rebuild_overlay();
+        for k in 0..st.increment_frame_count() {
+            st.set_active_increment(k);
+            assert!(st.section_cap_field().is_none(), "missing peak frame must withhold cap on frame {k}");
+        }
+
+        // Tied peak stresses in history: ambiguous, withheld even when the frame time exists.
+        let mut tied = sample_completed_drop("d-cap", "Bar");
+        tied.volume_field = Some(volume);
+        if let Some(drop) = tied.summary.drop_test.as_mut() {
+            drop.history[2].max_von_mises_pa = drop.peak_von_mises_pa;
+        }
+        st.adopt_display_defaults(&tied, true);
+        st.last_result = Some(Arc::new(tied));
+        st.rebuild_overlay();
+        for k in 0..st.increment_frame_count() {
+            st.set_active_increment(k);
+            assert!(st.section_cap_field().is_none(), "tied history peak must withhold cap on frame {k}");
+        }
+    }
+
+    #[test]
     fn a_psd_result_opens_on_its_3_sigma_frame_toggles_to_1_sigma_and_never_plays() {
         use crate::tests_support::{armed_drop_state, armed_psd_state};
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
@@ -5919,6 +6289,31 @@ mod tests {
         assert_eq!(st.active_increment_idx(), 1);
         assert!(st.section_cap_field().is_none());
 
+        // Real worker PSD results also carry `summary.modal`: must never be misclassified as mode
+        // shapes, and UI export selection follows the active 1σ / 3σ frame.
+        let mut with_modal = crate::tests_support::sample_completed_psd("p", "Bar");
+        with_modal.summary.modal = crate::tests_support::sample_completed_modal("p", "Bar").summary.modal;
+        st.adopt_display_defaults(&with_modal, true);
+        st.last_result = Some(Arc::new(with_modal));
+        st.rebuild_overlay();
+        assert!(!st.is_mode_result(), "PSD carrying modal metadata must not be treated as a mode solve");
+        assert!(st.is_psd_result() && st.is_frame_series_result() && !st.is_animatable_result());
+        assert_eq!(st.active_increment_idx(), fx_fea_types::PSD_FRAME_3SIGMA);
+        assert_eq!(st.display_deform_scale(), st.deform_scale);
+        let res = st.last_result.as_ref().unwrap();
+        let sf = res.surface_field.as_ref().unwrap();
+        assert_eq!(
+            fx_engine_fea::export_vtu::selected_export_frame(&res.summary, sf, st.active_frame().idx),
+            fx_engine_fea::export_vtu::VtuFrame::Single(fx_fea_types::PSD_FRAME_3SIGMA)
+        );
+        st.set_active_increment(fx_fea_types::PSD_FRAME_1SIGMA);
+        let res = st.last_result.as_ref().unwrap();
+        let sf = res.surface_field.as_ref().unwrap();
+        assert_eq!(
+            fx_engine_fea::export_vtu::selected_export_frame(&res.summary, sf, st.active_frame().idx),
+            fx_engine_fea::export_vtu::VtuFrame::Single(fx_fea_types::PSD_FRAME_1SIGMA)
+        );
+
         // A drop result after it opens on its own defaults (and the other way round).
         let mut st = armed_psd_state(&session, "d", "Bar");
         let drop = crate::tests_support::sample_completed_drop("d", "Bar");
@@ -5929,7 +6324,7 @@ mod tests {
         let psd = crate::tests_support::sample_completed_psd("p", "Bar");
         st.adopt_display_defaults(&psd, true);
         assert_eq!(st.quantity, ResultQuantity::DisplacementMagMm, "a chosen structural quantity stays on the same study");
-        st.last_result = Some(psd);
+        st.last_result = Some(Arc::new(psd));
         assert_eq!(st.deform_scale, st.auto_deform_scale_now(), "the 3σ peak's automatic scale, not the drop's true scale");
     }
 
@@ -5949,7 +6344,8 @@ mod tests {
         assert!(study_readiness(&study, None).is_ok());
         assert!(study_readiness(&study, Some(0.0)).is_ok());
         // Conjugate heat transfer needs no thermal condition either: the inlet and the heat power set it.
-        study.analysis = serde_json::from_value(serde_json::json!({"kind": "cfd_flow", "thermal_coupling": true, "solid_heat_power_w": 5.0})).unwrap();
+        study.analysis =
+            serde_json::from_value(serde_json::json!({"kind": "cfd_flow", "thermal_coupling": true, "solid_heat_power_w": 5.0})).unwrap();
         assert!(study.analysis.is_cfd_thermal());
         assert!(study_readiness(&study, None).is_ok());
         // Shells have no inside for the air to flow around.
@@ -5991,19 +6387,19 @@ mod tests {
             sf.frames[0].fields.retain(|f| f.name != fx_fea_types::FIELD_PRESSURE);
         }
         st.quantity = ResultQuantity::Pressure;
-        st.last_result = Some(gone);
+        st.last_result = Some(Arc::new(gone));
         assert_eq!(st.drawn_quantity(), ResultQuantity::Velocity);
 
         // A static result after it opens on von Mises with the ghost back on.
         let done = crate::tests_support::sample_completed_solve("c", "Bar");
         st.adopt_display_defaults(&done, false);
-        st.last_result = Some(done);
+        st.last_result = Some(Arc::new(done));
         assert_eq!((st.quantity, st.effective_show_ghost()), (ResultQuantity::VonMisesAvgMpa, true));
         assert!(!st.is_cfd_result() && !panel::offered_quantities(&st).iter().any(|q| q.is_cfd()));
         // A static result's quantity gives way to velocity when a CFD result opens.
         let cfd = sample_completed_cfd("c", "Bar", false);
         st.adopt_display_defaults(&cfd, false);
-        st.last_result = Some(cfd);
+        st.last_result = Some(Arc::new(cfd));
         assert_eq!((st.quantity, st.deform_scale, st.effective_show_ghost()), (ResultQuantity::Velocity, 0.0, false));
     }
 
@@ -6022,18 +6418,18 @@ mod tests {
             let mut st = State { user_show_ghost: choice, ..State::default() };
             let done = sample_completed_solve("c", "Bar");
             st.adopt_display_defaults(&done, true);
-            st.last_result = Some(done);
+            st.last_result = Some(Arc::new(done));
             assert_eq!(st.effective_show_ghost(), choice);
             // The airflow hides the ghost without touching the choice ...
             let cfd = sample_completed_cfd("c", "Bar", false);
             st.adopt_display_defaults(&cfd, true);
-            st.last_result = Some(cfd);
+            st.last_result = Some(Arc::new(cfd));
             assert!(!st.effective_show_ghost());
             assert_eq!(st.user_show_ghost, choice, "CFD never writes the user's ghost choice");
             // ... so a structural result afterwards shows what the user had.
             let done = sample_completed_solve("c", "Bar");
             st.adopt_display_defaults(&done, false);
-            st.last_result = Some(done);
+            st.last_result = Some(Arc::new(done));
             assert_eq!(st.effective_show_ghost(), choice);
         }
     }
@@ -6044,7 +6440,7 @@ mod tests {
         use fx_fea_types::{WireVolumeField, WireVolumeScalar};
         let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
         let mut st = crate::tests_support::armed_cfd_state(&session, "c", "Bar", true);
-        if let Some(r) = st.last_result.as_mut() {
+        if let Some(r) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
             r.volume_field = Some(std::sync::Arc::new(WireVolumeField {
                 positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
                 displacements_m: vec![[0.0; 3]; 4],
@@ -6165,5 +6561,271 @@ mod tests {
         // A finished reply still loads as before; a reply that is neither is ignored.
         load_command_result(&mut st, &s, &serde_json::json!({"job_id": "job-x", "status": "done"}));
         assert!(!st.is_running());
+    }
+
+    fn wait_for_exports(st: &mut State, session: &Session, ctx: &egui::Context) -> Vec<ExportOutcome> {
+        let mut out = Vec::new();
+        for _ in 0..500 {
+            tick(st, session, ctx);
+            out.extend(st.take_export_completions());
+            if !st.is_exporting() {
+                return out;
+            }
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("background export did not finish in time");
+    }
+
+    #[test]
+    fn hidden_edits_and_study_switches_coalesce_and_share_result_arcs() {
+        let mut s = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st1 = study_of(WireAnalysisType::Static);
+        st1.id = "study-1".into();
+        let mut st2 = study_of(WireAnalysisType::Static);
+        st2.id = "study-2".into();
+        let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![st1, st2] };
+        s.doc_mut()
+            .metadata
+            .set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, serde_json::to_value(&payload).unwrap())
+            .unwrap();
+
+        let mut st = crate::tests_support::armed_drop_state(&s, "study-1", "Bar");
+        let res_ptr = Arc::as_ptr(st.last_result.as_ref().unwrap());
+        let ov_ptr = Arc::as_ptr(st.cached_overlay.as_ref().unwrap());
+        assert_eq!(Arc::strong_count(st.last_result.as_ref().unwrap()), 1);
+        assert_eq!(Arc::strong_count(st.cached_overlay.as_ref().unwrap()), 1);
+        {
+            let shared_res = st.last_result.clone().unwrap();
+            let shared_ov = st.cached_overlay.clone().unwrap();
+            assert_eq!(Arc::as_ptr(&shared_res), res_ptr);
+            assert_eq!(Arc::as_ptr(&shared_ov), ov_ptr);
+            assert_eq!(Arc::strong_count(&shared_res), 2);
+            assert_eq!(Arc::strong_count(&shared_ov), 2);
+        }
+
+        let ctx = egui::Context::default();
+        st.open = false;
+        st.show_overlay = false;
+        // Rapid document edits and a study switch while both panel and overlay are hidden coalesce
+        // into zero background checks until a consumer becomes visible again.
+        for name in ["Edit 1", "Edit 2", "Edit 3"] {
+            s.doc_mut().name = name.into();
+            tick(&mut st, &s, &ctx);
+            assert!(st.check_job.is_none() && st.check_deferred);
+            assert!(matches!(st.status, ResultStatus::Stale { .. }));
+            assert!(!st.is_overlay_valid() && !hides_body(&st, "Bar"));
+        }
+        st.selected_study_id = Some("study-2".into());
+        tick(&mut st, &s, &ctx);
+        assert!(st.check_job.is_none() && st.check_deferred);
+
+        // Showing the overlay wakes one check for the latest revision and selected study.
+        st.show_overlay = true;
+        tick(&mut st, &s, &ctx);
+        assert!(!st.check_deferred);
+        let job = st.check_job.as_ref().expect("deferred check starts once visible");
+        assert_eq!((job.doc_revision, job.study_id.as_str()), (s.doc_revision(), "study-2"));
+    }
+
+    #[test]
+    fn off_thread_exports_cover_vtu_stl_html_selected_frames_and_no_overwrite_defaults() {
+        let dir = std::env::temp_dir().join(format!("fx-ui-fea-exports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+
+        // 1. VTU: exports the displayed frame (3σ then 1σ) and never overwrites an earlier export.
+        let session = Session::new(solidcraft_engine::doc::Document::new("DesignA"));
+        let mut st = crate::tests_support::armed_psd_state(&session, "shared", "Bar");
+        if let Some(r) = st.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "psd-hash-a".into();
+        }
+        assert_eq!(st.active_frame().idx, fx_fea_types::PSD_FRAME_3SIGMA);
+        export_vtu_selected_in(&mut st, Some(&dir_s)).unwrap();
+        let done_3s = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        let vtu_3s = std::fs::read_to_string(&done_3s.path).unwrap();
+        assert!(vtu_3s.contains("18000000") && !vtu_3s.contains("Mode_1_Shape"), "3σ frame exported without mode mislabelling");
+
+        st.set_active_increment(fx_fea_types::PSD_FRAME_1SIGMA);
+        export_vtu_selected_in(&mut st, Some(&dir_s)).unwrap();
+        let done_1s = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        assert_ne!(done_1s.path, done_3s.path, "1σ export must not overwrite the 3σ VTU");
+        let vtu_1s = std::fs::read_to_string(&done_1s.path).unwrap();
+        assert!(vtu_1s.contains("6000000") && !vtu_1s.contains("18000000"), "1σ frame exported cleanly");
+        assert_eq!(std::fs::read_to_string(&done_3s.path).unwrap(), vtu_3s, "original 3σ VTU untouched");
+
+        // 2. HTML Report: two designs sharing the same study id both preserve their reports.
+        let make_session = |doc_name: &str, study_name: &str| {
+            let mut s = Session::new(solidcraft_engine::doc::Document::new(doc_name));
+            let mut study = study_of(WireAnalysisType::Static);
+            study.id = "shared".into();
+            study.name = study_name.into();
+            let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![study] };
+            s.doc_mut()
+                .metadata
+                .set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, serde_json::to_value(&payload).unwrap())
+                .unwrap();
+            s
+        };
+        let s_a = make_session("DesignA", "Bracket Alpha");
+        let mut st_a = crate::tests_support::armed_state(&s_a, "shared", "Bar");
+        if let Some(r) = st_a.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "html-hash-alpha".into();
+        }
+        export_report_selected_in(&mut st_a, &s_a, Some(&dir_s)).unwrap();
+        let rep_a = wait_for_exports(&mut st_a, &s_a, &ctx).pop().unwrap().unwrap();
+        let html_a = std::fs::read_to_string(&rep_a.path).unwrap();
+        assert!(html_a.contains("Bracket Alpha"));
+        assert!(!st_a.export_notice_is_error && st_a.last_export_notice.as_deref().is_some_and(|n| n.contains("Saved")));
+
+        let s_b = make_session("DesignB", "Bracket Beta");
+        let mut st_b = crate::tests_support::armed_state(&s_b, "shared", "Bar");
+        if let Some(r) = st_b.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "html-hash-beta".into();
+        }
+        export_report_selected_in(&mut st_b, &s_b, Some(&dir_s)).unwrap();
+        let rep_b = wait_for_exports(&mut st_b, &s_b, &ctx).pop().unwrap().unwrap();
+        assert_ne!(rep_b.path, rep_a.path, "second design with matching study id must not overwrite first report");
+        assert!(std::fs::read_to_string(&rep_a.path).unwrap().contains("Bracket Alpha"));
+        assert!(std::fs::read_to_string(&rep_b.path).unwrap().contains("Bracket Beta"));
+
+        // 3. Background export error (STL with all-void densities) surfaces cleanly in notice and completion.
+        let mut st_err = crate::tests_support::armed_topology_state(&session, "void-topo", "Bar");
+        if let Some(r) = st_err.last_result.as_mut().map(Arc::make_mut) {
+            r.volume_field = Some(Arc::new(fx_fea_types::WireVolumeField {
+                positions_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+                displacements_m: vec![[0.0; 3]; 4],
+                tet_corners: vec![[0, 1, 2, 3]],
+                fields: vec![fx_fea_types::WireVolumeScalar { name: fx_fea_types::FIELD_DENSITY.into(), values: vec![0.0; 4] }],
+            }));
+        }
+        export_stl_selected_in(&mut st_err, Some(&dir_s)).unwrap();
+        let err = wait_for_exports(&mut st_err, &session, &ctx).pop().unwrap().unwrap_err();
+        assert!(err.contains("no part of the mesh is solid"), "{err}");
+        assert!(st_err.export_notice_is_error && st_err.last_export_notice.as_deref() == Some(err.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edits_during_off_thread_export_never_change_saved_snapshot_or_clobber_current_state() {
+        use std::sync::Barrier;
+        let dir = std::env::temp_dir().join(format!("fx-ui-fea-snapshot-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+
+        // 1. HTML snapshot isolation: edit study name & material while worker is paused at a barrier.
+        let mut session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut study = study_of(WireAnalysisType::Static);
+        study.id = "iso".into();
+        study.name = "Original Study Name".into();
+        study.material.name = "Original Titanium".into();
+        let set_study = |s: &mut Session, study: &FeaStudy| {
+            let payload = fx_fea_types::FeaDocumentData { version: fx_fea_types::STUDY_SCHEMA_VERSION, studies: vec![study.clone()] };
+            s.doc_mut()
+                .metadata
+                .set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, serde_json::to_value(&payload).unwrap())
+                .unwrap();
+        };
+        set_study(&mut session, &study);
+        let mut st = crate::tests_support::armed_state(&session, "iso", "Bar");
+        if let Some(r) = st.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "iso-html-1".into();
+        }
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let task = build_report_export_task(&st, &session, Some(&dir_s)).unwrap();
+        let (e_bg, r_bg) = (Arc::clone(&entered), Arc::clone(&release));
+        st.start_export_task_with_hook(task, move || {
+            e_bg.wait();
+            r_bg.wait();
+        })
+        .unwrap();
+        entered.wait();
+        assert!(st.is_exporting() && st.is_exporting_kind(ExportKind::Html));
+        assert_eq!(st.export_progress_label().as_deref(), Some("Exporting HTML report…"));
+
+        // Edit the document, study and UI state while the export is in flight.
+        study.name = "Mutated Study Name".into();
+        study.material.name = "Mutated Plastic".into();
+        set_study(&mut session, &study);
+        st.open = false;
+        st.show_overlay = false;
+        tick(&mut st, &session, &ctx);
+        assert!(matches!(st.status, ResultStatus::Stale { .. }));
+        assert!(st.is_exporting(), "edits must not cancel an in-flight snapshot export");
+
+        release.wait();
+        let done = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        let html = std::fs::read_to_string(&done.path).unwrap();
+        assert!(html.contains("Original Study Name") && html.contains("Original Titanium"), "HTML must reflect pre-edit snapshot");
+        assert!(!html.contains("Mutated Study Name") && !html.contains("Mutated Plastic"), "edits during export leaked into report");
+        assert!(matches!(st.status, ResultStatus::Stale { .. }), "export completion must preserve edited state");
+        assert!(!st.export_notice_is_error && st.last_export_notice.as_deref().is_some_and(|n| n.contains("Saved")));
+
+        // 2. VTU snapshot isolation: change displayed PSD frame and drop result while export is paused.
+        let mut st_vtu = crate::tests_support::armed_psd_state(&session, "iso-psd", "Bar");
+        if let Some(r) = st_vtu.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "iso-vtu-1".into();
+        }
+        assert_eq!(st_vtu.active_frame().idx, fx_fea_types::PSD_FRAME_3SIGMA);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let task = build_vtu_export_task(&st_vtu, Some(&dir_s)).unwrap();
+        let (e_bg, r_bg) = (Arc::clone(&entered), Arc::clone(&release));
+        st_vtu
+            .start_export_task_with_hook(task, move || {
+                e_bg.wait();
+                r_bg.wait();
+            })
+            .unwrap();
+        entered.wait();
+        st_vtu.set_active_increment(fx_fea_types::PSD_FRAME_1SIGMA);
+        assert_eq!(st_vtu.active_increment, Some(0));
+        release.wait();
+        let done_vtu = wait_for_exports(&mut st_vtu, &session, &ctx).pop().unwrap().unwrap();
+        let vtu = std::fs::read_to_string(&done_vtu.path).unwrap();
+        assert!(
+            vtu.contains("18000000") && vtu.contains("12000000") && !vtu.contains("1000000") && !vtu.contains("4000000"),
+            "VTU must keep the 3σ frame captured at export start: {vtu}"
+        );
+        assert_eq!(st_vtu.active_increment, Some(0), "export completion must keep the user's new 1σ selection");
+
+        // 3. STL snapshot isolation: raise threshold and clear result while export is paused.
+        let mut st_stl = crate::tests_support::armed_topology_state(&session, "iso-stl", "Bar");
+        st_stl.iso_clip = true;
+        st_stl.solid_threshold = 0.2;
+        if let Some(r) = st_stl.last_result.as_mut().map(Arc::make_mut) {
+            r.staleness.solve_hash = "iso-stl-1".into();
+            r.volume_field = Some(Arc::new(fx_fea_types::WireVolumeField {
+                positions_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+                displacements_m: vec![[0.0; 3]; 4],
+                tet_corners: vec![[0, 1, 2, 3]],
+                fields: vec![fx_fea_types::WireVolumeScalar { name: fx_fea_types::FIELD_DENSITY.into(), values: vec![0.4; 4] }],
+            }));
+        }
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let task = build_stl_export_task(&st_stl, Some(&dir_s)).unwrap();
+        let (e_bg, r_bg) = (Arc::clone(&entered), Arc::clone(&release));
+        st_stl
+            .start_export_task_with_hook(task, move || {
+                e_bg.wait();
+                r_bg.wait();
+            })
+            .unwrap();
+        entered.wait();
+        st_stl.solid_threshold = 0.9;
+        st_stl.last_result = None;
+        release.wait();
+        let done_stl = wait_for_exports(&mut st_stl, &session, &ctx).pop().unwrap().unwrap();
+        assert_eq!(done_stl.threshold, Some(0.2));
+        assert!(done_stl.triangle_count.unwrap_or(0) >= 4);
+        assert!(st_stl.last_result.is_none(), "export completion must not restore cleared state");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -505,8 +505,9 @@ impl ResolvedScale {
     }
 }
 
-/// Yield strengths (MPa) of the bodies a result covers, by world name, and the study's own for
-/// faces that name no body (a single-body result).
+/// Yield strengths (MPa) of the bodies a result covers, by world name (non-positive for a body
+/// without a yield strength), and the study's own for faces that name no body (a single-body
+/// result).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BodyYields {
     pub by_body: Vec<(String, f32)>,
@@ -515,6 +516,18 @@ pub struct BodyYields {
 
 fn positive(v: f32) -> Option<f32> {
     (v.is_finite() && v > 0.0).then_some(v)
+}
+
+fn yields_agree(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// The owning solved face name of triangle `tri` in `field`, when `tri_face` points to a valid
+/// entry in `face_names`.
+#[must_use]
+pub fn tri_face_name(field: &WireSurfaceField, tri: usize) -> Option<&str> {
+    let fid = *field.tri_face.get(tri)?;
+    field.face_names.get(fid as usize).map(String::as_str)
 }
 
 impl BodyYields {
@@ -530,23 +543,108 @@ impl BodyYields {
         self.by_body.iter().map(|(_, y)| *y).chain(self.fallback_mpa).filter_map(positive).reduce(f32::min)
     }
 
-    /// The yield strength (MPa) for surface face `face_name`: a body-qualified name
-    /// (`<body>::<face>`) takes the longest matching body's, anything else the fallback.
+    /// The owning body name for a body-qualified surface face (`<body>::<face>`): the longest
+    /// matching body prefix in `by_body`, or `None` when `by_body` is empty, the face is
+    /// unqualified, or no body matches.
+    #[must_use]
+    pub fn body_for_face<'a>(&'a self, face_name: &str) -> Option<&'a str> {
+        if self.by_body.is_empty() || !face_name.contains("::") {
+            return None;
+        }
+        self.by_body
+            .iter()
+            .filter(|(body, _)| !body.is_empty() && face_name.strip_prefix(body.as_str()).is_some_and(|rest| rest.starts_with("::")))
+            .max_by_key(|(body, _)| body.len())
+            .map(|(body, _)| body.as_str())
+    }
+
+    /// The yield strength (MPa) for surface face `face_name`.
+    ///
+    /// When `by_body` is populated and `face_name` is body-qualified (`<body>::<face>`), only the
+    /// longest matching body's own positive yield strength is returned: unknown bodies, bodies
+    /// without a positive yield, and conflicting duplicate entries return `None` rather than
+    /// borrowing another body's yield. An unqualified face name (or a single-body result with
+    /// empty `by_body`) takes `fallback_mpa`.
     #[must_use]
     pub fn for_face(&self, face_name: &str) -> Option<f32> {
-        let mut best: Option<(usize, f32)> = None;
-        if face_name.contains("::") {
+        if !self.by_body.is_empty() && face_name.contains("::") {
+            let mut best_len = 0usize;
+            let mut resolved: Option<Option<f32>> = None;
             for (body, y) in &self.by_body {
-                let qualified = face_name.strip_prefix(body.as_str()).is_some_and(|rest| rest.starts_with("::"));
-                if qualified
-                    && let Some(y) = positive(*y)
-                    && best.is_none_or(|(len, _)| body.len() > len)
-                {
-                    best = Some((body.len(), y));
+                if !body.is_empty() && face_name.strip_prefix(body.as_str()).is_some_and(|rest| rest.starts_with("::")) {
+                    let val = positive(*y);
+                    if body.len() > best_len {
+                        best_len = body.len();
+                        resolved = Some(val);
+                    } else if body.len() == best_len {
+                        let agrees = match (resolved.flatten(), val) {
+                            (Some(a), Some(b)) => yields_agree(a, b),
+                            _ => false,
+                        };
+                        if !agrees {
+                            resolved = Some(None);
+                        }
+                    }
                 }
             }
+            return resolved.flatten();
         }
-        best.map(|(_, y)| y).or_else(|| self.fallback_mpa.and_then(positive))
+        self.fallback_mpa.and_then(positive)
+    }
+
+    /// Resolve the yield strength (MPa) of triangle `tri` in `field` from its owning solved face.
+    ///
+    /// A triangle with a valid face tag resolves strictly through [`Self::for_face`]. A triangle
+    /// without a valid face tag may use `fallback_mpa` only for single-body results (`by_body`
+    /// empty); multi-body results withhold (`None`).
+    #[must_use]
+    pub fn for_tri(&self, field: &WireSurfaceField, tri: usize) -> Option<f32> {
+        if let Some(face_name) = tri_face_name(field, tri) {
+            return self.for_face(face_name);
+        }
+        self.by_body.is_empty().then(|| self.fallback_mpa.and_then(positive)).flatten()
+    }
+
+    /// Resolve the owning body name of triangle `tri` in `field`, when `by_body` is populated and
+    /// `tri`'s solved face is body-qualified.
+    #[must_use]
+    pub fn body_for_tri<'a>(&'a self, field: &WireSurfaceField, tri: usize) -> Option<&'a str> {
+        tri_face_name(field, tri).and_then(|name| self.body_for_face(name))
+    }
+
+    /// A single positive yield strength (MPa) valid for every body in `self`, or `None` when
+    /// bodies disagree or any body lacks a positive yield strength.
+    #[must_use]
+    pub fn uniform_mpa(&self) -> Option<f32> {
+        if self.by_body.is_empty() {
+            return self.fallback_mpa.and_then(positive);
+        }
+        let mut first: Option<f32> = None;
+        for (_, y) in &self.by_body {
+            let y = positive(*y)?;
+            match first {
+                None => first = Some(y),
+                Some(ref_y) if yields_agree(y, ref_y) => {}
+                Some(_) => return None,
+            }
+        }
+        if let (Some(u), Some(fb)) = (first, self.fallback_mpa.and_then(positive))
+            && !yields_agree(u, fb)
+        {
+            return None;
+        }
+        first
+    }
+
+    /// The single positive yield strength (MPa) valid for a volume section fill across
+    /// `body_count` solved bodies, or `None` when the assembly has mixed or incomplete yields
+    /// (since [`WireVolumeField`] carries no per-element body identity).
+    #[must_use]
+    pub fn section_yield_mpa(&self, body_count: usize) -> Option<f32> {
+        if body_count > 1 && self.by_body.len() < body_count {
+            return None;
+        }
+        self.uniform_mpa()
     }
 }
 
@@ -700,6 +798,15 @@ pub(crate) fn magnitude3(v: [f32; 3]) -> f32 {
     if sq.is_finite() && sq > 0.0 { sq.sqrt() } else { 0.0 }
 }
 
+fn face_yield_for_tri(tri: usize, tri_face: &[u32], face_yield: &[Option<f32>], fallback: Option<f32>) -> Option<f32> {
+    if let Some(&fid) = tri_face.get(tri)
+        && let Some(entry) = face_yield.get(fid as usize)
+    {
+        return *entry;
+    }
+    fallback
+}
+
 fn source_for<'a>(field: &'a WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, yields: Option<&BodyYields>) -> Option<Source<'a>> {
     if frame.is_mode && !quantity.is_displacement() {
         // Mode shapes carry no stress.
@@ -708,8 +815,17 @@ fn source_for<'a>(field: &'a WireSurfaceField, frame: FrameSel, quantity: Result
     if quantity == ResultQuantity::SafetyFactor {
         let yields = yields.filter(|y| y.any_positive())?;
         let vm = field.field(frame.idx, FIELD_VON_MISES_AVG)?;
-        let face_yield = field.face_names.iter().map(|n| yields.for_face(n)).collect();
-        return Some(Source::SafetyFactor { vm, tri_face: &field.tri_face, face_yield, fallback: yields.fallback_mpa.and_then(positive) });
+        let face_yield: Vec<Option<f32>> = field.face_names.iter().map(|n| yields.for_face(n)).collect();
+        let fallback = yields.by_body.is_empty().then(|| yields.fallback_mpa.and_then(positive)).flatten();
+        let resolved = if field.tri_indices.is_empty() {
+            face_yield.iter().any(Option::is_some) || fallback.is_some()
+        } else {
+            (0..field.tri_indices.len()).any(|ti| face_yield_for_tri(ti, &field.tri_face, &face_yield, fallback).is_some())
+        };
+        if !resolved {
+            return None;
+        }
+        return Some(Source::SafetyFactor { vm, tri_face: &field.tri_face, face_yield, fallback });
     }
     if let Some(f) = field.field(frame.idx, quantity.field_name()) {
         return Some(Source::Field(f));
@@ -747,12 +863,8 @@ fn source_corner_values(src: &Source<'_>, tri: usize, corners: [u32; 3]) -> Opti
         }
         Source::SafetyFactor { vm, tri_face, face_yield, fallback } => {
             let vm = vm.corner_values(tri, corners)?;
-            let y = tri_face.get(tri).and_then(|f| face_yield.get(*f as usize).copied().flatten()).or(*fallback);
-            Some(match y {
-                Some(y) => vm.map(|v| safety_factor(y, v)),
-                // A face of a body without a yield strength reads as safe as plotted.
-                None => [SF_CAP; 3],
-            })
+            let y = face_yield_for_tri(tri, tri_face, face_yield, *fallback)?;
+            Some(vm.map(|v| safety_factor(y, v)))
         }
     }
 }
@@ -870,20 +982,25 @@ pub fn build_overlay_with(
     }
 
     let src = source_for(field, frame, quantity, Some(yields));
-    let field_available = src.is_some();
+    let has_src = src.is_some();
     let qscale = quantity.scale_for(frame.is_mode);
     let mut tri_values = Vec::with_capacity(field.tri_indices.len());
     let mut min_sample: Option<FieldSample> = None;
     let mut max_sample: Option<FieldSample> = None;
     for (ti, tri) in field.tri_indices.iter().enumerate() {
-        let raw = src.as_ref().and_then(|s| source_corner_values(s, ti, *tri)).unwrap_or([0.0; 3]);
-        let mut vals = [0.0f32; 3];
+        let Some(raw) = src.as_ref().and_then(|s| source_corner_values(s, ti, *tri)) else {
+            // Withheld/unknown triangles stay NaN when a field is plotted, so they never fabricate
+            // a safe cap or zero-failure value or enter the legend extremes.
+            tri_values.push(if has_src { [f32::NAN; 3] } else { [0.0; 3] });
+            continue;
+        };
+        let mut vals = [f32::NAN; 3];
         for c in 0..3 {
-            let v = finite_or_zero(raw[c] * qscale);
-            vals[c] = v;
-            if !field_available {
+            let v = raw[c] * qscale;
+            if !v.is_finite() {
                 continue;
             }
+            vals[c] = v;
             let vertex = tri[c];
             let pos_mm = positions_mm.get(vertex as usize).copied().unwrap_or([0.0; 3]);
             let sample = FieldSample { pos_mm, vertex, tri: ti as u32, corner: c as u8, value: v };
@@ -896,6 +1013,7 @@ pub fn build_overlay_with(
         }
         tri_values.push(vals);
     }
+    let field_available = has_src && (field.tri_indices.is_empty() || min_sample.is_some());
 
     let (field_min, field_max) = match (min_sample, max_sample) {
         (Some(lo), Some(hi)) => (lo.value, hi.value),
@@ -1522,7 +1640,9 @@ fn vertex_field(overlay: &OverlayMesh) -> Vec<f32> {
     let mut v = vec![f32::NAN; overlay.positions_mm.len()];
     for (t, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
         for k in 0..3 {
-            if let Some(slot) = v.get_mut(t[k] as usize) {
+            if vals[k].is_finite()
+                && let Some(slot) = v.get_mut(t[k] as usize)
+            {
                 *slot = vals[k];
             }
         }
@@ -1572,10 +1692,11 @@ pub fn draw_overlay(overlay: &OverlayMesh, sc: &mut GpuScene, opts: DrawOptions)
     let cut_col = section.map(|_| sc.color(tk.accent.to_srgba_unmultiplied()));
     for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
         let Some(corners) = tri_corners(&overlay.positions_mm, &overlay.normals, *tri) else { continue };
-        let parts = section_parts(section, corners, *vals);
+        let valued = overlay.field_available && vals.iter().all(|v| v.is_finite());
+        let parts = section_parts(section, corners, if valued { *vals } else { [0.0; 3] });
         for part in parts.tris() {
             for c in part {
-                if overlay.field_available {
+                if valued {
                     // Raw values: the shader needs those past the scale for its highlight and clip.
                     sc.tri_value(c.p, c.n, base, c.v);
                 } else {
@@ -1970,13 +2091,27 @@ mod tests {
         assert!((ov.field_min - 2.5).abs() < 1e-4 && (ov.field_max - 2.76).abs() < 1e-4);
         assert!(quantity_available_with(&field, FrameSel::STATIC, ResultQuantity::SafetyFactor, &yields));
 
-        // The longest body name wins, an unqualified face takes the fallback, none is none.
+        // The longest body name wins, an unqualified face takes the fallback, unknown qualified
+        // bodies withhold instead of borrowing fallback, and none is none.
         let y = BodyYields { by_body: vec![("Al".into(), 1.0), ("Al Bracket".into(), 276.0)], fallback_mpa: Some(40.0) };
         assert_eq!(y.for_face("Al Bracket::F2:+z"), Some(276.0));
+        assert_eq!(y.body_for_face("Al Bracket::F2:+z"), Some("Al Bracket"));
         assert_eq!(y.for_face("F1:+z"), Some(40.0));
-        assert_eq!(y.for_face("Other::F1"), Some(40.0));
+        assert_eq!(y.for_face("Other::F1"), None);
+        assert_eq!(y.body_for_face("Other::F1"), None);
         assert_eq!(y.min_mpa(), Some(1.0));
         assert_eq!(BodyYields::default().for_face("Al::F"), None);
+
+        // A longer body prefix without yield strength withholds rather than matching a shorter
+        // prefix or falling back.
+        let shadowed = BodyYields { by_body: vec![("Al".into(), 250.0), ("Al::Sub".into(), 0.0)], fallback_mpa: Some(40.0) };
+        assert_eq!(shadowed.body_for_face("Al::Sub::F1"), Some("Al::Sub"));
+        assert_eq!(shadowed.for_face("Al::Sub::F1"), None);
+        assert_eq!(shadowed.for_face("Al::F1"), Some(250.0));
+
+        // Conflicting duplicate body entries withhold.
+        let dup = BodyYields { by_body: vec![("Bar".into(), 250.0), ("Bar".into(), 50.0)], fallback_mpa: None };
+        assert_eq!(dup.for_face("Bar::F1"), None);
 
         // No positive yield strength anywhere: no safety factor.
         let none = BodyYields { by_body: vec![("Steel Plate".into(), 0.0)], fallback_mpa: Some(f32::NAN) };
@@ -1990,6 +2125,57 @@ mod tests {
         assert_eq!(safety_factor(250.0, 0.0), SF_CAP);
         assert_eq!(safety_factor(250.0, 500e6), 0.5);
         assert_eq!(safety_factor(250.0, f32::NAN), SF_CAP);
+    }
+
+    #[test]
+    fn mixed_material_safety_overlay_withholds_unknown_body_faces_and_ambiguous_section_fills() {
+        use solidcraft_viewport_gpu::view::{NO_VALUE, TRI_SIZE, TRI_VALUE_AT};
+
+        // Left half on SteelBar (250 MPa), right half on GlassBar (no yield strength -> 0.0).
+        let names = vec!["SteelBar::F1:+z".to_owned(), "GlassBar::F2:+z".to_owned()];
+        let field = strip(10, |_| 100e6, names);
+        let partial = BodyYields { by_body: vec![("SteelBar".into(), 250.0), ("GlassBar".into(), 0.0)], fallback_mpa: None };
+        let req = OverlayRequest { frame: FrameSel::STATIC, quantity: ResultQuantity::SafetyFactor, deform_scale: 0.0, yields: &partial };
+        let ov = build_overlay_with(vec!["SteelBar".into(), "GlassBar".into()], &field, req, None, None);
+        assert!(ov.field_available, "SteelBar still has valid safety factor values");
+        let first = ov.tri_values.first().copied().unwrap();
+        let last = ov.tri_values.last().copied().unwrap();
+        assert!(first.iter().all(|v| (v - 2.5).abs() < 1e-4), "SteelBar: 250 / 100 = 2.5, got {first:?}");
+        assert!(last.iter().all(|v| v.is_nan()), "GlassBar without yield must withhold (NaN), not fabricate SF_CAP: {last:?}");
+        assert!((ov.field_min - 2.5).abs() < 1e-4 && (ov.field_max - 2.5).abs() < 1e-4, "unknown body must not enter legend extremes");
+        assert!(ov.max_sample.is_some_and(|s| s.value < 3.0), "no fabricated SF_CAP max sample");
+
+        // Drawing emits scalar values for SteelBar and NO_VALUE neutral triangles for GlassBar.
+        let mut sc = GpuScene::default();
+        draw_overlay(&ov, &mut sc, DrawOptions::default());
+        let words: Vec<u32> = sc
+            .tris
+            .as_chunks::<TRI_SIZE>()
+            .0
+            .iter()
+            .map(|r| u32::from_le_bytes([r[TRI_VALUE_AT], r[TRI_VALUE_AT + 1], r[TRI_VALUE_AT + 2], r[TRI_VALUE_AT + 3]]))
+            .collect();
+        let valued_verts = words.iter().filter(|&&w| w != NO_VALUE).count();
+        let neutral_verts = words.iter().filter(|&&w| w == NO_VALUE).count();
+        assert!(valued_verts > 0 && neutral_verts > 0, "expected both valued ({valued_verts}) and neutral ({neutral_verts}) vertices");
+
+        // When no solved triangle matches a known positive yield, the safety factor is unavailable.
+        let unmatched = BodyYields { by_body: vec![("OtherBody".into(), 250.0)], fallback_mpa: None };
+        assert!(!quantity_available_with(&field, FrameSel::STATIC, ResultQuantity::SafetyFactor, &unmatched));
+        let ov_none =
+            build_overlay_with(vec!["SteelBar".into(), "GlassBar".into()], &field, OverlayRequest { yields: &unmatched, ..req }, None, None);
+        assert!(!ov_none.field_available && ov_none.min_sample.is_none() && ov_none.max_sample.is_none());
+
+        // Section fill yield resolution: unambiguous only for single-body or uniform multi-body.
+        let single = BodyYields { by_body: Vec::new(), fallback_mpa: Some(250.0) };
+        let uniform = BodyYields { by_body: vec![("SteelBar".into(), 250.0), ("SteelCap".into(), 250.0)], fallback_mpa: None };
+        let mixed = BodyYields { by_body: vec![("SteelBar".into(), 250.0), ("AlBar".into(), 50.0)], fallback_mpa: None };
+        assert_eq!(single.section_yield_mpa(1), Some(250.0));
+        assert_eq!(single.section_yield_mpa(2), None, "fallback-only yields cannot safely fill a 2-body volume");
+        assert_eq!(uniform.section_yield_mpa(2), Some(250.0));
+        assert_eq!(uniform.section_yield_mpa(3), None, "missing third body suppresses volume safety fill");
+        assert_eq!(mixed.section_yield_mpa(2), None, "mixed-material volume lacks body identity");
+        assert_eq!(partial.section_yield_mpa(2), None, "missing body yield suppresses volume safety fill");
     }
 
     #[test]
@@ -2524,7 +2710,10 @@ mod tests {
         assert_eq!((Q::Velocity.label(), Q::Velocity.short_label(), Q::Velocity.unit()), ("Velocity", "Velocity", "m/s"));
         assert_eq!((Q::Pressure.label(), Q::Pressure.short_label(), Q::Pressure.unit()), ("Pressure", "Pressure", "Pa"));
         assert_eq!((Q::Velocity.field_name(), Q::Pressure.field_name()), (FIELD_VELOCITY_MAG, FIELD_PRESSURE));
-        assert_eq!((PaletteChoice::Auto.resolve(Q::Velocity), PaletteChoice::Auto.resolve(Q::Pressure)), (ScalarPalette::Turbo, ScalarPalette::Coolwarm));
+        assert_eq!(
+            (PaletteChoice::Auto.resolve(Q::Velocity), PaletteChoice::Auto.resolve(Q::Pressure)),
+            (ScalarPalette::Turbo, ScalarPalette::Coolwarm)
+        );
         assert!(Q::ALL.iter().filter(|q| q.is_cfd()).eq([Q::Velocity, Q::Pressure].iter()));
         assert!(Q::ALL.iter().filter(|q| q.is_structural()).all(|q| !q.is_cfd()));
 

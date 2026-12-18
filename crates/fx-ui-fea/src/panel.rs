@@ -19,12 +19,15 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
 
+use crate::export_job::ExportKind;
 use crate::overlay::{
     ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, SOLID_THRESHOLD_RANGE, ScaleMode, SectionAxis, SectionCut, auto_deform_scale_for_frame,
     banded_rgb, quantity_available, quantity_available_with, section_plane, tidy_solid_threshold,
 };
 use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
-use crate::{HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyCategory, StudyKind, headline_safety_factor, picked_faces};
+use crate::{
+    HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyCategory, StudyKind, headline_safety_factor, picked_faces,
+};
 
 const PANEL_WIDTH: f32 = 312.0;
 
@@ -163,11 +166,11 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     st.hovered_bc_idx = None;
     st.hovered_load_idx = None;
     st.hovered_tie_idx = None;
-    // The probe's safety factor uses the material the study solves with (the CAD one when followed).
-    let active_yield = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| {
-        let cad = s.use_cad_material.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &s.body)).flatten();
-        fx_engine_fea::cad_material::effective_material(s, cad.as_ref()).yield_pa
-    });
+    // Sync per-body solved yield strengths for the active result, and keep the single-body
+    // `yield_pa` summary in sync (multi-body studies resolve per owning face via `body_yields`).
+    st.refresh_yields(session);
+    let active_yield =
+        st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| crate::study_single_yield_pa(session, s));
     if st.yield_pa != active_yield {
         st.yield_pa = active_yield;
         let prev = st.probe.take();
@@ -285,9 +288,11 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     // Failures land in the panel's export notice.
     if trust.export_vtu {
         let _ = crate::export_vtu_selected(st);
+        ctx.request_repaint();
     }
     if trust.export_report {
         let _ = crate::export_report_selected(st, session);
+        ctx.request_repaint();
     }
     actions
 }
@@ -356,7 +361,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             name.request_focus();
             name.scroll_to_me(Some(egui::Align::TOP));
         }
-    let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
+        let can_create = !bodies.is_empty() && !st.draft_study_name.trim().is_empty();
         let tip = match st.draft_kind {
             StudyKind::Static => "Create a static FEA study on the body, using its CAD material",
             StudyKind::Modal => "Create a modal (natural frequency) study on the body, using its CAD material",
@@ -436,8 +441,13 @@ pub const HEATSINK_TEMPLATE_STEPS: u32 = 12_000;
 
 impl StudyTemplate {
     /// Every template, in the dropdown's order.
-    pub const ALL: [StudyTemplate; 5] =
-        [StudyTemplate::BracketStress, StudyTemplate::DropOneMetre, StudyTemplate::HeatsinkCht, StudyTemplate::LightTopology, StudyTemplate::BoltPreload];
+    pub const ALL: [StudyTemplate; 5] = [
+        StudyTemplate::BracketStress,
+        StudyTemplate::DropOneMetre,
+        StudyTemplate::HeatsinkCht,
+        StudyTemplate::LightTopology,
+        StudyTemplate::BoltPreload,
+    ];
 
     /// The dropdown text.
     #[must_use]
@@ -2527,7 +2537,8 @@ fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Ve
     else {
         return;
     };
-    let (nonlinear_geometry, initial_increment, max_increments, line_search) = (*nonlinear_geometry, *initial_increment, *max_increments, *line_search);
+    let (nonlinear_geometry, initial_increment, max_increments, line_search) =
+        (*nonlinear_geometry, *initial_increment, *max_increments, *line_search);
     let mut next = (nonlinear_geometry, initial_increment, max_increments, line_search);
     let mut next_arc = arc_length.clone();
     let mut next_preload = preload_loads.clone();
@@ -2605,8 +2616,7 @@ fn show_arc_length_row(ui: &mut egui::Ui, arc: &mut Option<fx_fea_types::WireArc
             }
         }
         let tip = "Stop once the load factor reaches this multiple of the full load";
-        if let Some(v) = settings_value(ui, "Max λ:", tip, a.max_load_factor, 0.05, MIN_ARC_LOAD_FACTOR..=fx_engine_fea::MAX_ARC_LOAD_FACTOR, "")
-        {
+        if let Some(v) = settings_value(ui, "Max λ:", tip, a.max_load_factor, 0.05, MIN_ARC_LOAD_FACTOR..=fx_engine_fea::MAX_ARC_LOAD_FACTOR, "") {
             a.max_load_factor = fit_arc_max_load_factor(v);
         }
     });
@@ -2942,7 +2952,8 @@ fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, ac
                 }
             }
             let tip = "Any up direction, for an edge- or corner-first drop";
-            if ui.selectable_label(preset.is_none(), RichText::new("Custom").size(t.font_small)).backing_on_hover_text(tip).clicked() && preset.is_some()
+            if ui.selectable_label(preset.is_none(), RichText::new("Custom").size(t.font_small)).backing_on_hover_text(tip).clicked()
+                && preset.is_some()
             {
                 next.floor_normal = CUSTOM_FLOOR_NORMAL;
             }
@@ -2967,7 +2978,8 @@ fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, ac
                 next.floor_offset_m = v * 1e-3;
             }
             let (lo, hi) = fx_engine_fea::DROP_FRICTION_RANGE;
-            if let Some(v) = settings_value(ui, "Friction μ:", "Coulomb friction between the part and the floor", floor_friction, 0.01, lo..=hi, "") {
+            if let Some(v) = settings_value(ui, "Friction μ:", "Coulomb friction between the part and the floor", floor_friction, 0.01, lo..=hi, "")
+            {
                 next.floor_friction = v;
             }
         });
@@ -3125,12 +3137,11 @@ pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
     let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
     let (inlet_faces, outlet_faces) = fit_cfd_ports(next.mode, &next.inlet_faces, &next.outlet_faces);
     let air = FLUID_PRESETS[0].2;
-    let fluid: [f64; 4] =
-        std::array::from_fn(|k| match (next.fluid.get(k), air.get(k), MAX_PANEL_FLUID.get(k)) {
-            (Some(&v), _, Some(&hi)) if v.is_finite() && v > 0.0 => v.clamp(MIN_PANEL_FLUID, hi),
-            (_, Some(&d), _) => d,
-            _ => 1.0,
-        });
+    let fluid: [f64; 4] = std::array::from_fn(|k| match (next.fluid.get(k), air.get(k), MAX_PANEL_FLUID.get(k)) {
+        (Some(&v), _, Some(&hi)) if v.is_finite() && v > 0.0 => v.clamp(MIN_PANEL_FLUID, hi),
+        (_, Some(&d), _) => d,
+        _ => 1.0,
+    });
     let cell = or(next.cell_size_m, 0.0);
     let cell = if cell <= 0.0 { 0.0 } else { cell.clamp(MIN_PANEL_CFD_CELL_MM * 1e-3, MAX_PANEL_CFD_CELL_MM * 1e-3) };
     let (s_lo, s_hi) = fx_engine_fea::CFD_STEPS_RANGE;
@@ -3141,7 +3152,8 @@ pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
         flow_axis: next.flow_axis,
         inlet_velocity_m_s: or(next.inlet_velocity_m_s, fx_fea_types::default_cfd_inlet_velocity())
             .clamp(MIN_PANEL_INLET_VELOCITY_M_S, fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S),
-        outlet_pressure_pa: or(next.outlet_pressure_pa, 0.0).clamp(-fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA, fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA),
+        outlet_pressure_pa: or(next.outlet_pressure_pa, 0.0)
+            .clamp(-fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA, fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA),
         fluid_density_kg_m3,
         fluid_viscosity_pa_s,
         fluid_conductivity_w_m_k,
@@ -3149,7 +3161,8 @@ pub fn fit_cfd(next: CfdEdit) -> WireAnalysisType {
         cell_size_m: cell,
         max_steps: next.max_steps.clamp(s_lo, s_hi),
         thermal_coupling: next.thermal_coupling,
-        inlet_temp_c: or(next.inlet_temp_c, fx_fea_types::default_cfd_inlet_temp_c()).clamp(fx_engine_fea::MIN_TEMPERATURE_C, fx_engine_fea::MAX_CFD_INLET_TEMP_C),
+        inlet_temp_c: or(next.inlet_temp_c, fx_fea_types::default_cfd_inlet_temp_c())
+            .clamp(fx_engine_fea::MIN_TEMPERATURE_C, fx_engine_fea::MAX_CFD_INLET_TEMP_C),
         solid_heat_power_w: power,
         turbulence: next.turbulence,
         inlet_faces,
@@ -3276,7 +3289,8 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
                 next.cell_size_m = if auto { 0.0 } else { DEFAULT_PANEL_CFD_CELL_MM * 1e-3 };
             }
             if !auto
-                && let Some(v) = settings_value(ui, "", "Grid cell size", now.cell_size_m * 1e3, 0.1, MIN_PANEL_CFD_CELL_MM..=MAX_PANEL_CFD_CELL_MM, " mm")
+                && let Some(v) =
+                    settings_value(ui, "", "Grid cell size", now.cell_size_m * 1e3, 0.1, MIN_PANEL_CFD_CELL_MM..=MAX_PANEL_CFD_CELL_MM, " mm")
             {
                 next.cell_size_m = v * 1e-3;
             }
@@ -3378,12 +3392,25 @@ pub fn next_psd_row(table: &[[f64; 2]]) -> [f64; 2] {
 /// modes brought to what the engine accepts (ζ into `[0.001, 0.99]`, modes into `1..=60`; a
 /// table [`fit_psd_table`] refuses keeps `fallback_table`).
 #[must_use]
-pub fn fit_psd(direction: [f64; 3], damping_ratio: f64, table: &[[f64; 2]], log_log: bool, max_modes: u32, fallback_table: &[[f64; 2]]) -> WireAnalysisType {
+pub fn fit_psd(
+    direction: [f64; 3],
+    damping_ratio: f64,
+    table: &[[f64; 2]],
+    log_log: bool,
+    max_modes: u32,
+    fallback_table: &[[f64; 2]],
+) -> WireAnalysisType {
     let direction = direction.map(|v| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 });
     let direction = if direction.iter().all(|v| *v == 0.0) { fx_fea_types::default_floor_normal() } else { direction };
     let zeta = if damping_ratio.is_finite() { damping_ratio.clamp(MIN_PSD_DAMPING, MAX_PSD_DAMPING) } else { fx_fea_types::default_psd_damping() };
     let psd_table = fit_psd_table(table).or_else(|| fit_psd_table(fallback_table)).unwrap_or_else(|| crate::DEFAULT_PSD_TABLE.to_vec());
-    WireAnalysisType::RandomVibration { direction, damping_ratio: zeta, psd_table, log_log, max_modes: max_modes.clamp(1, fx_engine_fea::MAX_PSD_MODES) }
+    WireAnalysisType::RandomVibration {
+        direction,
+        damping_ratio: zeta,
+        psd_table,
+        log_log,
+        max_modes: max_modes.clamp(1, fx_engine_fea::MAX_PSD_MODES),
+    }
 }
 
 /// Smallest modal damping ratio the PSD panel offers.
@@ -3500,7 +3527,11 @@ fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]
     if let Some(i) = remove.filter(|i| *i < next.len()) {
         next.remove(i);
     }
-    if ui.add_enabled(table.len() < hi, egui::Button::new("+ Row").small()).backing_on_hover_text("Add a breakpoint an octave above the last").clicked() {
+    if ui
+        .add_enabled(table.len() < hi, egui::Button::new("+ Row").small())
+        .backing_on_hover_text("Add a breakpoint an octave above the last")
+        .clicked()
+    {
         next.push(next_psd_row(table));
     }
 }
@@ -4279,11 +4310,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     let scrub_field = if is_up_to_date { res.surface_field.as_ref() } else { None };
     if let Some(topo) = &sum.topology {
         show_topology_results(st, ui, topo, value_color, scrub_field);
-        ui.label(
-            RichText::new(mesh_line(sum, element))
-            .size(t.font_small)
-            .color(t.text_dim),
-        );
+        ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         if let Some(sf) = scrub_field {
             ui.add_space(t.space_4);
             show_view_toggles(st, ui);
@@ -4323,11 +4350,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         } else if let Some(p) = &sum.psd {
             show_psd_results(st, ui, p, value_color, scrub_field.is_some());
         }
-        ui.label(
-            RichText::new(mesh_line(sum, element))
-            .size(t.font_small)
-            .color(t.text_dim),
-        );
+        ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         show_body_results(ui, sum, value_color);
         if let Some(sf) = scrub_field {
             let tip = if sum.drop_test.is_some() {
@@ -4341,11 +4364,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     }
     if let Some(h) = &sum.harmonic {
         show_harmonic_results(st, ui, h, value_color, scrub_field);
-        ui.label(
-            RichText::new(mesh_line(sum, element))
-            .size(t.font_small)
-            .color(t.text_dim),
-        );
+        ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         show_body_results(ui, sum, value_color);
         if let Some(sf) = scrub_field {
             show_series_view(st, ui, sf, "The resonance peak's amplitude at the automatic scale", rebuild_overlay_needed);
@@ -4358,11 +4377,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         } else if let Some(modal) = &sum.modal {
             show_modal_results(st, ui, modal, value_color);
         }
-        ui.label(
-            RichText::new(mesh_line(sum, element))
-            .size(t.font_small)
-            .color(t.text_dim),
-        );
+        ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         if is_up_to_date && let Some(sf) = &res.surface_field {
             show_mode_view(st, ui, sf, rebuild_overlay_needed);
         }
@@ -4376,11 +4391,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         show_thermal_results(ui, thermal, value_color);
     }
     if thermal_only {
-        ui.label(
-            RichText::new(mesh_line(sum, element))
-            .size(t.font_small)
-            .color(t.text_dim),
-        );
+        ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         show_body_results(ui, sum, value_color);
         if is_up_to_date && let Some(sf) = &res.surface_field {
             ui.add_space(t.space_4);
@@ -4423,11 +4434,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         );
     }
     ui.label(RichText::new(format!("Max Displacement: {:.6} mm", sum.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
-    ui.label(
-        RichText::new(mesh_line(sum, element))
-        .size(t.font_small)
-        .color(t.text_dim),
-    );
+    ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
     if let Some(f) = &sum.fatigue {
         show_fatigue_results(ui, f, value_color);
@@ -5219,12 +5226,18 @@ fn show_topology_results(st: &mut State, ui: &mut egui::Ui, topo: &WireTopologyS
         show_sweep_bar(st, ui, sf, SweepKind::Iteration);
     }
     let has_volume = st.last_result.as_ref().is_some_and(|r| r.volume_field.is_some());
+    let exporting_stl = st.is_exporting_kind(ExportKind::Stl);
     let threshold = crate::stl_export_threshold(st);
     let tip = format!("Save the material at density ρ >= {threshold:.2} as a closed STL in millimetres, to remodel or print");
     ui.horizontal(|ui| {
-        if ui.add_enabled(has_volume, egui::Button::new("Export Sculpted STL")).backing_on_hover_text(tip).clicked() {
+        if ui.add_enabled(has_volume && !exporting_stl, egui::Button::new("Export Sculpted STL")).backing_on_hover_text(tip).clicked() {
             // The outcome (path and triangle count, or why not) lands in the export notice.
             let _ = crate::export_stl_selected(st);
+            ui.ctx().request_repaint();
+        }
+        if exporting_stl {
+            ui.spinner();
+            ui.label(RichText::new(ExportKind::Stl.progress_label()).size(t.font_small).color(t.text_dim));
         }
     });
     hint(ui, "A concept layout for redesign, not a checked part: model it in CAD and solve it.");
@@ -5358,7 +5371,9 @@ fn draw_drop_chart(ui: &mut egui::Ui, history: &[fx_fea_types::WireDropHistoryPo
         let x = plot.left() + ((time - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32 * plot.width();
         painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.text_dim));
     }
-    resp.backing_on_hover_text("Over time: kinetic and internal (strain) energy on one scale, the peak stress on its own; the line marks the frame shown");
+    resp.backing_on_hover_text(
+        "Over time: kinetic and internal (strain) energy on one scale, the peak stress on its own; the line marks the frame shown",
+    );
     ui.horizontal_wrapped(|ui| {
         for (label, colour) in [("— Kinetic", t.accent), ("— Internal", t.warning), ("— Stress", t.text)] {
             ui.label(RichText::new(label).size(t.font_small).color(colour));
@@ -5367,10 +5382,10 @@ fn draw_drop_chart(ui: &mut egui::Ui, history: &[fx_fea_types::WireDropHistoryPo
 }
 
 /// The random vibration card's lines and whether each is a warning: the input RMS, the modes
-/// combined, the 1σ and 3σ displacement and stress, and the 3σ safety factor against `yield_mpa`
+/// combined, the 1σ and 3σ displacement and stress, and the solved 3σ safety factor
 /// (a warning below one).
 #[must_use]
-pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, yield_mpa: Option<f64>) -> Vec<(String, bool)> {
+pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, safety_factor: Option<f64>) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
     let mut lines = vec![
         (format!("Input RMS: {} g", num(p.input_rms_g)), false),
@@ -5378,12 +5393,7 @@ pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, yield_mpa: Option<f64>
         (format!("1σ RMS: {} mm, {} MPa", num(p.max_disp_1sigma_m * 1e3), num(p.max_von_mises_1sigma_pa * 1e-6)), false),
         (format!("3σ Peak: {} mm, {} MPa", num(p.max_disp_3sigma_m * 1e3), num(p.max_von_mises_3sigma_pa * 1e-6)), false),
     ];
-    let peak_mpa = p.max_von_mises_3sigma_pa * 1e-6;
-    if let Some(y) = yield_mpa.filter(|y| y.is_finite() && *y > 0.0)
-        && peak_mpa.is_finite()
-        && peak_mpa > 0.0
-    {
-        let sf = y / peak_mpa;
+    if let Some(sf) = safety_factor.filter(|v| v.is_finite() && *v > 0.0) {
         lines.push((format!("3σ Safety Factor: {}", num(sf)), sf < 1.0));
     }
     if p.modes_used == 0 {
@@ -5478,8 +5488,8 @@ fn show_psd_results(st: &mut State, ui: &mut egui::Ui, p: &fx_fea_types::WirePsd
     let t = Tokens::get();
     ui.add_space(t.space_2);
     ui.label(RichText::new("Random Vibration (PSD)").strong().size(t.font_small).color(t.text));
-    let yield_mpa = st.body_yields.min_mpa().map(f64::from);
-    for (text, warn) in psd_result_lines(p, yield_mpa) {
+    let factor = st.last_result.as_ref().and_then(|r| r.summary.min_safety_factor);
+    for (text, warn) in psd_result_lines(p, factor) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
     }
     if toggle && st.increment_frame_count() > fx_fea_types::PSD_FRAME_3SIGMA {
@@ -6591,20 +6601,26 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
     ui.horizontal_wrapped(|ui| {
         let can = current.is_some();
         if ui
-            .add_enabled(can, egui::Button::new("Export .vtu"))
+            .add_enabled(can && !st.is_exporting_kind(ExportKind::Vtu), egui::Button::new("Export .vtu"))
             .backing_on_hover_text("Save the results for ParaView in the cache's exports folder")
             .clicked()
         {
             out.export_vtu = true;
         }
         if ui
-            .add_enabled(can, egui::Button::new("HTML Report"))
+            .add_enabled(can && !st.is_exporting_kind(ExportKind::Html), egui::Button::new("HTML Report"))
             .backing_on_hover_text("Save a self-contained engineering report in the cache's exports folder")
             .clicked()
         {
             out.export_report = true;
         }
     });
+    if let Some(progress) = st.export_progress_label() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(progress).size(t.font_small).color(t.text_dim));
+        });
+    }
     if let Some(notice) = &st.last_export_notice {
         let color = if st.export_notice_is_error { t.form_error } else { t.text_dim };
         ui.add(egui::Label::new(RichText::new(notice).size(t.font_small).color(color)).wrap());
@@ -6624,8 +6640,11 @@ fn show_view_toggles(st: &mut State, ui: &mut egui::Ui) {
             let tip = "Show the paths the air takes around the part, coloured by speed";
             changed |= ui.toggle_value(&mut st.show_streamlines, "Streamlines").backing_on_hover_text(tip).changed();
             if st.is_flowing_result() {
-                let (label, tip) =
-                    if st.anim_playing { ("Pause", "Hold the streamline arrows where they are") } else { ("Play", "Glide the streamline arrows downstream with the flow") };
+                let (label, tip) = if st.anim_playing {
+                    ("Pause", "Hold the streamline arrows where they are")
+                } else {
+                    ("Play", "Glide the streamline arrows downstream with the flow")
+                };
                 if ui.button(label).backing_on_hover_text(tip).clicked() {
                     st.set_anim_playing(!st.anim_playing);
                 }
@@ -7170,7 +7189,10 @@ mod tests {
         for template in StudyTemplate::ALL {
             let params = template_params(&study, template);
             assert_eq!(params["id"], json!(study.id));
-            assert!(params.get("constraints").is_none() && params.get("loads").is_none() && params.get("body").is_none(), "{template:?} keeps the setup");
+            assert!(
+                params.get("constraints").is_none() && params.get("loads").is_none() && params.get("body").is_none(),
+                "{template:?} keeps the setup"
+            );
             let analysis: WireAnalysisType = serde_json::from_value(params["analysis"].clone()).unwrap();
             assert_eq!(StudyKind::of(&analysis), template.kind());
             match template.material_preset() {
@@ -7283,7 +7305,10 @@ mod tests {
         for kind in [StudyKind::Modal, StudyKind::DropTest, StudyKind::RandomPsd] {
             let study = thermal(&mut s, kind);
             assert_eq!(crate::material_gap(&study, None, Some(50.0)), Some(crate::MaterialGap::Density), "{kind:?}");
-            assert_eq!(not_ready_hint(&study, Some(crate::MaterialGap::Density)), if kind == StudyKind::RandomPsd && study.constraints.is_empty() { "Add >=1 support" } else { "Needs a material density" });
+            assert_eq!(
+                not_ready_hint(&study, Some(crate::MaterialGap::Density)),
+                if kind == StudyKind::RandomPsd && study.constraints.is_empty() { "Add >=1 support" } else { "Needs a material density" }
+            );
         }
         // An existing expansion stays; a missing one is filled.
         let with_alpha = WireMaterial { thermal_expansion_1_k: Some(1e-6), ..crate::solve_material(&s, &study) };
@@ -7457,6 +7482,85 @@ mod tests {
     }
 
     #[test]
+    fn multibody_panel_syncs_per_body_yields_for_probing_without_single_study_yield() {
+        use fx_fea_types::{FIELD_VON_MISES_AVG, FieldLocation, NamedScalarField, SurfaceFrame};
+
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 50, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"})).unwrap();
+        s.execute("solid.box", &json!({"length": 50, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "AlBar"})).unwrap();
+        let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+        let low_al = json!({"name": "WeakAl", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 50e6});
+        let bodies = json!([
+            {"key": {"definition": "SteelBar", "occurrence_path": []}, "label": "SteelBar", "use_cad_material": false, "material": steel},
+            {"key": {"definition": "AlBar", "occurrence_path": []}, "label": "AlBar", "use_cad_material": false, "material": low_al}
+        ]);
+        s.execute("sim.study.create", &json!({"id": "joint", "name": "Joint", "bodies": bodies})).unwrap();
+
+        let sf = WireSurfaceField {
+            positions_m: vec![
+                [0.0, 0.0, 0.0],
+                [0.05, 0.0, 0.0],
+                [0.0, 0.01, 0.0],
+                [0.05, 0.01, 0.0],
+                [0.05, 0.0, 0.0],
+                [0.10, 0.0, 0.0],
+                [0.05, 0.01, 0.0],
+                [0.10, 0.01, 0.0],
+            ],
+            tri_indices: vec![[0, 1, 2], [1, 3, 2], [4, 5, 6], [5, 7, 6]],
+            tri_face: vec![0, 0, 1, 1],
+            face_names: vec!["SteelBar::F1:+z".into(), "AlBar::F2:+z".into()],
+            element_edges: Vec::new(),
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0; 3]; 8],
+                max_displacement_m: 0.0,
+                fields: vec![NamedScalarField {
+                    name: FIELD_VON_MISES_AVG.into(),
+                    unit: "Pa".into(),
+                    location: FieldLocation::Node,
+                    min_val: 100e6,
+                    max_val: 100e6,
+                    values: vec![100e6; 8],
+                }],
+            }],
+        };
+
+        let mut st = crate::tests_support::armed_state(&s, "joint", "SteelBar");
+        st.open = true;
+        st.selected_study_id = Some("joint".into());
+        if let Some(res) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
+            res.bodies = vec!["SteelBar".into(), "AlBar".into()];
+            res.surface_field = Some(sf);
+        }
+        st.rebuild_overlay();
+        st.probe = probe_vertex(&st, 4, None);
+
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.yield_pa, None, "multi-body study must not populate a single study-level yield_pa");
+        assert_eq!(st.body_yields.by_body, vec![("SteelBar".into(), 250.0), ("AlBar".into(), 50.0)]);
+        assert_eq!(st.body_yields.fallback_mpa, None);
+        let al_hit = st.probe.as_ref().unwrap();
+        assert_eq!(al_hit.readout.body.as_deref(), Some("AlBar"));
+        assert!((al_hit.readout.safety_factor.unwrap() - 0.5).abs() < 1e-4, "AlBar probe uses 50 MPa, not study steel");
+        let steel_hit = probe_vertex(&st, 0, None).unwrap();
+        assert_eq!(steel_hit.readout.body.as_deref(), Some("SteelBar"));
+        assert!((steel_hit.readout.safety_factor.unwrap() - 2.5).abs() < 1e-4, "SteelBar probe uses 250 MPa");
+
+        // Removing AlBar's yield strength refreshes the standing probe to withhold its safety factor.
+        let no_yield_al = json!({"name": "BrittleAl", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0});
+        let updated_bodies = json!([
+            {"key": {"definition": "SteelBar", "occurrence_path": []}, "label": "SteelBar", "use_cad_material": false, "material": steel},
+            {"key": {"definition": "AlBar", "occurrence_path": []}, "label": "AlBar", "use_cad_material": false, "material": no_yield_al}
+        ]);
+        s.execute("sim.study.update", &json!({"id": "joint", "bodies": updated_bodies})).unwrap();
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.probe.as_ref().unwrap().readout.safety_factor, None);
+        assert!((probe_vertex(&st, 0, None).unwrap().readout.safety_factor.unwrap() - 2.5).abs() < 1e-4);
+    }
+
+    #[test]
     fn section_controls_and_path_plot_render_without_actions() {
         use crate::overlay::{SectionAxis, SectionCut};
         let mut s = bar_session();
@@ -7613,7 +7717,7 @@ mod tests {
         st.set_anim_playing(true);
         assert!(frame(&mut st, &s).is_empty());
         let mut st = crate::tests_support::armed_buckling_state(&s, "bk", "Bar", &[], Vec::new());
-        if let Some(b) = st.last_result.as_mut().and_then(|r| r.summary.buckling.as_mut()) {
+        if let Some(b) = st.last_result.as_mut().map(std::sync::Arc::make_mut).and_then(|r| r.summary.buckling.as_mut()) {
             b.conservative_warning.clear();
         }
         assert!(frame(&mut st, &s).is_empty());
@@ -7721,7 +7825,7 @@ mod tests {
         // Per-body results table.
         let mut armed = crate::tests_support::armed_state(&s, "one", &a.world_name);
         armed.tie_suggestions_study = None;
-        if let Some(res) = armed.last_result.as_mut() {
+        if let Some(res) = armed.last_result.as_mut().map(std::sync::Arc::make_mut) {
             res.bodies = live.iter().map(|e| e.world_name.clone()).collect();
             res.summary.body_summaries = live
                 .iter()
@@ -8846,8 +8950,16 @@ mod tests {
     fn drop_and_psd_settings_fit_what_the_engine_accepts() {
         let d = WireAnalysisType::drop_test_default();
         let edit = |f: &dyn Fn(&mut DropEdit)| {
-            let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry, .. } =
-                d.clone()
+            let WireAnalysisType::DropTest {
+                drop_height_m,
+                floor_normal,
+                floor_offset_m,
+                floor_friction,
+                duration_s,
+                frames,
+                nonlinear_geometry,
+                ..
+            } = d.clone()
             else {
                 panic!("drop default")
             };
@@ -8864,7 +8976,8 @@ mod tests {
             e.duration_s = 1e3;
             e.frames = 500;
         });
-        let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, dt_scale, .. } = wild else {
+        let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, dt_scale, .. } = wild
+        else {
             panic!("drop")
         };
         // A zero height with no start velocity would not move: the default height comes back.
@@ -8945,7 +9058,8 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "Max λ:" || t == "Spherical"), "the Riks options show once it is on: {texts:?}");
 
         // With arc-length on, its options show and the preload chips stay put (exclusive).
-        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {"max_load_factor": 3.0}}})).unwrap();
+        s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {"max_load_factor": 3.0}}}))
+            .unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
         let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
         assert!(actions.is_empty());
@@ -8999,11 +9113,11 @@ mod tests {
         assert!(drop_chart_points(&[], rect).iter().all(Vec::is_empty));
 
         let p = crate::tests_support::sample_psd_summary();
-        let lines = psd_result_lines(&p, Some(270.0));
+        let lines = psd_result_lines(&p, Some(15.0));
         let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(texts, ["Input RMS: 4.45 g", "Modes Used: 3", "1σ RMS: 0.02 mm, 6 MPa", "3σ Peak: 0.06 mm, 18 MPa", "3σ Safety Factor: 15"]);
         assert!(lines.iter().all(|(_, warn)| !warn));
-        assert!(psd_result_lines(&p, Some(9.0)).last().is_some_and(|(t, w)| t == "3σ Safety Factor: 0.5" && *w));
+        assert!(psd_result_lines(&p, Some(0.5)).last().is_some_and(|(t, w)| t == "3σ Safety Factor: 0.5" && *w));
         assert_eq!(psd_result_lines(&p, None).len(), 4, "no yield, no safety factor");
         let none = fx_fea_types::WirePsdSummary { modes_used: 0, ..p.clone() };
         assert!(psd_result_lines(&none, None).last().is_some_and(|(_, w)| *w));
@@ -9022,8 +9136,11 @@ mod tests {
     fn drop_and_psd_study_cards_render_settings_and_results_without_actions() {
         let mut s = bar_session();
         s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
-        s.execute("sim.study.create", &json!({"id": "d", "name": DROP_TEST_STUDY_NAME, "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()}))
-            .unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "d", "name": DROP_TEST_STUDY_NAME, "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()}),
+        )
+        .unwrap();
         s.execute(
             "sim.study.create",
             &json!({"id": "p", "name": RANDOM_PSD_STUDY_NAME, "body": "Bar", "analysis": StudyKind::RandomPsd.default_analysis(),
@@ -9035,13 +9152,27 @@ mod tests {
         let psd = studies.iter().find(|x| x.id == "p").cloned().unwrap();
         let (actions, texts) = body_frame(|ui, actions| show_drop_settings(&s, &drop, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
-        for want in ["Drop Height:", "Floor Normal:", "+Z", "+Y", "+X", "Custom", "Floor Clearance:", "Friction μ:", "Duration:", "Output Frames:", "Nonlinear Geometry"] {
+        for want in [
+            "Drop Height:",
+            "Floor Normal:",
+            "+Z",
+            "+Y",
+            "+X",
+            "Custom",
+            "Floor Clearance:",
+            "Friction μ:",
+            "Duration:",
+            "Output Frames:",
+            "Nonlinear Geometry",
+        ] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "X:"), "the custom normal's fields show only for a custom normal");
         let (actions, texts) = body_frame(|ui, actions| show_psd_settings(&s, &psd, ui, actions));
         assert!(actions.is_empty());
-        for want in ["Base Direction:", "Damping ζ:", "Max Modes:", "Log-Log", "Linear", "Flat 0.01", "NAVMAT P-9492", "MIL-STD-810", "Hz", "g²/Hz", "+ Row"] {
+        for want in
+            ["Base Direction:", "Damping ζ:", "Max Modes:", "Log-Log", "Linear", "Flat 0.01", "NAVMAT P-9492", "MIL-STD-810", "Hz", "g²/Hz", "+ Row"]
+        {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t.starts_with("Needs a support")), "{texts:?}");
@@ -9364,7 +9495,9 @@ mod tests {
         let mut st = crate::tests_support::armed_cfd_state(&s, "h", "Bar", true);
         let (actions, texts) = draw(&mut st);
         assert!(actions.is_empty());
-        for want in ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.01 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"] {
+        for want in
+            ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.01 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"]
+        {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "Ghost" || t == "Vectors"), "{texts:?}");
@@ -9375,7 +9508,7 @@ mod tests {
     /// Two frames of the whole card (it sizes itself on the first): its actions and painted texts.
     fn card_texts(st: &mut State, s: &Session) -> (Vec<(String, Value)>, Vec<String>) {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 1000.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 2400.0));
         let mut actions = Vec::new();
         let mut texts = Vec::new();
         for _ in 0..2 {
@@ -9419,7 +9552,9 @@ mod tests {
         let _ = card_texts(&mut st, &s);
         assert!(st.creating_study && !st.focus_new_study);
 
-        for (kind, badge) in [(StudyKind::Cfd, "CFD Airflow"), (StudyKind::Topology, "Topology"), (StudyKind::DropTest, "Drop Test"), (StudyKind::Static, "Static")] {
+        for (kind, badge) in
+            [(StudyKind::Cfd, "CFD Airflow"), (StudyKind::Topology, "Topology"), (StudyKind::DropTest, "Drop Test"), (StudyKind::Static, "Static")]
+        {
             assert_eq!(study_kind_badge(kind), badge);
         }
     }
@@ -9503,5 +9638,43 @@ mod tests {
         let (_, texts) = body_frame(|ui, _| draw_structured_error(ui, &cfd.message, Some(&cfd)));
         assert!(texts.iter().any(|t| t.contains("smaller cell size")), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("line_search")), "{texts:?}");
+    }
+
+    #[test]
+    fn panel_redraws_share_result_arcs_and_display_export_progress_and_completion_notice() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "drop", "name": "Drop", "body": "Bar"})).unwrap();
+        let mut st = crate::tests_support::armed_drop_state(&s, "drop", "Bar");
+        st.open = true;
+        let res_ptr = std::sync::Arc::as_ptr(st.last_result.as_ref().unwrap());
+        let ov_ptr = std::sync::Arc::as_ptr(st.cached_overlay.as_ref().unwrap());
+        for _ in 0..3 {
+            let (actions, _) = card_texts(&mut st, &s);
+            assert!(actions.is_empty());
+            assert_eq!(std::sync::Arc::as_ptr(st.last_result.as_ref().unwrap()), res_ptr);
+            assert_eq!(std::sync::Arc::as_ptr(st.cached_overlay.as_ref().unwrap()), ov_ptr);
+            assert_eq!(std::sync::Arc::strong_count(st.last_result.as_ref().unwrap()), 1);
+            assert_eq!(std::sync::Arc::strong_count(st.cached_overlay.as_ref().unwrap()), 1);
+        }
+
+        // Start a VTU export into a temp folder and verify the panel renders completion cleanly.
+        let dir = std::env::temp_dir().join(format!("fx-ui-fea-panel-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        st.export_cache_dir = Some(dir_s);
+        crate::export_vtu_selected(&mut st).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..500 {
+            crate::tick(&mut st, &s, &ctx);
+            if !st.is_exporting() {
+                break;
+            }
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!st.is_exporting());
+        let (_, texts) = card_texts(&mut st, &s);
+        assert!(texts.iter().any(|t| t.contains("Saved ") && t.contains(".vtu")), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

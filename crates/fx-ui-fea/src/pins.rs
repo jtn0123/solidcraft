@@ -3,6 +3,8 @@
 //! Everything here works from a projection callback (`[f32; 3]` display millimetres to a screen
 //! position), so the host keeps the one camera path and these helpers stay testable.
 
+use std::borrow::Cow;
+
 use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 use fx_fea_types::WireSurfaceField;
 use solidcraft_theme::Tokens;
@@ -11,8 +13,8 @@ use crate::State;
 use solidcraft_viewport::ScalarPalette;
 
 use crate::overlay::{
-    FieldSample, FrameSel, INFINITE_LOG_LIFE, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb, corner_value,
-    frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
+    BodyYields, FieldSample, FrameSel, INFINITE_LOG_LIFE, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb,
+    corner_value, frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
 };
 
 /// Pick radius of the probe, in screen points.
@@ -24,6 +26,8 @@ pub type ProjectFn<'a> = dyn Fn([f32; 3]) -> Option<Pos2> + 'a;
 /// Every field value at one probed surface node.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProbeReadout {
+    /// Owning solved body name for a multi-body result when unambiguous, else `None`.
+    pub body: Option<String>,
     pub von_mises_avg_mpa: Option<f32>,
     pub von_mises_unavg_mpa: Option<f32>,
     pub principal_max_mpa: Option<f32>,
@@ -90,28 +94,105 @@ fn value_at(sf: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, co
     corners.iter().filter_map(|&(ti, c)| corner_value(sf, frame, quantity, ti, tri_of(ti)?, c)).reduce(f32::max)
 }
 
-/// The full readout at vertex `v` of frame 0 of a static surface field.
+/// Resolve the owning body name at surface vertex `v` (or the hinted triangle corner) when
+/// `yields` carries per-body entries and every incident triangle agrees on one body; `None` for
+/// single-body results, unknown faces, or vertices shared across multiple bodies.
+#[must_use]
+pub fn probe_body_name<'a>(sf: &WireSurfaceField, v: u32, hint: Option<(u32, u8)>, yields: &'a BodyYields) -> Option<&'a str> {
+    if yields.by_body.is_empty() {
+        return None;
+    }
+    if let Some((ti, _)) = hint {
+        return yields.body_for_tri(sf, ti as usize);
+    }
+    let corners = incident_corners(&sf.tri_indices, v);
+    let mut resolved: Option<&str> = None;
+    for &(ti, _) in &corners {
+        let body = yields.body_for_tri(sf, ti)?;
+        match resolved {
+            None => resolved = Some(body),
+            Some(prev) if prev == body => {}
+            Some(_) => return None,
+        }
+    }
+    resolved
+}
+
+/// Resolve the yield strength (MPa) at surface vertex `v` (or the hinted triangle corner
+/// `(tri, corner)`) from its owning solved face(s).
+///
+/// Withholds (`None`) when the owning body lacks a positive yield strength, a multi-body face does
+/// not match a known body, or an unhinted vertex sits across triangles with conflicting owning
+/// bodies or yield strengths.
+#[must_use]
+pub fn probe_yield_mpa(sf: &WireSurfaceField, v: u32, hint: Option<(u32, u8)>, yields: &BodyYields) -> Option<f32> {
+    if let Some((ti, _)) = hint {
+        return yields.for_tri(sf, ti as usize);
+    }
+    let corners = incident_corners(&sf.tri_indices, v);
+    if corners.is_empty() {
+        return yields.by_body.is_empty().then(|| yields.fallback_mpa.filter(|y| y.is_finite() && *y > 0.0)).flatten();
+    }
+    let mut resolved_yield: Option<f32> = None;
+    let mut resolved_body: Option<Option<&str>> = None;
+    for &(ti, _) in &corners {
+        let y = yields.for_tri(sf, ti)?;
+        let body = yields.body_for_tri(sf, ti);
+        if !yields.by_body.is_empty() {
+            match resolved_body {
+                None => resolved_body = Some(body),
+                Some(prev) if prev == body => {}
+                Some(_) => return None,
+            }
+        }
+        match resolved_yield {
+            None => resolved_yield = Some(y),
+            Some(prev) if (y - prev).abs() <= 1e-6 * prev.abs().max(y.abs()).max(1.0) => {}
+            Some(_) => return None,
+        }
+    }
+    resolved_yield
+}
+
+/// The full readout at vertex `v` of frame 0 of a static surface field using a single yield (Pa).
 #[must_use]
 pub fn readout_at(sf: &WireSurfaceField, v: u32, hint: Option<(u32, u8)>, yield_pa: Option<f64>) -> ProbeReadout {
     readout_in_frame(sf, FrameSel::STATIC, v, hint, yield_pa)
 }
 
-/// The full readout at vertex `v` of `frame` (a mode shape reads its normalised displacements).
+/// The full readout at vertex `v` of frame 0 of a static surface field using per-body yields.
+#[must_use]
+pub fn readout_at_with(sf: &WireSurfaceField, v: u32, hint: Option<(u32, u8)>, yields: &BodyYields) -> ProbeReadout {
+    readout_in_frame_with(sf, FrameSel::STATIC, v, hint, yields)
+}
+
+/// The full readout at vertex `v` of `frame` using a single study yield (Pa).
 #[must_use]
 pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Option<(u32, u8)>, yield_pa: Option<f64>) -> ProbeReadout {
+    let fallback_mpa = yield_pa.filter(|y| y.is_finite() && *y > 0.0).map(|y| (y * 1e-6) as f32);
+    let yields = BodyYields { by_body: Vec::new(), fallback_mpa };
+    readout_in_frame_with(sf, frame, v, hint, &yields)
+}
+
+/// The full readout at vertex `v` of `frame` (a mode shape reads its normalised displacements),
+/// resolving local safety factor from the owning solved face's material in `yields`.
+#[must_use]
+pub fn readout_in_frame_with(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Option<(u32, u8)>, yields: &BodyYields) -> ProbeReadout {
     let corners = incident_corners(&sf.tri_indices, v);
     let at = |q: ResultQuantity| value_at(sf, frame, q, &corners, hint);
     let von_mises_avg_mpa = at(ResultQuantity::VonMisesAvgMpa);
     let k = ResultQuantity::DisplacementXMm.scale_for(frame.is_mode);
     let disp_mm = frame_displacements(sf, frame.idx).get(v as usize).map(|u| [u[0] * k, u[1] * k, u[2] * k]);
-    let safety_factor = match (yield_pa, von_mises_avg_mpa) {
+    let yield_mpa = probe_yield_mpa(sf, v, hint, yields);
+    let safety_factor = match (yield_mpa, von_mises_avg_mpa) {
         (Some(y), Some(vm)) if y.is_finite() && y > 0.0 && vm > 0.0 => {
-            let sf = (y * 1e-6) as f32 / vm;
+            let sf = y / vm;
             sf.is_finite().then_some(sf)
         }
         _ => None,
     };
     ProbeReadout {
+        body: probe_body_name(sf, v, hint, yields).map(str::to_owned),
         von_mises_avg_mpa,
         von_mises_unavg_mpa: at(ResultQuantity::VonMisesUnavgMpa),
         principal_max_mpa: at(ResultQuantity::PrincipalMaxMpa),
@@ -131,6 +212,24 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
     }
 }
 
+/// The yields [`probe_vertex`] reads: `st.body_yields` whenever populated, synced from the
+/// session, or for any multi-body result; falls back to `st.yield_pa` only for unsynced
+/// single-body states (such as unit tests that set `st.yield_pa` directly).
+fn effective_probe_yields(st: &State) -> Cow<'_, BodyYields> {
+    let single_body = st.last_result.as_ref().is_none_or(|r| r.bodies.len() <= 1);
+    if single_body
+        && !st.has_synced_yields()
+        && st.body_yields.by_body.is_empty()
+        && st.body_yields.fallback_mpa.is_none()
+        && let Some(y_pa) = st.yield_pa
+        && y_pa.is_finite()
+        && y_pa > 0.0
+    {
+        return Cow::Owned(BodyYields { by_body: Vec::new(), fallback_mpa: Some((y_pa * 1e-6) as f32) });
+    }
+    Cow::Borrowed(&st.body_yields)
+}
+
 /// The probe result at surface vertex `vertex`, read at triangle corner `corner` when given
 /// (the exact `MAX` / `MIN` sample corner), else over the corners that meet at the vertex.
 #[must_use]
@@ -140,15 +239,26 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
     if vertex as usize >= overlay.positions_mm.len() {
         return None;
     }
+    let yields = effective_probe_yields(st);
+    let readout = readout_in_frame_with(sf, overlay.frame, vertex, corner, &yields);
     let exact = corner.and_then(|(t, c)| overlay.tri_values.get(t as usize).and_then(|v| v.get(usize::from(c))).copied());
-    let value = match exact {
-        Some(v) => v,
-        None => {
-            let corners = incident_corners(&overlay.tri_indices, vertex);
-            corners.iter().filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied()).reduce(f32::max).unwrap_or(0.0)
+    let value = if overlay.quantity == ResultQuantity::SafetyFactor && probe_yield_mpa(sf, vertex, corner, &yields).is_none() {
+        f32::NAN
+    } else {
+        match exact {
+            Some(v) => v,
+            None => {
+                let corners = incident_corners(&overlay.tri_indices, vertex);
+                let pick = if critical_at_min(overlay.quantity) { f32::min } else { f32::max };
+                corners
+                    .iter()
+                    .filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied().filter(|v| v.is_finite()))
+                    .reduce(pick)
+                    .unwrap_or(if overlay.field_available { f32::NAN } else { 0.0 })
+            }
         }
     };
-    Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout: readout_in_frame(sf, overlay.frame, vertex, corner, st.yield_pa) })
+    Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout })
 }
 
 /// Probe the nearest overlay node within [`PROBE_RADIUS_PX`] of `screen_pos`. A `MAX` / `MIN`
@@ -524,29 +634,64 @@ pub struct PathSample {
     pub vertex: u32,
 }
 
-/// The plotted value at every overlay node: the largest of the triangle corners that meet there
-/// (what the probe reads at a node); NaN at a node no triangle uses.
+/// The plotted value at every overlay node: the conservative pick of the triangle corners that
+/// meet there (minimum for safety/life fields, maximum for stress/displacement), or `NaN` at a
+/// node with no triangles or any withheld (`NaN`) incident corner.
 #[must_use]
 pub fn vertex_values(overlay: &OverlayMesh) -> Vec<f32> {
     let mut out = vec![f32::NAN; overlay.positions_mm.len()];
+    let mut missing = vec![false; overlay.positions_mm.len()];
+    let pick = if critical_at_min(overlay.quantity) { f32::min } else { f32::max };
     for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
-        for (i, v) in tri.iter().zip(vals) {
-            if let Some(slot) = out.get_mut(*i as usize) {
-                *slot = slot.max(*v);
+        for (&i, &v) in tri.iter().zip(vals) {
+            let idx = i as usize;
+            if v.is_finite() {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = pick(*slot, v);
+                }
+            } else if let Some(flag) = missing.get_mut(idx) {
+                *flag = true;
             }
+        }
+    }
+    for (slot, is_missing) in out.iter_mut().zip(missing) {
+        if is_missing {
+            *slot = f32::NAN;
         }
     }
     out
 }
 
-/// The overlay node nearest `q` (squared distance; the lowest index wins a tie).
-fn nearest_node(points: &[[f32; 3]], q: [f32; 3]) -> Option<u32> {
+/// The overlay node nearest `q` (squared distance; prefers `preferred` path endpoints on a tie,
+/// withholds ambiguous non-endpoint coincident seam nodes when one is `NaN`, else lowest index).
+fn nearest_node(points: &[[f32; 3]], values: &[f32], q: [f32; 3], preferred: [u32; 2]) -> Option<u32> {
     let mut best: Option<(u32, f32)> = None;
     for (i, p) in points.iter().enumerate() {
         let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
         let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        if d2.is_finite() && best.is_none_or(|(_, b)| d2 < b) {
-            best = Some((u32::try_from(i).ok()?, d2));
+        if !d2.is_finite() {
+            continue;
+        }
+        let idx = u32::try_from(i).ok()?;
+        let better = match best {
+            None => true,
+            Some((_, b)) if d2 < b => true,
+            Some((bi, b)) if d2 == b => {
+                if preferred.contains(&idx) && !preferred.contains(&bi) {
+                    true
+                } else if preferred.contains(&bi) {
+                    false
+                } else {
+                    let coincident = points.get(bi as usize).is_some_and(|bp| bp == p);
+                    let cur_nan = values.get(i).is_some_and(|v| !v.is_finite());
+                    let best_finite = values.get(bi as usize).is_some_and(|v| v.is_finite());
+                    coincident && cur_nan && best_finite
+                }
+            }
+            _ => false,
+        };
+        if better {
+            best = Some((idx, d2));
         }
     }
     best.map(|(i, _)| i)
@@ -571,7 +716,7 @@ pub fn sample_path(overlay: &OverlayMesh, a: u32, b: u32) -> Vec<PathSample> {
             let vertex = match i {
                 0 => a,
                 _ if i == last => b,
-                _ => nearest_node(&overlay.positions_mm, lerp3(pa, pb, s))?,
+                _ => nearest_node(&overlay.positions_mm, &values, lerp3(pa, pb, s), [a, b])?,
             };
             let value = values.get(vertex as usize).copied().filter(|v| v.is_finite())?;
             let pos_mm = *overlay.positions_mm.get(vertex as usize)?;
@@ -639,7 +784,7 @@ mod tests {
         // Stress: MAX is the headline, MIN a subtle tag.
         st.set_quantity(ResultQuantity::VonMisesAvgMpa);
         let ov = st.cached_overlay.clone().unwrap();
-        let vm = ov.clone();
+        let vm = (*ov).clone();
         let plan = extreme_pin_plan(&ov);
         let max = ov.max_sample.unwrap();
         assert_eq!(plan.first().map(|p| (p.primary, p.low_end, p.sample.vertex)), Some((true, false, max.vertex)));
@@ -744,7 +889,7 @@ mod tests {
         let s = sample_path(&ov, 2, 3);
         assert_eq!(s.len(), PATH_SAMPLE_COUNT);
         assert_eq!((s[0].pos_mm, s[31].pos_mm), (ov.positions_mm[2], ov.positions_mm[3]));
-        let mut missing = ov.clone();
+        let mut missing = (*ov).clone();
         missing.field_available = false;
         assert!(sample_path(&missing, 0, 1).is_empty(), "no field, no plot");
         let v = vertex_values(&ov);
@@ -844,5 +989,100 @@ mod tests {
         assert_eq!(fmt_quantity(ResultQuantity::FatigueLogLife, false, 6.0), "10^6.0 (1.0e6 cyc)");
         assert_eq!(fmt_quantity(ResultQuantity::FatigueDamage, false, 0.5), "0.500");
         assert_eq!(fmt_quantity(ResultQuantity::FatigueSf, false, 2.0), "2.00");
+    }
+
+    #[test]
+    fn mixed_material_probe_resolves_each_side_of_joint_and_withholds_unknown_or_ambiguous_nodes() {
+        use fx_fea_types::{FIELD_VON_MISES_AVG, FieldLocation, NamedScalarField, SurfaceFrame};
+
+        // Two-bar joint: SteelBar (verts 0..4, tris 0..2, face 0) and AlBar (verts 4..8, tris 2..4,
+        // face 1), plus a shared-seam vertex 8 touched by both SteelBar (tri 4) and AlBar (tri 5).
+        let positions_m = vec![
+            [0.0, 0.0, 0.0],
+            [0.05, 0.0, 0.0],
+            [0.0, 0.01, 0.0],
+            [0.05, 0.01, 0.0],
+            [0.05, 0.0, 0.0],
+            [0.10, 0.0, 0.0],
+            [0.05, 0.01, 0.0],
+            [0.10, 0.01, 0.0],
+            [0.05, 0.005, 0.0],
+        ];
+        let tri_indices = vec![[0, 1, 2], [1, 3, 2], [4, 5, 6], [5, 7, 6], [1, 8, 3], [8, 5, 7]];
+        let tri_face = vec![0, 0, 1, 1, 0, 1];
+        let face_names = vec!["SteelBar::F1:+z".to_owned(), "AlBar::F2:+z".to_owned()];
+        let vm = NamedScalarField {
+            name: FIELD_VON_MISES_AVG.into(),
+            unit: "Pa".into(),
+            location: FieldLocation::Node,
+            min_val: 100e6,
+            max_val: 100e6,
+            values: vec![100e6; positions_m.len()],
+        };
+        let sf = WireSurfaceField {
+            positions_m,
+            tri_indices,
+            tri_face,
+            face_names,
+            element_edges: Vec::new(),
+            frames: vec![SurfaceFrame { label: "Static".into(), displacements_m: vec![[0.0; 3]; 9], max_displacement_m: 0.0, fields: vec![vm] }],
+        };
+
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let mut st = armed_state(&session, "joint", "SteelBar");
+        if let Some(res) = st.last_result.as_mut().map(std::sync::Arc::make_mut) {
+            res.bodies = vec!["SteelBar".into(), "AlBar".into()];
+            res.surface_field = Some(sf);
+        }
+        // Even if st.yield_pa holds a study-level steel yield, multi-body probing must resolve per
+        // owning solved face from body_yields.
+        st.yield_pa = Some(250e6);
+        st.body_yields = BodyYields { by_body: vec![("SteelBar".into(), 250.0), ("AlBar".into(), 50.0)], fallback_mpa: None };
+        st.quantity = ResultQuantity::VonMisesAvgMpa;
+        st.rebuild_overlay();
+
+        let steel = probe_vertex(&st, 0, None).unwrap();
+        assert_eq!(steel.readout.body.as_deref(), Some("SteelBar"));
+        assert!((steel.readout.safety_factor.unwrap() - 2.5).abs() < 1e-4, "SteelBar: 250 / 100 = 2.5");
+
+        let al = probe_vertex(&st, 4, None).unwrap();
+        assert_eq!(al.readout.body.as_deref(), Some("AlBar"));
+        assert!((al.readout.safety_factor.unwrap() - 0.5).abs() < 1e-4, "AlBar: 50 / 100 = 0.5");
+
+        // Shared seam vertex 8 touches both SteelBar and AlBar: unhinted probe withholds; hinted
+        // corner resolves the hinted triangle's body.
+        let seam = probe_vertex(&st, 8, None).unwrap();
+        assert_eq!(seam.readout.body, None);
+        assert_eq!(seam.readout.safety_factor, None, "ambiguous multi-body vertex must withhold safety factor");
+        let seam_al = probe_vertex(&st, 8, Some((5, 0))).unwrap();
+        assert_eq!(seam_al.readout.body.as_deref(), Some("AlBar"));
+        assert!((seam_al.readout.safety_factor.unwrap() - 0.5).abs() < 1e-4);
+
+        // In SafetyFactor view, probing the ambiguous vertex withholds both readout and hit.value.
+        st.set_quantity(ResultQuantity::SafetyFactor);
+        let seam_sf = probe_vertex(&st, 8, None).unwrap();
+        assert!(seam_sf.value.is_nan() && seam_sf.readout.safety_factor.is_none());
+        let al_sf = probe_vertex(&st, 4, None).unwrap();
+        assert!((al_sf.value - 0.5).abs() < 1e-4 && (al_sf.readout.safety_factor.unwrap() - 0.5).abs() < 1e-4);
+
+        // Second body with no yield strength (0.0): SteelBar stays valid, AlBar is withheld on
+        // both readout and plotted safety factor, and path sampling omits unknown-yield nodes.
+        st.body_yields = BodyYields { by_body: vec![("SteelBar".into(), 250.0), ("AlBar".into(), 0.0)], fallback_mpa: None };
+        st.rebuild_overlay();
+        let steel_partial = probe_vertex(&st, 0, None).unwrap();
+        assert!((steel_partial.value - 2.5).abs() < 1e-4 && (steel_partial.readout.safety_factor.unwrap() - 2.5).abs() < 1e-4);
+        let missing_sf = probe_vertex(&st, 4, None).unwrap();
+        assert_eq!(missing_sf.readout.body.as_deref(), Some("AlBar"));
+        assert!(missing_sf.value.is_nan(), "missing-yield body must not fabricate SF_CAP: {}", missing_sf.value);
+        assert_eq!(missing_sf.readout.safety_factor, None);
+        let ov = st.cached_overlay.as_ref().unwrap();
+        let vv = vertex_values(ov);
+        assert!(vv[0].is_finite() && vv[4].is_nan() && vv[8].is_nan(), "vertex_values withholds unknown and seam-adjacent nodes");
+        assert!(sample_path(ov, 4, 5).is_empty(), "path across unknown-yield body yields no fabricated samples");
+
+        // Multi-body result with empty body_yields must never fall back to st.yield_pa.
+        st.body_yields = BodyYields::default();
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        assert_eq!(probe_vertex(&st, 0, None).unwrap().readout.safety_factor, None);
     }
 }
