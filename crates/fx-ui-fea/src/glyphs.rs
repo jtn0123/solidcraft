@@ -1299,7 +1299,13 @@ pub fn draw_setup_glyphs(g: &SetupGlyphs, sc: &mut GpuScene, highlights: bool) {
     for l in &g.lines {
         // The floor sits behind the part (the body hides it), thinner than the setup glyphs.
         let floor = l.kind == GlyphKind::Floor;
-        let width = if floor { 1.2 } else if l.hovered { 2.6 } else { 1.7 };
+        let width = if floor {
+            1.2
+        } else if l.hovered {
+            2.6
+        } else {
+            1.7
+        };
         sc.line(l.a, l.b, line_cols[slot(l.kind)], width, !floor);
     }
 }
@@ -2279,7 +2285,8 @@ mod tests {
         assert!(segs.len() < MAX_STREAMLINE_POINTS, "{} segments", segs.len());
         assert_eq!(segs.last().map(|s| s.b), Some([1000.0, 0.0, 0.0]));
         assert_eq!(streamline_indices(3), [0, 1, 2]);
-        let many: Vec<WireStreamline> = (0..1000).map(|k| line(vec![[0.0, f64::from(k) * 1e-3, 0.0], [0.01, f64::from(k) * 1e-3, 0.0]], vec![1.0, 1.0])).collect();
+        let many: Vec<WireStreamline> =
+            (0..1000).map(|k| line(vec![[0.0, f64::from(k) * 1e-3, 0.0], [0.01, f64::from(k) * 1e-3, 0.0]], vec![1.0, 1.0])).collect();
         let segs = streamline_segments(&many);
         assert!(segs.len() <= MAX_DRAWN_STREAMLINES && segs.len() >= MAX_DRAWN_STREAMLINES / 2, "{} streamlines", segs.len());
         assert!(segs.iter().any(|s| s.a[1] > 900.0), "spread over all of them by stride");
