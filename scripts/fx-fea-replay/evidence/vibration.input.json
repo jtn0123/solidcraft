@@ -1,0 +1,81 @@
+[
+  {
+    "command": "solid.box",
+    "params": {
+      "length": 200,
+      "width": 10,
+      "height": 10,
+      "corner": [
+        0,
+        0,
+        0
+      ],
+      "body_name": "Beam"
+    }
+  },
+  {
+    "command": "sim.study.create",
+    "params": {
+      "id": "bar",
+      "name": "Beam",
+      "body": "Beam",
+      "constraints": [
+        {
+          "kind": "fixed",
+          "name": "Root",
+          "face_names": [
+            "F1:-x"
+          ]
+        }
+      ],
+      "material": {
+        "name": "Steel",
+        "young_pa": 200000000000.0,
+        "poisson": 0.3,
+        "density_kg_m3": 7850.0,
+        "yield_pa": 250000000.0
+      },
+      "mesh": {
+        "target_size_m": 0.006,
+        "quadratic": true,
+        "max_tets": 80000
+      },
+      "analysis": {
+        "kind": "random_vibration",
+        "direction": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "damping_ratio": 0.02,
+        "psd_table": [
+          [
+            20.0,
+            0.01
+          ],
+          [
+            1000.0,
+            0.01
+          ]
+        ],
+        "log_log": true,
+        "max_modes": 10
+      }
+    }
+  },
+  {
+    "command": "sim.solve",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch"
+    }
+  },
+  {
+    "command": "sim.export.vtu",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch",
+      "out_path": "./scratch/vibration.vtu"
+    }
+  }
+]

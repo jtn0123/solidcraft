@@ -1,0 +1,1983 @@
+#!/usr/bin/env python3
+"""Independent local verification harness for SolidCraft FEA review fixes.
+
+Exercises the immutable evidence inputs in the `evidence/` folder next to this script
+(plus isolated temporary same-name default-export scripts) against a caller-supplied
+`solidcraft-cli` binary and `fea-worker` solver binary, using a fresh temporary
+working directory and cache for every run.
+
+Python stdlib only. Exit codes:
+  0  All executed checks passed.
+  1  One or more checks failed (unfixed problem or regression detected).
+  2  Invocation / environment / missing-file setup error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import hashlib
+import html.parser
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+
+REQUIRED_EVIDENCE_FILES = (
+    "assembly.input.json",
+    "probe0.05.input.json",
+    "probe0.075.input.json",
+    "missing.input.json",
+    "modal.input.json",
+    "vibration.input.json",
+    "volume.input.json",
+    "damaged.input.json",
+)
+
+SENTINEL_BYTES = b"SUBSTITUTED_CORRUPT_VOLUME_SENTINEL"
+
+
+@dataclasses.dataclass
+class CheckResult:
+    name: str
+    issue_ref: str
+    passed: bool
+    summary: str
+    diagnostics: list[str] = dataclasses.field(default_factory=list)
+    details: dict[str, Any] = dataclasses.field(default_factory=dict)
+    elapsed_s: float = 0.0
+
+
+@dataclasses.dataclass
+class CliRunResult:
+    returncode: int
+    ok: bool
+    steps: list[dict[str, Any]]
+    error: dict[str, Any] | None
+    stdout: str
+    stderr: str
+    elapsed_s: float
+    raw_json: Any
+
+
+class HtmlReportParser(html.parser.HTMLParser):
+    """Minimal stdlib HTML parser extracting h2-scoped tables and rows."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_h2 = False
+        self._h2_buf: list[str] = []
+        self.current_h2 = ""
+        self._in_table = False
+        self._table_id = ""
+        self._table_h2 = ""
+        self._table_rows: list[list[tuple[str, str]]] = []
+        self._in_tr = False
+        self._row_cells: list[tuple[str, str]] = []
+        self._cell_tag: str | None = None
+        self._cell_buf: list[str] = []
+        self.tables: list[dict[str, Any]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag == "h2":
+            self._in_h2 = True
+            self._h2_buf = []
+        elif tag == "table":
+            self._in_table = True
+            self._table_id = attr_map.get("id") or ""
+            self._table_h2 = self.current_h2
+            self._table_rows = []
+        elif self._in_table and tag == "tr":
+            self._in_tr = True
+            self._row_cells = []
+        elif self._in_tr and tag in ("th", "td"):
+            self._cell_tag = tag
+            self._cell_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "h2" and self._in_h2:
+            self._in_h2 = False
+            self.current_h2 = " ".join("".join(self._h2_buf).split())
+        elif tag in ("th", "td") and self._cell_tag == tag:
+            text = " ".join("".join(self._cell_buf).split())
+            self._row_cells.append((tag, text))
+            self._cell_tag = None
+        elif tag == "tr" and self._in_tr:
+            self._in_tr = False
+            if self._row_cells:
+                self._table_rows.append(self._row_cells)
+        elif tag == "table" and self._in_table:
+            self._in_table = False
+            self.tables.append(
+                {
+                    "id": self._table_id,
+                    "section": self._table_h2,
+                    "rows": self._table_rows,
+                }
+            )
+
+    def handle_data(self, data: str) -> None:
+        if self._in_h2:
+            self._h2_buf.append(data)
+        if self._cell_tag is not None:
+            self._cell_buf.append(data)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def snapshot_directory(root: Path) -> dict[str, tuple[int, str]]:
+    snap: dict[str, tuple[int, str]] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            snap[rel] = (p.stat().st_size, sha256_file(p))
+    return snap
+
+
+def rel_close(a: float, b: float, rel_tol: float) -> bool:
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
+    denom = max(abs(a), abs(b), 1e-18)
+    return abs(a - b) / denom <= rel_tol
+
+
+def parse_leading_float(text: str) -> float | None:
+    m = re.match(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", text)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def parse_int_cell(text: str) -> int | None:
+    cleaned = re.sub(r"[\s,\u00a0]+", "", text)
+    m = re.match(r"^(\d+)$", cleaned)
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def run_cli(
+    cli_path: Path,
+    solver_path: Path,
+    script_path: Path | None,
+    cwd: Path,
+    cache_dir: Path,
+    timeout_s: float,
+    stdin_payload: str | None = None,
+    json_out_name: str = "cli_result.json",
+) -> CliRunResult:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    json_out = cwd / json_out_name
+    if json_out.exists():
+        json_out.unlink()
+
+    target = "-" if script_path is None else str(script_path.resolve())
+    cmd = [
+        str(cli_path.resolve()),
+        "run",
+        target,
+        "--results",
+        "--param-check",
+        "strict",
+        "--json-out",
+        str(json_out.resolve()),
+    ]
+    env = os.environ.copy()
+    env["FX_FEA_WORKER_BIN"] = str(solver_path.resolve())
+    env["FX_FEA_CACHE_DIR"] = str(cache_dir.resolve())
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_payload,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - t0
+        return CliRunResult(
+            returncode=124,
+            ok=False,
+            steps=[],
+            error={"command": "<timeout>", "error": f"CLI timed out after {timeout_s:.1f}s"},
+            stdout=exc.stdout or "" if isinstance(exc.stdout, str) else "",
+            stderr=exc.stderr or "" if isinstance(exc.stderr, str) else "",
+            elapsed_s=elapsed,
+            raw_json=None,
+        )
+    elapsed = time.monotonic() - t0
+
+    raw_json: Any = None
+    if json_out.exists():
+        try:
+            raw_json = json.loads(json_out.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_json = None
+    if raw_json is None and proc.stdout.strip():
+        try:
+            raw_json = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raw_json = None
+
+    steps: list[dict[str, Any]] = []
+    error: dict[str, Any] | None = None
+    if isinstance(raw_json, list):
+        steps = raw_json
+    elif isinstance(raw_json, dict):
+        if isinstance(raw_json.get("results"), list):
+            steps = raw_json["results"]
+        if isinstance(raw_json.get("error"), dict):
+            error = raw_json["error"]
+
+    ok = proc.returncode == 0 and error is None and isinstance(raw_json, list)
+    return CliRunResult(
+        returncode=proc.returncode,
+        ok=ok,
+        steps=steps,
+        error=error,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        elapsed_s=elapsed,
+        raw_json=raw_json,
+    )
+
+
+def find_cache_entry_dir(cache_dir: Path, solve_hash: str) -> Path | None:
+    direct = cache_dir / "results" / solve_hash
+    if direct.is_dir():
+        return direct
+    for p in cache_dir.rglob(solve_hash):
+        if p.is_dir():
+            return p
+    return None
+
+
+def find_cached_volume_vtu(cache_dir: Path, solve_hash: str) -> Path | None:
+    entry = find_cache_entry_dir(cache_dir, solve_hash)
+    if entry is not None:
+        mesh_vtu = entry / "mesh.vtu"
+        if mesh_vtu.is_file():
+            return mesh_vtu
+        vtus = sorted(entry.glob("*.vtu"))
+        if vtus:
+            return vtus[0]
+    results_dir = cache_dir / "results"
+    if results_dir.is_dir():
+        vtus = sorted(results_dir.rglob("*.vtu"))
+        if vtus:
+            return vtus[0]
+    return None
+
+
+def parse_vtu_summary(vtu_path: Path) -> dict[str, Any]:
+    raw_bytes = vtu_path.read_bytes()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    comments = re.findall(r"<!--(.*?)-->", text, flags=re.DOTALL)
+    root = ET.fromstring(raw_bytes)
+    if root.tag != "VTKFile":
+        raise ValueError(f"Expected root <VTKFile>, got <{root.tag}>")
+    if root.attrib.get("type") != "UnstructuredGrid":
+        raise ValueError(f"Expected VTKFile type='UnstructuredGrid', got {root.attrib.get('type')!r}")
+    piece = root.find("./UnstructuredGrid/Piece")
+    if piece is None:
+        raise ValueError("Missing <UnstructuredGrid><Piece> element")
+    num_points = int(piece.attrib.get("NumberOfPoints", "0"))
+    num_cells = int(piece.attrib.get("NumberOfCells", "0"))
+
+    point_data_elem = piece.find("PointData")
+    pd_attribs = dict(point_data_elem.attrib) if point_data_elem is not None else {}
+    point_arrays: dict[str, dict[str, Any]] = {}
+    if point_data_elem is not None:
+        for arr in point_data_elem.findall("DataArray"):
+            name = arr.attrib.get("Name", "")
+            comps = int(arr.attrib.get("NumberOfComponents", "1"))
+            fmt = arr.attrib.get("format", "ascii")
+            info: dict[str, Any] = {
+                "name": name,
+                "type": arr.attrib.get("type", ""),
+                "components": comps,
+                "format": fmt,
+            }
+            if fmt == "ascii":
+                tokens = (arr.text or "").split()
+                vals = [float(tok) for tok in tokens]
+                info["count"] = len(vals)
+                if vals:
+                    if comps == 1:
+                        info["min"] = min(vals)
+                        info["max"] = max(vals)
+                        info["max_abs"] = max(abs(v) for v in vals)
+                    elif comps == 3 and len(vals) % 3 == 0:
+                        mags = [
+                            math.sqrt(vals[i] ** 2 + vals[i + 1] ** 2 + vals[i + 2] ** 2)
+                            for i in range(0, len(vals), 3)
+                        ]
+                        info["max_mag"] = max(mags)
+                        info["min_mag"] = min(mags)
+            point_arrays[name] = info
+
+    return {
+        "bytes": len(raw_bytes),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "num_points": num_points,
+        "num_cells": num_cells,
+        "comments": comments,
+        "point_data_attribs": pd_attribs,
+        "point_arrays": point_arrays,
+    }
+
+
+def check_ping_identity(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+    expected_worker_rev: str | None,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / "01_ping_identity"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    cli_real = cli_path.resolve()
+    solver_real = solver_path.resolve()
+    cli_sha = sha256_file(cli_real)
+    solver_sha = sha256_file(solver_real)
+
+    # Direct solver version probe
+    direct_info: dict[str, Any] | None = None
+    try:
+        wproc = subprocess.run(
+            [str(solver_real), "version", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if wproc.returncode != 0:
+            diagnostics.append(
+                f"Direct `{solver_real} version --json` failed (rc={wproc.returncode}): {wproc.stderr.strip()}"
+            )
+        else:
+            direct_info = json.loads(wproc.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        diagnostics.append(f"Failed to query solver directly via `version --json`: {exc}")
+
+    # CLI sim.ping probe
+    res = run_cli(
+        cli_path=cli_real,
+        solver_path=solver_real,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps([{"command": "sim.ping", "params": {}}]),
+    )
+    ping: dict[str, Any] = {}
+    if not res.ok or len(res.steps) != 1:
+        diagnostics.append(
+            f"sim.ping failed (rc={res.returncode}, error={res.error}, stderr={res.stderr.strip()!r})"
+        )
+    else:
+        ping = res.steps[0]
+        if ping.get("status") != "ok":
+            diagnostics.append(f"sim.ping status={ping.get('status')!r}, expected 'ok'")
+        if ping.get("worker_available") is not True:
+            diagnostics.append(f"sim.ping worker_available={ping.get('worker_available')!r}, expected True")
+
+        reported_worker = ping.get("worker_path")
+        if not isinstance(reported_worker, str) or Path(reported_worker).resolve() != solver_real:
+            diagnostics.append(
+                f"sim.ping bound to wrong worker_path: got {reported_worker!r}, expected {str(solver_real)!r}"
+            )
+
+        reported_cache = ping.get("cache_dir")
+        if not isinstance(reported_cache, str) or Path(reported_cache).resolve() != cache_dir.resolve():
+            diagnostics.append(
+                f"sim.ping cache_dir did not isolate to FX_FEA_CACHE_DIR: got {reported_cache!r}, expected {str(cache_dir.resolve())!r}"
+            )
+
+        winfo = ping.get("worker_info")
+        if not isinstance(winfo, dict):
+            diagnostics.append(f"sim.ping missing worker_info dict: {winfo!r}")
+        else:
+            if ping.get("protocol_version") != winfo.get("protocol_version"):
+                diagnostics.append(
+                    f"protocol_version mismatch between ping ({ping.get('protocol_version')}) and worker_info ({winfo.get('protocol_version')})"
+                )
+            if direct_info is not None:
+                for key in ("protocol_version", "worker_version", "worker_git_rev", "fieldcraft_rev"):
+                    if winfo.get(key) != direct_info.get(key):
+                        diagnostics.append(
+                            f"worker_info.{key} ({winfo.get(key)!r}) != direct solver version ({direct_info.get(key)!r})"
+                        )
+            if expected_worker_rev is not None:
+                actual_rev = str(winfo.get("worker_git_rev", ""))
+                if not actual_rev.startswith(expected_worker_rev):
+                    diagnostics.append(
+                        f"worker_git_rev={actual_rev!r} does not match --expected-worker-rev={expected_worker_rev!r}"
+                    )
+
+    passed = not diagnostics
+    winfo_out = ping.get("worker_info") if isinstance(ping.get("worker_info"), dict) else {}
+    summary = (
+        f"worker ok (proto {winfo_out.get('protocol_version')}, rev {winfo_out.get('worker_git_rev')}, "
+        f"fieldcraft {winfo_out.get('fieldcraft_rev')}, cache isolated)"
+        if passed
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="ping_identity",
+        issue_ref="ping/F1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "cli_path": str(cli_real),
+            "cli_sha256": cli_sha,
+            "solver_path": str(solver_real),
+            "solver_sha256": solver_sha,
+            "direct_worker_info": direct_info,
+            "ping": ping,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def run_assembly_checks(
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> list[CheckResult]:
+    t0 = time.monotonic()
+    case_dir = run_dir / "02_assembly"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    input_path = evidence_dir / "assembly.input.json"
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=input_path,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+    )
+    elapsed = time.monotonic() - t0
+
+    if not res.ok or len(res.steps) < 5:
+        msg = (
+            f"assembly.input.json failed (rc={res.returncode}, steps={len(res.steps)}, "
+            f"error={res.error}, stderr={res.stderr.strip()!r})"
+        )
+        return [
+            CheckResult("assembly_safety_factor", "B1", False, msg, [msg], elapsed_s=elapsed),
+            CheckResult("assembly_mesh_refinement", "B2", False, msg, [msg], elapsed_s=elapsed),
+        ]
+
+    conv_step = res.steps[3]
+    html_step = res.steps[4]
+    fine_summary = conv_step.get("fine_summary", {})
+    report = conv_step.get("report", {})
+    body_summaries = fine_summary.get("body_summaries") or []
+    levels = report.get("levels") or []
+
+    # Parse generated pair.html
+    html_path = Path(html_step.get("path", str(cache_dir / "pair.html")))
+    if not html_path.is_absolute():
+        html_path = (case_dir / html_path).resolve()
+    html_tables: list[dict[str, Any]] = []
+    html_parse_err: str | None = None
+    if not html_path.is_file():
+        html_parse_err = f"Expected generated HTML report at {html_path}, file missing"
+    else:
+        parser = HtmlReportParser()
+        parser.feed(html_path.read_text(encoding="utf-8", errors="replace"))
+        html_tables = parser.tables
+
+    # --- Check 2a: B1 Assembly Safety Factor ---
+    b1_diag: list[str] = []
+    body_sf_map: dict[str, float | None] = {}
+    for b in body_summaries:
+        body_sf_map[str(b.get("id"))] = b.get("min_safety_factor")
+
+    fine_min_sf = fine_summary.get("min_safety_factor")
+    al_sf = body_sf_map.get("AlBar")
+    steel_sf = body_sf_map.get("SteelBar")
+
+    if not isinstance(al_sf, (int, float)) or al_sf >= 1.0:
+        b1_diag.append(f"Unexpected AlBar body min_safety_factor={al_sf!r}; expected < 1.0 (~0.476)")
+    if not isinstance(steel_sf, (int, float)) or steel_sf <= 1.0:
+        b1_diag.append(f"Unexpected SteelBar body min_safety_factor={steel_sf!r}; expected > 1.0 (~1.74)")
+    if not isinstance(fine_min_sf, (int, float)):
+        b1_diag.append(f"fine_summary.min_safety_factor is missing/non-numeric: {fine_min_sf!r}")
+    elif isinstance(al_sf, (int, float)) and not rel_close(fine_min_sf, min(al_sf, steel_sf or al_sf), 1e-3):
+        b1_diag.append(
+            f"fine_summary.min_safety_factor ({fine_min_sf:.4f}) disagrees with weakest body AlBar ({al_sf:.4f})"
+        )
+
+    rep_sf = report.get("safety_factor")
+    rep_withheld = bool(report.get("safety_factor_withheld"))
+    verdict = report.get("verdict")
+
+    if rep_withheld:
+        if rep_sf is not None:
+            b1_diag.append(
+                f"report.safety_factor_withheld is True yet report.safety_factor={rep_sf!r} (expected None)"
+            )
+    else:
+        if not isinstance(rep_sf, (int, float)):
+            b1_diag.append(f"report.safety_factor is {rep_sf!r} while safety_factor_withheld is False")
+        else:
+            if isinstance(fine_min_sf, (int, float)) and not rel_close(rep_sf, fine_min_sf, 1e-3):
+                extra = ""
+                if isinstance(steel_sf, (int, float)) and rel_close(rep_sf, steel_sf, 1e-2):
+                    extra = " (used SteelBar / first material instead of weakest body AlBar!)"
+                b1_diag.append(
+                    f"report.safety_factor ({rep_sf:.4f}) != fine_summary.min_safety_factor ({fine_min_sf:.4f}){extra}"
+                )
+            if rep_sf >= 1.0:
+                b1_diag.append(
+                    f"report.safety_factor ({rep_sf:.4f}) >= 1.0 (false pass!) while AlBar min_safety_factor is {al_sf!r}"
+                )
+
+    # Check HTML report headline Safety factor vs body table
+    html_headline_sf_cell: str | None = None
+    html_al_sf_cell: str | None = None
+    if html_parse_err:
+        b1_diag.append(html_parse_err)
+    else:
+        for tbl in html_tables:
+            if tbl["section"].lower() == "results":
+                for row in tbl["rows"]:
+                    if len(row) >= 2 and row[0][0] == "th" and row[0][1].lower() == "safety factor":
+                        html_headline_sf_cell = row[1][1]
+            if tbl["id"] == "body-table" or tbl["section"].lower() == "bodies":
+                if tbl["rows"]:
+                    headers = [c[1].lower() for c in tbl["rows"][0]]
+                    sf_col = next((i for i, h in enumerate(headers) if "sf" in h or "safety" in h), None)
+                    for row in tbl["rows"][1:]:
+                        if row and row[0][1] == "AlBar" and sf_col is not None and sf_col < len(row):
+                            html_al_sf_cell = row[sf_col][1]
+
+        if html_headline_sf_cell is None:
+            b1_diag.append("Could not find 'Safety factor' row in Results table of pair.html")
+        elif rep_withheld:
+            if "withheld" not in html_headline_sf_cell.lower():
+                b1_diag.append(
+                    f"report.safety_factor_withheld is True but pair.html headline cell is {html_headline_sf_cell!r}"
+                )
+        else:
+            parsed_html_sf = parse_leading_float(html_headline_sf_cell)
+            if parsed_html_sf is None:
+                b1_diag.append(
+                    f"pair.html headline Safety factor cell has no leading number: {html_headline_sf_cell!r}"
+                )
+            else:
+                if parsed_html_sf >= 1.0:
+                    b1_diag.append(
+                        f"pair.html headline Safety factor is {parsed_html_sf:.4f} ({html_headline_sf_cell!r}), "
+                        f"contradicting AlBar table Min SF {html_al_sf_cell!r} and fine_summary {fine_min_sf!r}"
+                    )
+                elif isinstance(fine_min_sf, (int, float)) and not rel_close(parsed_html_sf, fine_min_sf, 0.02):
+                    b1_diag.append(
+                        f"pair.html headline Safety factor ({parsed_html_sf:.4f}) disagrees with "
+                        f"fine_summary.min_safety_factor ({fine_min_sf:.4f})"
+                    )
+
+        if html_al_sf_cell is None:
+            b1_diag.append("Could not find AlBar Min SF cell in Bodies table of pair.html")
+        else:
+            al_html_val = parse_leading_float(html_al_sf_cell)
+            if al_html_val is None or al_html_val >= 1.0:
+                b1_diag.append(f"pair.html AlBar Min SF cell unexpected: {html_al_sf_cell!r}")
+
+    b1_passed = not b1_diag
+    b1_summary = (
+        f"assembly headline SF={rep_sf:.4f} (withheld={rep_withheld}) matches fine_summary={fine_min_sf:.4f} "
+        f"and pair.html={html_headline_sf_cell!r}"
+        if b1_passed and isinstance(rep_sf, (int, float)) and isinstance(fine_min_sf, (int, float))
+        else (
+            f"assembly SF withheld consistently in JSON and pair.html (verdict={verdict})"
+            if b1_passed
+            else b1_diag[0]
+        )
+    )
+    b1_result = CheckResult(
+        name="assembly_safety_factor",
+        issue_ref="B1",
+        passed=b1_passed,
+        summary=b1_summary,
+        diagnostics=b1_diag,
+        details={
+            "verdict": verdict,
+            "fine_summary_min_safety_factor": fine_min_sf,
+            "body_safety_factors": body_sf_map,
+            "report_safety_factor": rep_sf,
+            "report_safety_factor_withheld": rep_withheld,
+            "html_headline_safety_factor_cell": html_headline_sf_cell,
+            "html_albar_sf_cell": html_al_sf_cell,
+            "html_path": str(html_path),
+        },
+        elapsed_s=elapsed,
+    )
+
+    # --- Check 2b: B2 Actual Mesh Refinement (results + cache artifacts + HTML review output) ---
+    b2_diag: list[str] = []
+    level_records: list[dict[str, Any]] = []
+    if len(levels) < 3:
+        b2_diag.append(f"Expected 3 convergence levels (Coarse/Medium/Fine), got {len(levels)}")
+    else:
+        for lvl in levels:
+            shash = str(lvl.get("solve_hash", ""))
+            entry = find_cache_entry_dir(cache_dir, shash) if shash else None
+            surf_path = entry / "surface_field.bin" if entry else None
+            vol_path = entry / "volume_field.bin" if entry else None
+            sum_path = entry / "summary.json" if entry else None
+            per_body_counts: dict[str, tuple[int, int]] = {}
+            if sum_path and sum_path.is_file():
+                try:
+                    sdata = json.loads(sum_path.read_text(encoding="utf-8"))
+                    for bs in sdata.get("body_summaries") or []:
+                        per_body_counts[str(bs.get("id"))] = (
+                            int(bs.get("node_count", 0)),
+                            int(bs.get("element_count", 0)),
+                        )
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+
+            rec = {
+                "label": lvl.get("label"),
+                "target_size_m": lvl.get("target_size_m"),
+                "node_count": lvl.get("node_count"),
+                "element_count": lvl.get("element_count"),
+                "dof_count": lvl.get("dof_count"),
+                "solve_hash": shash,
+                "cache_entry_found": entry is not None,
+                "surface_field_bytes": surf_path.stat().st_size if surf_path and surf_path.is_file() else None,
+                "surface_field_sha256": sha256_file(surf_path) if surf_path and surf_path.is_file() else None,
+                "volume_field_bytes": vol_path.stat().st_size if vol_path and vol_path.is_file() else None,
+                "volume_field_sha256": sha256_file(vol_path) if vol_path and vol_path.is_file() else None,
+                "per_body_node_elem": per_body_counts,
+            }
+            level_records.append(rec)
+
+        elem_counts = [r["element_count"] for r in level_records]
+        node_counts = [r["node_count"] for r in level_records]
+        dof_counts = [r["dof_count"] for r in level_records]
+        job_hashes = [r["solve_hash"] for r in level_records]
+        surf_hashes = [r["surface_field_sha256"] for r in level_records]
+        vol_hashes = [r["volume_field_sha256"] for r in level_records]
+
+        # 1) Check actual mesh counts strictly increase across Coarse -> Medium -> Fine
+        if not all(isinstance(x, int) and x > 0 for x in elem_counts):
+            b2_diag.append(f"Invalid element counts in convergence levels: {elem_counts!r}")
+        elif len(set(elem_counts)) < len(elem_counts) or not (elem_counts[0] < elem_counts[1] < elem_counts[2]):
+            b2_diag.append(
+                f"Element counts did not strictly refine across Coarse/Medium/Fine: {elem_counts} "
+                f"(nodes={node_counts}, dofs={dof_counts}, verdict={verdict!r}, solve_hashes={job_hashes})"
+            )
+
+        if not all(isinstance(x, int) and x > 0 for x in node_counts) or not (
+            node_counts[0] < node_counts[1] < node_counts[2]
+        ):
+            b2_diag.append(
+                f"Node counts did not strictly refine across Coarse/Medium/Fine: {node_counts}"
+            )
+
+        if not all(isinstance(x, int) and x > 0 for x in dof_counts) or not (
+            dof_counts[0] < dof_counts[1] < dof_counts[2]
+        ):
+            b2_diag.append(f"DOF counts did not strictly refine across Coarse/Medium/Fine: {dof_counts}")
+
+        # 2) Check per-body refinement when cache summary.json is present
+        all_bodies = set().union(*(r["per_body_node_elem"].keys() for r in level_records))
+        for body_id in sorted(all_bodies):
+            b_elems = [r["per_body_node_elem"].get(body_id, (None, None))[1] for r in level_records]
+            if all(isinstance(x, int) for x in b_elems) and not (b_elems[0] < b_elems[1] < b_elems[2]):
+                b2_diag.append(
+                    f"Body {body_id!r} element count did not strictly refine across levels: {b_elems}"
+                )
+
+        # 3) Check generated cache binary field files actually differ (NOT job hash alone!)
+        if any(h is None for h in surf_hashes):
+            b2_diag.append(
+                f"Could not locate generated surface_field.bin for every level in {cache_dir}: "
+                f"found={[r['cache_entry_found'] for r in level_records]}"
+            )
+        elif len(set(surf_hashes)) < len(surf_hashes):
+            b2_diag.append(
+                f"Generated surface_field.bin files are byte-identical across levels despite solve_hashes={job_hashes}: "
+                f"sha256s={surf_hashes}"
+            )
+
+        if all(h is not None for h in vol_hashes):
+            if len(set(vol_hashes)) < len(vol_hashes):
+                b2_diag.append(
+                    f"Generated volume_field.bin files are byte-identical across levels: sha256s={vol_hashes}"
+                )
+
+        # 4) Check review HTML convergence table reflects real mesh change and matches report.levels
+        html_conv_rows: list[dict[str, Any]] = []
+        if html_parse_err:
+            b2_diag.append(html_parse_err)
+        else:
+            conv_table = next(
+                (t for t in html_tables if "convergence" in t["section"].lower()),
+                None,
+            )
+            if conv_table is None or len(conv_table["rows"]) < 2:
+                b2_diag.append("Could not find Mesh convergence study table in pair.html")
+            else:
+                hdrs = [c[1].lower() for c in conv_table["rows"][0]]
+                idx_lbl = next((i for i, h in enumerate(hdrs) if "level" in h), 0)
+                idx_el = next((i for i, h in enumerate(hdrs) if "element" in h and "size" not in h), None)
+                idx_nd = next((i for i, h in enumerate(hdrs) if "node" in h), None)
+                idx_dof = next((i for i, h in enumerate(hdrs) if "dof" in h), None)
+                for row in conv_table["rows"][1:]:
+                    if idx_el is None or idx_nd is None or idx_dof is None:
+                        continue
+                    if max(idx_lbl, idx_el, idx_nd, idx_dof) < len(row):
+                        html_conv_rows.append(
+                            {
+                                "label": row[idx_lbl][1],
+                                "elements": parse_int_cell(row[idx_el][1]),
+                                "nodes": parse_int_cell(row[idx_nd][1]),
+                                "dofs": parse_int_cell(row[idx_dof][1]),
+                            }
+                        )
+                if len(html_conv_rows) != len(level_records):
+                    b2_diag.append(
+                        f"pair.html convergence table has {len(html_conv_rows)} rows, expected {len(level_records)}"
+                    )
+                else:
+                    html_elems = [r["elements"] for r in html_conv_rows]
+                    html_nodes = [r["nodes"] for r in html_conv_rows]
+                    html_dofs = [r["dofs"] for r in html_conv_rows]
+                    if html_elems != elem_counts or html_nodes != node_counts or html_dofs != dof_counts:
+                        b2_diag.append(
+                            f"pair.html convergence counts (elems={html_elems}, nodes={html_nodes}, dofs={html_dofs}) "
+                            f"disagree with report.levels (elems={elem_counts}, nodes={node_counts}, dofs={dof_counts})"
+                        )
+                    elif not (
+                        all(isinstance(x, int) for x in html_elems)
+                        and html_elems[0] < html_elems[1] < html_elems[2]
+                    ):
+                        b2_diag.append(
+                            f"pair.html convergence table does not show strictly refining element counts: {html_elems}"
+                        )
+
+    b2_passed = not b2_diag
+    b2_summary = (
+        f"mesh refined across levels: elements={[r['element_count'] for r in level_records]}, "
+        f"nodes={[r['node_count'] for r in level_records]}, all field hashes distinct, pair.html matches"
+        if b2_passed
+        else b2_diag[0]
+    )
+    b2_result = CheckResult(
+        name="assembly_mesh_refinement",
+        issue_ref="B2",
+        passed=b2_passed,
+        summary=b2_summary,
+        diagnostics=b2_diag,
+        details={
+            "verdict": verdict,
+            "disp_change_rel": report.get("disp_change_rel"),
+            "stress_change_rel": report.get("stress_change_rel"),
+            "levels": level_records,
+        },
+        elapsed_s=elapsed,
+    )
+    return [b1_result, b2_result]
+
+
+def check_probes_b1(
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    diagnostics: list[str] = []
+    probe_outputs: dict[str, dict[str, Any]] = {}
+
+    for label, fname in (("probe0.05", "probe0.05.input.json"), ("probe0.075", "probe0.075.input.json")):
+        case_dir = run_dir / f"03_{label}"
+        cache_dir = case_dir / "scratch"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        res = run_cli(
+            cli_path=cli_path,
+            solver_path=solver_path,
+            script_path=evidence_dir / fname,
+            cwd=case_dir,
+            cache_dir=cache_dir,
+            timeout_s=timeout_s,
+        )
+        if not res.ok or len(res.steps) < 3:
+            diagnostics.append(
+                f"{fname} failed (rc={res.returncode}, error={res.error}, stderr={res.stderr.strip()!r})"
+            )
+            continue
+
+        conv = res.steps[2]
+        fine_summary = conv.get("fine_summary", {})
+        report = conv.get("report", {})
+        levels = report.get("levels") or []
+        fine_min_sf = fine_summary.get("min_safety_factor")
+        rep_sf = report.get("safety_factor")
+        rep_withheld = bool(report.get("safety_factor_withheld"))
+        fine_tracked = levels[-1].get("tracked_von_mises_pa") if levels else None
+        yield_pa = 250_000_000.0
+        local_probe_sf = (
+            yield_pa / fine_tracked
+            if isinstance(fine_tracked, (int, float)) and fine_tracked > 0
+            else None
+        )
+
+        # Verify beam mesh actually refined
+        elems = [lvl.get("element_count") for lvl in levels]
+        if len(elems) < 3 or not (
+            all(isinstance(x, int) for x in elems) and elems[0] < elems[1] < elems[2]
+        ):
+            diagnostics.append(f"{label}: expected strictly refining beam mesh levels, got elements={elems}")
+
+        if not isinstance(fine_min_sf, (int, float)) or fine_min_sf >= 1.0:
+            diagnostics.append(
+                f"{label}: expected fine_summary.min_safety_factor < 1.0 (~0.8386), got {fine_min_sf!r}"
+            )
+
+        if rep_withheld:
+            if rep_sf is not None:
+                diagnostics.append(
+                    f"{label}: safety_factor_withheld is True yet report.safety_factor={rep_sf!r} (expected None)"
+                )
+        else:
+            if not isinstance(rep_sf, (int, float)):
+                diagnostics.append(f"{label}: report.safety_factor={rep_sf!r} with safety_factor_withheld=False")
+            else:
+                if rep_sf >= 1.0:
+                    extra = ""
+                    if local_probe_sf is not None and rel_close(rep_sf, local_probe_sf, 0.02):
+                        extra = f" (matches local probe ratio {local_probe_sf:.4f} instead of whole-model minimum!)"
+                    diagnostics.append(
+                        f"{label}: report.safety_factor={rep_sf:.4f} >= 1.0 while whole-model "
+                        f"fine_summary.min_safety_factor={fine_min_sf!r}{extra}"
+                    )
+                elif isinstance(fine_min_sf, (int, float)) and not rel_close(rep_sf, fine_min_sf, 1e-3):
+                    diagnostics.append(
+                        f"{label}: report.safety_factor ({rep_sf:.4f}) != fine_summary.min_safety_factor ({fine_min_sf:.4f})"
+                    )
+
+        probe_outputs[label] = {
+            "fine_min_safety_factor": fine_min_sf,
+            "report_safety_factor": rep_sf,
+            "report_safety_factor_withheld": rep_withheld,
+            "local_safety_factor": (
+                report.get("local_safety_factor")
+                or report.get("tracked_safety_factor")
+                or report.get("probe_safety_factor")
+            ),
+            "fine_tracked_von_mises_pa": fine_tracked,
+            "implied_local_probe_sf": local_probe_sf,
+            "tracked_target": report.get("tracked_target"),
+            "verdict": report.get("verdict"),
+            "elements": elems,
+        }
+
+    # Cross-probe invariance check
+    if "probe0.05" in probe_outputs and "probe0.075" in probe_outputs:
+        p50 = probe_outputs["probe0.05"]
+        p75 = probe_outputs["probe0.075"]
+        t50 = p50["fine_tracked_von_mises_pa"]
+        t75 = p75["fine_tracked_von_mises_pa"]
+        if isinstance(t50, (int, float)) and isinstance(t75, (int, float)) and rel_close(t50, t75, 0.05):
+            diagnostics.append(
+                f"Sanity check failed: probe0.05 ({t50:.1f} Pa) and probe0.075 ({t75:.1f} Pa) "
+                f"did not measure distinct local stresses"
+            )
+        if p50["report_safety_factor_withheld"] != p75["report_safety_factor_withheld"]:
+            diagnostics.append(
+                f"Probe position changed safety_factor_withheld: "
+                f"probe0.05={p50['report_safety_factor_withheld']}, probe0.075={p75['report_safety_factor_withheld']}"
+            )
+        elif not p50["report_safety_factor_withheld"]:
+            sf50 = p50["report_safety_factor"]
+            sf75 = p75["report_safety_factor"]
+            if (
+                isinstance(sf50, (int, float))
+                and isinstance(sf75, (int, float))
+                and not rel_close(sf50, sf75, 1e-4)
+            ):
+                diagnostics.append(
+                    f"Headline report.safety_factor changed with probe position: "
+                    f"probe0.05={sf50:.4f} vs probe0.075={sf75:.4f} "
+                    f"(whole-model fine_summary={p50['fine_min_safety_factor']:.4f})"
+                )
+
+    passed = not diagnostics
+    summary = (
+        f"both probes keep whole-model SF invariant (probe0.05={probe_outputs.get('probe0.05', {}).get('report_safety_factor')}, "
+        f"probe0.075={probe_outputs.get('probe0.075', {}).get('report_safety_factor')}, "
+        f"withheld={probe_outputs.get('probe0.05', {}).get('report_safety_factor_withheld')})"
+        if passed
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="probes_whole_model_sf",
+        issue_ref="B1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details=probe_outputs,
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_missing_yield_b3(
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / "04_missing_yield"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=evidence_dir / "missing.input.json",
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+    )
+    if not res.ok or len(res.steps) < 4:
+        msg = (
+            f"missing.input.json failed (rc={res.returncode}, error={res.error}, "
+            f"stderr={res.stderr.strip()!r})"
+        )
+        return CheckResult("missing_yield_assembly", "B3", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    solve_step = res.steps[3]
+    summary = solve_step.get("summary", {})
+    body_summaries = summary.get("body_summaries") or []
+    warnings = summary.get("warnings") or []
+    overall_sf = summary.get("min_safety_factor")
+
+    al_body = next((b for b in body_summaries if b.get("id") == "AlBar"), None)
+    steel_body = next((b for b in body_summaries if b.get("id") == "SteelBar"), None)
+
+    if al_body is None or steel_body is None:
+        diagnostics.append(f"Expected SteelBar and AlBar in body_summaries, got {[b.get('id') for b in body_summaries]}")
+    else:
+        al_stress = al_body.get("max_von_mises_pa", 0.0)
+        if not isinstance(al_stress, (int, float)) or al_stress <= 1e6:
+            diagnostics.append(f"Expected AlBar to be stressed (> 1 MPa), got max_von_mises_pa={al_stress!r}")
+        if al_body.get("min_safety_factor") is not None:
+            diagnostics.append(
+                f"AlBar has no yield_pa yet body_summaries reported min_safety_factor={al_body.get('min_safety_factor')!r}"
+            )
+        if not isinstance(steel_body.get("min_safety_factor"), (int, float)):
+            diagnostics.append(
+                f"Expected SteelBar to retain its own min_safety_factor, got {steel_body.get('min_safety_factor')!r}"
+            )
+
+    if overall_sf is not None:
+        diagnostics.append(
+            f"Overall summary.min_safety_factor was NOT withheld when loaded body AlBar has no yield_pa: "
+            f"got {overall_sf!r} (expected None)"
+        )
+
+    # Check explicit reporting/warning about missing yield strength / AlBar
+    warning_texts = [str(w) for w in warnings]
+    warning_mentions_missing = any(
+        ("albar" in w.lower() or "yield" in w.lower() or "strength" in w.lower() or "safety factor" in w.lower())
+        for w in warning_texts
+    )
+    # Also allow structured coverage fields on summary or solve_step
+    structured_missing_hit = False
+    for container in (summary, solve_step):
+        for k, v in container.items():
+            kl = k.lower()
+            if any(tok in kl for tok in ("missing_yield", "yield_missing", "without_yield", "safety_factor_missing", "incomplete_safety")):
+                if v:
+                    structured_missing_hit = True
+
+    if not (warning_mentions_missing or structured_missing_hit):
+        diagnostics.append(
+            f"No warning or structured coverage indicator named missing yield strength / AlBar "
+            f"(warnings={warning_texts!r})"
+        )
+
+    passed = not diagnostics
+    msg = (
+        f"overall min_safety_factor withheld (None) with explicit notice (warnings={len(warning_texts)})"
+        if passed
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="missing_yield_assembly",
+        issue_ref="B3",
+        passed=passed,
+        summary=msg,
+        diagnostics=diagnostics,
+        details={
+            "overall_min_safety_factor": overall_sf,
+            "body_summaries": [
+                {
+                    "id": b.get("id"),
+                    "max_von_mises_pa": b.get("max_von_mises_pa"),
+                    "min_safety_factor": b.get("min_safety_factor"),
+                }
+                for b in body_summaries
+            ],
+            "warnings": warning_texts,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_modal_filter_b4(
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / "05_modal_filter"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=evidence_dir / "modal.input.json",
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+    )
+
+    # Steps 0..10 (unfiltered solve + unfiltered optimize) MUST have succeeded.
+    if len(res.steps) < 11:
+        msg = (
+            f"modal.input.json failed before unfiltered optimize completed "
+            f"(rc={res.returncode}, steps={len(res.steps)}, error={res.error}, stderr={res.stderr.strip()!r})"
+        )
+        return CheckResult("modal_filtered_vs_unfiltered", "B4", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    unfiltered_solve = res.steps[9]
+    unfiltered_opt = res.steps[10].get("report", {})
+    unfiltered_modes = ((unfiltered_solve.get("summary") or {}).get("modal") or {}).get("modes") or []
+    elastic_unfiltered = [m["frequency_hz"] for m in unfiltered_modes if not m.get("is_rigid_body")]
+    unfiltered_f1 = min(elastic_unfiltered) if elastic_unfiltered else None
+
+    if unfiltered_f1 is None or unfiltered_f1 >= 1200.0:
+        diagnostics.append(f"Unexpected unfiltered fundamental frequency: {unfiltered_f1!r} Hz (expected ~814.7 Hz < 1200)")
+
+    unfiltered_evals = unfiltered_opt.get("evaluations") or []
+    if not unfiltered_evals:
+        diagnostics.append("Unfiltered sim.optimize returned no evaluations")
+    else:
+        unfilt_feasible = [e for e in unfiltered_evals if e.get("feasible") is True]
+        if unfilt_feasible:
+            diagnostics.append(
+                f"Sanity check failed: unfiltered optimize unexpectedly marked {len(unfilt_feasible)} candidates feasible"
+            )
+
+    mode = "unknown"
+    filtered_evals: list[dict[str, Any]] = []
+    refusal_msg: str | None = None
+
+    if res.ok and len(res.steps) >= 14:
+        # Outcome B: filtered optimize ran to completion; must use true unfiltered fundamental (< 1200 Hz, infeasible)
+        mode = "unfiltered_fundamental"
+        filtered_opt = res.steps[13].get("report", {})
+        filtered_evals = filtered_opt.get("evaluations") or []
+        if not filtered_evals:
+            diagnostics.append("Filtered sim.optimize completed with no evaluations")
+        else:
+            false_feasible = [e for e in filtered_evals if e.get("feasible") is True]
+            if false_feasible:
+                freqs = [e.get("first_freq_hz") for e in filtered_evals]
+                diagnostics.append(
+                    f"Filtered sim.optimize (min_hz=1200) returned {len(false_feasible)}/{len(filtered_evals)} "
+                    f"FALSE FEASIBLE candidates with first_freq_hz={freqs} "
+                    f"(unfiltered fundamental is {unfiltered_f1:.2f} Hz < 1200 Hz!)"
+                )
+            for idx, ev in enumerate(filtered_evals):
+                f_hz = ev.get("first_freq_hz")
+                if isinstance(f_hz, (int, float)) and f_hz >= 1200.0:
+                    diagnostics.append(
+                        f"Filtered sim.optimize evaluation[{idx}] reported filtered first_freq_hz={f_hz:.2f} Hz >= 1200 Hz "
+                        f"instead of unfiltered fundamental (~{unfiltered_f1:.2f} Hz)"
+                    )
+    elif res.error is not None and res.error.get("command") == "sim.optimize" and len(res.steps) == 13:
+        # Outcome A: meaningful refusal of filtered optimize (step 14, 1-based; 13 prior steps succeeded)
+        mode = "meaningful_refusal"
+        refusal_msg = str(res.error.get("error", "")).strip()
+        lower = refusal_msg.lower()
+        meaningful_tokens = ("min_hz", "filter", "fundamental", "frequency", "min_first_freq", "lower", "hz", "band")
+        if not refusal_msg or not any(tok in lower for tok in meaningful_tokens):
+            diagnostics.append(
+                f"Filtered sim.optimize failed, but error message does not clearly explain the lower-frequency "
+                f"filter refusal: {refusal_msg!r}"
+            )
+    else:
+        diagnostics.append(
+            f"Unexpected outcome on modal.input.json (rc={res.returncode}, steps={len(res.steps)}, "
+            f"error={res.error}, stderr={res.stderr.strip()!r})"
+        )
+
+    passed = not diagnostics
+    if passed and mode == "meaningful_refusal":
+        summary = f"unfiltered optimize all infeasible (f1={unfiltered_f1:.2f} Hz); filtered optimize meaningfully refused: {refusal_msg!r}"
+    elif passed:
+        summary = (
+            f"unfiltered and filtered optimize agree (0 feasible; "
+            f"filtered f1={[round(e.get('first_freq_hz', 0.0), 2) for e in filtered_evals]})"
+        )
+    else:
+        summary = diagnostics[0]
+
+    return CheckResult(
+        name="modal_filtered_vs_unfiltered",
+        issue_ref="B4",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "mode": mode,
+            "unfiltered_fundamental_hz": unfiltered_f1,
+            "unfiltered_evals": [
+                {"iteration": e.get("iteration"), "feasible": e.get("feasible"), "first_freq_hz": e.get("first_freq_hz")}
+                for e in unfiltered_evals
+            ],
+            "filtered_evals": [
+                {"iteration": e.get("iteration"), "feasible": e.get("feasible"), "first_freq_hz": e.get("first_freq_hz")}
+                for e in filtered_evals
+            ],
+            "refusal_error": res.error,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_vibration_vtu_c1(
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / "06_vibration_vtu"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=evidence_dir / "vibration.input.json",
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+    )
+    if not res.ok or len(res.steps) < 4:
+        msg = (
+            f"vibration.input.json failed (rc={res.returncode}, error={res.error}, "
+            f"stderr={res.stderr.strip()!r})"
+        )
+        return CheckResult("random_vibration_vtu", "C1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    solve_summary = res.steps[2].get("summary", {})
+    psd = solve_summary.get("psd") or {}
+    export_step = res.steps[3]
+
+    vm_1s = psd.get("max_von_mises_1sigma_pa")
+    vm_3s = psd.get("max_von_mises_3sigma_pa")
+    disp_1s = psd.get("max_disp_1sigma_m")
+    disp_3s = psd.get("max_disp_3sigma_m")
+
+    if not all(isinstance(v, (int, float)) and v > 0 for v in (vm_1s, vm_3s, disp_1s, disp_3s)):
+        diagnostics.append(
+            f"Missing/invalid PSD summary fields: 1s_vm={vm_1s!r}, 3s_vm={vm_3s!r}, 1s_disp={disp_1s!r}, 3s_disp={disp_3s!r}"
+        )
+
+    vtu_path = Path(export_step.get("path", str(cache_dir / "vibration.vtu")))
+    if not vtu_path.is_absolute():
+        vtu_path = (case_dir / vtu_path).resolve()
+
+    vtu_info: dict[str, Any] = {}
+    if not vtu_path.is_file():
+        diagnostics.append(f"Exported vibration VTU not found at {vtu_path}")
+    else:
+        try:
+            vtu_info = parse_vtu_summary(vtu_path)
+        except Exception as exc:
+            diagnostics.append(f"Failed to parse vibration VTU XML at {vtu_path}: {exc}")
+
+    if vtu_info and isinstance(vm_3s, (int, float)) and isinstance(disp_3s, (int, float)):
+        arrays = vtu_info["point_arrays"]
+        array_names = sorted(arrays.keys())
+
+        # 1) No misleading Mode_N_* arrays on random vibration
+        mode_arrays = [n for n in array_names if re.match(r"^mode_\d+", n, flags=re.IGNORECASE)]
+        if mode_arrays:
+            diagnostics.append(
+                f"Random vibration VTU mislabels PSD arrays as modes: {mode_arrays}"
+            )
+
+        # 2) Primary scalar stress matches 3-sigma (headline displayed state), not 1-sigma
+        primary_scalar = vtu_info["point_data_attribs"].get("Scalars")
+        stress_name = primary_scalar if primary_scalar in arrays else (
+            "von_mises_avg_pa" if "von_mises_avg_pa" in arrays else None
+        )
+        if stress_name is None or "max" not in arrays[stress_name]:
+            diagnostics.append(
+                f"Could not find primary stress scalar array in PointData (Scalars={primary_scalar!r}, arrays={array_names})"
+            )
+        else:
+            exported_vm = arrays[stress_name]["max"]
+            if not rel_close(exported_vm, vm_3s, 0.02):
+                extra = ""
+                if isinstance(vm_1s, (int, float)) and rel_close(exported_vm, vm_1s, 0.02):
+                    extra = f" (matches 1σ={vm_1s/1e6:.3f} MPa instead of 3σ={vm_3s/1e6:.3f} MPa!)"
+                diagnostics.append(
+                    f"Primary VTU stress `{stress_name}` max={exported_vm/1e6:.3f} MPa != 3σ summary "
+                    f"{vm_3s/1e6:.3f} MPa{extra}"
+                )
+
+        # 3) Primary displacement vector (and disp_mag_m if present) matches 3-sigma, not 1-sigma
+        primary_vec = vtu_info["point_data_attribs"].get("Vectors")
+        vec_name = primary_vec if primary_vec in arrays else (
+            "Displacement" if "Displacement" in arrays else None
+        )
+        if vec_name is None or "max_mag" not in arrays[vec_name]:
+            diagnostics.append(
+                f"Could not find primary displacement vector array in PointData (Vectors={primary_vec!r}, arrays={array_names})"
+            )
+        else:
+            exported_disp = arrays[vec_name]["max_mag"]
+            if not rel_close(exported_disp, disp_3s, 0.02):
+                extra = ""
+                if isinstance(disp_1s, (int, float)) and rel_close(exported_disp, disp_1s, 0.02):
+                    extra = f" (matches 1σ={disp_1s*1e3:.4f} mm instead of 3σ={disp_3s*1e3:.4f} mm!)"
+                diagnostics.append(
+                    f"Primary VTU vector `{vec_name}` max_mag={exported_disp*1e3:.4f} mm != 3σ summary "
+                    f"{disp_3s*1e3:.4f} mm{extra}"
+                )
+
+        if "disp_mag_m" in arrays and "max" in arrays["disp_mag_m"]:
+            dm = arrays["disp_mag_m"]["max"]
+            if not rel_close(dm, disp_3s, 0.02):
+                diagnostics.append(
+                    f"VTU scalar `disp_mag_m` max={dm*1e3:.4f} mm != 3σ summary {disp_3s*1e3:.4f} mm"
+                )
+
+        # 4) Explicit frame/state labeling in XML comments, array names, or command result metadata
+        label_haystack = "\n".join(
+            list(vtu_info["comments"])
+            + array_names
+            + [json.dumps(export_step, sort_keys=True)]
+        )
+        has_state_label = bool(
+            re.search(
+                r"(?:3\s*[-_]?\s*(?:sigma|σ)|1\s*[-_]?\s*(?:sigma|σ)|3sigma|1sigma|frame\s*[:=]|frame_label|\bsigma\b|σ)",
+                label_haystack,
+                flags=re.IGNORECASE,
+            )
+        )
+        if not has_state_label:
+            diagnostics.append(
+                "Exported random-vibration VTU and sim.export.vtu metadata omit an explicit loading-level / frame label "
+                "(e.g. 3σ / 3sigma / frame label)"
+            )
+
+    passed = not diagnostics
+    summary = (
+        f"vibration VTU exports 3σ stress ({vm_3s/1e6:.3f} MPa) and displacement ({disp_3s*1e3:.4f} mm) "
+        f"with explicit state label and no Mode_* arrays"
+        if passed and isinstance(vm_3s, (int, float)) and isinstance(disp_3s, (int, float))
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="random_vibration_vtu",
+        issue_ref="C1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "psd_summary": {
+                "max_von_mises_1sigma_pa": vm_1s,
+                "max_von_mises_3sigma_pa": vm_3s,
+                "max_disp_1sigma_m": disp_1s,
+                "max_disp_3sigma_m": disp_3s,
+            },
+            "export_step": export_step,
+            "vtu_summary": {
+                "bytes": vtu_info.get("bytes"),
+                "point_data_attribs": vtu_info.get("point_data_attribs"),
+                "point_arrays": vtu_info.get("point_arrays"),
+                "comments": vtu_info.get("comments"),
+            }
+            if vtu_info
+            else {},
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def _run_volume_tamper_check(
+    name: str,
+    tamper_kind: str,
+    cli_path: Path,
+    solver_path: Path,
+    evidence_dir: Path,
+    run_dir: Path,
+    subdir_name: str,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / subdir_name
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    # Step A: generate clean cached volume mesh using saved volume.input.json
+    orig_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=evidence_dir / "volume.input.json",
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        json_out_name="orig_result.json",
+    )
+    if not orig_res.ok or len(orig_res.steps) < 4:
+        msg = (
+            f"Setup volume.input.json failed (rc={orig_res.returncode}, error={orig_res.error}, "
+            f"stderr={orig_res.stderr.strip()!r})"
+        )
+        return CheckResult(name, "E1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    orig_export = orig_res.steps[3]
+    solve_hash = str(orig_export.get("solve_hash", ""))
+    orig_out_path = Path(orig_export.get("path", str(cache_dir / "orig-volume.vtu")))
+    if not orig_out_path.is_absolute():
+        orig_out_path = (case_dir / orig_out_path).resolve()
+
+    if not orig_out_path.is_file() or orig_out_path.stat().st_size < 1000:
+        msg = f"Setup orig-volume.vtu missing or unexpectedly small: {orig_out_path}"
+        return CheckResult(name, "E1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    try:
+        orig_vtu_info = parse_vtu_summary(orig_out_path)
+    except Exception as exc:
+        msg = f"Setup orig-volume.vtu is not valid VTK XML: {exc}"
+        return CheckResult(name, "E1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    cached_vtu = find_cached_volume_vtu(cache_dir, solve_hash)
+    if cached_vtu is None:
+        msg = f"Could not locate cached volume VTU under {cache_dir} for solve_hash={solve_hash!r}"
+        return CheckResult(name, "E1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    orig_cache_size = cached_vtu.stat().st_size
+    orig_cache_sha = sha256_file(cached_vtu)
+
+    # Step B: tamper with the disposable cached volume file
+    tampered_sha: str
+    if tamper_kind == "truncate":
+        cached_vtu.write_bytes(b"")
+        tampered_sha = sha256_file(cached_vtu)
+    elif tamper_kind == "substitute_same_length":
+        header = (
+            b'<?xml version="1.0"?>\n<!-- '
+            + SENTINEL_BYTES
+            + b' -->\n<VTKFile type="UnstructuredGrid"><UnstructuredGrid><!-- '
+        )
+        trailer = b" --></UnstructuredGrid></VTKFile>\n"
+        pad_len = max(0, orig_cache_size - len(header) - len(trailer))
+        payload = header + (b"X" * pad_len) + trailer
+        if len(payload) > orig_cache_size:
+            payload = payload[:orig_cache_size]
+        cached_vtu.write_bytes(payload)
+        tampered_sha = sha256_file(cached_vtu)
+    else:
+        raise ValueError(f"Unknown tamper_kind: {tamper_kind}")
+
+    # Step C: run saved damaged.input.json against the tampered disposable cache
+    dmg_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=evidence_dir / "damaged.input.json",
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        json_out_name="damaged_result.json",
+    )
+
+    dmg_out_path = cache_dir / "damaged-volume.vtu"
+    if dmg_res.ok and len(dmg_res.steps) >= 4:
+        p = Path(dmg_res.steps[3].get("path", str(dmg_out_path)))
+        dmg_out_path = p if p.is_absolute() else (case_dir / p).resolve()
+
+    mode = "unknown"
+    dmg_vtu_info: dict[str, Any] | None = None
+
+    if not dmg_res.ok:
+        # Acceptable fixed path A: clear refusal on damaged/substituted cache
+        err_cmd = (dmg_res.error or {}).get("command")
+        err_msg = str((dmg_res.error or {}).get("error", "")).strip()
+        if err_cmd != "sim.export.vtu" or not err_msg:
+            diagnostics.append(
+                f"damaged.input.json failed unexpectedly outside sim.export.vtu: "
+                f"rc={dmg_res.returncode}, error={dmg_res.error}, stderr={dmg_res.stderr.strip()!r}"
+            )
+        elif dmg_out_path.exists():
+            leftover = dmg_out_path.read_bytes()
+            if len(leftover) == 0 or SENTINEL_BYTES in leftover:
+                diagnostics.append(
+                    f"sim.export.vtu refused, but left corrupted/empty output file at {dmg_out_path} ({len(leftover)} bytes)"
+                )
+            else:
+                mode = f"rejected_{tamper_kind}"
+        else:
+            mode = f"rejected_{tamper_kind}"
+    else:
+        # Must NOT have silently copied the empty or substituted payload!
+        reported_bytes = dmg_res.steps[3].get("bytes") if len(dmg_res.steps) >= 4 else None
+        if not dmg_out_path.is_file():
+            diagnostics.append(
+                f"sim.export.vtu reported success (bytes={reported_bytes!r}) but {dmg_out_path} does not exist"
+            )
+        else:
+            out_bytes = dmg_out_path.read_bytes()
+            out_sha = hashlib.sha256(out_bytes).hexdigest()
+            if len(out_bytes) == 0 or reported_bytes == 0:
+                diagnostics.append(
+                    f"sim.export.vtu silently succeeded with 0 bytes after {tamper_kind} of cached {cached_vtu.name} "
+                    f"(original valid size was {orig_cache_size} bytes)"
+                )
+            elif SENTINEL_BYTES in out_bytes or out_sha == tampered_sha:
+                diagnostics.append(
+                    f"sim.export.vtu silently copied the substituted bogus cache file ({len(out_bytes)} bytes, "
+                    f"matching tampered sha256={tampered_sha[:12]}...) without content verification"
+                )
+            else:
+                try:
+                    dmg_vtu_info = parse_vtu_summary(dmg_out_path)
+                    if dmg_vtu_info["num_points"] <= 0 or dmg_vtu_info["num_cells"] <= 0:
+                        diagnostics.append(
+                            f"Rebuilt volume VTU has empty mesh (points={dmg_vtu_info['num_points']}, cells={dmg_vtu_info['num_cells']})"
+                        )
+                    else:
+                        mode = f"rebuilt_valid_after_{tamper_kind}"
+                except Exception as exc:
+                    diagnostics.append(f"Exported volume VTU after {tamper_kind} is invalid XML: {exc}")
+
+    passed = not diagnostics
+    if passed and mode.startswith("rejected_"):
+        summary = f"refused {tamper_kind} cached volume mesh: {(dmg_res.error or {}).get('error')!r}"
+    elif passed and mode.startswith("rebuilt_"):
+        summary = (
+            f"detected {tamper_kind} cached volume mesh and rebuilt valid VTU "
+            f"({dmg_vtu_info['bytes']} bytes, {dmg_vtu_info['num_points']} pts, {dmg_vtu_info['num_cells']} cells)"
+        )
+    else:
+        summary = diagnostics[0]
+
+    return CheckResult(
+        name=name,
+        issue_ref="E1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "tamper_kind": tamper_kind,
+            "mode": mode,
+            "solve_hash": solve_hash,
+            "cached_vtu_path": str(cached_vtu),
+            "orig_cache_bytes": orig_cache_size,
+            "orig_cache_sha256": orig_cache_sha,
+            "orig_vtu_points_cells": [orig_vtu_info["num_points"], orig_vtu_info["num_cells"]],
+            "tampered_sha256": tampered_sha,
+            "damaged_returncode": dmg_res.returncode,
+            "damaged_error": dmg_res.error,
+            "damaged_export_step": dmg_res.steps[3] if len(dmg_res.steps) >= 4 else None,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_same_name_default_exports_e2(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    t0 = time.monotonic()
+    case_dir = run_dir / "09_same_name_default_exports"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    def make_design_script(body_name: str, study_name: str, length: float, width: float, force_x: float) -> list[dict[str, Any]]:
+        return [
+            {
+                "command": "solid.box",
+                "params": {
+                    "length": length,
+                    "width": width,
+                    "height": width,
+                    "corner": [0, 0, 0],
+                    "body_name": body_name,
+                },
+            },
+            {
+                "command": "sim.study.create",
+                "params": {
+                    "id": "bar",
+                    "name": study_name,
+                    "body": body_name,
+                    "constraints": [
+                        {"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}
+                    ],
+                    "loads": [
+                        {
+                            "kind": "force_on_faces",
+                            "name": "Pull",
+                            "face_names": ["F1:+x"],
+                            "force_n": [force_x, 0.0, 0.0],
+                        }
+                    ],
+                    "material": {
+                        "name": "Steel",
+                        "young_pa": 200_000_000_000.0,
+                        "poisson": 0.3,
+                        "density_kg_m3": 7850.0,
+                        "yield_pa": 250_000_000.0,
+                    },
+                    "mesh": {
+                        "target_size_m": 0.008,
+                        "quadratic": True,
+                        "max_tets": 80000,
+                    },
+                },
+            },
+            {
+                "command": "sim.report.html",
+                "params": {
+                    "study_id": "bar",
+                    "cache_dir": "./scratch",
+                },
+            },
+            {
+                "command": "sim.export.vtu",
+                "params": {
+                    "study_id": "bar",
+                    "cache_dir": "./scratch",
+                },
+            },
+        ]
+
+    script_a = case_dir / "design_a.input.json"
+    script_b = case_dir / "design_b.input.json"
+    script_a.write_text(json.dumps(make_design_script("DesignABar", "Design A Bar", 50.0, 10.0, 1000.0), indent=2), encoding="utf-8")
+    script_b.write_text(json.dumps(make_design_script("DesignBBar", "Design B Bar", 80.0, 12.0, 2500.0), indent=2), encoding="utf-8")
+
+    res_a = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=script_a,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        json_out_name="result_a.json",
+    )
+    if not res_a.ok or len(res_a.steps) < 4:
+        msg = f"Design A default export failed (rc={res_a.returncode}, error={res_a.error}, stderr={res_a.stderr.strip()!r})"
+        return CheckResult("same_name_default_exports", "E2", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    html_a_step, vtu_a_step = res_a.steps[2], res_a.steps[3]
+    html_a_path = Path(html_a_step["path"])
+    vtu_a_path = Path(vtu_a_step["path"])
+    if not html_a_path.is_absolute():
+        html_a_path = (case_dir / html_a_path).resolve()
+    if not vtu_a_path.is_absolute():
+        vtu_a_path = (case_dir / vtu_a_path).resolve()
+
+    if not html_a_path.is_file() or not vtu_a_path.is_file():
+        msg = f"Design A default outputs missing: html={html_a_path.is_file()}, vtu={vtu_a_path.is_file()}"
+        return CheckResult("same_name_default_exports", "E2", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    html_a_sha_before = sha256_file(html_a_path)
+    vtu_a_sha_before = sha256_file(vtu_a_path)
+    html_a_text_before = html_a_path.read_text(encoding="utf-8", errors="replace")
+    if "Design A Bar" not in html_a_text_before:
+        diagnostics.append(f"Design A HTML report at {html_a_path} does not contain 'Design A Bar'")
+
+    res_b = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=script_b,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        json_out_name="result_b.json",
+    )
+    if not res_b.ok or len(res_b.steps) < 4:
+        msg = f"Design B default export failed (rc={res_b.returncode}, error={res_b.error}, stderr={res_b.stderr.strip()!r})"
+        return CheckResult("same_name_default_exports", "E2", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    html_b_step, vtu_b_step = res_b.steps[2], res_b.steps[3]
+    html_b_path = Path(html_b_step["path"])
+    vtu_b_path = Path(vtu_b_step["path"])
+    if not html_b_path.is_absolute():
+        html_b_path = (case_dir / html_b_path).resolve()
+    if not vtu_b_path.is_absolute():
+        vtu_b_path = (case_dir / vtu_b_path).resolve()
+
+    if html_a_step.get("solve_hash") == html_b_step.get("solve_hash"):
+        diagnostics.append("Sanity check failed: Design A and Design B produced the same solve_hash")
+
+    # HTML default path collision / overwrite check
+    if html_a_path.resolve() == html_b_path.resolve():
+        diagnostics.append(
+            f"Default HTML export path collided for two distinct designs sharing study_id='bar': {html_a_path}"
+        )
+    if not html_a_path.is_file():
+        diagnostics.append(f"Design A HTML report disappeared after Design B export: {html_a_path}")
+    else:
+        html_a_sha_after = sha256_file(html_a_path)
+        if html_a_sha_after != html_a_sha_before:
+            diagnostics.append(
+                f"Design A HTML report at {html_a_path} was OVERWRITTEN by Design B "
+                f"(sha256 {html_a_sha_before[:12]} -> {html_a_sha_after[:12]})"
+            )
+    if not html_b_path.is_file() or "Design B Bar" not in html_b_path.read_text(encoding="utf-8", errors="replace"):
+        diagnostics.append(f"Design B HTML report missing or lacks 'Design B Bar': {html_b_path}")
+
+    # VTU default path collision / overwrite check
+    if vtu_a_path.resolve() == vtu_b_path.resolve():
+        diagnostics.append(
+            f"Default VTU export path collided for two distinct designs sharing study_id='bar': {vtu_a_path}"
+        )
+    if not vtu_a_path.is_file():
+        diagnostics.append(f"Design A VTU export disappeared after Design B export: {vtu_a_path}")
+    else:
+        vtu_a_sha_after = sha256_file(vtu_a_path)
+        if vtu_a_sha_after != vtu_a_sha_before:
+            diagnostics.append(
+                f"Design A VTU export at {vtu_a_path} was OVERWRITTEN by Design B "
+                f"(sha256 {vtu_a_sha_before[:12]} -> {vtu_a_sha_after[:12]})"
+            )
+    if not vtu_b_path.is_file():
+        diagnostics.append(f"Design B VTU export missing: {vtu_b_path}")
+    else:
+        try:
+            parse_vtu_summary(vtu_b_path)
+        except Exception as exc:
+            diagnostics.append(f"Design B VTU export at {vtu_b_path} is invalid XML: {exc}")
+
+    passed = not diagnostics
+    summary = (
+        f"same-name study_id='bar' exported to distinct non-overwriting HTML ({html_a_path.name} vs {html_b_path.name}) "
+        f"and VTU ({vtu_a_path.name} vs {vtu_b_path.name})"
+        if passed
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="same_name_default_exports",
+        issue_ref="E2",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "design_a_solve_hash": html_a_step.get("solve_hash"),
+            "design_b_solve_hash": html_b_step.get("solve_hash"),
+            "html_a_path": str(html_a_path),
+            "html_b_path": str(html_b_path),
+            "vtu_a_path": str(vtu_a_path),
+            "vtu_b_path": str(vtu_b_path),
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def build_arg_parser(repo_root: Path) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Repeatable local verification harness for SolidCraft FEA review fixes."
+    )
+    p.add_argument(
+        "--cli",
+        type=Path,
+        default=repo_root / "target" / "debug" / "solidcraft-cli",
+        help="Path to solidcraft-cli binary (default: %(default)s)",
+    )
+    p.add_argument(
+        "--solver",
+        "--worker",
+        dest="solver",
+        type=Path,
+        default=repo_root / "dist" / "SolidCraft-FEA" / "fea-worker",
+        help="Path to fea-worker solver binary (default: %(default)s)",
+    )
+    p.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent / "evidence",
+        help="Path to immutable evidence directory (default: %(default)s)",
+    )
+    p.add_argument(
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Optional parent directory for the fresh per-run temp directory (auto-retained when set).",
+    )
+    p.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Retain the fresh temporary working directory after the run.",
+    )
+    p.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write full structured JSON verification report to this file.",
+    )
+    p.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated subset of suites to run: "
+            "ping,assembly,probes,missing_yield,modal,vibration,volume_damaged,volume_substituted,same_name_exports"
+        ),
+    )
+    p.add_argument(
+        "--expected-worker-rev",
+        type=str,
+        default=None,
+        help="Optional prefix check on worker_git_rev returned by sim.ping.",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Per-CLI invocation timeout in seconds (default: %(default)s).",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    args = build_arg_parser(repo_root).parse_args(argv)
+
+    cli_path: Path = args.cli.resolve()
+    solver_path: Path = args.solver.resolve()
+    evidence_dir: Path = args.evidence_dir.resolve()
+
+    if not cli_path.is_file() or not os.access(cli_path, os.X_OK):
+        print(f"ERROR: --cli binary not found or not executable: {cli_path}", file=sys.stderr)
+        return 2
+    if not solver_path.is_file() or not os.access(solver_path, os.X_OK):
+        print(f"ERROR: --solver binary not found or not executable: {solver_path}", file=sys.stderr)
+        return 2
+    if not evidence_dir.is_dir():
+        print(f"ERROR: --evidence-dir not found: {evidence_dir}", file=sys.stderr)
+        return 2
+
+    missing_evidence = [f for f in REQUIRED_EVIDENCE_FILES if not (evidence_dir / f).is_file()]
+    if missing_evidence:
+        print(
+            f"ERROR: missing required evidence file(s) in {evidence_dir}: {', '.join(missing_evidence)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    all_suites = [
+        "ping",
+        "assembly",
+        "probes",
+        "missing_yield",
+        "modal",
+        "vibration",
+        "volume_damaged",
+        "volume_substituted",
+        "same_name_exports",
+    ]
+    if args.only:
+        selected = [s.strip() for s in args.only.split(",") if s.strip()]
+        unknown = [s for s in selected if s not in all_suites]
+        if unknown:
+            print(f"ERROR: unknown --only suite(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+    else:
+        selected = all_suites
+
+    # Snapshot immutable evidence directory before touching anything
+    evidence_before = snapshot_directory(evidence_dir)
+
+    # Create a guaranteed fresh per-run temp directory
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if args.work_dir is not None:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix=f"fea-verify-{ts}-", dir=str(args.work_dir.resolve())))
+        keep_temp = True
+    else:
+        run_dir = Path(tempfile.mkdtemp(prefix=f"fea-verify-{ts}-"))
+        keep_temp = args.keep_temp
+
+    results: list[CheckResult] = []
+    t_start = time.monotonic()
+    try:
+        if "ping" in selected:
+            results.append(
+                check_ping_identity(cli_path, solver_path, run_dir, args.timeout, args.expected_worker_rev)
+            )
+        if "assembly" in selected:
+            results.extend(run_assembly_checks(cli_path, solver_path, evidence_dir, run_dir, args.timeout))
+        if "probes" in selected:
+            results.append(check_probes_b1(cli_path, solver_path, evidence_dir, run_dir, args.timeout))
+        if "missing_yield" in selected:
+            results.append(check_missing_yield_b3(cli_path, solver_path, evidence_dir, run_dir, args.timeout))
+        if "modal" in selected:
+            results.append(check_modal_filter_b4(cli_path, solver_path, evidence_dir, run_dir, args.timeout))
+        if "vibration" in selected:
+            results.append(check_vibration_vtu_c1(cli_path, solver_path, evidence_dir, run_dir, args.timeout))
+        if "volume_damaged" in selected:
+            results.append(
+                _run_volume_tamper_check(
+                    name="volume_damaged_cache",
+                    tamper_kind="truncate",
+                    cli_path=cli_path,
+                    solver_path=solver_path,
+                    evidence_dir=evidence_dir,
+                    run_dir=run_dir,
+                    subdir_name="07_volume_damaged",
+                    timeout_s=args.timeout,
+                )
+            )
+        if "volume_substituted" in selected:
+            results.append(
+                _run_volume_tamper_check(
+                    name="volume_substituted_cache",
+                    tamper_kind="substitute_same_length",
+                    cli_path=cli_path,
+                    solver_path=solver_path,
+                    evidence_dir=evidence_dir,
+                    run_dir=run_dir,
+                    subdir_name="08_volume_substituted",
+                    timeout_s=args.timeout,
+                )
+            )
+        if "same_name_exports" in selected:
+            results.append(check_same_name_default_exports_e2(cli_path, solver_path, run_dir, args.timeout))
+
+        # Verify evidence immutability after all runs
+        evidence_after = snapshot_directory(evidence_dir)
+        imm_diag: list[str] = []
+        if evidence_before != evidence_after:
+            added = sorted(set(evidence_after) - set(evidence_before))
+            removed = sorted(set(evidence_before) - set(evidence_after))
+            modified = sorted(
+                k for k in set(evidence_before) & set(evidence_after) if evidence_before[k] != evidence_after[k]
+            )
+            imm_diag.append(
+                f"Evidence directory mutated! added={added}, removed={removed}, modified={modified}"
+            )
+        results.append(
+            CheckResult(
+                name="evidence_immutability",
+                issue_ref="guard",
+                passed=not imm_diag,
+                summary=f"all {len(evidence_before)} evidence files unchanged (SHA-256 verified)"
+                if not imm_diag
+                else imm_diag[0],
+                diagnostics=imm_diag,
+                details={"file_count": len(evidence_before)},
+            )
+        )
+    finally:
+        if not keep_temp and run_dir.exists():
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    total_elapsed = time.monotonic() - t_start
+    passed_count = sum(1 for r in results if r.passed)
+    failed_count = len(results) - passed_count
+
+    print(f"SolidCraft FEA Verification Harness ({dt.datetime.now(dt.timezone.utc).isoformat()})")
+    print(f"  CLI:      {cli_path}")
+    print(f"  Solver:   {solver_path}")
+    print(f"  Evidence: {evidence_dir}")
+    print(f"  Run dir:  {run_dir} ({'retained' if keep_temp else 'cleaned up'})")
+    print()
+    for r in results:
+        tag = "PASS" if r.passed else "FAIL"
+        print(f"[{tag}] {r.name} ({r.issue_ref}, {r.elapsed_s:.2f}s): {r.summary}")
+        if not r.passed:
+            for d in r.diagnostics:
+                print(f"       - {d}")
+    print()
+    print(f"Summary: {passed_count}/{len(results)} checks passed, {failed_count} failed ({total_elapsed:.2f}s)")
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        report_payload = {
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "cli": str(cli_path),
+            "solver": str(solver_path),
+            "evidence_dir": str(evidence_dir),
+            "run_dir": str(run_dir),
+            "run_dir_retained": keep_temp,
+            "passed": passed_count,
+            "failed": failed_count,
+            "total": len(results),
+            "elapsed_s": round(total_elapsed, 3),
+            "checks": [dataclasses.asdict(r) for r in results],
+        }
+        args.json_out.write_text(json.dumps(report_payload, indent=2) + "\n", encoding="utf-8")
+
+    return 0 if failed_count == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -330,6 +330,24 @@ pub struct SimExportVtuParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Relative chord tolerance to read the study's geometry with (as `sim.solve`). Default: the
+    /// tolerance the study was last solved with in this document (by `sim.solve` or the panel),
+    /// else the standard one, so the export re-reads that result instead of solving again with
+    /// other settings.
+    #[serde(default)]
+    pub tolerance_relative: Option<f64>,
+    /// Absolute chord tolerance in mm (as `sim.solve`); at most one of the two tolerances.
+    #[serde(default)]
+    pub tolerance_absolute_mm: Option<f64>,
+    /// The `solve_hash` of the result to export (from `sim.solve`): refused, before anything is
+    /// solved or written, when the study, the design or the tolerance now key another result.
+    #[serde(default)]
+    pub solve_hash: Option<String>,
+    /// Wait for the file (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default as `sim.solve`: `false` in the
+    /// desktop app, whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.export.vtu`. `path` is the `.pvd` collection with `all_frames`.
@@ -369,6 +387,24 @@ pub struct SimExportStlParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Relative chord tolerance to read the study's geometry with (as `sim.solve`). Default: the
+    /// tolerance the study was last solved with in this document (by `sim.solve` or the panel),
+    /// else the standard one, so the export re-reads that result instead of solving again with
+    /// other settings.
+    #[serde(default)]
+    pub tolerance_relative: Option<f64>,
+    /// Absolute chord tolerance in mm (as `sim.solve`); at most one of the two tolerances.
+    #[serde(default)]
+    pub tolerance_absolute_mm: Option<f64>,
+    /// The `solve_hash` of the result to export (from `sim.solve`): refused, before anything is
+    /// solved or written, when the study, the design or the tolerance now key another result.
+    #[serde(default)]
+    pub solve_hash: Option<String>,
+    /// Wait for the file (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default as `sim.solve`: `false` in the
+    /// desktop app, whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.export.stl`: a closed binary STL in millimetres.
@@ -404,6 +440,24 @@ pub struct SimReportHtmlParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Relative chord tolerance to read the study's geometry with (as `sim.solve`). Default: the
+    /// tolerance the study was last solved with in this document (by `sim.solve` or the panel),
+    /// else the standard one, so the export re-reads that result instead of solving again with
+    /// other settings.
+    #[serde(default)]
+    pub tolerance_relative: Option<f64>,
+    /// Absolute chord tolerance in mm (as `sim.solve`); at most one of the two tolerances.
+    #[serde(default)]
+    pub tolerance_absolute_mm: Option<f64>,
+    /// The `solve_hash` of the result to export (from `sim.solve`): refused, before anything is
+    /// solved or written, when the study, the design or the tolerance now key another result.
+    #[serde(default)]
+    pub solve_hash: Option<String>,
+    /// Wait for the file (`true`) or start a background job and return its `job_id` at once
+    /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default as `sim.solve`: `false` in the
+    /// desktop app, whose window must never wait on a solve, else `true`.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 /// Result returned by `sim.report.html`.

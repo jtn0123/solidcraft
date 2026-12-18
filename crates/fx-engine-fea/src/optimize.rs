@@ -502,6 +502,8 @@ fn solve_design(
             point.max_von_mises_pa = metrics.max_von_mises_pa;
             point.min_safety_factor = metrics.min_safety_factor;
             point.first_freq_hz = metrics.first_freq_hz;
+            // A nonlinear design solved short of (or past) the requested load is infeasible.
+            point.error = metrics.error;
             point.cached = completed.cached;
             Ok(point)
         }

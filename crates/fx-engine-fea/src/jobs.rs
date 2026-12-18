@@ -1,5 +1,6 @@
 //! Background command jobs for the long `sim.*` commands (`sim.solve`, `sim.converge`,
-//! `sim.sweep`, `sim.optimize`).
+//! `sim.sweep`, `sim.optimize`, and the exports `sim.export.vtu`, `sim.export.stl` and
+//! `sim.report.html`, which may solve when the cache lacks the result).
 //!
 //! A command reaches the engine on the thread that calls `Session::execute`: in the desktop app,
 //! a control-channel or MCP request runs on the window thread, which must never wait on a solve.

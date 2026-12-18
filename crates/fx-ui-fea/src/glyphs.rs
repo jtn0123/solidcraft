@@ -1225,13 +1225,17 @@ impl OwnedMesh {
     }
 }
 
-/// Build glyphs for `study` from the live world state. `body_names` are the world names of a
-/// multi-body study's bodies in order (`None` for a body that no longer resolves); a single-body
-/// study uses its own `body`. `None` when no body exists.
+/// Build glyphs for `study` from the live world state. `body_names` are the world names of the
+/// study's bodies in order (`None` for a body that no longer resolves); a single-body study given
+/// none uses its own `body`. `None` when no body exists.
 #[must_use]
 pub fn build_from_world(world: &ModelState, body_names: &[Option<String>], study: &FeaStudy, hovered: Hovered) -> Option<SetupGlyphs> {
     if !study.is_multibody() {
-        let mesh = OwnedMesh::of(world, &study.body)?;
+        let name = match body_names.first() {
+            Some(name) => name.as_deref()?,
+            None => study.body.as_str(),
+        };
+        let mesh = OwnedMesh::of(world, name)?;
         return Some(build_setup_glyphs(&mesh.view(), study, hovered));
     }
     let owned: Vec<Option<OwnedMesh>> = body_names.iter().map(|n| n.as_deref().and_then(|n| OwnedMesh::of(world, n))).collect();

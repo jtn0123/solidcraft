@@ -313,6 +313,39 @@ fn cad_to_worker_axial_bar_exact_gate() {
     assert_eq!(r2["staleness"], r1["staleness"]);
     assert_eq!(r2["summary"], r1["summary"]);
 
+    // A2: a second study with the same numerics shares the cache entry, but the result it reads
+    // carries its own study id, outside and inside the summary.
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "axial-copy",
+            "name": "Axial Bar copy",
+            "body": "Bar",
+            "material": {"name": "Steel-NoPoisson", "young_pa": 200e9, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+    let copy = run(
+        &mut s,
+        "sim.solve",
+        json!({"study_id": "axial-copy", "worker_bin": worker_bin.to_string_lossy(), "cache_dir": cache_dir.to_string_lossy()}),
+    );
+    assert_eq!(copy["cached"], true, "an identical study shares the cache entry: {copy}");
+    assert_eq!(copy["staleness"]["solve_hash"], r1["staleness"]["solve_hash"]);
+    assert_eq!(copy["study_id"], "axial-copy");
+    assert_eq!(copy["summary"]["study_id"], "axial-copy", "the nested summary must not name the study that wrote the entry");
+    assert_eq!(copy["summary"]["max_displacement_m"], r1["summary"]["max_displacement_m"]);
+    let again = run(
+        &mut s,
+        "sim.solve",
+        json!({"study_id": "axial-100", "worker_bin": worker_bin.to_string_lossy(), "cache_dir": cache_dir.to_string_lossy()}),
+    );
+    assert_eq!(again["summary"]["study_id"], "axial-100", "relabelling happens on every read, not once");
+    run(&mut s, "sim.study.delete", json!({"id": "axial-copy"}));
+
     // Updating only the load preserves geometry/mesh/stiffness hashes and doubles u_max.
     run(
         &mut s,
@@ -511,6 +544,60 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     assert!(vol_err < 0.005, "curved cylinder volume parity error > 0.5%: {:.3}%", vol_err * 100.0);
     assert!(ur_err < 0.01, "Lame radial displacement error > 1%: {:.3}%", ur_err * 100.0);
     assert!(eq_err < 1e-6, "curved cylinder equilibrium error too high: {eq_err:e}");
+
+    // Exports read the solve the study was last solved with, tolerance included (A3). The
+    // tolerance meshes curved faces, so a coarser one keys another solve of this part.
+    let default_hash = res["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+    let (bin, cache) = (worker_bin.to_string_lossy(), cache_dir.to_string_lossy());
+    let coarse = run(&mut s, "sim.solve", json!({"study_id": "lame-quarter", "tolerance_relative": 0.01, "worker_bin": bin, "cache_dir": cache}));
+    let coarse_hash = coarse["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+    assert_ne!(coarse_hash, default_hash, "a curved part's tolerance keys its solve");
+    // One cached result is one folder (the cache's lock file sits beside them).
+    let entries = || std::fs::read_dir(cache_dir.join("results")).map(|d| d.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0);
+    assert_eq!(entries(), 2);
+
+    let vtu_path = cache_dir.join("lame.vtu");
+    let vtu = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "worker_bin": bin, "cache_dir": cache}),
+    );
+    assert_eq!(vtu["solve_hash"].as_str(), Some(coarse_hash.as_str()), "the export reads the last solve, not the default tolerance's");
+    let html_path = cache_dir.join("lame.html");
+    let html = run(
+        &mut s,
+        "sim.report.html",
+        json!({"study_id": "lame-quarter", "out_path": html_path.to_string_lossy(), "worker_bin": bin, "cache_dir": cache}),
+    );
+    assert_eq!(html["solve_hash"].as_str(), Some(coarse_hash.as_str()), "the report reads the last solve");
+    assert_eq!(entries(), 2, "reading the last solve solves nothing new");
+
+    // Naming the solve pins it: the right hash exports, and a tolerance that keys another solve
+    // is refused instead of writing that other result.
+    let pinned = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "solve_hash": coarse_hash, "worker_bin": bin, "cache_dir": cache}),
+    );
+    assert_eq!(pinned["solve_hash"].as_str(), Some(coarse_hash.as_str()));
+    let explicit = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "lame-quarter", "out_path": vtu_path.to_string_lossy(), "tolerance_relative": 0.002, "worker_bin": bin, "cache_dir": cache}),
+    );
+    assert_eq!(explicit["solve_hash"].as_str(), Some(default_hash.as_str()), "an explicit tolerance reads its own solve");
+    for cmd in ["sim.export.vtu", "sim.report.html"] {
+        let err = s
+            .execute(
+                cmd,
+                &json!({"study_id": "lame-quarter", "out_path": html_path.to_string_lossy(), "tolerance_relative": 0.002, "solve_hash": coarse_hash,
+                    "worker_bin": bin, "cache_dir": cache}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer keys the solve") && err.contains(&coarse_hash) && err.contains(&default_hash), "{cmd}: {err}");
+    }
+    assert_eq!(entries(), 2);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

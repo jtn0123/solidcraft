@@ -1,0 +1,161 @@
+[
+  {
+    "command": "parameters.add",
+    "params": {
+      "name": "beam_h",
+      "expression": "10 mm"
+    }
+  },
+  {
+    "command": "sketch.create",
+    "params": {
+      "plane": "XY",
+      "name": "BeamProfile"
+    }
+  },
+  {
+    "command": "sketch.rectangle.two_point",
+    "params": {
+      "p0": [
+        0,
+        0
+      ],
+      "p1": [
+        100,
+        10
+      ]
+    }
+  },
+  {
+    "command": "sketch.constraint.coincident",
+    "params": {
+      "a": "p1",
+      "b": "origin"
+    }
+  },
+  {
+    "command": "sketch.dimension",
+    "params": {
+      "entities": [
+        "l1"
+      ],
+      "value": 100
+    }
+  },
+  {
+    "command": "sketch.dimension",
+    "params": {
+      "entities": [
+        "l2"
+      ],
+      "value": "beam_h"
+    }
+  },
+  {
+    "command": "sketch.finish",
+    "params": {}
+  },
+  {
+    "command": "solid.extrude",
+    "params": {
+      "distance": 10,
+      "body_name": "Beam"
+    }
+  },
+  {
+    "command": "sim.study.create",
+    "params": {
+      "id": "bar",
+      "name": "Modal beam",
+      "body": "Beam",
+      "constraints": [
+        {
+          "kind": "fixed",
+          "name": "Root",
+          "face_names": [
+            "F2:side:l4"
+          ]
+        }
+      ],
+      "material": {
+        "name": "Steel",
+        "young_pa": 200000000000.0,
+        "poisson": 0.3,
+        "density_kg_m3": 7850.0,
+        "yield_pa": 250000000.0
+      },
+      "mesh": {
+        "target_size_m": 0.005,
+        "quadratic": true,
+        "max_tets": 80000
+      },
+      "analysis": {
+        "kind": "modal",
+        "modes": 6
+      }
+    }
+  },
+  {
+    "command": "sim.solve",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch"
+    }
+  },
+  {
+    "command": "sim.optimize",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch",
+      "variables": [
+        {
+          "name": "beam_h",
+          "min": 9.0,
+          "max": 11.0
+        }
+      ],
+      "objective": "minimize_mass",
+      "constraints": {
+        "min_first_freq_hz": 1200.0
+      },
+      "max_evaluations": 3
+    }
+  },
+  {
+    "command": "sim.study.update",
+    "params": {
+      "id": "bar",
+      "analysis": {
+        "kind": "modal",
+        "modes": 6,
+        "min_hz": 1200.0
+      }
+    }
+  },
+  {
+    "command": "sim.solve",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch"
+    }
+  },
+  {
+    "command": "sim.optimize",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch",
+      "variables": [
+        {
+          "name": "beam_h",
+          "min": 9.0,
+          "max": 11.0
+        }
+      ],
+      "objective": "minimize_mass",
+      "constraints": {
+        "min_first_freq_hz": 1200.0
+      },
+      "max_evaluations": 3
+    }
+  }
+]

@@ -621,27 +621,87 @@ mod native {
         if summary.protocol_version != PROTOCOL_VERSION || summary.job_id != solve_hash {
             return None;
         }
+        // The field files must be the ones committed with this entry: an entry from before the
+        // record existed, or a file replaced since (even by a valid field of another solve), is
+        // a miss.
+        let fields = read_fields_meta(&dir, solve_hash)?;
+        if summary.volume_field_file.is_some() {
+            // A volume field the summary names must be the intact one committed with it, or the
+            // hit would leave the cut views and STL export without it, solve after solve.
+            WireVolumeField::from_bytes(&read_bound_file(&dir, VOLUME_FIELD_NAME, fields.volume_field.as_ref())?).ok()?;
+        }
         let surface_field = match summary.surface_field_file.as_deref() {
             Some(rel) => {
                 if !is_plain_rel_path(rel) {
                     return None;
                 }
-                Some(WireSurfaceField::from_bytes(&std::fs::read(dir.join(rel)).ok()?).ok()?)
+                Some(WireSurfaceField::from_bytes(&read_bound_file(&dir, rel, fields.surface_field.as_ref())?).ok()?)
             }
             None => None,
         };
         Some((summary, surface_field))
     }
 
-    /// Read only the cached surface field for `solve_hash`, if present.
+    /// Read only the cached surface field for `solve_hash`, if present and the one committed
+    /// with the entry.
     pub fn read_cached_surface_field(cache_root: &Path, solve_hash: &str) -> Option<WireSurfaceField> {
         if !is_single_path_component(solve_hash) {
             return None;
         }
         let _lock = lock_cache_read(cache_root);
-        let path = cache_root.join("results").join(solve_hash).join("surface_field.bin");
-        let bytes = std::fs::read(path).ok()?;
+        let dir = cache_root.join("results").join(solve_hash);
+        let fields = read_fields_meta(&dir, solve_hash)?;
+        let bytes = read_bound_file(&dir, SURFACE_FIELD_NAME, fields.surface_field.as_ref())?;
         WireSurfaceField::from_bytes(&bytes).ok()
+    }
+
+    /// File name of the surface result field kept in a result's cache entry.
+    pub const SURFACE_FIELD_NAME: &str = "surface_field.bin";
+
+    /// File name of the record binding a result's field files to its committed entry.
+    pub const FIELDS_META_NAME: &str = "fields.meta.json";
+
+    /// Recorded byte length and SHA-256 digest of one cached file.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct CachedFileRecord {
+        pub(super) byte_len: u64,
+        pub(super) sha256: String,
+    }
+
+    impl CachedFileRecord {
+        pub(super) fn of(bytes: &[u8]) -> Self {
+            Self { byte_len: bytes.len() as u64, sha256: sha256_bytes_hex(bytes) }
+        }
+    }
+
+    /// The field files committed with a cache entry ([`FIELDS_META_NAME`]), written before the
+    /// entry's `summary.json` and bound to its job.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct FieldsMeta {
+        pub(super) protocol_version: u32,
+        pub(super) job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) surface_field: Option<CachedFileRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) volume_field: Option<CachedFileRecord>,
+    }
+
+    /// The entry's field record, if present and bound to `solve_hash` in this protocol.
+    fn read_fields_meta(dir: &Path, solve_hash: &str) -> Option<FieldsMeta> {
+        let meta: FieldsMeta = serde_json::from_slice(&std::fs::read(dir.join(FIELDS_META_NAME)).ok()?).ok()?;
+        (meta.protocol_version == PROTOCOL_VERSION && meta.job_id == solve_hash).then_some(meta)
+    }
+
+    /// The bytes of `dir/rel`, only when they match `record` in length and SHA-256 (the length
+    /// is checked before the file is read).
+    fn read_bound_file(dir: &Path, rel: &str, record: Option<&CachedFileRecord>) -> Option<Vec<u8>> {
+        let record = record?;
+        let path = dir.join(rel);
+        if std::fs::metadata(&path).ok()?.len() != record.byte_len {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        (CachedFileRecord::of(&bytes) == *record).then_some(bytes)
     }
 
     /// File name of the volume mesh kept in a result's cache entry.
@@ -680,14 +740,17 @@ mod native {
         pub(super) volume_field_bytes: Option<Vec<u8>>,
     }
 
-    /// Read the cached volume result field for `solve_hash`, if one was kept and decodes cleanly
-    /// (an older cache entry without one, or a damaged file, is `None`).
+    /// Read the cached volume result field for `solve_hash`, if one was kept, is the file
+    /// committed with the entry and decodes cleanly (an older cache entry without one or without
+    /// its field record, or a damaged or replaced file, is `None`).
     pub fn read_cached_volume_field(cache_root: &Path, solve_hash: &str) -> Option<WireVolumeField> {
         if !is_single_path_component(solve_hash) {
             return None;
         }
         let _lock = lock_cache_read(cache_root);
-        let bytes = std::fs::read(cache_root.join("results").join(solve_hash).join(VOLUME_FIELD_NAME)).ok()?;
+        let dir = cache_root.join("results").join(solve_hash);
+        let fields = read_fields_meta(&dir, solve_hash)?;
+        let bytes = read_bound_file(&dir, VOLUME_FIELD_NAME, fields.volume_field.as_ref())?;
         WireVolumeField::from_bytes(&bytes).ok()
     }
 
@@ -841,12 +904,21 @@ mod native {
         let vtu_meta_bytes =
             volume_vtu.map(|v| serde_json::to_vec_pretty(&v.meta).map_err(|e| format!("serialize volume mesh metadata: {e}"))).transpose()?;
 
+        let fields_meta = FieldsMeta {
+            protocol_version: PROTOCOL_VERSION,
+            job_id: solve_hash.to_owned(),
+            surface_field: surface_field_bytes.map(CachedFileRecord::of),
+            volume_field: volume_field_bytes.map(CachedFileRecord::of),
+        };
+        let fields_meta_bytes = serde_json::to_vec_pretty(&fields_meta).map_err(|e| format!("serialize field record: {e}"))?;
+
         if let Some(sf_bytes) = surface_field_bytes {
-            write_file_atomic(&dir, "surface_field.bin", sf_bytes)?;
+            write_file_atomic(&dir, SURFACE_FIELD_NAME, sf_bytes)?;
         }
         if let Some(vf_bytes) = volume_field_bytes {
             write_file_atomic(&dir, VOLUME_FIELD_NAME, vf_bytes)?;
         }
+        write_file_atomic(&dir, FIELDS_META_NAME, &fields_meta_bytes)?;
         if let (Some(vtu), Some(meta_bytes)) = (volume_vtu, vtu_meta_bytes.as_deref()) {
             write_file_atomic(&dir, VOLUME_VTU_NAME, &vtu.bytes)?;
             if let Err(e) = write_file_atomic(&dir, VOLUME_VTU_META_NAME, meta_bytes) {
@@ -1124,7 +1196,7 @@ mod native {
             let _ = std::fs::remove_dir_all(&job_dir);
             SolveFailure::plain(format!("read worker output `{}`: {e}", summary_path.display()))
         })?;
-        let summary: WireResultSummary = serde_json::from_slice(&summary_bytes).map_err(|e| {
+        let mut summary: WireResultSummary = serde_json::from_slice(&summary_bytes).map_err(|e| {
             let _ = std::fs::remove_dir_all(&job_dir);
             SolveFailure::plain(format!("parse worker summary JSON: {e}"))
         })?;
@@ -1181,8 +1253,17 @@ mod native {
             None => None,
         };
         // Read any optional volume result field a filled section cut reads before removing job_dir.
-        let volume_field_bytes =
-            summary.volume_field_file.as_deref().filter(|rel| is_plain_rel_path(rel)).and_then(|rel| std::fs::read(results_dir.join(rel)).ok());
+        let volume_field_bytes = summary
+            .volume_field_file
+            .as_deref()
+            .filter(|rel| is_plain_rel_path(rel))
+            .and_then(|rel| std::fs::read(results_dir.join(rel)).ok())
+            .filter(|bytes| WireVolumeField::from_bytes(bytes).is_ok());
+        if volume_field_bytes.is_none() {
+            // No usable volume field is kept: the cached summary must not name one, or every
+            // later read of the entry would miss.
+            summary.volume_field_file = None;
+        }
 
         let _ = std::fs::remove_dir_all(&job_dir);
         Ok(WorkerRunOutput { summary, surface_field: sf, surface_field_bytes: sf_bytes, volume_vtu, volume_field_bytes })
@@ -1442,6 +1523,59 @@ pub fn load_cached_volume_field(solve_hash: &str, explicit_cache_dir: Option<&st
     }
 }
 
+/// Rewrite the request-specific labels of a summary read from the shared cache for the request
+/// reading it. Two studies (or one study under two names) with identical numerics share one
+/// cache entry, so the stored `study_id` and per-body ids are those of whichever solve wrote it.
+/// `body_ids` are the reader's body ids in solve order; per-body summaries are relabelled only
+/// when they line up one-to-one, and a warning naming an old body id in quotes or backticks
+/// names the new one (all names at once, so two bodies that swapped names stay apart).
+pub fn relabel_cached_summary(summary: &mut WireResultSummary, study_id: &str, body_ids: &[String]) {
+    summary.study_id = study_id.to_owned();
+    if summary.body_summaries.len() != body_ids.len() {
+        return;
+    }
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for (body, new_id) in summary.body_summaries.iter_mut().zip(body_ids) {
+        if body.id == *new_id {
+            continue;
+        }
+        let old_id = std::mem::replace(&mut body.id, new_id.clone());
+        for (open, close) in [('\'', '\''), ('`', '`')] {
+            renames.push((format!("{open}{old_id}{close}"), format!("{open}{new_id}{close}")));
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    // The longest quoted name wins where two start at the same place.
+    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    for warning in &mut summary.warnings {
+        *warning = replace_all_at_once(warning, &renames);
+    }
+}
+
+/// `text` with every occurrence of each `from` replaced by its `to` in one left-to-right pass:
+/// replaced text is never matched again.
+fn replace_all_at_once(text: &str, renames: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        for (from, to) in renames {
+            if let Some(tail) = rest.strip_prefix(from.as_str()) {
+                out.push_str(to);
+                rest = tail;
+                continue 'scan;
+            }
+        }
+        let mut chars = rest.chars();
+        if let Some(c) = chars.next() {
+            out.push(c);
+        }
+        rest = chars.as_str();
+    }
+    out
+}
+
 /// Outcome of [`execute_job_for_fingerprint`], carrying verified fresh volume `.vtu` bytes when
 /// produced so callers can publish them without racing a follow-up cache read.
 pub(crate) struct ExecutedJob {
@@ -1472,7 +1606,9 @@ pub(crate) fn execute_job_for_fingerprint(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let cache_root = native::resolve_cache_dir(explicit_cache_dir).map_err(SolveFailure::plain)?;
-        if !bypass_cache && let Some((cached_summary, cached_sf)) = native::read_cached(&cache_root, solve_hash) {
+        if !bypass_cache && let Some((mut cached_summary, cached_sf)) = native::read_cached(&cache_root, solve_hash) {
+            let body_ids: Vec<String> = job.bodies.iter().map(|b| b.id.clone()).collect();
+            relabel_cached_summary(&mut cached_summary, &job.study_id, &body_ids);
             return Ok(ExecutedJob { summary: cached_summary, surface_field: cached_sf, cached: true, volume_vtu_bytes: None });
         }
         let identity = require_worker_identity_full(explicit_worker)?;
@@ -1507,7 +1643,7 @@ pub(crate) fn execute_job_for_fingerprint(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (job, solve_hash, expected_fingerprint, explicit_worker, explicit_cache_dir, bypass_cache, cancel, progress);
+        let _ = (job, solve_hash, expected_fingerprint, require_cache_commit, explicit_worker, explicit_cache_dir, bypass_cache, cancel, progress);
         Err(SolveFailure::plain("sim.solve requires the native fea-worker process and is not available in the browser build yet"))
     }
 }
@@ -1584,6 +1720,10 @@ impl FeaSolveJob {
                     Some(&cancel_bg),
                     Some(&progress_bg),
                 );
+                if outcome.is_ok() {
+                    // The panel's exports and reports read this result with the same tolerance.
+                    crate::remember_solve_tolerance(session_uid, &study.id, tolerance);
+                }
                 let _ = tx.send(outcome);
             });
             Self { study_id, session_uid, doc_revision, cancel, progress, rx }
@@ -2037,19 +2177,53 @@ mod tests {
         .unwrap()
     }
 
+    /// Write `<root>/results/<hash>/` as a committed entry: `summary` and `fields` (each file's
+    /// bytes, recorded in the entry's field record).
+    fn write_entry(root: &std::path::Path, hash: &str, summary: &str, surface: Option<&[u8]>, volume: Option<&[u8]>) -> std::path::PathBuf {
+        let entry = root.join("results").join(hash);
+        std::fs::create_dir_all(&entry).unwrap();
+        if let Some(bytes) = surface {
+            std::fs::write(entry.join(native::SURFACE_FIELD_NAME), bytes).unwrap();
+        }
+        if let Some(bytes) = volume {
+            std::fs::write(entry.join(native::VOLUME_FIELD_NAME), bytes).unwrap();
+        }
+        let meta = native::FieldsMeta {
+            protocol_version: fx_fea_types::PROTOCOL_VERSION,
+            job_id: hash.to_owned(),
+            surface_field: surface.map(native::CachedFileRecord::of),
+            volume_field: volume.map(native::CachedFileRecord::of),
+        };
+        std::fs::write(entry.join(native::FIELDS_META_NAME), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        std::fs::write(entry.join("summary.json"), summary).unwrap();
+        entry
+    }
+
+    /// The bytes of a small valid surface field whose single face is named `face`.
+    fn surface_field_bytes_named(face: &str) -> Vec<u8> {
+        WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            face_names: vec![face.into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap()
+    }
+
     /// R6: a damaged cache entry is a miss (the study solves again), never a result shown
     /// without its contours or from a summary that does not parse.
     #[test]
     fn a_damaged_cache_entry_is_not_trusted() {
         let root = temp_root("damaged-cache");
         let hash = hash_name(3);
-        let entry = root.join("results").join(&hash);
-        std::fs::create_dir_all(&entry).unwrap();
-        std::fs::write(entry.join("summary.json"), summary_json(&hash)).unwrap();
-        std::fs::write(entry.join("surface_field.bin"), surface_field_bytes()).unwrap();
+        let entry = write_entry(&root, &hash, &summary_json(&hash), Some(&surface_field_bytes()), None);
         let (summary, field) = native::read_cached(&root, &hash).expect("an intact entry is a hit");
         assert_eq!(summary.job_id, hash);
         assert!(field.is_some());
+        assert!(native::read_cached_surface_field(&root, &hash).is_some());
 
         let good = surface_field_bytes();
         std::fs::write(entry.join("surface_field.bin"), &good[..good.len() / 2]).unwrap();
@@ -2063,6 +2237,101 @@ mod tests {
         std::fs::write(entry.join("summary.json"), summary_json("another-hash")).unwrap();
         assert!(native::read_cached(&root, &hash).is_none(), "a summary of another solve is a miss");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// E1: the field files of a cache entry are bound to it by length and SHA-256. A complete,
+    /// valid field of another solve put in its place is a miss, as is an entry from before the
+    /// record existed; the volume field is checked the same way.
+    #[test]
+    fn a_valid_field_file_from_another_entry_is_not_trusted() {
+        let root = temp_root("substituted-field");
+        let hash = hash_name(4);
+        let mine = surface_field_bytes_named("Mine");
+        let theirs = surface_field_bytes_named("Ours");
+        assert_eq!(mine.len(), theirs.len(), "the substitute must pass a length check");
+        let volume = WireVolumeField::default().to_bytes().unwrap();
+        let mut summary: serde_json::Value = serde_json::from_str(&summary_json(&hash)).unwrap();
+        summary["volume_field_file"] = serde_json::json!(native::VOLUME_FIELD_NAME);
+        let summary = summary.to_string();
+        let entry = write_entry(&root, &hash, &summary, Some(&mine), Some(&volume));
+        assert!(native::read_cached(&root, &hash).is_some_and(|(s, _)| s.volume_field_file.is_some()), "the summary names its volume field");
+        assert!(native::read_cached(&root, &hash).is_some(), "an intact entry is a hit");
+        assert!(native::read_cached_volume_field(&root, &hash).is_some());
+
+        std::fs::write(entry.join(native::SURFACE_FIELD_NAME), &theirs).unwrap();
+        assert!(WireSurfaceField::from_bytes(&theirs).is_ok(), "the substitute decodes cleanly");
+        assert!(native::read_cached(&root, &hash).is_none(), "a substituted surface field is a miss");
+        assert!(native::read_cached_surface_field(&root, &hash).is_none());
+        std::fs::write(entry.join(native::SURFACE_FIELD_NAME), &mine).unwrap();
+        assert!(native::read_cached(&root, &hash).is_some());
+
+        let other =
+            WireVolumeField { positions_m: vec![[1.0, 2.0, 3.0]], displacements_m: vec![[0.0; 3]], ..WireVolumeField::default() }.to_bytes().unwrap();
+        std::fs::write(entry.join(native::VOLUME_FIELD_NAME), &other).unwrap();
+        assert!(native::read_cached_volume_field(&root, &hash).is_none(), "a substituted volume field is a miss");
+        assert!(native::read_cached(&root, &hash).is_none(), "the entry whose volume field was substituted solves again");
+        std::fs::write(entry.join(native::VOLUME_FIELD_NAME), &volume[..volume.len() / 2]).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a damaged volume field is a miss too");
+        std::fs::write(entry.join(native::VOLUME_FIELD_NAME), &volume).unwrap();
+        assert!(native::read_cached(&root, &hash).is_some());
+        assert!(native::read_cached_volume_field(&root, &hash).is_some());
+
+        // A record of another entry does not vouch for this one's files.
+        let other_hash = hash_name(6);
+        let other_entry = write_entry(&root, &other_hash, &summary_json(&other_hash), Some(&mine), Some(&volume));
+        std::fs::copy(other_entry.join(native::FIELDS_META_NAME), entry.join(native::FIELDS_META_NAME)).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "another entry's field record is a miss");
+        assert!(native::read_cached_volume_field(&root, &hash).is_none());
+
+        // An entry written before the record existed is a miss: the study solves again.
+        std::fs::remove_file(entry.join(native::FIELDS_META_NAME)).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "an unrecorded entry is a miss");
+        assert!(native::read_cached_surface_field(&root, &hash).is_none());
+        assert!(native::read_cached_volume_field(&root, &hash).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A2: a shared cache entry keeps the study id and body names of the solve that wrote it;
+    /// every read relabels them for the request reading it, and leaves the numbers alone.
+    #[test]
+    fn a_cached_summary_is_relabelled_for_the_study_reading_it() {
+        let mut summary: WireResultSummary = serde_json::from_str(&summary_json("h")).unwrap();
+        let body = |id: &str| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 4,
+            element_count: 1,
+            max_displacement_m: 1e-6,
+            max_von_mises_pa: 1.0,
+            min_safety_factor: None,
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+        summary.study_id = "study-a".into();
+        summary.body_summaries = vec![body("Plate"), body("Bracket")];
+        summary.warnings = vec!["Safety factor unavailable. Check yield strength for stressed body 'Bracket'.".into(), "Bracketing note".into()];
+        let numbers = (summary.max_displacement_m, summary.job_id.clone());
+
+        let mut b = summary.clone();
+        relabel_cached_summary(&mut b, "study-b", &["Plate".into(), "Bracket (2)".into()]);
+        assert_eq!(b.study_id, "study-b");
+        assert_eq!(b.body_summaries.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["Plate", "Bracket (2)"]);
+        assert_eq!(b.warnings[0], "Safety factor unavailable. Check yield strength for stressed body 'Bracket (2)'.");
+        assert_eq!(b.warnings[1], "Bracketing note", "only a quoted body name is renamed");
+        assert_eq!((b.max_displacement_m, b.job_id.clone()), numbers);
+
+        // Two bodies whose names swapped (a reordered assembly keys the same solve) keep apart.
+        let mut swapped = summary.clone();
+        swapped.body_summaries = vec![body("Block"), body("Block (2)")];
+        swapped.warnings = vec!["bodies 'Block' and 'Block (2)' touch; `Block (2)` is free".into()];
+        relabel_cached_summary(&mut swapped, "study-s", &["Block (2)".into(), "Block".into()]);
+        assert_eq!(swapped.body_summaries.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["Block (2)", "Block"]);
+        assert_eq!(swapped.warnings[0], "bodies 'Block (2)' and 'Block' touch; `Block` is free");
+
+        // Per-body summaries that do not line up with the reader's bodies keep their ids.
+        let mut c = summary.clone();
+        relabel_cached_summary(&mut c, "study-c", &["Plate".into()]);
+        assert_eq!(c.study_id, "study-c");
+        assert_eq!(c.body_summaries, summary.body_summaries);
     }
 
     /// A stand-in `fea-worker`: a shell script with `body` run for every command. It answers a

@@ -1207,11 +1207,12 @@ fn body_labels(study: &FeaStudy) -> Vec<String> {
     (0..study.bodies.len()).map(|i| study_body_label(study, i)).collect()
 }
 
-/// The picks `study` can bind from the faces picked in the 3D view.
+/// The picks `study` can bind from the faces picked in the 3D view. `body` is a single-body
+/// study's body under its current world name (the placement it is bound to).
 #[must_use]
-pub fn study_picks(study: &FeaStudy, picked: &[PickedFace]) -> Picks {
+pub fn study_picks(study: &FeaStudy, body: &str, picked: &[PickedFace]) -> Picks {
     if !study.is_multibody() {
-        return Picks { names: picked_on(picked, &study.body), refs: Vec::new(), labels: Vec::new() };
+        return Picks { names: picked_on(picked, body), refs: Vec::new(), labels: Vec::new() };
     }
     let mut picks = Picks { labels: body_labels(study), ..Picks::default() };
     for face in picked {
@@ -1592,7 +1593,14 @@ fn show_study_editor(
     }) {
         st.editing = None;
     }
-    let picks = study_picks(study, picked);
+    // A single-body study binds faces on the placement it is bound to, whatever its name now
+    // (none when that placement is gone).
+    let body_name = if study.is_multibody() {
+        study.body.clone()
+    } else {
+        fx_engine_fea::assembly::single_body_world_name(&session.doc, &session.model.state(), study).unwrap_or_default()
+    };
+    let picks = study_picks(study, &body_name, picked);
     let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
     ui.separator();
     show_analysis_section(session, study, &picks, ui, actions);
@@ -1645,7 +1653,11 @@ fn show_study_editor(
         return;
     }
     if picks.is_empty() {
-        let on = if study.is_multibody() { "the study's bodies".to_owned() } else { format!("`{}`", study.body) };
+        let on = match (study.is_multibody(), body_name.is_empty()) {
+            (true, _) => "the study's bodies".to_owned(),
+            (false, true) => format!("`{}`", study.body),
+            (false, false) => format!("`{body_name}`"),
+        };
         let what = if structural { "supports or loads" } else { "temperatures, heat flux or convection" };
         hint(ui, &format!("Pick face(s) on {on} in the 3D view to bind {what}."));
     } else if study.is_multibody() {
@@ -1654,7 +1666,7 @@ fn show_study_editor(
     } else {
         let summary: Vec<String> = picked
             .iter()
-            .filter(|f| f.body == study.body)
+            .filter(|f| f.body == body_name)
             .map(|f| if f.inferred { format!("{} (inferred)", f.face_name) } else { f.face_name.clone() })
             .collect();
         ui.add(egui::Label::new(RichText::new(format!("Picked: {}", summary.join(", "))).size(t.font_small).color(t.accent)).wrap());
@@ -1896,13 +1908,13 @@ fn study_body_for(entry: &LiveBodyEntry, use_cad_material: bool) -> FeaStudyBody
     FeaStudyBody { key: entry.key.clone(), label: entry.world_name.clone(), use_cad_material, material: None, mesh: None, shell: None }
 }
 
-/// `study` with the live body `entry` added. A single-body study first takes its own body as
-/// body 0 (its supports and loads are bound there).
+/// `study` with the live body `entry` added. A single-body study first takes its own body
+/// (`primary`, the placement it is bound to) as body 0 (its supports and loads are bound there).
 #[must_use]
-pub fn with_body_added(study: &FeaStudy, live: &[LiveBodyEntry], entry: &LiveBodyEntry) -> FeaStudy {
+pub fn with_body_added(study: &FeaStudy, primary: Option<&LiveBodyEntry>, entry: &LiveBodyEntry) -> FeaStudy {
     let mut next = study.clone();
     if next.bodies.is_empty()
-        && let Some(primary) = live.iter().find(|e| e.world_name == study.body)
+        && let Some(primary) = primary
     {
         next.bodies.push(study_body_for(primary, study.use_cad_material));
     }
@@ -1992,9 +2004,10 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
     let t = Tokens::get();
     ui.label(RichText::new("Bodies").strong().size(t.font_small).color(t.text_dim));
     hint(ui, "Tick the bodies to analyse together. Each part instance is kept by its placement, so renaming or reordering parts keeps it.");
+    let primary_entry = if study.is_multibody() { None } else { fx_engine_fea::assembly::single_body_entry(&session.doc, live, study) };
     for entry in live {
         let index = study.bodies.iter().position(|b| b.key == entry.key);
-        let primary = !study.is_multibody() && entry.world_name == study.body;
+        let primary = primary_entry.is_some_and(|p| p.key == entry.key);
         let mut included = index.is_some() || primary;
         let last = primary || (study.bodies.len() == 1 && index.is_some());
         ui.push_id(("fx_fea_body", &entry.key.definition, &entry.key.occurrence_path), |ui| {
@@ -2004,7 +2017,7 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
                     .backing_on_hover_text(if last { "A study needs at least one body" } else { "Analyse this body in the study" });
                 if resp.changed() {
                     let next = match (included, index) {
-                        (true, None) => Some(with_body_added(study, live, entry)),
+                        (true, None) => Some(with_body_added(study, primary_entry, entry)),
                         (false, Some(i)) => Some(without_body(study, i)),
                         _ => None,
                     };
@@ -8003,7 +8016,15 @@ mod tests {
 
         // Including the second body seeds the study's own body first, keyed by instance.
         let single = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
-        let both = with_body_added(&single, &live, b);
+        let primary = fx_engine_fea::assembly::single_body_entry(&s.doc, &live, &single);
+        assert_eq!(primary.map(|p| &p.key), Some(&a.key), "the study is bound to the placement it was created on");
+        // Its face picks are taken on that placement (by its current name), never on the other copy.
+        let bound = fx_engine_fea::assembly::single_body_world_name(&s.doc, &s.model.state(), &single).unwrap();
+        assert_eq!(bound, a.world_name);
+        let on = |body: &str, face: &str| PickedFace { body: body.into(), face_name: face.into(), inferred: false, body_key: None };
+        let picks = study_picks(&single, &bound, &[on(&a.world_name, "F3:+z"), on(&b.world_name, "F3:-z")]);
+        assert_eq!((picks.names, picks.refs.len()), (vec!["F3:+z".to_owned()], 0));
+        let both = with_body_added(&single, primary, b);
         assert_eq!(both.bodies.iter().map(|x| x.key.clone()).collect::<Vec<_>>(), vec![a.key.clone(), b.key.clone()]);
         let (cmd, params) = bodies_update(&both);
         s.execute(&cmd, &params).unwrap();
@@ -8061,7 +8082,7 @@ mod tests {
             PickedFace { body: b.world_name.clone(), face_name: "F3:-y".into(), inferred: false, body_key: Some(b.key.clone()) },
             PickedFace { body: "Elsewhere".into(), face_name: "F1:+x".into(), inferred: false, body_key: None },
         ];
-        let picks = study_picks(&study, &picked);
+        let picks = study_picks(&study, &study.body, &picked);
         assert_eq!(picks.refs, vec![r(0, "F3:+y"), r(1, "F3:-y")]);
         assert_eq!(ref_label(&picks.labels, &picks.refs[1]), format!("{} :: F3:-y", b.world_name));
         let manual = tie_from_picks(&study, &picks).unwrap();

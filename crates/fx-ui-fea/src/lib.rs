@@ -2200,12 +2200,12 @@ pub fn result_bodies(res: &CompletedSolve) -> Vec<String> {
     if res.bodies.is_empty() { vec![res.body.clone()] } else { res.bodies.clone() }
 }
 
-/// The current world name of each body of a multi-body `study`, in order (`None` for an
-/// instance that no longer exists). Empty for a single-body study.
+/// The current world name of each body of `study`, in order (`None` for an instance that no
+/// longer exists). A single-body study has one: the placement it is bound to.
 #[must_use]
 pub fn study_body_world_names(session: &Session, study: &FeaStudy) -> Vec<Option<String>> {
     if !study.is_multibody() {
-        return Vec::new();
+        return vec![fx_engine_fea::assembly::single_body_world_name(&session.doc, &session.model.state(), study)];
     }
     let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
     study.bodies.iter().map(|b| fx_engine_fea::assembly::resolve_in(&live, &b.key)).collect()

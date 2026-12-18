@@ -1041,7 +1041,20 @@ pub fn export_study_vtu_series(
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuSeriesExport, SolveFailure> {
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
-    let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
+    export_prepared_vtu_series(&prepared, study, worker_bin, cache_dir, out_path, cancel, progress)
+}
+
+/// [`export_study_vtu_series`] for a study already read from the design.
+pub(crate) fn export_prepared_vtu_series(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    out_path: Option<&Path>,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<VtuSeriesExport, SolveFailure> {
+    let done = crate::solve_prepared(prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
     let frames = surface_series_texts(field).map_err(SolveFailure::plain)?;
     let timesteps = series_timesteps(field);
@@ -1083,10 +1096,26 @@ pub fn export_study_vtu(
         return Err(SolveFailure::plain("A shell study has no volume mesh; export the surface .vtu instead"));
     }
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
+    export_prepared_vtu(&prepared, study, worker_bin, cache_dir, out_path, volumetric, cancel, progress)
+}
+
+/// [`export_study_vtu`] for a study already read from the design (a shell study already refused
+/// for a volume export).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_prepared_vtu(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    out_path: Option<&Path>,
+    volumetric: bool,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<VtuExport, SolveFailure> {
     if volumetric {
-        return export_volume_vtu(&prepared, study, worker_bin, cache_dir, out_path, cancel, progress);
+        return export_volume_vtu(prepared, study, worker_bin, cache_dir, out_path, cancel, progress);
     }
-    let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
+    let done = crate::solve_prepared(prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
     let text = surface_vtu_string_frame(field, export_frame(&done.summary, field)).map_err(SolveFailure::plain)?;
     let path =

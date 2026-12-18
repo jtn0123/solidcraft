@@ -94,23 +94,6 @@ fn discard(path: &Path) {
     let _ = path;
 }
 
-/// Remove an earlier file at `path` if there is one. The browser build keeps no folder to remove from.
-fn remove_earlier(path: &Path) -> Result<(), String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("remove the earlier `{}`: {e}", path.display())),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
 /// The folder a file sits in: `.` for a bare file name.
 fn folder_of(path: &Path) -> PathBuf {
     path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
@@ -137,10 +120,12 @@ pub struct PublishedSeries {
 /// With `explicit`, the path names the collection and must be a `.pvd` file name: a missing
 /// extension gets `.pvd`, any other extension, a folder or a missing file name is refused before
 /// anything is written. Its frames sit beside it and replace earlier files of the same names (as an
-/// explicit single file does). The collection already at that path is removed first, since its
-/// frames are about to change, so no collection points at frames that changed. A failed explicit
-/// series leaves no collection and removes the frame files this call wrote. Frame files of an
-/// earlier, longer series beyond this one's count are not listed by the new collection and stay.
+/// explicit single file does). Every file is first written in full under a hidden temporary name
+/// and checked; only then are they moved into place, frames first and the collection last, with
+/// the earlier collection set aside meanwhile so no collection points at a half-replaced series. A
+/// failed explicit series removes only the files it wrote and puts the earlier series back, so an
+/// earlier collection and its frames stay readable. Frame files of an earlier, longer series
+/// beyond this one's count are not listed by the new collection and stay.
 ///
 /// # Errors
 /// The frame and timestep counts differ, the explicit path is not a `.pvd` file name, a name is
@@ -184,8 +169,8 @@ fn collection_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// The explicit series: checks first, then the earlier collection goes, then each frame (replacing
-/// any earlier file of its name), then the collection last. A failure removes what this call wrote.
+/// The explicit series: checks first, then [`replace_series`] stages every file and moves the
+/// whole series into place, collection last.
 fn publish_explicit_series(pvd: PathBuf, frames: &[String], timesteps: &[f64]) -> Result<PublishedSeries, String> {
     let stem =
         pvd.file_stem().map(|s| s.to_string_lossy().into_owned()).ok_or_else(|| format!("export name `{}` has no file name", pvd.display()))?;
@@ -196,30 +181,124 @@ fn publish_explicit_series(pvd: PathBuf, frames: &[String], timesteps: &[f64]) -
         return Err(format!("`{}` is a folder, so the series cannot write a file there", folder.display()));
     }
     let collection = crate::export_vtu::pvd_collection_string(&names, timesteps)?;
-    remove_earlier(&pvd)?;
-
-    let mut written = Vec::with_capacity(paths.len());
-    match write_explicit(&pvd, &paths, frames, &collection, &mut written) {
-        Ok(bytes) => Ok(PublishedSeries { pvd, frames: frames.len(), bytes }),
-        Err(why) => {
-            for path in written.iter().chain(std::iter::once(&pvd)) {
-                discard(path);
-            }
-            Err(why)
+    ensure_parent_dir(&pvd)?;
+    let mut files: Vec<(&Path, &[u8])> = paths.iter().map(PathBuf::as_path).zip(frames.iter().map(String::as_bytes)).collect();
+    files.push((pvd.as_path(), collection.as_bytes()));
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = replace_series(&files, &mut |path, bytes| safe_write::create_atomic(path, bytes), &mut |from, to| std::fs::rename(from, to))?;
+    // The browser keeps files in memory and hands every name written to the page: no staged
+    // names there, each file is written in place, the collection last.
+    #[cfg(target_arch = "wasm32")]
+    let bytes = {
+        let mut total = 0;
+        for &(path, bytes) in &files {
+            publish(None, Some(path), "", "", "", bytes)?;
+            total += bytes.len();
         }
-    }
+        total
+    };
+    Ok(PublishedSeries { pvd, frames: frames.len(), bytes })
 }
 
-/// Write each frame to its path (pushed to `written` before the next), then the collection.
-fn write_explicit(pvd: &Path, paths: &[PathBuf], frames: &[String], collection: &str, written: &mut Vec<PathBuf>) -> Result<usize, String> {
-    let mut total = 0;
-    for (path, text) in paths.iter().zip(frames) {
-        publish(None, Some(path.as_path()), "", "", "", text.as_bytes())?;
-        written.push(path.clone());
-        total += text.len();
+/// A hidden name beside `path` for a staged (`stage`) or set-aside (`prev`) copy, unique to this
+/// call so concurrent exports never share one.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_name(path: &Path, role: &str, call: u64) -> PathBuf {
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.{role}-{}-{call}", std::process::id()))
+}
+
+/// Replace the files `files` (each final path with its bytes; the collection last) as one series:
+/// 1. write every file under a staged name and check its length, so a write that fails or comes
+///    up short changes nothing at the final names;
+/// 2. set the earlier file at the last name (the collection) aside, so no collection lists a
+///    half-replaced series;
+/// 3. move each staged file to its final name in order, setting aside any earlier file there.
+///
+/// A failure at any step removes the staged and moved files this call wrote and moves every
+/// set-aside file back, so the earlier series is left as it was. On success the set-aside copies
+/// are removed. `stage` and `rename` do the file work (tests inject failures through them).
+/// Replacements run one at a time in this process (exports run as background jobs, and two to one
+/// path must not interleave their moves). Returns the bytes written.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_series(
+    files: &[(&Path, &[u8])],
+    stage: &mut dyn FnMut(&Path, &[u8]) -> std::io::Result<()>,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<usize, String> {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(&(collection, _)) = files.last() else {
+        return Ok(0);
+    };
+
+    // 1. Stage and check every file.
+    let mut staged: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for &(path, bytes) in files {
+        let tmp = side_name(path, "stage", call);
+        let written = stage(&tmp, bytes).and_then(|()| {
+            let len = std::fs::metadata(&tmp)?.len();
+            if len == bytes.len() as u64 { Ok(()) } else { Err(std::io::Error::other(format!("only {len} of {} bytes were written", bytes.len()))) }
+        });
+        if let Err(e) = written {
+            discard(&tmp);
+            staged.iter().for_each(|p| discard(p));
+            return Err(format!("write `{}`: {e}", path.display()));
+        }
+        staged.push(tmp);
     }
-    publish(None, Some(pvd), "", "", "", collection.as_bytes())?;
-    Ok(total + collection.len())
+
+    // 2. and 3. Move the series into place; remember what to undo.
+    let mut placed: Vec<&Path> = Vec::with_capacity(files.len());
+    let mut set_aside: Vec<(PathBuf, &Path)> = Vec::new();
+    let collection_prev = side_name(collection, "prev", call);
+    let mut result = Ok(());
+    if candidate_exists(collection) {
+        match rename(collection, &collection_prev) {
+            Ok(()) => set_aside.push((collection_prev, collection)),
+            Err(e) => result = Err(format!("set the earlier `{}` aside: {e}", collection.display())),
+        }
+    }
+    if result.is_ok() {
+        for (&(path, _), tmp) in files.iter().zip(&staged) {
+            if path != collection && candidate_exists(path) {
+                let prev = side_name(path, "prev", call);
+                if let Err(e) = rename(path, &prev) {
+                    result = Err(format!("set the earlier `{}` aside: {e}", path.display()));
+                    break;
+                }
+                set_aside.push((prev, path));
+            }
+            if let Err(e) = rename(tmp, path) {
+                result = Err(format!("write `{}`: {e}", path.display()));
+                break;
+            }
+            placed.push(path);
+        }
+    }
+    match result {
+        Ok(()) => {
+            for (prev, _) in &set_aside {
+                discard(prev);
+            }
+            Ok(files.iter().map(|(_, b)| b.len()).sum())
+        }
+        Err(why) => {
+            for path in placed.iter().rev() {
+                discard(path);
+            }
+            let mut unrestored = Vec::new();
+            for (prev, path) in set_aside.iter().rev() {
+                if let Err(e) = rename(prev, path) {
+                    unrestored.push(format!("the earlier `{}` is kept as `{}` ({e})", path.display(), prev.display()));
+                }
+            }
+            staged.iter().for_each(|p| discard(p));
+            if unrestored.is_empty() { Err(why) } else { Err(format!("{why}; {}", unrestored.join("; "))) }
+        }
+    }
 }
 
 /// The default series: the first stem whose collection and frame names are all free, each claimed
@@ -508,24 +587,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    /// The files in `dir`, sorted, with their contents.
+    fn listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// E2: replacing an explicit series stages every file before touching the earlier one. A
+    /// write that fails part way, or a move into place that fails part way, leaves the earlier
+    /// 3-frame series exactly as it was (collection and frames readable) and nothing new behind.
     #[test]
-    fn a_failed_explicit_series_leaves_no_collection_and_no_frame_it_wrote() {
+    fn a_failed_explicit_series_keeps_the_earlier_series_readable() {
         let dir = std::env::temp_dir().join(format!("fx-publication-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let frames: Vec<String> = (0..3).map(|k| format!("<frame {k}/>")).collect();
-        let steps = [0.0, 0.5, 1.0];
-        // An earlier collection at the path, and a dangling link where frame 1 would go: frame 0 is
-        // written, frame 1 cannot be, and the series must leave neither frame 0 nor a collection.
-        let pvd = dir.join("bad.pvd");
-        std::fs::write(&pvd, b"earlier collection").unwrap();
-        std::os::unix::fs::symlink(dir.join("missing").join("target.vtu"), dir.join("bad_0001.vtu")).unwrap();
+        let pvd = dir.join("run.pvd");
+        let old: Vec<String> = (0..3).map(|k| format!("<old frame {k}/>")).collect();
+        let first = publish_series(None, Some(&pvd), "s", "h", &old, &[0.0, 0.5, 1.0]).unwrap();
+        assert_eq!(first.frames, 3);
+        let before = listing(&dir);
+        assert_eq!(before.len(), 4, "{before:?}");
 
-        let err = publish_series(None, Some(&pvd), "s", "h", &frames, &steps).unwrap_err();
-        assert!(err.contains("bad_0001.vtu"), "{err}");
-        assert!(!pvd.exists(), "no collection pointing at changed frames");
-        assert!(!dir.join("bad_0000.vtu").exists(), "the frame written before the failure is removed");
+        let new: Vec<String> = (0..3).map(|k| format!("<new frame {k} with more text/>")).collect();
+        let names: Vec<String> = (0..3).map(|k| format!("run_{k:04}.vtu")).collect();
+        let collection = crate::export_vtu::pvd_collection_string(&names, &[0.0, 1.0, 2.0]).unwrap();
+        let paths: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+        let mut files: Vec<(&Path, &[u8])> = paths.iter().map(PathBuf::as_path).zip(new.iter().map(String::as_bytes)).collect();
+        files.push((pvd.as_path(), collection.as_bytes()));
+        let real_stage = |path: &Path, bytes: &[u8]| safe_write::create_atomic(path, bytes);
+        let real_move = |from: &Path, to: &Path| std::fs::rename(from, to);
+
+        // The second frame cannot be written.
+        let mut writes = 0;
+        let mut failing_stage = |path: &Path, bytes: &[u8]| {
+            writes += 1;
+            if writes == 2 { Err(std::io::Error::other("disk full")) } else { real_stage(path, bytes) }
+        };
+        let err = replace_series(&files, &mut failing_stage, &mut { real_move }).unwrap_err();
+        assert!(err.contains("run_0001.vtu") && err.contains("disk full"), "{err}");
+        assert_eq!(listing(&dir), before, "a failed write leaves the earlier series and nothing else");
+
+        // A short write is caught before anything moves.
+        let mut short_stage = |path: &Path, bytes: &[u8]| real_stage(path, &bytes[..bytes.len() / 2]);
+        let err = replace_series(&files, &mut short_stage, &mut { real_move }).unwrap_err();
+        assert!(err.contains("bytes were written"), "{err}");
+        assert_eq!(listing(&dir), before);
+
+        // Every file is staged, two frames are in place, and moving the third one fails.
+        let mut moves = 0;
+        let mut failing_move = |from: &Path, to: &Path| {
+            if to == paths[2].as_path() {
+                moves += 1;
+                if moves == 1 {
+                    return Err(std::io::Error::other("device busy"));
+                }
+            }
+            real_move(from, to)
+        };
+        let err = replace_series(&files, &mut { real_stage }, &mut failing_move).unwrap_err();
+        assert!(err.contains("run_0002.vtu") && err.contains("device busy"), "{err}");
+        assert_eq!(listing(&dir), before, "the moved frames are put back and the earlier collection returns");
+
+        // The same replacement without a failure lands whole, with nothing staged left over.
+        let done = publish_series(None, Some(&pvd), "s", "h", &new, &[0.0, 1.0, 2.0]).unwrap();
+        assert_eq!(done.frames, 3);
+        let after = listing(&dir);
+        assert_eq!(after.len(), 4, "no staged or set-aside copies left: {after:?}");
+        assert_eq!(std::fs::read_to_string(&pvd).unwrap(), collection);
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), new[1]);
+
+        // When an earlier file cannot be put back either, the error says where it was kept.
+        let mut stuck_move = |from: &Path, to: &Path| {
+            let restoring = from.file_name().is_some_and(|n| n.to_string_lossy().contains(".prev-"));
+            if to == paths[2].as_path() && !restoring {
+                return Err(std::io::Error::other("device busy"));
+            }
+            if to == pvd.as_path() && restoring {
+                return Err(std::io::Error::other("read-only folder"));
+            }
+            real_move(from, to)
+        };
+        let err = replace_series(&files, &mut { real_stage }, &mut stuck_move).unwrap_err();
+        assert!(err.contains("device busy") && err.contains("is kept as") && err.contains("read-only folder"), "{err}");
+        let kept: Vec<(String, Vec<u8>)> = listing(&dir).into_iter().filter(|(n, _)| n.starts_with(".run.pvd.prev-")).collect();
+        assert_eq!(kept.len(), 1, "{err}");
+        assert_eq!(kept[0].1, collection.as_bytes(), "the earlier collection is intact under its kept name");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

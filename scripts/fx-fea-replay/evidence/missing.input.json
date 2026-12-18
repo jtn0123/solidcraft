@@ -1,0 +1,131 @@
+[
+  {
+    "command": "solid.box",
+    "params": {
+      "length": 50,
+      "width": 10,
+      "height": 10,
+      "corner": [
+        0,
+        0,
+        0
+      ],
+      "body_name": "SteelBar"
+    }
+  },
+  {
+    "command": "solid.box",
+    "params": {
+      "length": 50,
+      "width": 10,
+      "height": 10,
+      "corner": [
+        50,
+        0,
+        0
+      ],
+      "body_name": "AlBar"
+    }
+  },
+  {
+    "command": "sim.study.create",
+    "params": {
+      "id": "bar",
+      "name": "Series Bar",
+      "bodies": [
+        {
+          "key": {
+            "definition": "SteelBar",
+            "occurrence_path": []
+          },
+          "label": "SteelBar",
+          "use_cad_material": false,
+          "material": {
+            "name": "Steel",
+            "young_pa": 200000000000.0,
+            "poisson": 0.3,
+            "density_kg_m3": 7850.0,
+            "yield_pa": 250000000.0
+          },
+          "mesh": {
+            "target_size_m": 0.004,
+            "quadratic": true,
+            "max_tets": 80000
+          }
+        },
+        {
+          "key": {
+            "definition": "AlBar",
+            "occurrence_path": []
+          },
+          "label": "AlBar",
+          "use_cad_material": false,
+          "material": {
+            "name": "Test material",
+            "young_pa": 70000000000.0,
+            "poisson": 0.33,
+            "density_kg_m3": 2700.0
+          },
+          "mesh": {
+            "target_size_m": 0.005,
+            "quadratic": true,
+            "max_tets": 80000
+          }
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "fixed",
+          "name": "Wall",
+          "face_refs": [
+            {
+              "body": 0,
+              "face": "F1:-x"
+            }
+          ]
+        }
+      ],
+      "loads": [
+        {
+          "kind": "force_on_faces",
+          "name": "Pull",
+          "face_refs": [
+            {
+              "body": 1,
+              "face": "F2:+x"
+            }
+          ],
+          "force_n": [
+            10000.0,
+            0.0,
+            0.0
+          ]
+        }
+      ],
+      "ties": [
+        {
+          "name": "Joint",
+          "main": [
+            {
+              "body": 0,
+              "face": "F1:+x"
+            }
+          ],
+          "secondary": [
+            {
+              "body": 1,
+              "face": "F2:-x"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "command": "sim.solve",
+    "params": {
+      "study_id": "bar",
+      "cache_dir": "./scratch"
+    }
+  }
+]

@@ -11,8 +11,11 @@
 //! The model state passed in is the session's (unplaced) model state, as
 //! `Document::body_frames_with_source` takes it.
 
+use std::collections::BTreeMap;
+
 use fx_fea_types::{FeaBodyKey, FeaStudy};
-use solidcraft_doc::{Document, Model, ModelState};
+use serde::{Deserialize, Serialize};
+use solidcraft_doc::{Document, Metadata, Model, ModelState};
 
 /// One body the world shows: its stable key and its current world name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,4 +115,82 @@ pub fn list_live_bodies_from_json(doc_json: &str) -> Result<Vec<LiveBodyEntry>, 
     model.evaluate(&doc);
     let state = model.state();
     Ok(list_live_bodies(&doc, &state))
+}
+
+/// Design metadata key holding the placement each single-body study was set up on. A
+/// single-body study names its body by world name ([`FeaStudy::body`]); copies of one part share
+/// their definition, so deleting the first copy hands its world name to the next one. The key
+/// kept here lets such a study refuse to solve the other copy. Kept beside the study list (not in
+/// it) so saved study lists keep their shape: a design without this key (an older design) binds by
+/// name as before.
+pub const SINGLE_BODY_KEYS_METADATA_KEY: &str = "com.jtn0123.fea.body-keys";
+
+/// The placement a single-body study binds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleBodyBinding {
+    /// The study's [`FeaStudy::body`] when it was bound. A study whose `body` differs (changed by
+    /// a build that keeps no keys) is unbound and binds by name.
+    pub body: String,
+    pub key: FeaBodyKey,
+}
+
+/// Every single-body study's placement, by study id ([`SINGLE_BODY_KEYS_METADATA_KEY`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleBodyBindings {
+    #[serde(default)]
+    pub studies: BTreeMap<String, SingleBodyBinding>,
+}
+
+impl SingleBodyBindings {
+    /// The bindings a design's metadata keeps (none when absent or unreadable).
+    #[must_use]
+    pub fn from_metadata(metadata: &Metadata) -> Self {
+        metadata.get(SINGLE_BODY_KEYS_METADATA_KEY).and_then(|raw| serde_json::from_value(raw.clone()).ok()).unwrap_or_default()
+    }
+
+    /// The placement single-body `study` is bound to, if it has one.
+    #[must_use]
+    pub fn key_for(&self, study: &FeaStudy) -> Option<&FeaBodyKey> {
+        if study.is_multibody() {
+            return None;
+        }
+        self.studies.get(&study.id).filter(|b| b.body == study.body).map(|b| &b.key)
+    }
+}
+
+/// The current world name of single-body `study`'s body: its bound placement when it has one
+/// (`None` when that placement is gone), else its `body` name (an older study).
+#[must_use]
+pub fn single_body_world_name(doc: &Document, model: &ModelState, study: &FeaStudy) -> Option<String> {
+    match SingleBodyBindings::from_metadata(&doc.metadata).key_for(study) {
+        Some(key) => resolve_body_key(doc, model, key),
+        None => Some(study.body.clone()),
+    }
+}
+
+/// The live body single-body `study` analyses among `live`: its bound placement when it has one,
+/// else the body its `body` names.
+#[must_use]
+pub fn single_body_entry<'a>(doc: &Document, live: &'a [LiveBodyEntry], study: &FeaStudy) -> Option<&'a LiveBodyEntry> {
+    match SingleBodyBindings::from_metadata(&doc.metadata).key_for(study) {
+        Some(key) => live.iter().find(|e| e.key == *key),
+        None => live.iter().find(|e| e.world_name == study.body),
+    }
+}
+
+/// The current world name of single-body `study`'s body in a serialized design (off the window
+/// thread). `Ok(Err(missing))` when its bound placement is gone: the study must not solve another
+/// copy that took its name.
+///
+/// # Errors
+/// The design JSON does not parse.
+pub fn resolve_single_body_from_json(doc_json: &str, study: &FeaStudy) -> Result<Result<String, MissingBody>, String> {
+    let doc = Document::from_json(doc_json).map_err(|e| format!("reading the design: {e}"))?;
+    let Some(key) = SingleBodyBindings::from_metadata(&doc.metadata).key_for(study).cloned() else {
+        return Ok(Ok(study.body.clone()));
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let live = list_live_bodies(&doc, &model.state());
+    Ok(resolve_in(&live, &key).ok_or(MissingBody { index: 0, label: study.body.clone(), key }))
 }

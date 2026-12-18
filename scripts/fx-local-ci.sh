@@ -9,7 +9,7 @@
 #   --worker-dir PATH        path to fea-worker checkout (default: ../fea-worker)
 #   --allow-unpinned-worker  allow fea-worker HEAD/worktree/binary rev mismatch against
 #                            crates/fx-engine-fea/fea-worker.rev (warning only)
-#   --skip-replay            skip dist/fea-review-verification/verify_fea_fixes.py
+#   --skip-replay            skip scripts/fx-fea-replay/verify_fea_fixes.py (explicit opt-out)
 #   --skip-smoke             skip scripts/bundle-fea-macos.sh --cli-smoke-only check
 #   --install-hook           install .git/hooks/pre-push calling scripts/fx-local-ci.sh --quick
 #                            and exit
@@ -547,8 +547,14 @@ step_build_cli() {
 }
 
 step_replay_harness() {
+  local harness="$ROOT/scripts/fx-fea-replay/verify_fea_fixes.py"
+  if [[ ! -f "$harness" ]]; then
+    echo "error: replay harness missing: $harness" >&2
+    echo "  It is tracked in git; restore it (git checkout -- scripts/fx-fea-replay) or pass --skip-replay." >&2
+    exit 1
+  fi
   local replay_json="$WORK_TMP/verify_fea_fixes.json"
-  python3 "$ROOT/dist/fea-review-verification/verify_fea_fixes.py" \
+  python3 "$harness" \
     --cli "$ROOT/target/debug/solidcraft-cli" \
     --solver "$WORKER_BIN" \
     --json-out "$replay_json"
@@ -601,10 +607,9 @@ run_step "Tests (fx-*, engine-app, ui-egui fx_fea_hook)" step_tests
 if [[ "$MODE" != "quick" ]]; then
   run_step "Build solidcraft-cli" step_build_cli
 
+  # A missing harness is a failure here (step_replay_harness exits 1), never a silent skip.
   if [[ "$SKIP_REPLAY" -eq 1 ]]; then
     record_skip "Replay harness (verify_fea_fixes.py)" "--skip-replay"
-  elif [[ ! -f "$ROOT/dist/fea-review-verification/verify_fea_fixes.py" ]]; then
-    record_skip "Replay harness (verify_fea_fixes.py)" "not present"
   else
     run_step "Replay harness (verify_fea_fixes.py)" step_replay_harness
   fi

@@ -326,22 +326,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .noundo()
         .contract(&EXPORT_VTU_CONTRACT)
-        .output(output_schema_for::<SimExportVtuResult>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.vtu; with all_frames a .pvd name, default <study>.pvd), volumetric? (volume mesh; not for a shell study), all_frames? (one .vtu per frame plus a .pvd; surface only), worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash, frames?, note? (a coarse CFD volume)"),
+        .output(output_schema_for::<SimOrJob<SimExportVtuResult>>)
+        .params("study_id, out_path? (default <cache>/exports/<study>.vtu; with all_frames a .pvd name, default <study>.pvd), volumetric? (volume mesh; not for a shell study), all_frames? (one .vtu per frame plus a .pvd; surface only), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm? (default: the study's last solve's), solve_hash? (refused unless the study still keys it), wait? (as sim.solve) -> path, bytes, volumetric, solve_hash, frames?, note? (a coarse CFD volume)"),
     CommandSpec::new(EXPORT_STL_CMD, "Export Topology STL", solidcraft_engine::checked!("sim.export.stl", run_export_stl))
         .icon("mesh_body")
         .read_only()
         .noundo()
         .contract(&EXPORT_STL_CONTRACT)
-        .output(output_schema_for::<SimExportStlResult>)
-        .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir? -> path, triangle_count, threshold, bytes, solve_hash (a closed binary STL in mm of the solid where density >= threshold)"),
+        .output(output_schema_for::<SimOrJob<SimExportStlResult>>)
+        .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, triangle_count, threshold, bytes, solve_hash (a closed binary STL in mm of the solid where density >= threshold)"),
     CommandSpec::new(REPORT_HTML_CMD, "Simulation HTML Report", solidcraft_engine::checked!("sim.report.html", run_report_html))
         .icon("drawing_parts_list")
         .read_only()
         .noundo()
         .contract(&REPORT_HTML_CONTRACT)
-        .output(output_schema_for::<SimReportHtmlResult>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir? -> path, bytes, solve_hash, safety_factor_withheld"),
+        .output(output_schema_for::<SimOrJob<SimReportHtmlResult>>)
+        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, bytes, solve_hash, safety_factor_withheld"),
     CommandSpec::new(SUGGEST_TIES_CMD, "Suggest Bonded Ties", solidcraft_engine::checked!("sim.ties.suggest", run_suggest_ties))
         .icon("contact_sets")
         .read_only()
@@ -424,6 +424,44 @@ fn write_workspace_data(cmd: &str, s: &mut Session, data: &FeaDocumentData) -> R
         s.doc_mut().metadata = next;
     }
     Ok(bytes.len())
+}
+
+/// Keep [`assembly::SINGLE_BODY_KEYS_METADATA_KEY`] in step with `data`: bindings of studies that
+/// are gone or multi-body are dropped, and `changed` (when given) is bound to the placement its
+/// `body` names now when `rebind` is set or it has no binding yet. A body name that matches no live
+/// body leaves the study unbound (it then binds by name, as an older study does).
+fn sync_single_body_bindings(cmd: &str, s: &mut Session, data: &FeaDocumentData, changed: Option<(&FeaStudy, bool)>) -> Result<()> {
+    let before = assembly::SingleBodyBindings::from_metadata(&s.doc.metadata);
+    let mut next = before.clone();
+    next.studies.retain(|id, _| data.studies.iter().any(|st| st.id == *id && !st.is_multibody()));
+    if let Some((study, rebind)) = changed
+        && !study.is_multibody()
+        && (rebind || next.key_for(study).is_none())
+    {
+        match assembly::key_for_world_name(&s.doc, &s.model.state(), &study.body) {
+            Some(key) => {
+                next.studies.insert(study.id.clone(), assembly::SingleBodyBinding { body: study.body.clone(), key });
+            }
+            None => {
+                next.studies.remove(&study.id);
+            }
+        }
+    }
+    let raw_present = s.doc.metadata.get(assembly::SINGLE_BODY_KEYS_METADATA_KEY).is_some();
+    if next == before && (raw_present || next.studies.is_empty()) {
+        return Ok(());
+    }
+    let mut metadata = s.doc.metadata.clone();
+    if next.studies.is_empty() {
+        metadata.remove(assembly::SINGLE_BODY_KEYS_METADATA_KEY);
+    } else {
+        let val = serde_json::to_value(&next).map_err(|e| EngineError::Internal(cmd.to_owned(), e.to_string()))?;
+        metadata.set(Owner::Design, assembly::SINGLE_BODY_KEYS_METADATA_KEY, val).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if metadata != s.doc.metadata {
+        s.doc_mut().metadata = metadata;
+    }
+    Ok(())
 }
 
 fn validate_non_empty_text(cmd: &str, field: &str, text: &str) -> Result<()> {
@@ -617,6 +655,7 @@ fn validate_loads(cmd: &str, loads: &[WireLoad], n_bodies: usize) -> Result<()> 
         validate_non_empty_text(cmd, "load.name", load.name())?;
         if load_faces(load).is_some() {
             validate_faces(cmd, "load.face_names", load.face_names(), load.face_refs(), n_bodies)?;
+            reject_repeated_load_faces(cmd, load)?;
         }
         match load {
             WireLoad::ForceOnFaces { force_n, .. } => {
@@ -691,6 +730,28 @@ fn validate_loads(cmd: &str, loads: &[WireLoad], n_bodies: usize) -> Result<()> 
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// One load may name a face once: the worker applies a load to each face it lists, so a face
+/// listed twice would silently get a different share of the load than the user meant. The faces are compared as the worker resolves them (`face_refs` when given,
+/// otherwise `face_names` on the first body). Separate loads may share a face.
+fn reject_repeated_load_faces(cmd: &str, load: &WireLoad) -> Result<()> {
+    let by_ref = !load.face_refs().is_empty();
+    let mut seen = std::collections::BTreeSet::new();
+    for face in load.resolved_face_refs() {
+        if seen.contains(&face) {
+            let which = if by_ref { format!("face `{}` of body #{}", face.face, face.body) } else { format!("face `{}`", face.face) };
+            return Err(bad(
+                cmd,
+                format!(
+                    "load `{}` lists {which} more than once; a load applies to each face it lists, so list every face once (to load a face twice, add a second load)",
+                    load.name()
+                ),
+            ));
+        }
+        seen.insert(face);
     }
     Ok(())
 }
@@ -1458,6 +1519,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
 
     data.studies.push(study.clone());
     let metadata_bytes = write_workspace_data(CREATE_CMD, s, &data)?;
+    sync_single_body_bindings(CREATE_CMD, s, &data, Some((&study, true)))?;
     reply(CREATE_CMD, SimStudyCreateResult { study, study_count: data.studies.len(), metadata_bytes, param_warnings: Vec::new() })
 }
 
@@ -1473,6 +1535,15 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         updated.name = name.trim().to_owned();
     }
     let params_body_missing = params.body.is_none();
+    // A single-body study moves to the placement its `body` names only when the update picks a
+    // body: a different name, or its own name again once its placement is gone (the refusal's
+    // hint). Sending the stored name back unchanged (a client writing the whole study) keeps the
+    // placement it is bound to, even after copies are renamed or reordered.
+    let rebind = params.bodies.is_some()
+        || params
+            .body
+            .as_deref()
+            .is_some_and(|body| body.trim() != updated.body || assembly::single_body_world_name(&s.doc, &s.model.state(), &updated).is_none());
     if let Some(body) = params.body {
         updated.body = body.trim().to_owned();
     }
@@ -1533,6 +1604,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = updated.clone();
     }
     let metadata_bytes = write_workspace_data(UPDATE_CMD, s, &data)?;
+    sync_single_body_bindings(UPDATE_CMD, s, &data, Some((&updated, rebind)))?;
     reply(UPDATE_CMD, SimStudyUpdateResult { study: updated, metadata_bytes, param_warnings: Vec::new() })
 }
 
@@ -1546,6 +1618,7 @@ fn run_study_delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(DELETE_CMD, format!("no study `{}`", params.id)));
     }
     let _ = write_workspace_data(DELETE_CMD, s, &data)?;
+    sync_single_body_bindings(DELETE_CMD, s, &data, None)?;
     reply(DELETE_CMD, SimStudyDeleteResult { deleted: params.id, remaining: data.studies.len(), param_warnings: Vec::new() })
 }
 
@@ -1749,6 +1822,8 @@ impl PreparedBody {
 enum BodyLoadFailure {
     /// A body (or a multi-body study's body key) is gone from the design.
     Missing(String),
+    /// The placement a single-body study is bound to is gone (another copy may have its name).
+    PlacementGone(String),
     /// The design could not be read or meshed for analysis.
     Error(String),
 }
@@ -1768,7 +1843,15 @@ pub fn body_solved_material(study: &FeaStudy, body: &FeaStudyBody, cad: Option<W
 /// The current world name of every body `study` analyses, in order (one for a single-body study).
 fn study_world_names(doc_json: &str, study: &FeaStudy) -> std::result::Result<Vec<String>, BodyLoadFailure> {
     if !study.is_multibody() {
-        return Ok(vec![study.body.clone()]);
+        // A study bound to a placement solves that placement or nothing: never a copy that took
+        // its name after it was deleted.
+        return match assembly::resolve_single_body_from_json(doc_json, study).map_err(BodyLoadFailure::Error)? {
+            Ok(name) => Ok(vec![name]),
+            Err(missing) => Err(BodyLoadFailure::PlacementGone(format!(
+                "{}: the study is bound to that placement and will not solve another copy of the part in its place",
+                missing.describe()
+            ))),
+        };
     }
     let live = assembly::list_live_bodies_from_json(doc_json).map_err(BodyLoadFailure::Error)?;
     assembly::resolve_study_bodies(&live, study).map_err(|missing| {
@@ -1944,7 +2027,7 @@ fn normalize_safety_summary(summary: &mut fx_fea_types::WireResultSummary, analy
 pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance, worker_bin: Option<&str>, cache_dir: Option<&str>) -> CheckOutcome {
     let bodies = match load_study_bodies(doc_json, study, tolerance) {
         Ok(b) => b,
-        Err(BodyLoadFailure::Missing(_)) => return CheckOutcome::BrokenBody,
+        Err(BodyLoadFailure::Missing(_) | BodyLoadFailure::PlacementGone(_)) => return CheckOutcome::BrokenBody,
         Err(BodyLoadFailure::Error(e)) => return CheckOutcome::Error(e),
     };
     let faces: Vec<BTreeMap<&str, bool>> = bodies.iter().map(PreparedBody::face_map).collect();
@@ -1968,9 +2051,12 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     if fingerprint.is_some()
         && let Some((mut summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir)
     {
+        let names: Vec<String> = bodies.iter().map(|b| b.adapted.body_name.clone()).collect();
+        // Per-body summaries exist only for multi-body jobs, whose wire body ids are these names.
+        let body_ids: &[String] = if study.is_multibody() { &names } else { &[] };
+        worker::relabel_cached_summary(&mut summary, &study.id, body_ids);
         require_complete_strength(&mut summary, study, bodies.iter());
         add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
-        let names: Vec<String> = bodies.into_iter().map(|b| b.adapted.body_name).collect();
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
             volume_field,
@@ -2016,6 +2102,11 @@ pub(crate) fn prepare_study(
         BodyLoadFailure::Missing(message) if study.is_multibody() => {
             invalid_input(message, Some(&study.name), "Remove the missing body from the study (and its ties, supports and loads) or pick it again")
         }
+        BodyLoadFailure::PlacementGone(message) => invalid_input(
+            message,
+            Some(&study.name),
+            "Select the body again (`sim.study.update` with `body`, or tick it in the Simulation panel's Bodies list), then check the supports and loads",
+        ),
         BodyLoadFailure::Missing(message) | BodyLoadFailure::Error(message) => SolveFailure::plain(message),
     })?;
     let inferred_face_warnings = check_body_bindings(study, &bodies)?;
@@ -2434,6 +2525,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     if !jobs::resolve_wait(params.wait) {
         let study_id = study.id.clone();
         let (worker_bin, cache_dir, bypass_cache) = (params.worker_bin, params.cache_dir, params.bypass_cache);
+        let session_uid = s.uid;
         return start_job(SOLVE_CMD, &study_id, move |cancel, progress| {
             let completed = run_study_pipeline(
                 &doc_json,
@@ -2446,6 +2538,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(progress),
             )
             .map_err(|fail| fail.to_string())?;
+            remember_solve_tolerance(session_uid, &study.id, tolerance);
             let reply = serde_json::to_value(solve_result(&completed)).map_err(|e| e.to_string())?;
             Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(completed)) })
         });
@@ -2453,6 +2546,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
     let completed =
         run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
             .map_err(|fail| solve_error(SOLVE_CMD, &fail))?;
+    remember_solve_tolerance(s.uid, &study.id, tolerance);
     reply(SOLVE_CMD, solve_result(&completed))
 }
 
@@ -2517,7 +2611,7 @@ fn run_cancel(_s: &mut Session, p: &Value) -> Result<Value> {
 fn no_job(job_id: Option<&str>) -> String {
     match job_id {
         Some(id) => format!("no simulation job `{id}` (jobs end with the app; the oldest finished ones are forgotten)"),
-        None => "no simulation job has started: run sim.solve, sim.converge, sim.sweep or sim.optimize with `wait: false`".to_owned(),
+        None => "no simulation job has started: run sim.solve, sim.converge, sim.sweep, sim.optimize, sim.export.vtu, sim.export.stl or sim.report.html with `wait: false`".to_owned(),
     }
 }
 
@@ -2635,7 +2729,9 @@ pub fn suggest_study_ties(
         ));
     }
     let bodies = load_study_bodies(doc_json, study, tolerance).map_err(|e| match e {
-        BodyLoadFailure::Missing(message) => invalid_input(message, Some(&study.name), "Remove the missing body from the study or pick it again"),
+        BodyLoadFailure::Missing(message) | BodyLoadFailure::PlacementGone(message) => {
+            invalid_input(message, Some(&study.name), "Remove the missing body from the study or pick it again")
+        }
         BodyLoadFailure::Error(message) => SolveFailure::plain(message),
     })?;
     let request =
@@ -2665,6 +2761,150 @@ fn run_suggest_ties(s: &mut Session, p: &Value) -> Result<Value> {
     reply(SUGGEST_TIES_CMD, SimTiesSuggestResult { study_id: study.id, suggestions, param_warnings: Vec::new() })
 }
 
+/// How many (document, study) solve tolerances are remembered; the oldest go first.
+const MAX_REMEMBERED_SOLVES: usize = 256;
+
+/// The chord tolerance each study was last solved with, per open document ([`Session::uid`]). The
+/// tolerance keys a result (it changes the geometry the worker meshes) but is not part of the
+/// stored study, so exports and reports read it here to find that same result again instead of
+/// solving once more with the standard tolerance.
+static LAST_SOLVE_TOLERANCE: std::sync::Mutex<Vec<((u64, String), Tolerance)>> = std::sync::Mutex::new(Vec::new());
+
+/// Remember that study `study_id` of document `session_uid` was solved with `tolerance` (a
+/// `sim.solve`, or the Simulation panel's solve): its exports and reports read with it.
+pub fn remember_solve_tolerance(session_uid: u64, study_id: &str, tolerance: Tolerance) {
+    let mut last = LAST_SOLVE_TOLERANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    last.retain(|((uid, id), _)| !(*uid == session_uid && id == study_id));
+    if last.len() >= MAX_REMEMBERED_SOLVES {
+        last.remove(0);
+    }
+    last.push(((session_uid, study_id.to_owned()), tolerance));
+}
+
+/// The tolerance study `study_id` of document `session_uid` was last solved with, if known.
+#[must_use]
+pub fn last_solve_tolerance(session_uid: u64, study_id: &str) -> Option<Tolerance> {
+    let last = LAST_SOLVE_TOLERANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    last.iter().find(|((uid, id), _)| *uid == session_uid && id == study_id).map(|(_, t)| *t)
+}
+
+/// The tolerance a command reads a study's geometry with: the one it names (at most one of the
+/// two forms), else the one the study was last solved with in this document, else the standard one.
+fn command_tolerance(cmd: &str, session_uid: u64, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>) -> Result<Tolerance> {
+    match (relative, absolute_mm) {
+        (Some(_), Some(_)) => Err(bad(cmd, "specify at most one of `tolerance_relative` or `tolerance_absolute_mm`")),
+        (Some(rel), None) => Ok(Tolerance::Relative(rel)),
+        (None, Some(mm)) => Ok(Tolerance::Absolute(mm)),
+        (None, None) => Ok(last_solve_tolerance(session_uid, study_id).unwrap_or_else(default_exchange_tolerance)),
+    }
+}
+
+/// How a result is read for an export or a report: with which tolerance, and (when the caller
+/// names it) which solve it must be.
+#[derive(Debug, Clone)]
+struct ResultRead {
+    tolerance: Tolerance,
+    solve_hash: Option<String>,
+}
+
+impl ResultRead {
+    fn new(cmd: &str, s: &Session, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>, solve_hash: Option<String>) -> Result<Self> {
+        let tolerance = command_tolerance(cmd, s.uid, study_id, relative, absolute_mm)?;
+        if let Some(hash) = &solve_hash
+            && (hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(bad(cmd, "`solve_hash` must be the hexadecimal `solve_hash` a solve returned"));
+        }
+        Ok(Self { tolerance, solve_hash })
+    }
+
+    /// Read `study` from the design with this tolerance. When the caller named a solve, a study
+    /// that now keys another result is refused before anything is solved or written.
+    fn prepare(
+        &self,
+        doc_json: &str,
+        study: &FeaStudy,
+        worker_bin: Option<&str>,
+        cancel: Option<&CancelHandle>,
+    ) -> std::result::Result<PreparedStudy, SolveFailure> {
+        let prepared = prepare_study(doc_json, study, self.tolerance, worker_bin, cancel)?;
+        if let Some(expected) = self.solve_hash.as_deref() {
+            let actual = prepared.staleness(study).solve_hash;
+            if actual != expected {
+                return Err(invalid_input(
+                    format!(
+                        "study `{}` no longer keys the solve `{expected}`: read with {} it keys `{actual}`, so the study, the design, the tolerance or the worker changed since that solve",
+                        study.id,
+                        describe_tolerance(self.tolerance)
+                    ),
+                    Some(&study.name),
+                    "Pass the tolerance it was solved with (`tolerance_relative` or `tolerance_absolute_mm`), or solve again and export that solve",
+                ));
+            }
+        }
+        Ok(prepared)
+    }
+}
+
+/// A tolerance in words, for messages.
+fn describe_tolerance(tolerance: Tolerance) -> String {
+    match tolerance {
+        Tolerance::Relative(rel) => format!("relative tolerance {rel}"),
+        Tolerance::Absolute(mm) => format!("absolute tolerance {mm} mm"),
+        _ => "the tolerance given".to_owned(),
+    }
+}
+
+/// Why an export's or report's work failed: a solve, a refusal of the caller's input, or another
+/// failure (writing the file).
+enum ExportError {
+    Solve(SolveFailure),
+    Refused(String),
+    Failed(String),
+}
+
+impl From<SolveFailure> for ExportError {
+    fn from(fail: SolveFailure) -> Self {
+        Self::Solve(fail)
+    }
+}
+
+impl ExportError {
+    fn into_engine(self, cmd: &str) -> EngineError {
+        match self {
+            Self::Solve(fail) => solve_error(cmd, &fail),
+            Self::Refused(why) => bad(cmd, why),
+            Self::Failed(why) => EngineError::Other(why),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Solve(fail) => fail.to_string(),
+            Self::Refused(why) | Self::Failed(why) => why,
+        }
+    }
+}
+
+/// Run an export's or report's `work`: at once when the command waits, else as a background job
+/// ([`jobs`]) whose reply is the command's, so the desktop window never waits on a solve.
+fn run_or_start<R: serde::Serialize>(
+    cmd: &'static str,
+    study_id: &str,
+    wait: bool,
+    work: impl FnOnce(Option<&CancelHandle>, Option<&ProgressSlot>) -> std::result::Result<R, ExportError> + Send + 'static,
+) -> Result<Value> {
+    if wait {
+        let result = work(None, None).map_err(|e| e.into_engine(cmd))?;
+        return reply(cmd, result);
+    }
+    start_job(cmd, study_id, move |cancel, progress| {
+        let result = work(Some(cancel), Some(progress)).map_err(ExportError::into_message)?;
+        let reply = serde_json::to_value(result).map_err(|e| e.to_string())?;
+        Ok(jobs::JobDone { reply, completed: None })
+    })
+}
+
 fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimExportVtuParams = parse_params(EXPORT_VTU_CMD, p)?;
     if let Some(out) = &params.out_path {
@@ -2674,23 +2914,19 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EXPORT_VTU_CMD, "`all_frames` writes surface frames and a volume field keeps one frame: drop `volumetric` or `all_frames`"));
     }
     let study = stored_study(EXPORT_VTU_CMD, s, &params.study_id)?;
-    let cache_dir = params.cache_dir.as_deref();
+    if params.volumetric && export_vtu::is_shell_study(&study) {
+        return Err(bad(EXPORT_VTU_CMD, "A shell study has no volume mesh; export the surface .vtu instead"));
+    }
+    let read = ResultRead::new(EXPORT_VTU_CMD, s, &study.id, params.tolerance_relative, params.tolerance_absolute_mm, params.solve_hash.clone())?;
     let doc_json = s.doc.to_json();
-    if params.all_frames {
-        let series = export_vtu::export_study_vtu_series(
-            &doc_json,
-            &study,
-            default_exchange_tolerance(),
-            params.worker_bin.as_deref(),
-            cache_dir,
-            params.out_path.as_deref().map(std::path::Path::new),
-            None,
-            None,
-        )
-        .map_err(|fail| solve_error(EXPORT_VTU_CMD, &fail))?;
-        return reply(
-            EXPORT_VTU_CMD,
-            SimExportVtuResult {
+    let study_id = study.id.clone();
+    run_or_start(EXPORT_VTU_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
+        let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
+        let out_path = params.out_path.as_deref().map(std::path::Path::new);
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        if params.all_frames {
+            let series = export_vtu::export_prepared_vtu_series(&prepared, &study, worker_bin, cache_dir, out_path, cancel, progress)?;
+            return Ok(SimExportVtuResult {
                 path: series.path.to_string_lossy().into_owned(),
                 bytes: series.bytes,
                 volumetric: false,
@@ -2698,24 +2934,10 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
                 frames: Some(series.frames),
                 note: None,
                 param_warnings: Vec::new(),
-            },
-        );
-    }
-    let export = export_vtu::export_study_vtu(
-        &doc_json,
-        &study,
-        default_exchange_tolerance(),
-        params.worker_bin.as_deref(),
-        cache_dir,
-        params.out_path.as_deref().map(std::path::Path::new),
-        params.volumetric,
-        None,
-        None,
-    )
-    .map_err(|fail| solve_error(EXPORT_VTU_CMD, &fail))?;
-    reply(
-        EXPORT_VTU_CMD,
-        SimExportVtuResult {
+            });
+        }
+        let export = export_vtu::export_prepared_vtu(&prepared, &study, worker_bin, cache_dir, out_path, params.volumetric, cancel, progress)?;
+        Ok(SimExportVtuResult {
             path: export.path.to_string_lossy().into_owned(),
             bytes: export.bytes,
             volumetric: export.volumetric,
@@ -2723,8 +2945,8 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
             frames: None,
             note: export.note,
             param_warnings: Vec::new(),
-        },
-    )
+        })
+    })
 }
 
 fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2750,30 +2972,29 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    let cache_dir = params.cache_dir.as_deref();
+    let read = ResultRead::new(EXPORT_STL_CMD, s, &study.id, params.tolerance_relative, params.tolerance_absolute_mm, params.solve_hash.clone())?;
     let doc_json = s.doc.to_json();
-    let worker_bin = params.worker_bin.as_deref();
-    let prepared =
-        prepare_study(&doc_json, &study, default_exchange_tolerance(), worker_bin, None).map_err(|fail| solve_error(EXPORT_STL_CMD, &fail))?;
-    let done =
-        solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, None, None).map_err(|fail| solve_error(EXPORT_STL_CMD, &fail))?;
-    let volume = done.volume_field.as_ref().ok_or_else(|| {
-        bad(EXPORT_STL_CMD, "these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker")
-    })?;
-    let (data, triangle_count) = export_iso::topology_stl_bytes(volume, threshold, &study.name).map_err(|e| bad(EXPORT_STL_CMD, e))?;
-    let path = exports::publish(cache_dir, params.out_path.as_deref().map(std::path::Path::new), &study.id, &done.staleness.solve_hash, "stl", &data)
-        .map_err(|e| bad(EXPORT_STL_CMD, e))?;
-    reply(
-        EXPORT_STL_CMD,
-        SimExportStlResult {
+    let study_id = study.id.clone();
+    run_or_start(EXPORT_STL_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
+        let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        let done = solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, cancel, progress)?;
+        let volume = done.volume_field.as_ref().ok_or_else(|| {
+            ExportError::Refused("these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker".into())
+        })?;
+        let (data, triangle_count) = export_iso::topology_stl_bytes(volume, threshold, &study.name).map_err(ExportError::Refused)?;
+        let path =
+            exports::publish(cache_dir, params.out_path.as_deref().map(std::path::Path::new), &study.id, &done.staleness.solve_hash, "stl", &data)
+                .map_err(ExportError::Refused)?;
+        Ok(SimExportStlResult {
             path: path.to_string_lossy().into_owned(),
             triangle_count,
             threshold,
             bytes: data.len(),
             solve_hash: done.staleness.solve_hash,
             param_warnings: Vec::new(),
-        },
-    )
+        })
+    })
 }
 
 /// Read a PNG screenshot to embed: at most [`report_html::MAX_SCREENSHOT_BYTES`], PNG signature.
@@ -2804,51 +3025,50 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(REPORT_HTML_CMD, format!("`include_convergence`: {refusal}")));
     }
     let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
-    let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-
+    let read = ResultRead::new(REPORT_HTML_CMD, s, &study.id, params.tolerance_relative, params.tolerance_absolute_mm, params.solve_hash.clone())?;
     let doc_json = s.doc.to_json();
-    let failed = |fail: SolveFailure| solve_error(REPORT_HTML_CMD, &fail);
-    let prepared = prepare_study(&doc_json, &study, default_exchange_tolerance(), worker_bin, None).map_err(failed)?;
-    let (completed, convergence) = if params.include_convergence {
-        let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, None, None).map_err(failed)?;
-        (fine, Some(report))
-    } else {
-        (solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, None, None).map_err(failed)?, None)
-    };
-    let body_materials = if study.is_multibody() { prepared.body_materials() } else { Vec::new() };
-    let input = report_html::HtmlReportInput {
-        solidcraft_version: SOLIDCRAFT_VERSION,
-        worker_info: prepared.worker_info.as_ref(),
-        study: &study,
-        material: &prepared.primary.material,
-        material_from_cad: prepared.primary.material_from_cad,
-        completed: &completed,
-        body_materials: &body_materials,
-        convergence: convergence.as_ref(),
-        screenshot_png: screenshot.as_deref(),
-    };
-    let safety_factor_withheld = report_html::safety_factor_withheld(&input);
-    let html = report_html::render_html_report(&input);
-    let bytes = html.len();
-    let path = exports::publish(
-        cache_dir,
-        params.out_path.as_deref().map(std::path::Path::new),
-        &study.id,
-        &completed.staleness.solve_hash,
-        "html",
-        html.as_bytes(),
-    )
-    .map_err(|e| EngineError::Other(format!("{REPORT_HTML_CMD}: {e}")))?;
-    reply(
-        REPORT_HTML_CMD,
-        SimReportHtmlResult {
+    let study_id = study.id.clone();
+    run_or_start(REPORT_HTML_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
+        let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
+        let prepared = read.prepare(&doc_json, &study, worker_bin, cancel)?;
+        let (completed, convergence) = if params.include_convergence {
+            let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, cancel, progress)?;
+            (fine, Some(report))
+        } else {
+            (solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, cancel, progress)?, None)
+        };
+        let body_materials = if study.is_multibody() { prepared.body_materials() } else { Vec::new() };
+        let input = report_html::HtmlReportInput {
+            solidcraft_version: SOLIDCRAFT_VERSION,
+            worker_info: prepared.worker_info.as_ref(),
+            study: &study,
+            material: &prepared.primary.material,
+            material_from_cad: prepared.primary.material_from_cad,
+            completed: &completed,
+            body_materials: &body_materials,
+            convergence: convergence.as_ref(),
+            screenshot_png: screenshot.as_deref(),
+        };
+        let safety_factor_withheld = report_html::safety_factor_withheld(&input);
+        let html = report_html::render_html_report(&input);
+        let bytes = html.len();
+        let path = exports::publish(
+            cache_dir,
+            params.out_path.as_deref().map(std::path::Path::new),
+            &study.id,
+            &completed.staleness.solve_hash,
+            "html",
+            html.as_bytes(),
+        )
+        .map_err(|e| ExportError::Failed(format!("{REPORT_HTML_CMD}: {e}")))?;
+        Ok(SimReportHtmlResult {
             path: path.to_string_lossy().into_owned(),
             bytes,
             solve_hash: completed.staleness.solve_hash,
             safety_factor_withheld,
             param_warnings: Vec::new(),
-        },
-    )
+        })
+    })
 }
 
 #[cfg(test)]
@@ -3033,6 +3253,21 @@ mod tests {
             assert!(s.execute("sim.study.update", &params).is_err(), "accepted hostile update {patch}");
         }
         assert_eq!(studies(&s).into_iter().next().unwrap(), st, "refused updates leave the study unchanged");
+
+        // B2: one load lists a face once, at create and at update; separate loads may share it.
+        let twice = json!([{"kind": "force_on_faces", "name": "Push", "face_names": ["F1:+x", "F1:-y", "F1:+x"], "force_n": [10, 0, 0]}]);
+        let err = s.execute("sim.study.update", &json!({"id": "full", "loads": twice})).unwrap_err().to_string();
+        assert!(err.contains("load `Push` lists face `F1:+x` more than once"), "{err}");
+        let err = s.execute("sim.study.create", &json!({"id": "dup", "name": "Dup", "body": "Bar", "loads": twice})).unwrap_err().to_string();
+        assert!(err.contains("more than once"), "{err}");
+        assert!(studies(&s).iter().all(|x| x.id != "dup"), "a refused create stores nothing");
+        assert_eq!(studies(&s).into_iter().next().unwrap(), st);
+        let shared = json!([
+            {"kind": "force_on_faces", "name": "Push", "face_names": ["F1:+x"], "force_n": [10, 0, 0]},
+            {"kind": "pressure", "name": "Squeeze", "face_names": ["F1:+x"], "pressure_pa": 1000.0}
+        ]);
+        s.execute("sim.study.update", &json!({"id": "full", "loads": shared})).unwrap();
+        assert_eq!(studies(&s).into_iter().next().unwrap().loads.len(), 2, "two loads may share a face");
     }
 
     const NO_WORKER: &str = "/nonexistent/fx-fea-unit/fea-worker";
@@ -3271,6 +3506,16 @@ mod tests {
         let names = |s: &Session| study_world_names(&s.doc.to_json(), &study);
         assert!(matches!(names(&s), Ok(n) if n == ["Block", "Block (Part:2)"]));
 
+        // Single-body studies on each copy are bound to their placement, not to the world name.
+        for (id, body) in [("solo1", "Block"), ("solo2", "Block (Part:2)")] {
+            s.execute("sim.study.create", &json!({"id": id, "name": id, "body": body})).unwrap();
+        }
+        let solo = |s: &Session, id: &str| studies(s).into_iter().find(|st| st.id == id).unwrap();
+        let bindings = assembly::SingleBodyBindings::from_metadata(&s.doc.metadata);
+        assert_eq!(bindings.key_for(&solo(&s, "solo1")), Some(&k1));
+        assert_eq!(bindings.key_for(&solo(&s, "solo2")), Some(&k2));
+        let solo_names = |s: &Session, id: &str| study_world_names(&s.doc.to_json(), &solo(s, id));
+
         // Reorder the instances: world names may swap, keys do not.
         let before: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
         {
@@ -3303,6 +3548,53 @@ mod tests {
         assert_eq!(resolve_both(&s, &k2).as_deref(), Some("Block"), "Instance 2 resolves to its new world name");
         assert_eq!(resolve_both(&s, &k1), None, "deleted Instance 1 resolves to nothing");
         eprintln!("PROOF delete Instance 1: key {:?} -> `Block`, key {:?} -> None", k2.occurrence_path, k1.occurrence_path);
+
+        // A single-body study on the deleted copy refuses to solve the survivor, which now has
+        // its world name `Block` (the replay: an unchanged study silently solved the copy 40 mm
+        // away); the study on the survivor follows it to its new name.
+        assert!(matches!(solo_names(&s, "solo2"), Ok(n) if n == ["Block"]), "the surviving copy's study follows its placement");
+        match solo_names(&s, "solo1") {
+            Err(BodyLoadFailure::PlacementGone(message)) => {
+                assert!(message.contains("`Block`") && message.contains(&format!("instance path {first}")), "{message}");
+                assert!(message.contains("will not solve another copy"), "{message}");
+            }
+            _ => panic!("a deleted copy's single-body study must be refused, not moved to the surviving copy"),
+        }
+        assert!(matches!(
+            check_study_status(&s.doc.to_json(), &solo(&s, "solo1"), default_exchange_tolerance(), Some(NO_WORKER), None),
+            CheckOutcome::BrokenBody
+        ));
+        let err = s.execute("sim.solve", &json!({"study_id": "solo1", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("no longer exists") && err.contains("Select the body again"), "{err}");
+        // Writing a study back with its stored `body` unchanged keeps its placement: the
+        // survivor's study stays on it although its stored name is stale, and an update that
+        // picks no body leaves the deleted copy's study refused.
+        let stale = solo(&s, "solo2").body;
+        assert_eq!(stale, "Block (Part:2)");
+        s.execute("sim.study.update", &json!({"id": "solo2", "name": "solo2", "body": stale})).unwrap();
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&solo(&s, "solo2")), Some(&k2));
+        assert!(matches!(solo_names(&s, "solo2"), Ok(n) if n == ["Block"]));
+        s.execute("sim.study.update", &json!({"id": "solo1", "name": "solo1 renamed"})).unwrap();
+        assert!(matches!(solo_names(&s, "solo1"), Err(BodyLoadFailure::PlacementGone(_))));
+        // Selecting the body again binds the study to the placement it names now.
+        s.execute("sim.study.update", &json!({"id": "solo1", "body": "Block"})).unwrap();
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&solo(&s, "solo1")), Some(&k2));
+        assert!(matches!(solo_names(&s, "solo1"), Ok(n) if n == ["Block"]));
+        // A design saved before bindings existed (no binding key) still binds by name, and
+        // deleting a study drops its binding.
+        let mut legacy = s.doc.metadata.clone();
+        legacy.remove(assembly::SINGLE_BODY_KEYS_METADATA_KEY);
+        s.doc_mut().metadata = legacy;
+        assert!(matches!(solo_names(&s, "solo2"), Ok(n) if n == ["Block (Part:2)"]), "an unbound study binds by its body name");
+        s.execute("sim.study.update", &json!({"id": "solo2", "name": "Solo two"})).unwrap();
+        assert_eq!(
+            assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&solo(&s, "solo2")),
+            None,
+            "a body name matching no live body leaves the study unbound"
+        );
+        s.execute("sim.study.delete", &json!({"id": "solo1"})).unwrap();
+        s.execute("sim.study.delete", &json!({"id": "solo2"})).unwrap();
+        assert!(s.doc.metadata.get(assembly::SINGLE_BODY_KEYS_METADATA_KEY).is_none(), "no binding outlives its study");
 
         // The study reports the missing instance by name and path instead of solving the wrong body.
         match names(&s) {
@@ -3361,11 +3653,29 @@ mod tests {
             ("constraints", json!([{"kind": "fixed", "name": "Off", "face_refs": [{"body": 2, "face": "F3:-y"}]}])),
             ("constraints", json!([{"kind": "fixed", "name": "Nothing"}])),
             ("loads", json!([{"kind": "pressure", "name": "P", "face_refs": [{"body": 9, "face": "F3:+y"}], "pressure_pa": 1.0}])),
+            (
+                "loads",
+                json!([{"kind": "pressure", "name": "P", "face_refs": [{"body": 1, "face": "F3:+y"}, {"body": 1, "face": "F3:+y"}], "pressure_pa": 1.0}]),
+            ),
         ] {
             let res = s.execute("sim.study.update", &json!({"id": "pair", field: bad_value}));
             assert!(res.is_err(), "{field} = {bad_value} must be refused");
         }
         assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+
+        // B2: a repeated body-qualified face is named with its body; the same face name on two
+        // bodies is two faces, and two loads may share a face.
+        let twice =
+            json!([{"kind": "pressure", "name": "P", "face_refs": [{"body": 1, "face": "F3:+y"}, {"body": 1, "face": "F3:+y"}], "pressure_pa": 1.0}]);
+        let err = s.execute("sim.study.update", &json!({"id": "pair", "loads": twice})).unwrap_err().to_string();
+        assert!(err.contains("load `P` lists face `F3:+y` of body #1 more than once"), "{err}");
+        let both = json!([
+            {"kind": "pressure", "name": "P", "face_refs": [{"body": 0, "face": "F3:+y"}, {"body": 1, "face": "F3:+y"}], "pressure_pa": 1.0},
+            {"kind": "pressure", "name": "Q", "face_refs": [{"body": 1, "face": "F3:+y"}], "pressure_pa": 2.0}
+        ]);
+        s.execute("sim.study.update", &json!({"id": "pair", "loads": both})).unwrap();
+        s.execute("sim.study.update", &json!({"id": "pair", "loads": []})).unwrap();
+        assert_eq!(studies(&s)[0], study);
 
         // Ties need two bodies; removing the bodies needs removing the ties too.
         let res = s.execute("sim.study.update", &json!({"id": "pair", "bodies": []}));
@@ -5005,6 +5315,47 @@ mod tests {
         assert!(err.contains("job-unknown"), "{err}");
         assert!(s.execute("sim.cancel", &json!({"job_id": "job-unknown"})).is_err());
         assert!(s.execute("sim.status", &json!({"job_id": 3})).is_err(), "a job id is text");
+
+        // The exports and the report may solve too, so they start jobs the same way (G1); their
+        // parameters are still checked before any job starts.
+        let stl = s
+            .execute(EXPORT_STL_CMD, &json!({"study_id": "bar", "wait": false, "worker_bin": NO_WORKER, "cache_dir": cache}))
+            .unwrap_err()
+            .to_string();
+        assert!(stl.contains("not a topology optimization study"), "{stl}");
+        for (cmd, extra) in
+            [(EXPORT_VTU_CMD, json!({"out_path": format!("{cache}/bar.vtu")})), (REPORT_HTML_CMD, json!({"out_path": format!("{cache}/bar.html")}))]
+        {
+            let mut params = json!({"study_id": "bar", "wait": false, "worker_bin": NO_WORKER, "cache_dir": cache});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            let started = s.execute(cmd, &params).unwrap();
+            assert_eq!((started["status"].as_str(), started["command"].as_str()), (Some("running"), Some(cmd)), "{started}");
+            let job_id = started["job_id"].as_str().unwrap().to_owned();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let status = loop {
+                let status = s.execute("sim.status", &json!({"job_id": job_id})).unwrap();
+                if status["status"] != "running" || std::time::Instant::now() > until {
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert_eq!(status["status"], "failed", "{cmd}: {status}");
+            assert!(status["error"].as_str().is_some_and(|e| !e.is_empty()), "{cmd}: {status}");
+
+            for bad in [
+                json!({"tolerance_relative": 0.01, "tolerance_absolute_mm": 0.1}),
+                json!({"solve_hash": "not hex"}),
+                json!({"solve_hash": "a".repeat(129)}),
+            ] {
+                let mut params = params.clone();
+                if let (Some(params), Some(bad)) = (params.as_object_mut(), bad.as_object()) {
+                    params.extend(bad.clone());
+                }
+                assert!(s.execute(cmd, &params).is_err(), "{cmd} {bad}");
+            }
+        }
     }
 
     /// Without a window the long commands wait by default; a window makes them start jobs.
@@ -5012,8 +5363,8 @@ mod tests {
     fn only_a_window_makes_the_long_commands_start_jobs_by_default() {
         assert!(jobs::waits_by_default(), "tests run without a window");
         assert!(jobs::resolve_wait(None) && jobs::resolve_wait(Some(true)) && !jobs::resolve_wait(Some(false)));
-        // The four long commands all take `wait`; the reply schema allows both shapes.
-        for id in [SOLVE_CMD, CONVERGE_CMD, sweep::SWEEP_CMD, optimize::OPTIMIZE_CMD] {
+        // The long commands all take `wait`; the reply schema allows both shapes.
+        for id in [SOLVE_CMD, CONVERGE_CMD, sweep::SWEEP_CMD, optimize::OPTIMIZE_CMD, EXPORT_VTU_CMD, EXPORT_STL_CMD, REPORT_HTML_CMD] {
             let spec = COMMANDS.iter().find(|c| c.id == id).unwrap();
             assert!(spec.params.contains("wait?"), "{id}");
         }

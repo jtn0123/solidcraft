@@ -325,6 +325,43 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         // A conjugate heat transfer study's hottest point is in the solid.
         .or_else(|| summary.cfd.as_ref().and_then(|c| c.max_solid_temperature_c))
         .and_then(finite);
+    if let Some(why) = load_factor_mismatch(study, summary) {
+        // The load-dependent results are at another load than the other points': never rank
+        // them as the full load. The mass does not depend on the load, so it stays.
+        point.max_displacement_m = None;
+        point.max_von_mises_pa = None;
+        point.min_safety_factor = None;
+        point.error = Some(why);
+    }
+}
+
+/// Why a nonlinear static result is not comparable with results at the requested load: the
+/// load factor it reached is short of, or past, the one the study asked for (the end of the
+/// arc-length continuation, otherwise the full load, λ = 1), or it does not say which it reached.
+/// The tolerances are the worker's own (short by more than 1e-4, past by more than 1e-3, of
+/// `max(|target|, 1)`), and its warning, when it gave one, is carried along.
+pub(crate) fn load_factor_mismatch(study: &FeaStudy, summary: &WireResultSummary) -> Option<String> {
+    let WireAnalysisType::NonlinearStatic { arc_length, .. } = &study.analysis else {
+        return None;
+    };
+    let target = arc_length.as_ref().map_or(1.0, |a| a.max_load_factor);
+    let Some(reached) = summary.nonlinear.as_ref().map(|n| n.final_load_factor) else {
+        return Some("the nonlinear result does not report the load factor it reached, so it cannot be compared with the other designs".into());
+    };
+    let scale = target.abs().max(1.0);
+    let short = reached < target - 1e-4 * scale;
+    let past = reached > target + 1e-3 * scale;
+    if reached.is_finite() && !short && !past {
+        return None;
+    }
+    let how = if past { "went past" } else { "stopped short of" };
+    let mut why = format!(
+        "the nonlinear solve {how} the requested load: it reached load factor λ = {reached:.4} of λ = {target:.4}, so its displacement, stress and safety factor are not comparable with full-load designs"
+    );
+    if let Some(warning) = summary.warnings.iter().find(|w| w.contains("load factor")) {
+        why = format!("{why} (worker: {warning})");
+    }
+    Some(why)
 }
 
 /// Why the features that failed a parameter change failed, if any did.
@@ -843,6 +880,62 @@ mod tests {
         let mut point = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut point, &study, &prepared, &completed(thermal, &study));
         assert_eq!((point.max_temperature_c, point.max_displacement_m), (Some(85.0), None));
+
+        // B5: a nonlinear design solved short of (or past) the requested load is not ranked as
+        // the full load: its load-dependent metrics go, it carries why (with the worker's
+        // warning), and an optimisation scores it infeasible beside a full-load design.
+        study.analysis = WireAnalysisType::nonlinear_default();
+        let nonlinear_at = |lambda: f64, warning: Option<&str>| {
+            let mut sum = summary();
+            sum.nonlinear = serde_json::from_value(json!({"nonlinear_geometry": true, "converged_increments": 3, "total_iterations": 9,
+                "cutbacks": 1, "final_load_factor": lambda, "max_plastic_strain": 0.0, "history": []}))
+            .unwrap();
+            sum.warnings = warning.map(str::to_owned).into_iter().collect();
+            sum
+        };
+        let mut full = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut full, &study, &prepared, &completed(nonlinear_at(1.0 - 1e-9, None), &study));
+        assert_eq!(full.error, None, "{full:?}");
+        assert_eq!((full.max_displacement_m, full.max_von_mises_pa), (Some(2e-5), Some(3e7)));
+        let worker_note =
+            "The nonlinear solve reached load factor λ = 0.6500 of target λ = 1.0000 (65.0% of the load); the displayed results are at that load";
+        let mut partial = SweepPoint::new(110.0, "110 mm");
+        record_metrics(&mut partial, &study, &prepared, &completed(nonlinear_at(0.65, Some(worker_note)), &study));
+        let why = partial.error.clone().expect("a partial-load design is not comparable");
+        assert!(why.contains("stopped short of") && why.contains("λ = 0.6500 of λ = 1.0000") && why.contains(worker_note), "{why}");
+        assert_eq!((partial.max_displacement_m, partial.max_von_mises_pa, partial.min_safety_factor), (None, None, None));
+        assert_eq!(partial.mass_kg, full.mass_kg, "the mass does not depend on the load");
+        assert!(partial.solve_hash.is_some());
+        let mut past = SweepPoint::new(120.0, "120 mm");
+        record_metrics(&mut past, &study, &prepared, &completed(nonlinear_at(1.2, None), &study));
+        assert!(past.error.as_deref().is_some_and(|w| w.contains("went past")), "{past:?}");
+        let mut unknown = SweepPoint::new(130.0, "130 mm");
+        record_metrics(&mut unknown, &study, &prepared, &completed(summary(), &study));
+        assert!(unknown.error.is_some(), "a nonlinear result without its load factor is not comparable");
+        // An arc-length continuation is judged against its own end point.
+        study.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.1,
+            max_increments: 50,
+            line_search: false,
+            arc_length: Some(fx_fea_types::WireArcLength { spherical: true, max_load_factor: 2.0 }),
+            preload_loads: Vec::new(),
+        };
+        let mut arc = SweepPoint::new(140.0, "140 mm");
+        record_metrics(&mut arc, &study, &prepared, &completed(nonlinear_at(2.0, None), &study));
+        assert_eq!(arc.error, None);
+        let mut arc_short = SweepPoint::new(150.0, "150 mm");
+        record_metrics(&mut arc_short, &study, &prepared, &completed(nonlinear_at(1.0, None), &study));
+        assert!(arc_short.error.is_some(), "λ = 1 is short of an arc-length target of 2");
+        let scored = |p: &SweepPoint| {
+            let mut o = fx_fea_types::OptimizePoint::new(0, vec![p.value], vec![p.expression.clone()]);
+            (o.mass_kg, o.max_displacement_m, o.max_von_mises_pa, o.error) = (p.mass_kg, p.max_displacement_m, p.max_von_mises_pa, p.error.clone());
+            crate::optimize::score_point(&mut o, fx_fea_types::OptimizeObjective::MinimizeMass, &fx_fea_types::OptimizeConstraints::default());
+            o
+        };
+        let (full_o, partial_o) = (scored(&full), scored(&partial));
+        assert!(full_o.feasible && !partial_o.feasible, "{full_o:?} {partial_o:?}");
+        assert_eq!(crate::optimize::best_index(&[partial_o, full_o], false), Some(1), "the full-load design ranks first");
 
         // No density: no mass.
         let mut light = prepared;
