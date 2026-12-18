@@ -60,6 +60,7 @@ ALLOWED_PREFIXES=(
   "crates/fx-"
   "assets/locales/pending/fx-"
   "docs/fx-"
+  "scripts/fx-"
   "skills/solidcraft-fea/"
 )
 

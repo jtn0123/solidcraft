@@ -1,0 +1,628 @@
+#!/usr/bin/env bash
+# Local macOS CI runner for the SolidCraft FEA fork.
+#
+# Usage: scripts/fx-local-ci.sh [OPTIONS]
+#   --quick                  skip solidcraft-cli build, replay harness, and CLI smoke check
+#   --full                   default checks plus solidcraft-ui-egui lib clippy and full
+#                            SolidCraft-FEA.app bundle (dist/SolidCraft-FEA/SolidCraft-FEA.app)
+#   --jobs N                 Cargo build/test parallelism (default: 4)
+#   --worker-dir PATH        path to fea-worker checkout (default: ../fea-worker)
+#   --allow-unpinned-worker  allow fea-worker HEAD/worktree/binary rev mismatch against
+#                            crates/fx-engine-fea/fea-worker.rev (warning only)
+#   --skip-replay            skip dist/fea-review-verification/verify_fea_fixes.py
+#   --skip-smoke             skip scripts/bundle-fea-macos.sh --cli-smoke-only check
+#   --install-hook           install .git/hooks/pre-push calling scripts/fx-local-ci.sh --quick
+#                            and exit
+#   -h, --help               show this help message and exit
+set -euo pipefail
+
+ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
+MODE="default"
+JOBS="4"
+WORKER_DIR_ARG=""
+ALLOW_UNPINNED_WORKER=0
+SKIP_REPLAY=0
+SKIP_SMOKE=0
+INSTALL_HOOK=0
+
+WORK_TMP=""
+TOTAL_START=$SECONDS
+STEP_NAMES=()
+STEP_STATUSES=()
+STEP_DURATIONS=()
+CURRENT_STEP=""
+CURRENT_STEP_START=0
+SUMMARY_PRINTED=0
+
+usage() {
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+canon_dir() {
+  (cd -P "$1" && pwd)
+}
+
+print_summary() {
+  local total_elapsed=$((SECONDS - TOTAL_START))
+  local i count="${#STEP_NAMES[@]}"
+  SUMMARY_PRINTED=1
+  echo ""
+  echo "================ SolidCraft FEA Local CI Summary ================"
+  printf "%-6s %7s  %s\n" "STATUS" "TIME" "STEP"
+  printf "%-6s %7s  %s\n" "------" "-------" "----"
+  i=0
+  while [[ "$i" -lt "$count" ]]; do
+    printf "%-6s %6ss  %s\n" "${STEP_STATUSES[$i]}" "${STEP_DURATIONS[$i]}" "${STEP_NAMES[$i]}"
+    i=$((i + 1))
+  done
+  printf "%-6s %7s  %s\n" "------" "-------" "----"
+  printf "%-6s %6ss  %s\n" "TOTAL" "$total_elapsed" "mode=$MODE jobs=$JOBS"
+  echo "================================================================="
+}
+
+on_exit() {
+  local rc=$?
+  if [[ -n "${WORK_TMP:-}" && -d "$WORK_TMP" ]]; then
+    rm -rf "$WORK_TMP"
+  fi
+  if [[ "$SUMMARY_PRINTED" -eq 0 && ( "${#STEP_NAMES[@]}" -gt 0 || -n "$CURRENT_STEP" ) ]]; then
+    if [[ "$rc" -ne 0 && -n "$CURRENT_STEP" ]]; then
+      STEP_NAMES+=("$CURRENT_STEP")
+      STEP_STATUSES+=("FAIL")
+      STEP_DURATIONS+=("$((SECONDS - CURRENT_STEP_START))")
+    fi
+    print_summary
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
+record_skip() {
+  local label="$1" reason="$2"
+  echo "==> SKIP: $label ($reason)"
+  STEP_NAMES+=("$label ($reason)")
+  STEP_STATUSES+=("SKIP")
+  STEP_DURATIONS+=("0")
+}
+
+run_step() {
+  local label="$1" fn="$2"
+  local step_num=$(( ${#STEP_NAMES[@]} + 1 ))
+  echo ""
+  echo "==> [$step_num] $label"
+  CURRENT_STEP="$label"
+  CURRENT_STEP_START=$SECONDS
+  "$fn"
+  local elapsed=$((SECONDS - CURRENT_STEP_START))
+  CURRENT_STEP=""
+  STEP_NAMES+=("$label")
+  STEP_STATUSES+=("PASS")
+  STEP_DURATIONS+=("$elapsed")
+  echo "    done (${elapsed}s)"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick)
+      if [[ "$MODE" == "full" ]]; then
+        echo "error: --quick and --full cannot be combined" >&2
+        exit 2
+      fi
+      MODE="quick"
+      shift
+      ;;
+    --full)
+      if [[ "$MODE" == "quick" ]]; then
+        echo "error: --quick and --full cannot be combined" >&2
+        exit 2
+      fi
+      MODE="full"
+      shift
+      ;;
+    --jobs)
+      JOBS="${2:?--jobs requires a positive integer}"
+      shift 2
+      ;;
+    --worker-dir)
+      WORKER_DIR_ARG="${2:?--worker-dir requires a directory path}"
+      shift 2
+      ;;
+    --allow-unpinned-worker)
+      ALLOW_UNPINNED_WORKER=1
+      shift
+      ;;
+    --skip-replay)
+      SKIP_REPLAY=1
+      shift
+      ;;
+    --skip-smoke)
+      SKIP_SMOKE=1
+      shift
+      ;;
+    --install-hook)
+      INSTALL_HOOK=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option '$1' (run with --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --jobs must be a positive integer, got '$JOBS'" >&2
+  exit 2
+fi
+
+install_pre_push_hook() {
+  local hook_path hook_dir marker
+  marker="# installed-by: scripts/fx-local-ci.sh"
+  hook_path="$(git -C "$ROOT" rev-parse --git-path hooks/pre-push)"
+  if [[ "$hook_path" != /* ]]; then
+    hook_path="$ROOT/$hook_path"
+  fi
+  hook_dir="$(dirname "$hook_path")"
+  mkdir -p "$hook_dir"
+
+  if [[ -e "$hook_path" ]] && ! /usr/bin/grep -qF "$marker" "$hook_path" 2>/dev/null; then
+    echo "error: refusing to overwrite existing pre-push hook not managed by fx-local-ci.sh: $hook_path" >&2
+    echo "  Remove or back up '$hook_path' first, or call scripts/fx-local-ci.sh --quick from it manually." >&2
+    exit 1
+  fi
+
+  cat >"$hook_path" <<'HOOK'
+#!/usr/bin/env bash
+# installed-by: scripts/fx-local-ci.sh
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+exec "$ROOT/scripts/fx-local-ci.sh" --quick
+HOOK
+  chmod 755 "$hook_path"
+  echo "Installed pre-push hook: $hook_path (runs scripts/fx-local-ci.sh --quick)"
+}
+
+if [[ "$INSTALL_HOOK" -eq 1 ]]; then
+  install_pre_push_hook
+  exit 0
+fi
+
+if [[ -n "$WORKER_DIR_ARG" ]]; then
+  if [[ ! -d "$WORKER_DIR_ARG" ]]; then
+    echo "error: --worker-dir does not exist: $WORKER_DIR_ARG" >&2
+    exit 1
+  fi
+  WORKER_DIR="$(canon_dir "$WORKER_DIR_ARG")"
+else
+  if [[ ! -d "$ROOT/../fea-worker" ]]; then
+    echo "error: default fea-worker checkout not found at $ROOT/../fea-worker (pass --worker-dir)" >&2
+    exit 1
+  fi
+  WORKER_DIR="$(canon_dir "$ROOT/../fea-worker")"
+fi
+WORKER_BIN="$WORKER_DIR/target/release/fea-worker"
+
+ALLOW_UNPINNED_FLAG=()
+if [[ "$ALLOW_UNPINNED_WORKER" -eq 1 ]]; then
+  ALLOW_UNPINNED_FLAG=(--allow-unpinned-worker)
+fi
+
+WORK_TMP="$(canon_dir "$(mktemp -d /tmp/solidcraft-fx-local-ci.XXXXXX)")"
+
+json_xml_root() {
+  local json="$1" key="$2" xml
+  xml="$(printf '%s' "$json" | /usr/bin/plutil -extract "$key" xml1 -o - - 2>/dev/null || true)"
+  if [[ -z "$xml" ]]; then
+    return 0
+  fi
+  printf '%s\n' "$xml" | /usr/bin/awk '/^<plist /{getline; print; exit}'
+}
+
+json_string() {
+  local json="$1" key="$2" root
+  root="$(json_xml_root "$json" "$key")"
+  case "$root" in
+    "<string>"*) ;;
+    *) return 0 ;;
+  esac
+  printf '%s' "$json" | /usr/bin/plutil -extract "$key" raw -o - - 2>/dev/null || true
+}
+
+json_int() {
+  local json="$1" key="$2" root
+  root="$(json_xml_root "$json" "$key")"
+  printf '%s\n' "$root" | /usr/bin/sed -n 's/^<integer>\([-+]*[0-9][0-9]*\)<\/integer>$/\1/p'
+}
+
+step_seam_and_linters() {
+  (
+    cd "$ROOT"
+    ./scripts/check-seam-ledger.sh upstream/main
+  )
+
+  local fork_scripts=()
+  local s
+  for s in \
+    "$ROOT/scripts/check-seam-ledger.sh" \
+    "$ROOT/scripts/run-fea-dev.sh" \
+    "$ROOT/scripts/bundle-fea-macos.sh"; do
+    if [[ -f "$s" ]]; then
+      fork_scripts+=("$s")
+    fi
+  done
+  for s in "$ROOT"/scripts/fx-*.sh; do
+    if [[ -f "$s" ]]; then
+      fork_scripts+=("$s")
+    fi
+  done
+
+  if [[ "${#fork_scripts[@]}" -gt 0 ]]; then
+    echo "    bash -n on ${#fork_scripts[@]} fork script(s)"
+    for s in "${fork_scripts[@]}"; do
+      /bin/bash -n "$s"
+    done
+    if command -v shellcheck >/dev/null 2>&1; then
+      echo "    shellcheck on ${#fork_scripts[@]} fork script(s)"
+      shellcheck "${fork_scripts[@]}"
+    else
+      echo "    NOTE: shellcheck not found in PATH; skipping shellcheck"
+    fi
+  fi
+
+  local fx_workflows=()
+  local w
+  for w in "$ROOT"/.github/workflows/fx-*.yml; do
+    if [[ -f "$w" ]]; then
+      fx_workflows+=("$w")
+    fi
+  done
+  if [[ "${#fx_workflows[@]}" -gt 0 ]]; then
+    if command -v actionlint >/dev/null 2>&1; then
+      echo "    actionlint on ${#fx_workflows[@]} fork workflow(s)"
+      actionlint "${fx_workflows[@]}"
+    else
+      echo "    NOTE: actionlint not found in PATH; skipping actionlint"
+    fi
+  fi
+}
+
+step_worker_parity_and_fixtures() {
+  local pin_file="$ROOT/crates/fx-engine-fea/fea-worker.rev"
+  if [[ ! -f "$pin_file" ]]; then
+    echo "error: worker pin file missing: $pin_file" >&2
+    exit 1
+  fi
+  if [[ ! -f "$WORKER_DIR/Cargo.toml" ]]; then
+    echo "error: fea-worker Cargo.toml not found under $WORKER_DIR" >&2
+    exit 1
+  fi
+
+  local pin_lines pin_count pinned_rev
+  pin_lines="$(/usr/bin/grep -Ev '^[[:space:]]*(#|$)' "$pin_file" || true)"
+  pin_count="$(printf '%s\n' "$pin_lines" | /usr/bin/sed '/^$/d' | /usr/bin/wc -l | /usr/bin/tr -d '[:space:]')"
+  if [[ "$pin_count" != "1" ]]; then
+    echo "error: expected exactly 1 non-comment SHA line in $pin_file, found $pin_count" >&2
+    exit 1
+  fi
+  pinned_rev="$(printf '%s' "$pin_lines" | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if ! [[ "$pinned_rev" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: expected 40-char lowercase hex SHA in $pin_file, found '$pinned_rev'" >&2
+    exit 1
+  fi
+
+  local worker_git_rev worker_worktree worker_status
+  if [[ "$(git -C "$WORKER_DIR" rev-parse --is-inside-work-tree 2>/dev/null || true)" == "true" ]]; then
+    worker_git_rev="$(git -C "$WORKER_DIR" rev-parse --verify HEAD 2>/dev/null || echo unknown)"
+    if worker_status="$(git -C "$WORKER_DIR" status --porcelain 2>/dev/null)"; then
+      if [[ -n "$worker_status" ]]; then
+        worker_worktree="dirty"
+      else
+        worker_worktree="clean"
+      fi
+    else
+      worker_worktree="git-status-failed"
+    fi
+  else
+    worker_git_rev="not-a-git-repo"
+    worker_worktree="not-a-git-repo"
+  fi
+
+  if [[ ! -x "$WORKER_BIN" ]]; then
+    echo "error: release fea-worker binary missing or not executable: $WORKER_BIN" >&2
+    echo "  Build it with: cargo build --locked --release --manifest-path \"$WORKER_DIR/Cargo.toml\" --bin fea-worker" >&2
+    exit 1
+  fi
+
+  local app_protocol worker_err worker_info worker_proto worker_version worker_reported_rev worker_fc_rev
+  app_protocol="$(/usr/bin/sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);.*/\1/p' "$ROOT/crates/fx-fea-types/src/lib.rs" | /usr/bin/head -n 1)"
+  worker_err="$WORK_TMP/worker-version.err"
+  if ! worker_info="$("$WORKER_BIN" version --json 2>"$worker_err")"; then
+    echo "error: '$WORKER_BIN version --json' failed: $(cat "$worker_err")" >&2
+    exit 1
+  fi
+  worker_proto="$(json_int "$worker_info" protocol_version)"
+  worker_version="$(json_string "$worker_info" worker_version)"
+  worker_reported_rev="$(json_string "$worker_info" worker_git_rev)"
+  worker_fc_rev="$(json_string "$worker_info" fieldcraft_rev)"
+
+  if [[ -z "$app_protocol" || -z "$worker_proto" || -z "$worker_version" || -z "$worker_fc_rev" ]]; then
+    echo "error: could not parse worker version JSON: $worker_info" >&2
+    exit 1
+  fi
+  if [[ "$app_protocol" != "$worker_proto" ]]; then
+    echo "error: protocol mismatch: app speaks $app_protocol, worker speaks $worker_proto" >&2
+    exit 1
+  fi
+
+  echo "    pin:      $pinned_rev"
+  echo "    checkout: $worker_git_rev ($worker_worktree) [$WORKER_DIR]"
+  echo "    binary:   v$worker_version rev=${worker_reported_rev:-unknown} proto=$worker_proto fieldcraft=$worker_fc_rev"
+
+  local mismatches=()
+  if [[ "$worker_git_rev" != "$pinned_rev" ]]; then
+    mismatches+=("HEAD $worker_git_rev != pin $pinned_rev")
+  fi
+  if [[ "$worker_worktree" != "clean" ]]; then
+    mismatches+=("worktree is $worker_worktree")
+  fi
+  if ! [[ "$worker_reported_rev" =~ ^[0-9a-f]{8,40}$ ]]; then
+    mismatches+=("binary rev '${worker_reported_rev}' is not 8..40 lowercase hex chars")
+  else
+    local rev_len="${#worker_reported_rev}"
+    if [[ "${pinned_rev:0:$rev_len}" != "$worker_reported_rev" ]]; then
+      mismatches+=("binary rev '$worker_reported_rev' != pin $pinned_rev")
+    elif [[ "$worker_git_rev" =~ ^[0-9a-f]{40}$ && "${worker_git_rev:0:$rev_len}" != "$worker_reported_rev" ]]; then
+      mismatches+=("binary rev '$worker_reported_rev' != checkout $worker_git_rev")
+    fi
+  fi
+
+  if [[ "${#mismatches[@]}" -gt 0 ]]; then
+    local summary="${mismatches[0]}"
+    local m
+    if [[ "${#mismatches[@]}" -gt 1 ]]; then
+      for m in "${mismatches[@]:1}"; do
+        summary="${summary}; ${m}"
+      done
+    fi
+    if [[ "$ALLOW_UNPINNED_WORKER" -eq 0 ]]; then
+      echo "error: fea-worker pin parity failed ($summary)" >&2
+      echo "  Match pin: git -C \"$WORKER_DIR\" checkout \"$pinned_rev\" && cargo build --locked --release --manifest-path \"$WORKER_DIR/Cargo.toml\" --bin fea-worker" >&2
+      echo "  Or override locally with --allow-unpinned-worker." >&2
+      exit 1
+    fi
+    echo "    WARNING: --allow-unpinned-worker ($summary)" >&2
+  else
+    echo "    worker pin parity: OK"
+  fi
+
+  echo "    checking cross-repo wire fixtures"
+  diff -ru "$WORKER_DIR/crates/fx-sim-wire/tests/fixtures" "$ROOT/crates/fx-fea-types/tests/fixtures"
+  echo "    wire fixtures: identical"
+}
+
+step_repo_checks() {
+  (
+    cd "$ROOT"
+    cargo xtask layers
+    cargo xtask lists
+    cargo xtask licences --check
+    cargo xtask skills
+  )
+}
+
+is_in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+step_rustfmt_check() {
+  # Collect locally changed or unpushed FEA Rust files so we strictly fail on any
+  # formatting regression we introduce, while formatting each file individually via stdin
+  # (avoiding `rustfmt crates/fx-ui-fea/src/lib.rs` recursing into untouched `glyphs.rs`).
+  local ref_base=""
+  if git -C "$ROOT" rev-parse --verify -q '@{upstream}' >/dev/null 2>&1; then
+    ref_base='@{upstream}'
+  elif git -C "$ROOT" rev-parse --verify -q 'origin/main' >/dev/null 2>&1; then
+    ref_base='origin/main'
+  fi
+
+  local changed_raw
+  changed_raw="$(
+    {
+      if [[ -n "$ref_base" ]]; then
+        git -C "$ROOT" diff --name-only "$ref_base"..HEAD
+      fi
+      git -C "$ROOT" diff --name-only
+      git -C "$ROOT" diff --name-only --cached
+      git -C "$ROOT" ls-files --others --exclude-standard
+    } | /usr/bin/sed '/^$/d' | /usr/bin/sort -u
+  )"
+
+  local changed_rs=()
+  local f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      crates/fx-*/*.rs|crates/ui-egui/src/fx_fea_hook.rs)
+        if [[ -f "$ROOT/$f" ]]; then
+          changed_rs+=("$f")
+        fi
+        ;;
+    esac
+  done <<< "$changed_raw"
+
+  local all_fx_rs=()
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    all_fx_rs+=("$f")
+  done < <(cd "$ROOT" && find crates/fx-* -type f -name '*.rs' | /usr/bin/sort)
+
+  if is_in_list "crates/ui-egui/src/fx_fea_hook.rs" ${changed_rs[@]+"${changed_rs[@]}"}; then
+    all_fx_rs+=("crates/ui-egui/src/fx_fea_hook.rs")
+  fi
+
+  local fmt_out="$WORK_TMP/rustfmt.out"
+  local failed_changed=()
+  local drifted_untouched=()
+
+  for f in "${all_fx_rs[@]}"; do
+    if ! rustfmt --edition 2024 --config-path "$ROOT/rustfmt.toml" < "$ROOT/$f" > "$fmt_out"; then
+      echo "error: rustfmt failed on $f" >&2
+      exit 1
+    fi
+    if ! diff -q "$ROOT/$f" "$fmt_out" >/dev/null 2>&1; then
+      if is_in_list "$f" ${changed_rs[@]+"${changed_rs[@]}"}; then
+        failed_changed+=("$f")
+        diff -u --label "$f" --label "$f (rustfmt)" "$ROOT/$f" "$fmt_out" || true
+      else
+        drifted_untouched+=("$f")
+      fi
+    fi
+  done
+
+  if [[ "${#drifted_untouched[@]}" -gt 0 ]]; then
+    echo "    NOTE: ${#drifted_untouched[@]} untouched FEA file(s) have pre-existing rustfmt drift (not failing):"
+    for f in "${drifted_untouched[@]}"; do
+      echo "      - $f"
+    done
+  fi
+
+  if [[ "${#failed_changed[@]}" -gt 0 ]]; then
+    echo "error: ${#failed_changed[@]} modified FEA Rust file(s) failed rustfmt --edition 2024 check:" >&2
+    for f in "${failed_changed[@]}"; do
+      echo "  - $f" >&2
+    done
+    exit 1
+  fi
+
+  echo "    checked ${#all_fx_rs[@]} FEA Rust file(s) (${#changed_rs[@]} locally modified)"
+}
+
+step_clippy_fea() {
+  (
+    cd "$ROOT"
+    cargo clippy --locked --offline -j "$JOBS" \
+      -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea \
+      --all-targets -- -D warnings
+  )
+}
+
+step_wasm_check() {
+  (
+    cd "$ROOT"
+    cargo check --locked --offline -j "$JOBS" \
+      -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea \
+      --target wasm32-unknown-unknown
+  )
+}
+
+step_tests() {
+  (
+    cd "$ROOT"
+    export RUST_MIN_STACK=8388608
+    export FX_FEA_WORKER_BIN="$WORKER_BIN"
+    cargo test --locked --offline -j "$JOBS" \
+      -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app
+    cargo test --locked --offline -j "$JOBS" \
+      -p solidcraft-ui-egui --lib fx_fea_hook
+  )
+}
+
+step_build_cli() {
+  (
+    cd "$ROOT"
+    cargo build --locked --offline -j "$JOBS" -p solidcraft-cli
+  )
+}
+
+step_replay_harness() {
+  local replay_json="$WORK_TMP/verify_fea_fixes.json"
+  python3 "$ROOT/dist/fea-review-verification/verify_fea_fixes.py" \
+    --cli "$ROOT/target/debug/solidcraft-cli" \
+    --solver "$WORKER_BIN" \
+    --json-out "$replay_json"
+}
+
+step_cli_smoke() {
+  local tmp_out="$WORK_TMP/cli-smoke-out"
+  mkdir -p "$tmp_out"
+  (
+    cd "$ROOT"
+    ./scripts/bundle-fea-macos.sh \
+      --cli-smoke-only \
+      --worker-dir "$WORKER_DIR" \
+      --out "$tmp_out" \
+      --cli-bin "$ROOT/target/debug/solidcraft-cli" \
+      --worker-bin "$WORKER_BIN" \
+      --skip-self-test \
+      ${ALLOW_UNPINNED_FLAG[@]+"${ALLOW_UNPINNED_FLAG[@]}"}
+  )
+  rm -rf "$tmp_out"
+}
+
+step_clippy_ui_egui() {
+  (
+    cd "$ROOT"
+    cargo clippy --locked --offline -j "$JOBS" \
+      -p solidcraft-ui-egui --lib -- -D warnings
+  )
+}
+
+step_full_macos_bundle() {
+  (
+    cd "$ROOT"
+    ./scripts/bundle-fea-macos.sh \
+      --worker-dir "$WORKER_DIR" \
+      ${ALLOW_UNPINNED_FLAG[@]+"${ALLOW_UNPINNED_FLAG[@]}"}
+  )
+}
+
+echo "SolidCraft FEA local CI (mode=$MODE, jobs=$JOBS, worker=$WORKER_DIR)"
+
+run_step "Seam ledger & script/workflow linters" step_seam_and_linters
+run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
+run_step "Repo checks (layers, lists, licences, skills)" step_repo_checks
+run_step "Rustfmt check (FEA crates)" step_rustfmt_check
+run_step "Clippy (fx-* crates, all targets)" step_clippy_fea
+run_step "Wasm32 check (fx-* crates)" step_wasm_check
+run_step "Tests (fx-*, engine-app, ui-egui fx_fea_hook)" step_tests
+
+if [[ "$MODE" != "quick" ]]; then
+  run_step "Build solidcraft-cli" step_build_cli
+
+  if [[ "$SKIP_REPLAY" -eq 1 ]]; then
+    record_skip "Replay harness (verify_fea_fixes.py)" "--skip-replay"
+  elif [[ ! -f "$ROOT/dist/fea-review-verification/verify_fea_fixes.py" ]]; then
+    record_skip "Replay harness (verify_fea_fixes.py)" "not present"
+  else
+    run_step "Replay harness (verify_fea_fixes.py)" step_replay_harness
+  fi
+
+  if [[ "$SKIP_SMOKE" -eq 1 ]]; then
+    record_skip "macOS CLI bundle smoke" "--skip-smoke"
+  else
+    run_step "macOS CLI bundle smoke" step_cli_smoke
+  fi
+else
+  record_skip "Build solidcraft-cli" "--quick"
+  record_skip "Replay harness (verify_fea_fixes.py)" "--quick"
+  record_skip "macOS CLI bundle smoke" "--quick"
+fi
+
+if [[ "$MODE" == "full" ]]; then
+  run_step "Clippy (solidcraft-ui-egui --lib)" step_clippy_ui_egui
+  run_step "Full macOS SolidCraft-FEA.app bundle" step_full_macos_bundle
+fi
+
+print_summary

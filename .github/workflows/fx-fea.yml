@@ -106,7 +106,7 @@ jobs:
           # A file outside $1 changed.
           other() { grep -Evq "$1" "$RUNNER_TEMP/changed.txt" && echo true || echo false; }
           docs='\.md$|^docs/|^skills/|^\.agents/|^LICENSE'
-          fork='^crates/fx-|^\.github/workflows/fx-|^scripts/(check-seam-ledger|run-fea-dev|bundle-fea-macos)\.sh$|^assets/locales/pending/fx-|^attribution/pending/fx-'
+          fork='^crates/fx-|^\.github/workflows/fx-|^scripts/(check-seam-ledger|run-fea-dev|bundle-fea-macos|fx-[^/]+)\.sh$|^assets/locales/pending/fx-|^attribution/pending/fx-'
           global='^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/fx-fea\.yml)$|^\.cargo/'
 
           code=$(other "$docs")
@@ -144,6 +144,11 @@ jobs:
           bash -n scripts/check-seam-ledger.sh
           bash -n scripts/run-fea-dev.sh
           bash -n scripts/bundle-fea-macos.sh
+          for s in scripts/fx-*.sh; do
+            if [ -f "$s" ]; then
+              bash -n "$s"
+            fi
+          done
 
       # rust-toolchain.toml pins the channel, clippy and the wasm32 target; an upstream bump
       # moves this job with it.
