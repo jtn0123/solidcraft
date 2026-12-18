@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(ids("SOLVE"), (vec!["sim.solve", "sim.converge", "sim.ping"], 3));
         assert_eq!(ids("EXPORT"), (vec!["sim.report.html", "sim.export.vtu"], 2));
         assert_eq!(crate::workspace::SPECIALTY_TABS.last().map(|t| t.tab), Some("SIMULATE"));
-        assert_eq!(crate::workspace::tab_icon("SIMULATE"), "settings");
+        assert_eq!(crate::workspace::tab_icon("SIMULATE"), "iso_analysis");
         let label = |id| crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
         assert_eq!(
             ["sim.panel", "sim.study.create", "sim.study.list", "sim.solve", "sim.converge", "sim.ping", "sim.report.html", "sim.export.vtu"]

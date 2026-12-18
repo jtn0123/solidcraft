@@ -20,7 +20,7 @@ Studies live in the design; `fea-worker` solves them. Call `sim.*` via `call_com
 - `drop_test`: `drop_height_m`, `floor_normal`, `duration_s`.
 - `random_vibration`: `psd_table` `[[hz, g²/Hz]]`, `direction`; 1σ & 3σ frames.
 - `topology_opt`: `volume_fraction`, `penalty`, `preserve_bc_regions` (true), `symmetry_plane` (`x`/`y`/`z`), `crisp_edges` (true), `min_member_thickness_m` (0 = none). Single solid only.
-- `cfd_flow`: `mode` `external` (drag, lift) or `internal` (`inlet_faces`/`outlet_faces`), `flow_axis`, `inlet_velocity_m_s`; `thermal_coupling` + `solid_heat_power_w` for CHT (`fluid_conductivity_factor > 1` => indicative solid T only; `steady_converged: false` => unsettled). No supports/loads needed.
+- `cfd_flow`: `mode` `external` (drag, lift) or `internal` (`inlet_faces`/`outlet_faces`), `flow_axis`, `inlet_velocity_m_s`; `thermal_coupling` + `solid_heat_power_w` for CHT (real air conductivity; older results with `fluid_conductivity_factor > 1` => indicative solid T only; `steady_converged: false` => unsettled). No supports/loads needed.
 
 Extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`); `shell` (`thickness_m`, `face_names`, `offset`) for thin walls (`static`, `modal`): one skin (`offset` 0.5) or mid-surface, never both skins or all faces.
 
@@ -45,4 +45,4 @@ Extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`); `shell` (`thic
 | "Peak stress is the answer" | `sim.converge` first. |
 | "Steel is ~200 GPa" | CAD material or ask. |
 | "Topology layout is the part" | Export STL, remodel, re-solve `static`. |
-| "CHT temperature is validated" | Check `fluid_conductivity_factor` & `warnings` ([guide](../../docs/fx-fea-guide.md)). |
+| "CHT temperature is validated" | Laminar, steady, coarse-grid only; older `fluid_conductivity_factor > 1` results are indicative ([guide](../../docs/fx-fea-guide.md)). |

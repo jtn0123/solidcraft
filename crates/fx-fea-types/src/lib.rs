@@ -464,7 +464,7 @@ pub fn default_cfd_specific_heat() -> f64 {
 /// Default most pseudo-time steps of a CFD study.
 #[must_use]
 pub fn default_cfd_max_steps() -> u32 {
-    1500
+    10_000
 }
 
 /// Default CFD inlet temperature in degrees Celsius.
@@ -1660,18 +1660,20 @@ pub struct WireCfdSummary {
     /// residual. Absent from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<WireCfdConvergence>,
-    /// With heat (CHT): how many times the fluid's conductivity was raised so the grid carries
-    /// its heat free of over- and undershoot (absent when it was not raised). A raise thickens
-    /// the thermal boundary layer and so overstates the heat the air takes from the part: the
-    /// part's temperature rise above the inlet comes out too small, and the part temperatures
-    /// are indicative only.
+    /// With heat (CHT): how many times the fluid's conductivity was raised. New solves use the
+    /// real air conductivity and leave this `None`, so the field is absent from their output;
+    /// only results saved by older workers may carry a factor above 1. A raise thickens the
+    /// thermal boundary layer and so overstates the heat the air takes from the part: the part's
+    /// temperature rise above the inlet comes out too small, and those part temperatures are
+    /// indicative only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluid_conductivity_factor: Option<f64>,
 }
 
 impl WireCfdSummary {
-    /// Whether the part temperatures are indicative only: the fluid's conductivity was raised
-    /// ([`WireCfdSummary::fluid_conductivity_factor`]), so the part runs cooler than it would.
+    /// Whether the part temperatures are indicative only: an older result whose fluid
+    /// conductivity was raised ([`WireCfdSummary::fluid_conductivity_factor`] above 1), so the
+    /// part runs cooler than it would. New solves leave the factor `None`, so this is `false`.
     #[must_use]
     pub fn solid_temperature_indicative(&self) -> bool {
         self.fluid_conductivity_factor.is_some_and(|f| f > 1.0)
@@ -2757,6 +2759,32 @@ pub struct FeaDocumentData {
 impl Default for FeaDocumentData {
     fn default() -> Self {
         Self { version: STUDY_SCHEMA_VERSION, studies: Vec::new() }
+    }
+}
+
+impl FeaDocumentData {
+    /// Verify that the stored study metadata's schema version is supported by this build.
+    ///
+    /// Rejects `version == 0` (invalid) and any `version > STUDY_SCHEMA_VERSION` (written by a
+    /// newer SolidCraft build) so older builds refuse cleanly rather than silently losing or
+    /// overwriting newer study fields.
+    ///
+    /// # Errors
+    /// Returns a user-facing message naming the file's schema version and the supported
+    /// [`STUDY_SCHEMA_VERSION`] when the version is unsupported.
+    pub fn validate_version(&self) -> Result<(), String> {
+        if self.version == 0 {
+            return Err(format!(
+                "saved simulation studies have invalid schema version 0 (this version of SolidCraft supports version {STUDY_SCHEMA_VERSION}); update SolidCraft or repair the file before editing or solving"
+            ));
+        }
+        if self.version > STUDY_SCHEMA_VERSION {
+            return Err(format!(
+                "saved simulation studies use schema version {}, but this version of SolidCraft only supports up to version {STUDY_SCHEMA_VERSION}; update SolidCraft before editing or solving",
+                self.version
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -4403,11 +4431,25 @@ mod nonlinear_tests {
         assert_eq!(a, WireAnalysisType::nonlinear_default());
         assert_eq!(
             a,
-            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.25, max_increments: 40, line_search: false, arc_length: None, preload_loads: Vec::new() }
+            WireAnalysisType::NonlinearStatic {
+                nonlinear_geometry: true,
+                initial_increment: 0.25,
+                max_increments: 40,
+                line_search: false,
+                arc_length: None,
+                preload_loads: Vec::new()
+            }
         );
         assert!(a.is_nonlinear() && a.uses_structural() && !a.uses_thermal() && !a.is_static() && !a.is_thermal());
         assert_eq!((default_initial_increment(), default_max_increments()), (0.25, 40));
-        let custom = WireAnalysisType::NonlinearStatic { nonlinear_geometry: false, initial_increment: 0.1, max_increments: 80, line_search: true, arc_length: None, preload_loads: Vec::new() };
+        let custom = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: false,
+            initial_increment: 0.1,
+            max_increments: 80,
+            line_search: true,
+            arc_length: None,
+            preload_loads: Vec::new(),
+        };
         let text = serde_json::to_string(&custom).unwrap();
         assert!(text.contains(r#""kind":"nonlinear_static""#) && text.contains(r#""line_search":true"#), "{text}");
         assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).unwrap(), custom);
@@ -4519,8 +4561,14 @@ mod nonlinear_tests {
         assert_eq!((k_nl.mesh_hash.as_str(), k_nl.stiffness_hash.as_str()), (keys.mesh_hash.as_str(), keys.stiffness_hash.as_str()));
         assert_ne!(k_nl.solve_hash, keys.solve_hash);
         let mut finer = nl.clone();
-        finer.analysis =
-            WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment: 0.1, max_increments: 40, line_search: false, arc_length: None, preload_loads: Vec::new() };
+        finer.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.1,
+            max_increments: 40,
+            line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
+        };
         assert_ne!(compute_staleness_keys("geo", &finer, fp).solve_hash, k_nl.solve_hash);
 
         // Hardening: stiffness and solve, never the mesh.
@@ -5483,7 +5531,13 @@ mod phase5b_tests {
         assert_eq!(bare, WireAnalysisType::random_vibration_default(Vec::new()));
         assert_eq!(
             bare,
-            WireAnalysisType::RandomVibration { direction: [0.0, 0.0, 1.0], damping_ratio: 0.02, psd_table: Vec::new(), log_log: true, max_modes: 15 }
+            WireAnalysisType::RandomVibration {
+                direction: [0.0, 0.0, 1.0],
+                damping_ratio: 0.02,
+                psd_table: Vec::new(),
+                log_log: true,
+                max_modes: 15
+            }
         );
         assert!(bare.is_random_vibration() && bare.uses_structural() && !bare.is_modal() && !bare.is_drop_test());
 
@@ -5724,7 +5778,7 @@ mod phase5a_tests {
                 fluid_conductivity_w_m_k: 0.0257,
                 fluid_specific_heat_j_kg_k: 1007.0,
                 cell_size_m: 0.0,
-                max_steps: 1500,
+                max_steps: 10_000,
                 thermal_coupling: false,
                 inlet_temp_c: 20.0,
                 solid_heat_power_w: 0.0,
@@ -5932,5 +5986,23 @@ mod phase5a_tests {
         modal.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
         let km = compute_staleness_keys("geo", &modal, fp);
         assert_eq!(km.solve_hash, hash_stage("solve", &stiffness, &(PROTOCOL_VERSION, fp, &modal.loads, &modal.analysis)));
+    }
+
+    #[test]
+    fn document_data_validate_version_accepts_current_and_rejects_v0_and_newer() {
+        let v1 = FeaDocumentData { version: STUDY_SCHEMA_VERSION, studies: Vec::new() };
+        assert_eq!(v1.validate_version(), Ok(()));
+
+        let v0 = FeaDocumentData { version: 0, studies: Vec::new() };
+        let err0 = v0.validate_version().unwrap_err();
+        assert!(err0.contains('0'), "v0 message should name version 0: {err0}");
+        assert!(err0.contains(&STUDY_SCHEMA_VERSION.to_string()), "v0 message should name supported version: {err0}");
+        assert!(err0.contains("update SolidCraft"), "v0 message should advise updating: {err0}");
+
+        let v99 = FeaDocumentData { version: 99, studies: Vec::new() };
+        let err99 = v99.validate_version().unwrap_err();
+        assert!(err99.contains("99"), "v99 message should name version 99: {err99}");
+        assert!(err99.contains(&STUDY_SCHEMA_VERSION.to_string()), "v99 message should name supported version: {err99}");
+        assert!(err99.contains("update SolidCraft"), "v99 message should advise updating: {err99}");
     }
 }

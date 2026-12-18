@@ -15,7 +15,7 @@ use solidcraft_engine::{Result, Session};
 use crate::schema::{SimSweepParams, SimSweepResult};
 use crate::worker::{CancelHandle, CompletedSolve, SolveFailure};
 use crate::{
-    PreparedStudy, default_exchange_tolerance, load_studies, prepare_study, solve_error, solve_prepared, validate_path_text, validate_study,
+    PreparedStudy, default_exchange_tolerance, prepare_study, solve_error, solve_prepared, try_load_studies, validate_path_text, validate_study,
 };
 
 /// The sweep command's id.
@@ -139,7 +139,7 @@ fn plan(doc: &Document, study_id: &str, parameter: &str) -> std::result::Result<
     if parameter.trim().is_empty() {
         return Err("`parameter` must not be empty".into());
     }
-    let study = load_studies(doc).studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| format!("no study `{study_id}`"))?;
+    let study = try_load_studies(doc)?.studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| format!("no study `{study_id}`"))?;
     validate_study(SWEEP_CMD, &study).map_err(|e| e.to_string())?;
     let parameter = user_parameters(doc)
         .into_iter()

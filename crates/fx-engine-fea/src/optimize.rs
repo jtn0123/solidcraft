@@ -34,7 +34,7 @@ use solidcraft_engine::{Result, Session};
 use crate::schema::{SimOptimizeParams, SimOptimizeResult};
 use crate::sweep::{SweepParameter, rebuild_errors, record_metrics, solve_for_metrics, sweep_expression, tidy, user_parameter_values};
 use crate::worker::{CancelHandle, SolveFailure};
-use crate::{load_studies, solve_error, validate_path_text, validate_study};
+use crate::{solve_error, try_load_studies, validate_path_text, validate_study};
 
 /// The optimize command's id.
 pub(crate) const OPTIMIZE_CMD: &str = "sim.optimize";
@@ -407,7 +407,7 @@ fn plan(
         }
     };
     check_constraints(constraints)?;
-    let study = load_studies(doc).studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| format!("no study `{study_id}`"))?;
+    let study = try_load_studies(doc)?.studies.into_iter().find(|st| st.id == study_id).ok_or_else(|| format!("no study `{study_id}`"))?;
     validate_study(OPTIMIZE_CMD, &study).map_err(|e| e.to_string())?;
     check_fit(&study, objective, constraints)?;
     let available = user_parameter_values(doc);

@@ -23,6 +23,10 @@ pub mod glyphs;
 pub mod overlay;
 pub mod panel;
 pub mod pins;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod reveal;
+pub mod solver_status;
+pub mod units;
 
 use std::sync::Arc;
 
@@ -402,6 +406,13 @@ pub struct State {
     pub last_export_notice: Option<String>,
     /// `last_export_notice` reports a failure.
     pub export_notice_is_error: bool,
+    /// The file the last successful export wrote (for Reveal and Open while its notice shows).
+    pub last_export_path: Option<std::path::PathBuf>,
+    /// The study whose `×` was clicked and now asks to confirm the delete inline.
+    pub pending_delete_study: Option<String>,
+    /// What the last solver check found (`None`: not checked since the panel opened).
+    pub solver_status: Option<solver_status::SolverStatus>,
+    solver_check: Option<solver_status::SolverCheckJob>,
     /// Optional cache folder override for UI exports (`None`: the default FEA cache folder).
     pub export_cache_dir: Option<String>,
     export_jobs: Vec<FeaExportJob>,
@@ -928,6 +939,10 @@ impl Default for State {
             last_converge_error: None,
             last_export_notice: None,
             export_notice_is_error: false,
+            last_export_path: None,
+            pending_delete_study: None,
+            solver_status: None,
+            solver_check: None,
             export_cache_dir: None,
             export_jobs: Vec::new(),
             pending_export_completions: Vec::new(),
@@ -1002,6 +1017,28 @@ impl State {
         }
     }
 
+    /// The file the export notice reports as saved, while that notice shows: Reveal and Open act
+    /// on it. `None` once the notice is cleared or reports a failure.
+    #[must_use]
+    pub fn revealable_export(&self) -> Option<&std::path::Path> {
+        if self.export_notice_is_error || self.last_export_notice.is_none() {
+            return None;
+        }
+        self.last_export_path.as_deref()
+    }
+
+    /// Ask for a solver check now, off the window thread (the panel does on opening, and on Check
+    /// Again); the result replaces the last one and `ctx` repaints when it is in.
+    pub fn recheck_solver(&mut self, ctx: &egui::Context) {
+        self.solver_check = Some(solver_status::SolverCheckJob::start(ctx));
+    }
+
+    /// Whether a solver check is running.
+    #[must_use]
+    pub fn is_checking_solver(&self) -> bool {
+        self.solver_check.is_some()
+    }
+
     /// Drain newly completed export outcomes for the host status bar / toast.
     pub fn take_export_completions(&mut self) -> Vec<ExportOutcome> {
         std::mem::take(&mut self.pending_export_completions)
@@ -1013,6 +1050,7 @@ impl State {
             Ok(done) => done.notice(),
             Err(why) => why.clone(),
         });
+        self.last_export_path = outcome.as_ref().ok().map(|done| done.path.clone());
         if self.pending_export_completions.len() >= MAX_CONCURRENT_EXPORTS {
             let _ = self.pending_export_completions.remove(0);
         }
@@ -1814,8 +1852,14 @@ impl State {
             && self.result_study_id == self.selected_study_id
     }
 
-    /// Launch a non-blocking background solve on `study`.
+    /// Launch a non-blocking background solve on `study` (a cached result is reused).
     pub fn start_job(&mut self, session: &Session, study: FeaStudy) {
+        self.start_job_with(session, study, false);
+    }
+
+    /// Launch a non-blocking background solve on `study`; with `bypass_cache` (the panel's
+    /// Re-solve) the worker meshes and solves again even when a cached result matches.
+    pub fn start_job_with(&mut self, session: &Session, study: FeaStudy, bypass_cache: bool) {
         self.cancel_job();
         self.check_job = None;
         self.check_deferred = false;
@@ -1833,7 +1877,7 @@ impl State {
             fx_engine_fea::default_exchange_tolerance(),
             None,
             None,
-            false,
+            bypass_cache,
         ));
     }
 
@@ -2184,6 +2228,10 @@ pub fn set_open(st: &mut State, visible: Option<bool>) {
             st.hovered_load_idx = None;
             st.hovered_tie_idx = None;
             st.hovered_contact_idx = None;
+            st.pending_delete_study = None;
+            // Reopening checks the solver again (it may have been installed meanwhile).
+            st.solver_status = None;
+            st.solver_check = None;
         }
         // Glyph visibility follows the panel.
         st.bump_revision();
@@ -2316,7 +2364,7 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
     if st.is_converging() {
         return Ok(());
     }
-    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    let study = selected_study_for_action(st, session)?;
     if let Some(refusal) = fx_engine_fea::converge_refusal(&study.analysis) {
         return Err(refusal.to_owned());
     }
@@ -2340,7 +2388,7 @@ pub fn sweep_selected(st: &mut State, session: &Session) -> Result<(), String> {
     if st.is_sweeping() {
         return Ok(());
     }
-    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    let study = selected_study_for_action(st, session)?;
     session_readiness(session, &study)?;
     let params = fx_engine_fea::sweep::list_user_parameters(&session.doc);
     if params.is_empty() {
@@ -2366,7 +2414,7 @@ pub fn optimize_selected(st: &mut State, session: &Session) -> Result<(), String
     if st.is_optimizing() {
         return Ok(());
     }
-    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    let study = selected_study_for_action(st, session)?;
     session_readiness(session, &study)?;
     if st.optimizer.variables.is_empty() {
         return Err("Add a user parameter for the optimizer to vary".to_owned());
@@ -2540,7 +2588,7 @@ pub fn solve_selected(st: &mut State, session: &Session) -> Result<(), String> {
     if st.is_running() {
         return Ok(());
     }
-    let study = find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())?;
+    let study = selected_study_for_action(st, session)?;
     session_readiness(session, &study)?;
     st.start_job(session, study);
     Ok(())
@@ -2922,6 +2970,44 @@ pub fn cancel(st: &mut State) -> bool {
     st.cancel_optimize() || sweeping || solving
 }
 
+/// Why a design's saved simulation studies cannot be shown or edited here. The stored metadata is
+/// never touched: a newer SolidCraft (or a repair) can still read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudiesProblem {
+    /// The panel banner's first line.
+    pub headline: &'static str,
+    /// The engine's reason, naming the stored and supported schema versions.
+    pub detail: String,
+}
+
+/// The banner headline for studies saved by a newer SolidCraft.
+pub const NEWER_STUDIES_HEADLINE: &str = "This design's simulation studies were saved by a newer SolidCraft; update to edit them.";
+/// The banner headline for saved studies that cannot be read.
+pub const UNREADABLE_STUDIES_HEADLINE: &str =
+    "This design's simulation studies cannot be read, so they cannot be edited or solved here. They are left unchanged.";
+
+/// The design's saved simulation studies, or why they cannot be used ([`StudiesProblem`]):
+/// an unsupported schema version or malformed metadata ([`fx_engine_fea::try_load_studies`]).
+///
+/// # Errors
+/// The stored studies were saved by a newer SolidCraft or are unreadable.
+pub fn saved_studies(session: &Session) -> Result<fx_fea_types::FeaDocumentData, StudiesProblem> {
+    fx_engine_fea::try_load_studies(&session.doc).map_err(|detail| {
+        let stored = session.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY).and_then(|raw| raw.get("version")).and_then(Value::as_u64);
+        let newer = stored.is_some_and(|v| v > u64::from(fx_fea_types::STUDY_SCHEMA_VERSION));
+        StudiesProblem { headline: if newer { NEWER_STUDIES_HEADLINE } else { UNREADABLE_STUDIES_HEADLINE }, detail }
+    })
+}
+
+/// The selected study for a user's action (Solve, Mesh Study, Sweep, Optimize), or why there is
+/// none: no study yet, or saved studies this SolidCraft cannot use.
+fn selected_study_for_action(st: &mut State, session: &Session) -> Result<FeaStudy, String> {
+    if let Err(problem) = saved_studies(session) {
+        return Err(problem.headline.to_owned());
+    }
+    find_selected_study(st, session).ok_or_else(|| "Create a simulation study first".to_owned())
+}
+
 fn find_selected_study(st: &mut State, session: &Session) -> Option<FeaStudy> {
     let studies = fx_engine_fea::load_studies(&session.doc).studies;
     if st.selected_study_id.as_ref().is_none_or(|id| !studies.iter().any(|s| s.id == *id)) {
@@ -2936,11 +3022,21 @@ pub fn tick(st: &mut State, session: &Session, ctx: &egui::Context) {
     // A window draws the app: long `sim.*` commands start background jobs instead of waiting.
     fx_engine_fea::jobs::set_window_present(true);
     tick_jobs(st, session, ctx);
+    tick_solver_check(st);
     if st.open || st.show_overlay && st.status == ResultStatus::UpToDate {
         st.refresh_yields(session);
     }
     tick_animation(st, ctx);
     st.refresh_glyphs(session);
+}
+
+/// Pick up a finished solver check (the panel starts one each time it is shown after opening).
+/// Never waits and asks for no frames: the check's thread repaints once it reports.
+fn tick_solver_check(st: &mut State) {
+    if let Some(status) = st.solver_check.as_mut().and_then(solver_status::SolverCheckJob::try_poll) {
+        st.solver_status = Some(status);
+        st.solver_check = None;
+    }
 }
 
 /// Whether the animation runs this frame: playing, overlay shown and valid, and a modal or
@@ -3015,6 +3111,8 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.clear_sweep();
         st.clear_optimize();
         st.selected_study_id = None;
+        // Another design's study may share the id: never carry a delete confirmation across.
+        st.pending_delete_study = None;
         st.clear_results();
         st.reset_document_view();
         st.last_seen_session_uid = Some(cur_uid);

@@ -25,6 +25,7 @@ use crate::overlay::{
     banded_rgb, quantity_available, quantity_available_with, section_plane, tidy_solid_threshold,
 };
 use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
+use crate::units::{self, FeaUnit};
 use crate::{
     HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyCategory, StudyKind, headline_safety_factor, picked_faces,
 };
@@ -151,8 +152,20 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     }
 
     let ctx = ui.ctx().clone();
-    let doc_data = fx_engine_fea::load_studies(&session.doc);
-    let studies = doc_data.studies;
+    // Check the solver once per opening, off the window thread, so a missing or old fea-worker is
+    // reported before any setup (closing the panel forgets the result).
+    if st.solver_status.is_none() && !st.is_checking_solver() {
+        st.recheck_solver(&ctx);
+    }
+    // Studies this SolidCraft cannot use (a newer schema, malformed metadata) show a banner and
+    // no study controls; the stored metadata is left exactly as it is.
+    let (studies, studies_problem) = match crate::saved_studies(session) {
+        Ok(doc_data) => (doc_data.studies, None),
+        Err(problem) => (Vec::new(), Some(problem)),
+    };
+    if st.pending_delete_study.as_ref().is_some_and(|id| !studies.iter().any(|s| s.id == *id)) {
+        st.pending_delete_study = None;
+    }
     if st.selected_study_id.as_ref().is_none_or(|id| !studies.iter().any(|s| s.id == *id)) {
         st.selected_study_id = studies.first().map(|s| s.id.clone());
     }
@@ -180,8 +193,10 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     let picked = picked_faces(session);
     let container = Container::floating_card(Surface::Panel);
     let mut close_clicked = false;
-    let mut start_solve_study: Option<FeaStudy> = None;
+    // The study to solve, and whether to bypass its cached result (Re-solve).
+    let mut start_solve_study: Option<(FeaStudy, bool)> = None;
     let mut cancel_solve = false;
+    let mut recheck_solver = false;
     let mut rebuild_overlay_needed = false;
     let mut trust = TrustActions::default();
     let mut sweep = SweepActions::default();
@@ -212,6 +227,12 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                             });
                         });
                         ui.separator();
+                        // Problems that stop Solve or editing, before any setup.
+                        show_solver_banner(st, ui, &mut recheck_solver);
+                        if let Some(problem) = &studies_problem {
+                            show_studies_problem(problem, ui);
+                            return;
+                        }
 
                         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                             // 1. Study list + create new
@@ -251,9 +272,21 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
     if cancel_solve {
         st.cancel_job();
     }
-    if let Some(study) = start_solve_study {
-        st.start_job(session, study);
+    if let Some((study, bypass_cache)) = start_solve_study {
+        st.start_job_with(session, study, bypass_cache);
         ctx.request_repaint();
+    }
+    if recheck_solver {
+        st.recheck_solver(&ctx);
+        ctx.request_repaint();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(action) = trust.file_action
+        && let Some(path) = st.revealable_export().map(std::path::Path::to_path_buf)
+        && let Err(why) = crate::reveal::run(action, &path)
+    {
+        st.last_export_notice = Some(why);
+        st.export_notice_is_error = true;
     }
     if rebuild_overlay_needed {
         st.rebuild_overlay();
@@ -310,6 +343,80 @@ pub fn study_kind_badge(kind: StudyKind) -> &'static str {
     STUDY_TYPES.get(kind.index()).copied().unwrap_or("Study")
 }
 
+/// A filled, rounded notice box in the error colours: the panel's top banners.
+fn error_banner<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = Tokens::get();
+    egui::Frame::new()
+        .fill(t.form_error_fill)
+        .stroke(Stroke::new(1.0, t.form_error))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui)
+        })
+        .inner
+}
+
+/// The banner when the solver check found no usable `fea-worker`: what is wrong, that Solve will
+/// not work, and Check Again (disabled while a check runs).
+fn show_solver_banner(st: &State, ui: &mut egui::Ui, recheck: &mut bool) {
+    let Some(text) = st.solver_status.as_ref().and_then(crate::solver_status::SolverStatus::banner) else { return };
+    let t = Tokens::get();
+    error_banner(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.form_error)).wrap());
+        ui.horizontal(|ui| {
+            let checking = st.is_checking_solver();
+            if ui
+                .add_enabled(!checking, egui::Button::new("Check Again").small())
+                .backing_on_hover_text("Look for fea-worker again (after installing or updating it)")
+                .clicked()
+            {
+                *recheck = true;
+            }
+            if checking {
+                ui.spinner();
+            }
+        });
+    });
+    ui.add_space(Tokens::get().space_4);
+}
+
+/// The banner shown instead of the study controls when the design's saved studies cannot be
+/// used ([`crate::saved_studies`]).
+fn show_studies_problem(problem: &crate::StudiesProblem, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    error_banner(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(problem.headline).strong().color(t.form_error)).wrap());
+        ui.add(egui::Label::new(RichText::new(&problem.detail).size(t.font_small).color(t.text_dim)).wrap());
+    });
+}
+
+/// A study row asking to confirm its delete: `Delete "<name>"?` with Delete and Cancel.
+fn show_delete_confirm(st: &mut State, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    ui.horizontal(|ui| {
+        // Right to left: the buttons keep their room and a long name is shortened instead.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Cancel").backing_on_hover_text("Keep the study").clicked() {
+                st.pending_delete_study = None;
+            }
+            let delete = egui::Button::new(RichText::new("Delete").color(t.form_error)).small();
+            if ui.add(delete).backing_on_hover_text("Delete the study with its supports, loads and settings").clicked() {
+                st.pending_delete_study = None;
+                actions.push(("sim.study.delete".to_owned(), json!({"id": study.id})));
+            }
+            ui.add(egui::Label::new(RichText::new(delete_question(study)).color(t.form_error)).truncate());
+        });
+    });
+}
+
+/// The delete confirmation's question for `study`.
+#[must_use]
+pub fn delete_question(study: &FeaStudy) -> String {
+    format!("Delete \u{201c}{}\u{201d}?", study.name)
+}
+
 fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
@@ -329,6 +436,10 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     } else {
         for study in studies {
             let selected = st.selected_study_id.as_deref() == Some(study.id.as_str());
+            if st.pending_delete_study.as_deref() == Some(study.id.as_str()) {
+                show_delete_confirm(st, study, ui, actions);
+                continue;
+            }
             ui.horizontal(|ui| {
                 let text = format!("{} ({})", study.name, study.body);
                 if ui.selectable_label(selected, text).clicked() {
@@ -338,8 +449,8 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
                 ui.label(RichText::new(badge).size(t.font_small).color(if selected { t.accent } else { t.text_dim }))
                     .backing_on_hover_text("The study's physics");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").backing_on_hover_text("Delete study").clicked() {
-                        actions.push(("sim.study.delete".to_owned(), json!({"id": study.id})));
+                    if ui.small_button("×").backing_on_hover_text("Delete study (asks to confirm)").clicked() {
+                        st.pending_delete_study = Some(study.id.clone());
                     }
                 });
             });
@@ -860,6 +971,20 @@ fn describe_load_in(l: &WireLoad, labels: &[String]) -> String {
     }
 }
 
+/// Adds a `DragValue` for a quantity shown in `unit`. Typed text goes through the unit parser, so `2 in`
+/// reads as 50.8 in a millimetre field. A physical quantity says what it accepts on hover; a dimensionless
+/// one (`Scalar`) parses but needs no hint, and `None` keeps egui's plain number parser.
+fn unit_drag_value<'a>(
+    ui: &mut egui::Ui,
+    dv: egui::DragValue<'a>,
+    unit: Option<FeaUnit>,
+    doc: Option<&'a solidcraft_engine::doc::Document>,
+) -> egui::Response {
+    let Some(unit) = unit else { return ui.add(dv) };
+    let resp = ui.add(dv.custom_parser(units::parser(unit, doc)));
+    if unit == FeaUnit::Scalar { resp } else { resp.backing_on_hover_text(units::INPUT_HINT) }
+}
+
 /// Three drag values for a vector shown in display units (`factor` display units per SI unit).
 fn vec3_editor(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut [f64; 3], factor: f64, speed: f64) -> bool {
     let t = Tokens::get();
@@ -868,7 +993,8 @@ fn vec3_editor(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut [f64; 3], fac
         ui.label(RichText::new(format!("{label} ({unit}):")).size(t.font_small).color(t.text_dim));
         for (k, axis) in ["X:", "Y:", "Z:"].iter().enumerate() {
             let mut shown = v[k] * factor;
-            if ui.add(egui::DragValue::new(&mut shown).speed(speed).prefix(*axis)).changed() && shown.is_finite() {
+            let field = egui::DragValue::new(&mut shown).speed(speed).prefix(*axis);
+            if unit_drag_value(ui, field, FeaUnit::from_display(unit), None).changed() && shown.is_finite() {
                 v[k] = shown / factor;
                 changed = true;
             }
@@ -878,13 +1004,14 @@ fn vec3_editor(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut [f64; 3], fac
 }
 
 /// One drag value shown in display units.
-fn scalar_editor(ui: &mut egui::Ui, label: &str, v: &mut f64, factor: f64, speed: f64) -> bool {
+fn scalar_editor(ui: &mut egui::Ui, label: &str, v: &mut f64, factor: f64, speed: f64, unit: FeaUnit) -> bool {
     let t = Tokens::get();
     let mut shown = *v * factor;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
-        if ui.add(egui::DragValue::new(&mut shown).speed(speed)).changed() && shown.is_finite() {
+        let field = egui::DragValue::new(&mut shown).speed(speed);
+        if unit_drag_value(ui, field, Some(unit), None).changed() && shown.is_finite() {
             *v = shown / factor;
             changed = true;
         }
@@ -935,7 +1062,8 @@ fn constraint_params(ui: &mut egui::Ui, c: &mut WireConstraint) {
                     }
                     if let Some(m) = slot {
                         let mut mm = *m * 1e3;
-                        if ui.add(egui::DragValue::new(&mut mm).speed(0.01)).changed() && mm.is_finite() {
+                        let field = egui::DragValue::new(&mut mm).speed(0.01);
+                        if unit_drag_value(ui, field, Some(FeaUnit::Mm), None).changed() && mm.is_finite() {
                             *m = mm * 1e-3;
                         }
                     }
@@ -943,7 +1071,7 @@ fn constraint_params(ui: &mut egui::Ui, c: &mut WireConstraint) {
             });
         }
         WireConstraint::Temperature { temperature_c, .. } => {
-            scalar_editor(ui, "T (°C):", temperature_c, 1.0, 1.0);
+            scalar_editor(ui, "T (°C):", temperature_c, 1.0, 1.0, FeaUnit::TempC);
             hint(ui, "Holds the faces at this temperature.");
         }
     }
@@ -956,7 +1084,7 @@ fn load_params(ui: &mut egui::Ui, l: &mut WireLoad) {
             vec3_editor(ui, "F", "N", force_n, 1.0, 10.0);
         }
         WireLoad::Pressure { pressure_pa, .. } => {
-            scalar_editor(ui, "P (MPa):", pressure_pa, 1e-6, 0.1);
+            scalar_editor(ui, "P (MPa):", pressure_pa, 1e-6, 0.1, FeaUnit::PressureMPa);
         }
         WireLoad::RemoteLoad { point_m, force_n, moment_n_m, .. } => {
             let mut at_faces = point_m.is_none();
@@ -977,20 +1105,20 @@ fn load_params(ui: &mut egui::Ui, l: &mut WireLoad) {
             vec3_editor(ui, "g", "m/s²", acceleration_m_s2, 1.0, 0.1);
         }
         WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
-            scalar_editor(ui, "Speed (rpm):", angular_velocity_rad_s, 60.0 / std::f64::consts::TAU, 10.0);
+            scalar_editor(ui, "Speed (rpm):", angular_velocity_rad_s, 60.0 / std::f64::consts::TAU, 10.0, FeaUnit::Rpm);
             vec3_editor(ui, "Axis", "-", axis, 1.0, 0.01);
             vec3_editor(ui, "Through", "mm", point_m, 1e3, 1.0);
         }
         WireLoad::HeatFlux { flux_w_m2, .. } => {
-            scalar_editor(ui, "q (kW/m²):", flux_w_m2, 1e-3, 0.1);
+            scalar_editor(ui, "q (kW/m²):", flux_w_m2, 1e-3, 0.1, FeaUnit::HeatFluxKwM2);
             hint(ui, "Positive heats the faces; negative draws heat out.");
         }
         WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => {
-            scalar_editor(ui, "h (W/(m²·K)):", film_w_m2_k, 1.0, 1.0);
-            scalar_editor(ui, "T ambient (°C):", ambient_temp_c, 1.0, 1.0);
+            scalar_editor(ui, "h (W/(m²·K)):", film_w_m2_k, 1.0, 1.0, FeaUnit::ConvectionWm2K);
+            scalar_editor(ui, "T ambient (°C):", ambient_temp_c, 1.0, 1.0, FeaUnit::TempC);
         }
         WireLoad::HeatGeneration { power_w_m3, .. } => {
-            scalar_editor(ui, "Q (kW/m³):", power_w_m3, 1e-3, 10.0);
+            scalar_editor(ui, "Q (kW/m³):", power_w_m3, 1e-3, 10.0, FeaUnit::HeatGenKwM3);
         }
     }
 }
@@ -1240,7 +1368,8 @@ fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(Strin
                     .backing_on_hover_text("Hardening modulus: the stress-strain slope after yield (0 = perfectly plastic)");
                 let top = if m.young_pa.is_finite() && m.young_pa > 0.0 { m.young_pa * 0.999e-9 } else { 1e3 };
                 let mut gpa = if h.is_finite() { h * 1e-9 } else { 0.0 };
-                let resp = ui.add(egui::DragValue::new(&mut gpa).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa"));
+                let field = egui::DragValue::new(&mut gpa).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::ModulusGPa), None);
                 if edit_done(&resp) && gpa.is_finite() && gpa * 1e9 != h {
                     let mut m2 = m.clone();
                     m2.hardening_modulus_pa = Some((gpa * 1e9).max(0.0));
@@ -1298,7 +1427,8 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
         ui.horizontal(|ui| {
             ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
             let mut k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
-            let resp = ui.add(egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)"));
+            let field = egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
+            let resp = unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None);
             if edit_done(&resp) && k.is_finite() && Some(k) != m.conductivity_w_m_k {
                 next.conductivity_w_m_k = (k > 0.0).then_some(k);
                 changed = true;
@@ -1317,7 +1447,8 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                     .backing_on_hover_text("Specific heat capacity: the heat stored per kilogram per kelvin");
                 let mut c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
                 let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
-                let resp = ui.add(egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)"));
+                let field = egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None);
                 if edit_done(&resp) && c.is_finite() && Some(c) != m.specific_heat_j_kg_k {
                     next.specific_heat_j_kg_k = fx_engine_fea::usable_specific_heat(c);
                     changed = true;
@@ -1382,7 +1513,7 @@ fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut e
         if editing_this && let Some(SetupEdit { item: SetupEditItem::LocalSize(work), .. }) = st.editing.as_mut() {
             let mut size = work.target_size_m;
             let outcome = edit_frame(ui, &mut work.name, Some((&mut work.face_names, &mut work.face_refs)), picks, |ui| {
-                scalar_editor(ui, "Size (mm):", &mut size, 1e3, 0.05);
+                scalar_editor(ui, "Size (mm):", &mut size, 1e3, 0.05, FeaUnit::Mm);
             });
             work.target_size_m = size;
             match outcome {
@@ -1409,7 +1540,8 @@ fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut e
     }
     ui.horizontal(|ui| {
         ui.label(RichText::new("Local size (mm):").size(t.font_small).color(t.text_dim));
-        ui.add(egui::DragValue::new(&mut st.draft_local_size_mm).speed(0.05).range(0.01..=1000.0));
+        let field = egui::DragValue::new(&mut st.draft_local_size_mm).speed(0.05).range(0.01..=1000.0);
+        unit_drag_value(ui, field, Some(FeaUnit::Mm), None);
         if ui
             .add_enabled(!picks.is_empty(), egui::Button::new("+ Refine Face"))
             .backing_on_hover_text("Mesh the picked faces at this element size")
@@ -1984,8 +2116,8 @@ fn show_contacts_section(st: &mut State, session: &Session, study: &FeaStudy, pi
                         remove = Some(i);
                     }
                     let mut mu = if c.friction.is_finite() { c.friction } else { 0.0 };
-                    let resp = ui
-                        .add(egui::DragValue::new(&mut mu).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ "))
+                    let field = egui::DragValue::new(&mut mu).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ ");
+                    let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), Some(session.doc.as_ref()))
                         .backing_on_hover_text("Coulomb friction coefficient (0 = frictionless)");
                     if edit_done(&resp)
                         && mu.is_finite()
@@ -2251,7 +2383,8 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui:
             }
             if let Some(v) = slot.as_mut() {
                 let lo = if label == "Max Hz" { 0.001 } else { 0.0 };
-                let resp = ui.add(egui::DragValue::new(v).speed(1.0).range(lo..=1e9).suffix(" Hz"));
+                let field = egui::DragValue::new(v).speed(1.0).range(lo..=1e9).suffix(" Hz");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::FreqHz), Some(session.doc.as_ref()));
                 changed |= edit_done(&resp);
             }
         }
@@ -2326,7 +2459,8 @@ fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, action
             ui.label(RichText::new("Thickness:").size(t.font_small).color(t.text_dim));
             let mut mm = if shell.thickness_m.is_finite() { shell.thickness_m * 1e3 } else { DEFAULT_SHELL_THICKNESS_M * 1e3 };
             let max_mm = fx_engine_fea::MAX_SHELL_THICKNESS_M * 1e3;
-            let resp = ui.add(egui::DragValue::new(&mut mm).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm"));
+            let field = egui::DragValue::new(&mut mm).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm");
+            let resp = unit_drag_value(ui, field, Some(FeaUnit::Mm), None);
             if edit_done(&resp) {
                 let next = WireShellSection { thickness_m: mm * 1e-3, ..shell.clone() };
                 if let Some(action) = shell_update(study, &next) {
@@ -2450,7 +2584,8 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
                 if idx == 2 {
                     let (lo, hi) = fx_engine_fea::FATIGUE_LOAD_RATIO_RANGE;
                     let mut r = next.load_ratio;
-                    let resp = ui.add(egui::DragValue::new(&mut r).speed(0.01).range(lo..=hi).max_decimals(2));
+                    let field = egui::DragValue::new(&mut r).speed(0.01).range(lo..=hi).max_decimals(2);
+                    let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
                     if edit_done(&resp) {
                         next.load_ratio = r;
                     }
@@ -2471,7 +2606,8 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("S_ut:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Ultimate tensile strength");
                 let mut ult = next.ultimate_pa * 1e-6;
-                let resp = ui.add(egui::DragValue::new(&mut ult).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa"));
+                let field = egui::DragValue::new(&mut ult).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None);
                 if edit_done(&resp) {
                     next.ultimate_pa = ult * 1e6;
                     next.endurance_pa = next.endurance_pa.min(next.ultimate_pa);
@@ -2479,7 +2615,8 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
                 ui.label(RichText::new("S_e:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("Endurance limit: the alternating stress the part survives forever");
                 let mut se = next.endurance_pa * 1e-6;
-                let resp = ui.add(egui::DragValue::new(&mut se).speed(1.0).range(0.1..=next.ultimate_pa * 1e-6).max_decimals(1).suffix(" MPa"));
+                let field = egui::DragValue::new(&mut se).speed(1.0).range(0.1..=next.ultimate_pa * 1e-6).max_decimals(1).suffix(" MPa");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None);
                 if edit_done(&resp) {
                     next.endurance_pa = se * 1e6;
                 }
@@ -2487,7 +2624,8 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Design N:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Load cycles the part must survive");
                 let mut n = next.design_cycles;
-                let resp = ui.add(egui::DragValue::new(&mut n).speed(1000.0).range(1.0..=1e12).custom_formatter(|v, _| format!("{v:.2e}")));
+                let field = egui::DragValue::new(&mut n).speed(1000.0).range(1.0..=1e12).custom_formatter(|v, _| format!("{v:.2e}"));
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
                 if edit_done(&resp) {
                     next.design_cycles = n;
                 }
@@ -2552,7 +2690,8 @@ fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Ve
             ui.label(RichText::new("Step:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("First load increment, as a share of the full load (smaller steps after a cut-back)");
             let mut pct = if initial_increment.is_finite() { initial_increment * 100.0 } else { 25.0 };
-            let resp = ui.add(egui::DragValue::new(&mut pct).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %"));
+            let field = egui::DragValue::new(&mut pct).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %");
+            let resp = unit_drag_value(ui, field, Some(FeaUnit::Percent), None);
             if edit_done(&resp) && pct.is_finite() {
                 next.1 = (pct / 100.0).clamp(0.01, 1.0);
             }
@@ -2670,7 +2809,8 @@ fn show_thermal_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                 ui.label(RichText::new("T_ref:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("Stress-free temperature: the part has no thermal stress where it sits at this temperature");
                 let mut v = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
-                let resp = ui.add(egui::DragValue::new(&mut v).speed(0.5).range(-273.15..=10_000.0).suffix(" °C"));
+                let field = egui::DragValue::new(&mut v).speed(0.5).range(-273.15..=10_000.0).suffix(" °C");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::TempC), None);
                 if edit_done(&resp) && v.is_finite() && v != reference_temp_c {
                     let analysis = WireAnalysisType::ThermalStress { reference_temp_c: v };
                     actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
@@ -2750,7 +2890,8 @@ fn settings_value(
     let t = Tokens::get();
     ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
     let mut v = if value.is_finite() { value } else { *range.start() };
-    let resp = ui.add(egui::DragValue::new(&mut v).speed(speed).range(range).max_decimals(4).suffix(suffix));
+    let field = egui::DragValue::new(&mut v).speed(speed).range(range).max_decimals(4).suffix(suffix);
+    let resp = unit_drag_value(ui, field, FeaUnit::from_display(suffix), None);
     (edit_done(&resp) && v.is_finite() && v != value).then_some(v)
 }
 
@@ -3503,7 +3644,8 @@ fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]
         ui.end_row();
         for (i, [f, level]) in table.iter().enumerate() {
             let mut fv = if f.is_finite() { *f } else { 0.0 };
-            let resp = ui.add(egui::DragValue::new(&mut fv).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2));
+            let field = egui::DragValue::new(&mut fv).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2);
+            let resp = unit_drag_value(ui, field, Some(FeaUnit::FreqHz), None);
             if edit_done(&resp)
                 && fv != *f
                 && let Some(row) = next.get_mut(i)
@@ -3745,7 +3887,8 @@ fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &m
             changed = true;
         }
         if let Some(v) = slot.as_mut() {
-            let resp = ui.add(egui::DragValue::new(v).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ "));
+            let field = egui::DragValue::new(v).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ ");
+            let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
             changed |= edit_done(&resp);
         }
         if changed && slot != shift {
@@ -3963,6 +4106,15 @@ struct SolveFix<'a> {
     material: &'a WireMaterial,
 }
 
+/// Whether the solve bar offers Re-solve for `study`: its results are on screen and up to date,
+/// so Solve Study would only reuse the cached result.
+#[must_use]
+pub fn offers_resolve(st: &State, study: &FeaStudy) -> bool {
+    st.status == ResultStatus::UpToDate
+        && st.result_study_id.as_deref() == Some(study.id.as_str())
+        && st.last_result.as_ref().is_some_and(|r| r.study_id == study.id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_solve_bar(
     st: &State,
@@ -3971,7 +4123,7 @@ fn show_solve_bar(
     fix: SolveFix<'_>,
     ui: &mut egui::Ui,
     actions: &mut Vec<(String, Value)>,
-    start_solve_study: &mut Option<FeaStudy>,
+    start_solve_study: &mut Option<(FeaStudy, bool)>,
     cancel_solve: &mut bool,
 ) {
     let t = Tokens::get();
@@ -4045,7 +4197,16 @@ fn show_solve_bar(
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
-                    *start_solve_study = Some(study.clone());
+                    *start_solve_study = Some((study.clone(), false));
+                }
+                if ready
+                    && offers_resolve(st, study)
+                    && ui
+                        .button("Re-solve")
+                        .backing_on_hover_text("Mesh and solve again in fea-worker, ignoring the cached result (Solve Study reuses it)")
+                        .clicked()
+                {
+                    *start_solve_study = Some((study.clone(), true));
                 }
                 if !ready {
                     ui.label(RichText::new(not_ready_hint(study, fix.gap)).size(t.font_small).color(t.text_dim));
@@ -5413,8 +5574,10 @@ pub const fn cfd_steady_badge(c: &WireCfdSummary) -> (&'static str, bool) {
 /// The CFD results card's lines, each with whether it warns: the steady status, the largest
 /// residual (when the worker reports one), drag F_D, lift F_L, pressure drop ΔP, peak speed,
 /// Reynolds number, the grid, and with conjugate heat transfer the fluid's temperature range and
-/// the solid's peak temperature (a warning, marked indicative only, when the air's conductivity
-/// was raised: [`WireCfdSummary::solid_temperature_indicative`]).
+/// the solid's peak temperature. New solves couple the heat transfer with the air's real
+/// conductivity (no [`WireCfdSummary::fluid_conductivity_factor`]), so the solid temperature is a
+/// plain line; only an older cached result whose air conductivity was raised (factor above 1,
+/// [`WireCfdSummary::solid_temperature_indicative`]) still marks it indicative only, as a warning.
 #[must_use]
 pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
@@ -5815,6 +5978,9 @@ struct TrustActions {
     converge: bool,
     export_vtu: bool,
     export_report: bool,
+    /// Reveal or Open the last saved export.
+    #[cfg(not(target_arch = "wasm32"))]
+    file_action: Option<crate::reveal::FileAction>,
 }
 
 /// How much to trust a stress-jump estimate: fine below 10%, doubtful below 25%, else poor.
@@ -6163,7 +6329,8 @@ fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui
             for (label, value) in [("Min", &mut st.sweep_min), ("Max", &mut st.sweep_max)] {
                 ui.label(RichText::new(label).size(t.font_small));
                 let mut shown = *value;
-                if ui.add(egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str())).changed() && shown.is_finite() {
+                let field = egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str());
+                if unit_drag_value(ui, field, FeaUnit::from_display(&suffix), Some(session.doc.as_ref())).changed() && shown.is_finite() {
                     *value = shown;
                 }
             }
@@ -6420,7 +6587,8 @@ fn limit_row(ui: &mut egui::Ui, label: &str, tip: &str, value: &mut Option<f64>,
     }
     if let Some(v) = value.as_mut() {
         let mut shown = *v;
-        if ui.add(egui::DragValue::new(&mut shown).speed(0.05).range(1e-6..=1e9).max_decimals(4).suffix(suffix)).changed() && shown.is_finite() {
+        let field = egui::DragValue::new(&mut shown).speed(0.05).range(1e-6..=1e9).max_decimals(4).suffix(suffix);
+        if unit_drag_value(ui, field, FeaUnit::from_display(suffix), None).changed() && shown.is_finite() {
             *v = shown;
         }
     }
@@ -6470,7 +6638,8 @@ fn optimizer_body(
                     for (label, value) in [("Min", &mut var.min), ("Max", &mut var.max)] {
                         ui.label(RichText::new(label).size(t.font_small));
                         let mut shown = *value;
-                        if ui.add(egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str())).changed() && shown.is_finite() {
+                        let field = egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str());
+                        if unit_drag_value(ui, field, FeaUnit::from_display(&suffix), Some(session.doc.as_ref())).changed() && shown.is_finite() {
                             *value = shown;
                         }
                     }
@@ -6625,6 +6794,32 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
         let color = if st.export_notice_is_error { t.form_error } else { t.text_dim };
         ui.add(egui::Label::new(RichText::new(notice).size(t.font_small).color(color)).wrap());
     }
+    show_export_file_buttons(st, ui, out);
+}
+
+/// Reveal and Open for the file the export notice reports as saved (desktop only: the browser
+/// has no file browser to show it in).
+fn show_export_file_buttons(st: &State, ui: &mut egui::Ui, out: &mut TrustActions) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (st, ui, out);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::reveal::{FileAction, Platform};
+        if st.revealable_export().is_none() {
+            return;
+        }
+        let platform = Platform::current();
+        ui.horizontal(|ui| {
+            if ui.small_button(platform.reveal_label()).backing_on_hover_text("Show the saved file in its folder").clicked() {
+                out.file_action = Some(FileAction::Reveal);
+            }
+            if ui.small_button("Open").backing_on_hover_text("Open the saved file with its default app").clicked() {
+                out.file_action = Some(FileAction::Open);
+            }
+        });
+    }
 }
 
 /// One row of view toggles: overlay, undeformed ghost, isolines, bands, mesh edges, vectors,
@@ -6758,9 +6953,10 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
         ui.horizontal_wrapped(|ui| {
             let speed = f64::from(((high - low).abs() * 0.01).max(1e-6));
             ui.label(RichText::new("Min").size(t.font_small).color(t.text_dim));
-            let ra = ui.add(egui::DragValue::new(&mut low).speed(speed));
+            let unit = FeaUnit::from_display(overlay.unit());
+            let ra = unit_drag_value(ui, egui::DragValue::new(&mut low).speed(speed), unit, None);
             ui.label(RichText::new("Max").size(t.font_small).color(t.text_dim));
-            let rb = ui.add(egui::DragValue::new(&mut high).speed(speed));
+            let rb = unit_drag_value(ui, egui::DragValue::new(&mut high).speed(speed), unit, None);
             if (ra.changed() || rb.changed()) && low.is_finite() && high.is_finite() {
                 st.scale_mode = ScaleMode::Custom { low, high };
                 changed = true;
@@ -7107,6 +7303,34 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
 mod tests {
     use super::*;
     use solidcraft_engine::schema::ParamCheck;
+
+    /// One frame of the mesh's `Size (mm):` field (a real `scalar_editor`), with the given input events.
+    fn run_size_field(ctx: &egui::Context, size_m: &mut f64, events: Vec<egui::Event>) {
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scalar_editor(ui, "Size (mm):", size_m, 1e3, 0.05, FeaUnit::Mm);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_millimetre_field_reads_typed_units_and_rejects_the_wrong_dimension() {
+        let ctx = egui::Context::default();
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        // Types `text` into the field and presses Enter: the field is laid out, Tab focuses its
+        // DragValue (the only focusable widget), the text is typed, then Enter commits it.
+        let type_and_commit = |size_m: &mut f64, text: &str| {
+            run_size_field(&ctx, size_m, Vec::new());
+            run_size_field(&ctx, size_m, vec![key(egui::Key::Tab)]);
+            run_size_field(&ctx, size_m, vec![egui::Event::Text(text.to_owned())]);
+            run_size_field(&ctx, size_m, vec![key(egui::Key::Enter)]);
+        };
+        let mut size_m = 0.001;
+        type_and_commit(&mut size_m, "2 in");
+        assert!((size_m - 0.0508).abs() < 1e-12, "2 in should store 50.8 mm, got {} m", size_m);
+        // A force typed into a length field is refused, so the stored length does not change.
+        type_and_commit(&mut size_m, "5 N");
+        assert!((size_m - 0.0508).abs() < 1e-12, "5 N must be refused, stored {} m", size_m);
+    }
 
     #[test]
     fn the_buckling_note_is_not_repeated_in_the_warnings_list() {
@@ -9676,5 +9900,335 @@ mod tests {
         let (_, texts) = card_texts(&mut st, &s);
         assert!(texts.iter().any(|t| t.contains("Saved ") && t.contains(".vtu")), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One headless frame of the whole card on `ctx` with `events`: its actions and painted texts.
+    fn card_frame_on(ctx: &egui::Context, st: &mut State, s: &Session, events: Vec<egui::Event>) -> (Vec<(String, Value)>, Vec<(String, Rect)>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 2400.0));
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            actions = show_card(st, s, ui, screen);
+        });
+        out.textures_delta.clear();
+        (actions, painted_texts(&out))
+    }
+
+    /// The rectangle of the painted `label` nearest (vertically) to the painted `row` text.
+    fn text_near(texts: &[(String, Rect)], label: &str, row: &str) -> Option<Rect> {
+        let y = texts.iter().find(|(t, _)| t == row)?.1.center().y;
+        texts.iter().filter(|(t, _)| t == label).map(|(_, r)| *r).min_by(|a, b| (a.center().y - y).abs().total_cmp(&(b.center().y - y).abs()))
+    }
+
+    /// Click the card at the text `pick` finds, over move, press and release frames; the actions
+    /// the release frame sends.
+    fn click_card(ctx: &egui::Context, st: &mut State, s: &Session, pick: impl Fn(&[(String, Rect)]) -> Option<Rect>) -> Vec<(String, Value)> {
+        // The floating card sizes itself on its first frame.
+        let _ = card_frame_on(ctx, st, s, Vec::new());
+        let (_, texts) = card_frame_on(ctx, st, s, Vec::new());
+        let at = pick(&texts).map(|r| r.center()).unwrap_or_else(|| panic!("nothing to click in {texts:?}"));
+        let press =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        let _ = card_frame_on(ctx, st, s, vec![egui::Event::PointerMoved(at)]);
+        let _ = card_frame_on(ctx, st, s, vec![press(true)]);
+        card_frame_on(ctx, st, s, vec![press(false)]).0
+    }
+
+    fn has_text(texts: &[(String, Rect)], want: &str) -> bool {
+        texts.iter().any(|(t, _)| t == want)
+    }
+
+    #[test]
+    fn newer_or_unreadable_saved_studies_show_a_banner_and_no_study_controls() {
+        let cases = [
+            (json!({"version": 99, "studies": []}), crate::NEWER_STUDIES_HEADLINE, "99"),
+            (json!({"version": 0, "studies": []}), crate::UNREADABLE_STUDIES_HEADLINE, "0"),
+            (json!({"version": 1, "studies": "not a list"}), crate::UNREADABLE_STUDIES_HEADLINE, "malformed"),
+        ];
+        for (raw, headline, detail) in cases {
+            let mut s = bar_study_session();
+            s.doc_mut().metadata.set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, raw.clone()).unwrap();
+            let problem = crate::saved_studies(&s).unwrap_err();
+            assert_eq!(problem.headline, headline);
+            assert!(problem.detail.contains(detail), "{}", problem.detail);
+
+            let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+            let ctx = egui::Context::default();
+            let _ = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            let (actions, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            assert!(actions.is_empty());
+            assert!(has_text(&texts, headline) && has_text(&texts, &problem.detail), "{texts:?}");
+            // No list to edit, nothing to create or solve: not an empty list that invites a new study.
+            for gone in ["Studies", "No studies yet. Create one below.", "Create", "Solve Study", "+ New"] {
+                assert!(!has_text(&texts, gone), "`{gone}` hidden: {texts:?}");
+            }
+            // The ribbon's actions refuse with the same headline instead of "create a study first".
+            assert_eq!(crate::solve_selected(&mut st, &s), Err(headline.to_owned()));
+            assert_eq!(crate::converge_selected(&mut st, &s), Err(headline.to_owned()));
+            assert!(!st.is_running());
+            // The stored studies stay byte for byte.
+            assert_eq!(s.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY), Some(&raw));
+        }
+        // Supported studies load as before.
+        assert_eq!(crate::saved_studies(&bar_study_session()).map(|d| d.studies.len()), Ok(1));
+    }
+
+    #[test]
+    fn deleting_a_study_asks_to_confirm_and_cancel_keeps_it() {
+        let s = bar_study_session();
+        let study = first_study(&s);
+        let mut st = State { open: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let row = format!("{} ({})", study.name, study.body);
+        let question = delete_question(&study);
+        assert_eq!(question, "Delete \u{201c}Tpl\u{201d}?");
+
+        // `×` only asks.
+        let actions = click_card(&ctx, &mut st, &s, |texts| text_near(texts, "×", &row));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(st.pending_delete_study.as_deref(), Some("tpl"));
+        let (_, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+        assert!(has_text(&texts, &question) && !has_text(&texts, &row), "{texts:?}");
+
+        // Cancel keeps the study.
+        let actions = click_card(&ctx, &mut st, &s, |texts| text_near(texts, "Cancel", &question));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(st.pending_delete_study, None);
+        let (_, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+        assert!(has_text(&texts, &row) && !has_text(&texts, &question));
+
+        // Asked again, Delete sends the delete.
+        let _ = click_card(&ctx, &mut st, &s, |texts| text_near(texts, "×", &row));
+        let actions = click_card(&ctx, &mut st, &s, |texts| text_near(texts, "Delete", &question));
+        assert_eq!(actions, vec![("sim.study.delete".to_owned(), json!({"id": "tpl"}))]);
+        assert_eq!(st.pending_delete_study, None);
+
+        // A confirmation for a study that is gone (deleted elsewhere) is dropped.
+        st.pending_delete_study = Some("gone".into());
+        let _ = card_frame_on(&ctx, &mut st, &s, Vec::new());
+        assert_eq!(st.pending_delete_study, None);
+        // Closing the panel drops a pending confirmation.
+        st.pending_delete_study = Some("tpl".into());
+        crate::set_open(&mut st, Some(false));
+        assert_eq!(st.pending_delete_study, None);
+    }
+
+    /// One headless frame of the solve bar on `ctx` with `events`: what it asked to solve, and its texts.
+    fn solve_bar_frame(
+        ctx: &egui::Context,
+        st: &State,
+        study: &FeaStudy,
+        events: Vec<egui::Event>,
+    ) -> (Option<(FeaStudy, bool)>, Vec<(String, Rect)>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let material = study.material.clone();
+        let mut start = None;
+        let mut cancel = false;
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            show_solve_bar(st, study, &Ok(()), SolveFix { gap: None, material: &material }, ui, &mut actions, &mut start, &mut cancel);
+        });
+        out.textures_delta.clear();
+        assert!(actions.is_empty() && !cancel);
+        (start, painted_texts(&out))
+    }
+
+    fn click_solve_bar(ctx: &egui::Context, st: &State, study: &FeaStudy, label: &str) -> Option<(FeaStudy, bool)> {
+        let (_, texts) = solve_bar_frame(ctx, st, study, Vec::new());
+        let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+        let press =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        let _ = solve_bar_frame(ctx, st, study, vec![egui::Event::PointerMoved(at)]);
+        let _ = solve_bar_frame(ctx, st, study, vec![press(true)]);
+        solve_bar_frame(ctx, st, study, vec![press(false)]).0
+    }
+
+    #[test]
+    fn re_solve_shows_beside_solve_for_up_to_date_results_and_bypasses_the_cache() {
+        let s = bar_study_session();
+        let study = first_study(&s);
+        let ctx = egui::Context::default();
+
+        // No results yet: Solve only.
+        let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+        assert!(!offers_resolve(&st, &study));
+        let (_, texts) = solve_bar_frame(&ctx, &st, &study, Vec::new());
+        assert!(has_text(&texts, "Solve Study") && !has_text(&texts, "Re-solve"), "{texts:?}");
+
+        // Up-to-date results for this study: Re-solve bypasses the cache, Solve reuses it.
+        st.last_result = Some(std::sync::Arc::new(crate::tests_support::sample_completed_solve("tpl", "Bar")));
+        st.result_study_id = Some("tpl".into());
+        st.status = ResultStatus::UpToDate;
+        assert!(offers_resolve(&st, &study));
+        let asked = click_solve_bar(&ctx, &st, &study, "Re-solve");
+        assert_eq!(asked.map(|(s, bypass)| (s.id, bypass)), Some(("tpl".to_owned(), true)));
+        let asked = click_solve_bar(&ctx, &st, &study, "Solve Study");
+        assert_eq!(asked.map(|(s, bypass)| (s.id, bypass)), Some(("tpl".to_owned(), false)));
+
+        // Stale results, or another study's: Solve already solves afresh, so no Re-solve.
+        st.status = ResultStatus::Stale { reason: "edited".into() };
+        assert!(!offers_resolve(&st, &study));
+        st.status = ResultStatus::UpToDate;
+        st.result_study_id = Some("other".into());
+        assert!(!offers_resolve(&st, &study));
+        let (_, texts) = solve_bar_frame(&ctx, &st, &study, Vec::new());
+        assert!(!has_text(&texts, "Re-solve"));
+    }
+
+    #[test]
+    fn a_saved_export_offers_reveal_and_open_and_a_moved_file_is_refused() {
+        use crate::export_job::{ExportCompletion, ExportKind};
+        use crate::reveal::{FileAction, Platform};
+        let s = bar_study_session();
+        let study = first_study(&s);
+        let reveal = Platform::current().reveal_label();
+        let trust_frame = |st: &State, events: Vec<egui::Event>| {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+            let mut asked = TrustActions::default();
+            let mut texts = Vec::new();
+            for evs in [Vec::new(), events] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: evs, ..Default::default() }, |ui| {
+                    ui.set_width(PANEL_WIDTH - 40.0);
+                    show_trust_section(st, &study, ui, &mut asked);
+                });
+                out.textures_delta.clear();
+                texts = painted_texts(&out);
+            }
+            (asked, texts)
+        };
+
+        // No export yet: no buttons.
+        let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+        let (_, texts) = trust_frame(&st, Vec::new());
+        assert!(!has_text(&texts, reveal) && !has_text(&texts, "Open"));
+
+        // A finished export: Reveal and Open act on its file.
+        let saved = std::env::temp_dir().join("fx-ui-fea-reveal-panel").join("tpl.vtu");
+        st.record_export_outcome(Ok(ExportCompletion { kind: ExportKind::Vtu, path: saved.clone(), triangle_count: None, threshold: None }));
+        assert_eq!(st.revealable_export(), Some(saved.as_path()));
+        let (_, texts) = trust_frame(&st, Vec::new());
+        assert!(has_text(&texts, reveal) && has_text(&texts, "Open"), "{texts:?}");
+        for (label, want) in [(reveal, FileAction::Reveal), ("Open", FileAction::Open)] {
+            let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}`"));
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let (asked, _) = trust_frame(&st, vec![egui::Event::PointerMoved(at), click(true), click(false)]);
+            assert_eq!(asked.file_action, Some(want), "{label}");
+        }
+
+        // A failed export, or a cleared notice, offers nothing.
+        st.record_export_outcome(Err("disk full".into()));
+        assert_eq!((st.revealable_export(), st.last_export_path.as_ref()), (None, None));
+        let (_, texts) = trust_frame(&st, Vec::new());
+        assert!(!has_text(&texts, reveal) && !has_text(&texts, "Open"));
+        st.last_export_path = Some(saved.clone());
+        st.export_notice_is_error = false;
+        st.last_export_notice = None;
+        assert_eq!(st.revealable_export(), None);
+
+        // The whole card: Reveal on a file that no longer exists reports it and starts nothing.
+        assert!(!saved.exists());
+        st.last_export_notice = Some(format!("Saved {}", saved.display()));
+        let ctx = egui::Context::default();
+        let actions = click_card(&ctx, &mut st, &s, |texts| texts.iter().find(|(t, _)| t == reveal).map(|(_, r)| *r));
+        assert!(actions.is_empty());
+        assert!(st.export_notice_is_error, "{:?}", st.last_export_notice);
+        assert!(st.last_export_notice.as_deref().is_some_and(|n| n.contains("no longer exists")), "{:?}", st.last_export_notice);
+        assert_eq!(st.revealable_export(), None);
+    }
+
+    #[test]
+    fn a_missing_or_incompatible_solver_shows_a_banner_with_check_again() {
+        use crate::solver_status::SolverStatus;
+        let s = bar_study_session();
+        let ctx = egui::Context::default();
+        let mut st = State { open: true, ..Default::default() };
+
+        // Unknown yet, or ready: no banner.
+        for status in [None, Some(SolverStatus::Ready { worker_path: "/w/fea-worker".into(), worker_version: "0.3.0".into() })] {
+            st.solver_status = status;
+            let _ = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            let (_, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            assert!(!has_text(&texts, "Check Again"), "{texts:?}");
+            assert!(has_text(&texts, "Solve Study"));
+        }
+        // Showing the card unchecked started a check; this test sets the statuses itself.
+        st.solver_check = None;
+
+        for status in [SolverStatus::Missing, SolverStatus::Incompatible { worker_path: "/w/fea-worker".into(), reason: "protocol mismatch".into() }]
+        {
+            let banner = status.banner().unwrap_or_default();
+            st.solver_status = Some(status);
+            let _ = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            let (actions, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+            assert!(actions.is_empty());
+            assert!(has_text(&texts, &banner) && has_text(&texts, "Check Again"), "{texts:?}");
+            // Above the study list, so it is read before any setup.
+            let y = |want: &str| texts.iter().find(|(t, _)| t == want).map(|(_, r)| r.top());
+            assert!(y(&banner) < y("Studies"), "{texts:?}");
+            // The study can still be set up and solved (Solve reports the worker's own error).
+            assert!(has_text(&texts, "Solve Study"));
+        }
+
+        // Check Again starts a check off the window thread; the old status stays until it reports.
+        assert!(!st.is_checking_solver());
+        let actions = click_card(&ctx, &mut st, &s, |texts| texts.iter().find(|(t, _)| t == "Check Again").map(|(_, r)| *r));
+        assert!(actions.is_empty());
+        assert!(st.is_checking_solver());
+        assert!(st.solver_status.is_some());
+    }
+
+    #[test]
+    fn the_solver_is_checked_once_per_panel_opening_off_the_window_thread() {
+        let s = bar_session();
+        let ctx = egui::Context::default();
+        // One host frame: tick, then the card (as the app draws it).
+        let host_frame = |st: &mut State| {
+            crate::tick(st, &s, &ctx);
+            let _ = card_frame_on(&ctx, st, &s, Vec::new());
+        };
+        let mut st = State::default();
+        // Closed: nothing is checked, and ticks alone never start a check.
+        host_frame(&mut st);
+        assert!(!st.is_checking_solver() && st.solver_status.is_none());
+        st.open = true;
+        crate::tick(&mut st, &s, &ctx);
+        assert!(!st.is_checking_solver(), "only a shown card checks");
+        st.open = false;
+
+        // Opening and showing starts one check; ticks only poll it until it reports.
+        crate::set_open(&mut st, Some(true));
+        host_frame(&mut st);
+        assert!(st.is_checking_solver() || st.solver_status.is_some());
+        for _ in 0..6000 {
+            if st.solver_status.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::tick(&mut st, &s, &ctx);
+        }
+        let found = st.solver_status.clone();
+        assert!(found.is_some(), "the check reports");
+        assert!(!st.is_checking_solver());
+        // Known: later frames start no new check.
+        for _ in 0..3 {
+            host_frame(&mut st);
+            assert!(!st.is_checking_solver());
+        }
+        assert_eq!(st.solver_status, found);
+
+        // Closing forgets it, so reopening checks again (fea-worker may have been installed).
+        crate::set_open(&mut st, Some(false));
+        assert!(st.solver_status.is_none() && !st.is_checking_solver());
+        host_frame(&mut st);
+        assert!(!st.is_checking_solver());
+        crate::set_open(&mut st, Some(true));
+        host_frame(&mut st);
+        assert!(st.is_checking_solver() || st.solver_status.is_some());
     }
 }

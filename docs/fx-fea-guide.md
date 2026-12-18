@@ -8,20 +8,19 @@ This guide explains how to tell validated SolidCraft FEA outputs from indicative
 |---|---|---|
 | Linear static, modal, buckling, steady/transient conduction on smooth geometry | Quantitative within model assumptions | `warnings`, `equilibrium_error_rel`, `min_scaled_jacobian`, and `sim.converge` |
 | Peak stress at a sharp corner, point load, or edge support | **Unbounded (singularity)** | Run `sim.converge`; `ProbablySingular` withholds safety factor |
-| CHT solid temperature (`cfd_flow` with `thermal_coupling: true`) when `fluid_conductivity_factor > 1` | **Indicative only** | `summary.cfd.fluid_conductivity_factor`, `summary.warnings`, `#cfd-temperature-indicative` in HTML report |
+| CHT solid temperature (`cfd_flow` with `thermal_coupling: true`), new solves | Benchmarked for laminar, steady flow on a coarse grid; mesh sensitivity of a few kelvin | `summary.cfd.convergence`, `summary.warnings`, `min_temperature_c` |
+| CHT from results saved before the real-air solver (`fluid_conductivity_factor > 1`) | **Indicative only** | `summary.cfd.fluid_conductivity_factor`, `summary.warnings`, `#cfd-temperature-indicative` in HTML report; solve again |
 | CFD run with `steady_converged: false` | **Unsettled transient snapshot** | `summary.cfd.convergence.stop_reason` (`step_limit`) and `"Not converged"` warning |
 | Topology optimisation (`topology_opt`) | **Conceptual layout only** | Export STL (`sim.export.stl`), remodel with real CAD features, re-solve as `static` |
 
-### 1. Conjugate heat transfer (raised fluid conductivity)
+### 1. Conjugate heat transfer (CHT)
 
-When `cfd_flow` runs with `thermal_coupling: true`, the Cartesian fluid grid may be too coarse to resolve the fluid's thermal boundary layer at the requested speed (high cell Péclet number). To keep temperatures free of numerical over- and undershoot, `fea-worker` raises the fluid's effective thermal conductivity.
+When `cfd_flow` runs with `thermal_coupling: true`, `fea-worker` solves the air and the solid together. The air enters at `inlet_temp_c` and carries heat with its real conductivity (about 0.0257 W/(m·K) at 20 °C). Every solid body with a density, a conductivity and a specific heat generates its share of `solid_heat_power_w`. New results therefore leave `summary.cfd.fluid_conductivity_factor` absent and carry no indicative-only warning.
 
-- **Effect on the numbers:** raising fluid conductivity thickens the thermal boundary layer and overstates heat transfer into the air, so **part temperatures come out cooler than in real air**—potentially by several times when the raise is large.
-- **How to spot it:**
-  - `summary.cfd.fluid_conductivity_factor` is greater than `1.0`.
-  - `summary.warnings` contains `"conductivity was raised"` and `"indicative only"`.
-  - The Simulation panel marks `Max Solid T` as `(indicative only: ...)`, and `sim.report.html` emits the warning block `#cfd-temperature-indicative`.
-- **How to use it:** treat conductivity-raised solid temperatures as rough relative comparisons, not as physical temperature predictions. A finer `cell_size_m` or lower flow speed reduces the raise; size thermal margin from a hand estimate or physical test.
+- **What is checked:** on the 20 mm aluminium cube (5 W, 2 m/s air), the worker's self-test gives a solid temperature rise of about 42 K over the inlet, a global energy balance that closes to 1.7 × 10⁻¹², and no temperature below the inlet. The worker's benchmarks are the Shah & London laminar square-duct Nusselt number (within 5.5 %) and a 1-D advection–diffusion problem solved up to a cell Péclet number of 1000.
+- **Scope:** a coarse Cartesian lattice-Boltzmann grid over voxelised CAD. It is validated for laminar, steady flow. It is not validated for turbulence (a flow too fast for the grid switches on a Smagorinsky subgrid model and warns; treat those numbers as estimates), for radiation, or for features much smaller than `cell_size_m`.
+- **Mesh sensitivity:** the coarser end-to-end gate gives about 57.8 °C (a rise of about 38 K) against about 42 K on the finer self-test grid. Refine `cell_size_m` before using a part temperature as a design number.
+- **Older results:** a result saved before this solver change may carry `fluid_conductivity_factor > 1`. The old solver raised the air's conductivity (about 31.5× for the cube) to keep the coarse grid stable. That overstated the heat the air takes from the part, so the cube's solid rise came out near 9 K instead of about 42 K. Such results stay marked indicative only: the Simulation panel shows `Max Solid T (indicative only: ...)`, and `sim.report.html` carries `#cfd-temperature-indicative`. Solve the study again to get the real-air result.
 
 ### 2. Unsettled CFD runs
 
@@ -48,7 +47,7 @@ Never trust a single-mesh peak von Mises stress on a part with corners, holes, o
 - **Modal frequency filters (`modal`):** a positive lower frequency filter hides modes below the cutoff. When checking a minimum fundamental frequency requirement (including in `sim.sweep` or `sim.optimize`), verify the unfiltered first elastic mode rather than the first mode above a display filter.
 - **Linear vs. nonlinear static:** `static` assumes small displacements, linear-elastic material, and bonded/fixed idealisations. Switch to `nonlinear_static` when deflections are large, yielding occurs, or contacting faces can separate.
 
-## Worked example: verified solve vs. indicative estimate
+## Worked examples: a verified solve and a checked CHT result
 
 ### Verified linear static solve (100 × 10 × 10 mm axial bar)
 
@@ -64,9 +63,13 @@ Never trust a single-mesh peak von Mises stress on a part with corners, holes, o
   - `equilibrium_error_rel ≈ 4.1 × 10⁻¹⁴`, `cad_volume_error_rel ≈ 0%`, `min_scaled_jacobian = 0.367`, `warnings = []`.
 - **Why this result is trustworthy:** it matches the hand check, `warnings` is empty, equilibrium error is near machine precision, mesh quality is healthy (`min_scaled_jacobian > 0.2`), and `sim.converge` settles well within `2% / 5%`.
 
-### Indicative CHT contrast (heated 20 mm aluminium cube in 2 m/s air)
+### Checked CHT result (heated 20 mm aluminium cube in 2 m/s air)
 
-Running `cfd_flow` (`mode: "external"`, `thermal_coupling: true`, `solid_heat_power_w: 5.0`, `inlet_velocity_m_s: 2.0`) on a 20 mm aluminium cube passes `fea-worker self-test` and the end-to-end gate, **yet reports `fluid_conductivity_factor ≈ 31.5` and emits the indicative-only warning**. Passing the self-test verifies that the warning fired and numerical bounds held—not that the solid temperature equals the physical temperature in real air.
+Setup: `cfd_flow` (`mode: "external"`, `thermal_coupling: true`, `inlet_velocity_m_s: 2.0`, `inlet_temp_c: 20.0`, `solid_heat_power_w: 5.0`) on a 20 mm aluminium cube, with the air at its real conductivity.
+
+- **Coarse end-to-end gate** (`max_steps: 2500`): drag coefficient `Cd ≈ 1.14`, peak solid temperature `≈ 57.8 °C` (a rise of about 38 K), coldest air `20.0 °C` (no undershoot), and the solid hotter than the air.
+- **Worker self-test** (finer grid): solid rise `≈ 42 K`, `Cd ≈ 1.11`, energy-balance error `1.7 × 10⁻¹²`.
+- **Why this is a usable estimate:** the energy balance closes, the air never drops below its inlet, and the drag is in the range expected for a cube (about 1.05, raised by wind-tunnel blockage). These checks test the solver's numerics; they do not measure the physical cube. Refine the grid and compare before relying on a temperature margin.
 
 ## Quick pre-decision checklist
 

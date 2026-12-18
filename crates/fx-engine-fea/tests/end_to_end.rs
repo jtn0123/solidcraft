@@ -3594,16 +3594,25 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         );
         assert!(drag > 0.0 && (0.3..=3.0).contains(&cd_coeff), "cube drag coefficient out of physical range: Cd={cd_coeff}");
         assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
-        assert!(t_solid > 25.0 && t_solid < 500.0, "heated solid temp out of range: {t_solid} C");
+        // Real coupled solid–fluid heat transfer: the air keeps its real conductivity (0.0257 W/(m·K)),
+        // so the solid's rise above the 20 °C inlet is a physical estimate, not an indicative one.
+        // Band: at least 25 K (real-air forced convection, ~55 K in the worker's self-test gate) and
+        // at most 120 K (the worker's cap, well below the ~1.5 kK still-air conduction ceiling for
+        // this cube). This coarser gate lands near 37.8 K (57.8 °C).
+        assert!(
+            (20.0 + 25.0..=20.0 + 120.0).contains(&t_solid),
+            "heated solid rise out of the real-air band (25–120 K above the 20 °C inlet): {t_solid} C"
+        );
         assert!(t_solid >= t_fluid - 0.5, "heat source solid ({t_solid} C) colder than fluid ({t_fluid} C)");
-        // The grid raises the air's conductivity at this speed (cell Péclet number ~157), so the
-        // part temperatures are indicative only: the result says by how much, and warns.
-        let k_factor = cfd["fluid_conductivity_factor"].as_f64().expect("CHT reports the raised conductivity factor");
-        assert!(k_factor > 1.0, "raised conductivity factor {k_factor}");
+        // The real air conductivity is used, so no conductivity factor is reported (serde omits the
+        // field on new solves; only older cached results carry one), and no warning marks the
+        // part temperatures as indicative only.
+        let k_factor = cfd.get("fluid_conductivity_factor").filter(|v| !v.is_null());
+        assert!(k_factor.is_none(), "a real-air CHT solve must report no conductivity factor: {k_factor:?}");
         let warnings = res["summary"]["warnings"].as_array().expect("warnings");
         assert!(
-            warnings.iter().filter_map(|w| w.as_str()).any(|w| w.contains("conductivity was raised") && w.contains("indicative only")),
-            "CHT conductivity warning must say the part temperatures are indicative: {warnings:?}"
+            !warnings.iter().filter_map(|w| w.as_str()).any(|w| w.contains("indicative only") || w.contains("conductivity was raised")),
+            "a real-air CHT solve must not warn that its part temperatures are indicative: {warnings:?}"
         );
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
@@ -3623,7 +3632,9 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         run(&mut s, "sim.report.html", json!({"study_id": "cube-cht", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("CFD") && html.contains("<svg"), "CFD HTML report missing summary or streamline SVG");
-        assert!(html.contains("cfd-temperature-indicative"), "CFD HTML report missing the indicative-temperature note");
+        // The report marks part temperatures indicative only when a conductivity factor > 1 is present
+        // (`WireCfdSummary::solid_temperature_indicative`); a real-air solve has none, so no note.
+        assert!(!html.contains("cfd-temperature-indicative"), "real-air CHT report must not carry the indicative-temperature note");
     }
 
     let _ = std::fs::remove_dir_all(&cache_dir);

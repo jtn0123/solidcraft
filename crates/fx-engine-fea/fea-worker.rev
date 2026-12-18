@@ -3,4 +3,4 @@
 # tests and requires its wire-protocol goldens (crates/fx-sim-wire/tests/fixtures) to match
 # crates/fx-fea-types/tests/fixtures byte for byte. Bump it deliberately, in the same commit as
 # any mirrored fixture change. One 40-character SHA on the only non-comment line.
-bddafc99ac868e87938e2bcb834f63e0ee4c7d80
+b90202819e5a560459aff9b83dbb3c8cb00da3f5

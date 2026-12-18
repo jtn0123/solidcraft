@@ -263,7 +263,7 @@ fn valid_temperature_c(t: f64) -> bool {
 /// Commands exported to `solidcraft-engine` under family key `"fea"`.
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PANEL_CMD, "Simulation Panel", solidcraft_engine::checked!("sim.panel", run_panel))
-        .icon("settings")
+        .icon("iso_analysis")
         .read_only()
         .noundo()
         .doc_only()
@@ -272,7 +272,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SimPanelResult>)
         .params("visible? (true|false; omit to toggle) -> visible?"),
     CommandSpec::new(PING_CMD, "Simulation Ping", solidcraft_engine::checked!("sim.ping", run_ping))
-        .icon("settings")
+        .icon("drawing_check")
         .read_only()
         .noundo()
         .doc_only()
@@ -281,7 +281,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SimPingResult>)
         .params("worker_bin? -> status, protocol_version, worker_available, worker_path?, worker_info?, cache_dir?"),
     CommandSpec::new(LIST_CMD, "List Simulation Studies", solidcraft_engine::checked!("sim.study.list", run_study_list))
-        .icon("settings")
+        .icon("list")
         .read_only()
         .noundo()
         .doc_only()
@@ -290,13 +290,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SimStudyListResult>)
         .params("-> version, studies, metadata_bytes"),
     CommandSpec::new(CREATE_CMD, "Create Simulation Study", solidcraft_engine::checked!("sim.study.create", run_study_create))
-        .icon("settings")
+        .icon("new")
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
         .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
-        .icon("settings")
+        .icon("edit")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
@@ -308,63 +308,63 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SimStudyDeleteResult>)
         .params("id -> deleted, remaining"),
     CommandSpec::new(SOLVE_CMD, "Run Simulation Study", solidcraft_engine::checked!("sim.solve", run_study_solve))
-        .icon("settings")
+        .icon("play")
         .read_only()
         .noundo()
         .contract(&SOLVE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimSolveResult>>)
         .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads?, wait? (default false in the desktop app: returns {job_id, status: running} at once; poll sim.status) -> study_id, body, cached, staleness, inferred_face_warnings, summary"),
     CommandSpec::new(CONVERGE_CMD, "Mesh Convergence Study", solidcraft_engine::checked!("sim.converge", run_study_converge))
-        .icon("settings")
+        .icon("graph")
         .read_only()
         .noundo()
         .contract(&CONVERGE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimConvergeResult>>)
         .params("study_id, face_name?, probe_point_m? ([x, y, z] m), worker_bin?, cache_dir?, wait? (as sim.solve) -> study_id, body, report, fine_summary, staleness"),
     CommandSpec::new(EXPORT_VTU_CMD, "Export Simulation VTU", solidcraft_engine::checked!("sim.export.vtu", run_export_vtu))
-        .icon("settings")
+        .icon("mesh_export")
         .read_only()
         .noundo()
         .contract(&EXPORT_VTU_CONTRACT)
         .output(output_schema_for::<SimExportVtuResult>)
         .params("study_id, out_path? (default <cache>/exports/<study>.vtu), volumetric?, worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash"),
     CommandSpec::new(EXPORT_STL_CMD, "Export Topology STL", solidcraft_engine::checked!("sim.export.stl", run_export_stl))
-        .icon("settings")
+        .icon("mesh_body")
         .read_only()
         .noundo()
         .contract(&EXPORT_STL_CONTRACT)
         .output(output_schema_for::<SimExportStlResult>)
         .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir? -> path, triangle_count, threshold, bytes, solve_hash (a closed binary STL in mm of the solid where density >= threshold)"),
     CommandSpec::new(REPORT_HTML_CMD, "Simulation HTML Report", solidcraft_engine::checked!("sim.report.html", run_report_html))
-        .icon("settings")
+        .icon("drawing_parts_list")
         .read_only()
         .noundo()
         .contract(&REPORT_HTML_CONTRACT)
         .output(output_schema_for::<SimReportHtmlResult>)
         .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir? -> path, bytes, solve_hash, safety_factor_withheld"),
     CommandSpec::new(SUGGEST_TIES_CMD, "Suggest Bonded Ties", solidcraft_engine::checked!("sim.ties.suggest", run_suggest_ties))
-        .icon("settings")
+        .icon("contact_sets")
         .read_only()
         .noundo()
         .contract(&SUGGEST_TIES_CONTRACT)
         .output(output_schema_for::<SimTiesSuggestResult>)
         .params("study_id, tolerance_mm? (default 0.1), worker_bin? -> study_id, suggestions (never changes the study)"),
     CommandSpec::new(sweep::SWEEP_CMD, "Parametric Design Sweep", solidcraft_engine::checked!("sim.sweep", sweep::run_sweep))
-        .icon("settings")
+        .icon("params")
         .read_only()
         .noundo()
         .contract(&SWEEP_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimSweepResult>>)
         .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c?, solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
     CommandSpec::new(optimize::OPTIMIZE_CMD, "Design Optimizer", solidcraft_engine::checked!("sim.optimize", optimize::run_optimize))
-        .icon("settings")
+        .icon("draft_analysis")
         .read_only()
         .noundo()
         .contract(&OPTIMIZE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimOptimizeResult>>)
         .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, study_name, variables, units, objective, constraints, evaluations: [{iteration, values, expressions, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is rebuilt and solved in a copy of the design; the design itself is never changed: apply the best values with parameters.change)"),
     CommandSpec::new(jobs::STATUS_CMD, "Simulation Job Status", solidcraft_engine::checked!("sim.status", run_status))
-        .icon("settings")
+        .icon("inspect")
         .read_only()
         .noundo()
         .doc_only()
@@ -373,7 +373,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SimStatusResult>)
         .params("job_id? (omitted: the latest job) -> job_id, command, study_id, status (running | done | failed | cancelled), elapsed_ms, progress? ({stage, message, fraction?}), result? (the command's reply once done), error? (once failed); never waits"),
     CommandSpec::new(jobs::CANCEL_CMD, "Cancel Simulation Job", solidcraft_engine::checked!("sim.cancel", run_cancel))
-        .icon("settings")
+        .icon("close")
         .read_only()
         .noundo()
         .doc_only()
@@ -399,6 +399,7 @@ fn read_workspace_data(cmd: &str, s: &Session) -> Result<(FeaDocumentData, usize
             let bytes = serde_json::to_vec(raw).map_err(|e| EngineError::Internal(cmd.to_owned(), e.to_string()))?;
             let data: FeaDocumentData =
                 serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, format!("stored `{FEA_METADATA_KEY}` metadata is malformed: {e}")))?;
+            data.validate_version().map_err(|msg| bad(cmd, msg))?;
             Ok((data, bytes.len()))
         }
     }
@@ -1671,10 +1672,27 @@ fn check_body_bindings(study: &FeaStudy, bodies: &[PreparedBody]) -> std::result
     Ok(inferred_warnings)
 }
 
+/// Read and validate stored FEA studies from a document's `com.jtn0123.fea` metadata.
+///
+/// Returns an empty [`FeaDocumentData`] when the metadata key is absent, and an error on
+/// malformed JSON or an unsupported schema version.
+///
+/// # Errors
+/// Returns an error message when the stored metadata is malformed JSON or has an unsupported
+/// schema version.
+pub fn try_load_studies(doc: &solidcraft_doc::Document) -> std::result::Result<FeaDocumentData, String> {
+    let Some(raw) = doc.metadata.get(FEA_METADATA_KEY) else {
+        return Ok(FeaDocumentData::default());
+    };
+    let data: FeaDocumentData = serde_json::from_value(raw.clone()).map_err(|e| format!("stored `{FEA_METADATA_KEY}` metadata is malformed: {e}"))?;
+    data.validate_version()?;
+    Ok(data)
+}
+
 /// Read stored FEA studies from a document's `com.jtn0123.fea` metadata (defaults to empty if absent or invalid).
 #[must_use]
 pub fn load_studies(doc: &solidcraft_doc::Document) -> FeaDocumentData {
-    doc.metadata.get(FEA_METADATA_KEY).and_then(|raw| serde_json::from_value(raw.clone()).ok()).unwrap_or_default()
+    try_load_studies(doc).unwrap_or_default()
 }
 
 /// Default `solidcraft-exchange` chord tolerance for FEA boundary inputs.
@@ -2171,7 +2189,7 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
             return Err(invalid_input(
                 format!("a harmonic study needs a positive mass density, and material `{}` has none", material.name),
                 Some(&study.name),
-                "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+                "Choose a material with density (pick a preset or assign a CAD material)",
             ));
         }
         return Ok(());
@@ -2188,7 +2206,7 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
             return Err(invalid_input(
                 format!("a gravity or centrifugal load needs a positive mass density, and material `{}` has none", material.name),
                 Some(&study.name),
-                "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+                "Choose a material with density (pick a preset or assign a CAD material)",
             ));
         }
         return Ok(());
@@ -2197,7 +2215,7 @@ pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::r
         return Err(invalid_input(
             format!("modal analysis needs a positive mass density, and material `{}` has none", material.name),
             Some(&study.name),
-            "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+            "Choose a material with density (pick a preset or assign a CAD material)",
         ));
     }
     Ok(())
@@ -2211,7 +2229,7 @@ fn check_density(study: &FeaStudy, material: &WireMaterial, what: &str) -> std::
     Err(invalid_input(
         format!("{what} needs a positive mass density, and material `{}` has none", material.name),
         Some(&study.name),
-        "Set `material.density_kg_m3` (kg/m^3) on the study or assign a CAD material with a density",
+        "Choose a material with density (pick a preset or assign a CAD material)",
     ))
 }
 
@@ -2252,7 +2270,7 @@ fn check_transient_ready(study: &FeaStudy, material: &WireMaterial) -> std::resu
     let positive = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
     let missing = [
         (positive(material.conductivity_w_m_k), "thermal conductivity", "thermal conductivity (W/(m*K))"),
-        (positive(material.density_kg_m3), "mass density", "`material.density_kg_m3` (kg/m^3)"),
+        (positive(material.density_kg_m3), "mass density", "mass density (kg/m³ — pick a preset or assign a CAD material)"),
         (positive(material.specific_heat_j_kg_k), "specific heat", "specific heat (J/(kg*K))"),
     ];
     if let Some((_, what, field)) = missing.iter().find(|(ok, ..)| !ok) {
@@ -5089,5 +5107,33 @@ mod tests {
         normalize_safety_summary(&mut single_no_yield, &WireAnalysisType::Static, &[("Bar", "Bar", None)]);
         assert_eq!(single_no_yield.min_safety_factor, None);
         assert!(single_no_yield.warnings.is_empty());
+    }
+
+    #[test]
+    fn unsupported_schema_versions_are_refused_without_modifying_metadata() {
+        for bad_version in [99u32, 0u32] {
+            let mut s = bar_session();
+            let raw = json!({"version": bad_version, "studies": []});
+            let mut next = s.doc.metadata.clone();
+            next.set(Owner::Design, FEA_METADATA_KEY, raw.clone()).unwrap();
+            s.doc_mut().metadata = next;
+
+            let err_try = try_load_studies(&s.doc).unwrap_err();
+            assert!(err_try.contains(&bad_version.to_string()), "try_load_studies v{bad_version}: {err_try}");
+            assert!(err_try.contains("update SolidCraft"), "try_load_studies v{bad_version}: {err_try}");
+            // Backward-compatible `load_studies` still defaults cleanly on unsupported versions.
+            assert!(load_studies(&s.doc).studies.is_empty());
+
+            let err_list = s.execute("sim.study.list", &json!({})).unwrap_err().to_string();
+            assert!(err_list.contains(&bad_version.to_string()), "list v{bad_version}: {err_list}");
+
+            let err_create = s.execute("sim.study.create", &json!({"name": "New", "body": "Bar"})).unwrap_err().to_string();
+            assert!(err_create.contains(&bad_version.to_string()), "create v{bad_version}: {err_create}");
+
+            let err_solve = s.execute("sim.solve", &json!({"study_id": "any", "wait": true})).unwrap_err().to_string();
+            assert!(err_solve.contains(&bad_version.to_string()), "solve v{bad_version}: {err_solve}");
+
+            assert_eq!(s.doc.metadata.get(FEA_METADATA_KEY), Some(&raw), "refused commands must never alter stored v{bad_version} metadata");
+        }
     }
 }

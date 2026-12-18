@@ -309,13 +309,13 @@ pub fn classify_convergence_with_context(
         MeshRefinement::Refined => {}
         MeshRefinement::MediumFineUnchanged { coarse_medium_unchanged: true } => {
             let explanation = "Insufficient mesh refinement: Coarse, Medium and Fine produced the same mesh. Convergence cannot be judged until \
-                 the mesh actually refines (check element size, per-body mesh overrides or max_tets limits)."
+                 the mesh actually refines; check element size, per-body mesh overrides, or the element count limit (try a coarser base mesh size)."
                 .to_owned();
             return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, false, global_sf, explanation);
         }
         MeshRefinement::MediumFineUnchanged { coarse_medium_unchanged: false } => {
             let explanation = "Insufficient mesh refinement: Medium and Fine produced the same mesh. Convergence cannot be judged until the Fine \
-                 level refines the mesh (try a smaller element size or a higher max_tets limit)."
+                 level refines the mesh; check the element size or the element count limit (try a coarser base mesh size)."
                 .to_owned();
             return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, false, global_sf, explanation);
         }
