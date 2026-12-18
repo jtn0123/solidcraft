@@ -27,7 +27,8 @@ use crate::overlay::{
 use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
 use crate::units::{self, FeaUnit};
 use crate::{
-    HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, State, StudyCategory, StudyKind, headline_safety_factor, picked_faces,
+    DraftOwner, HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, SetupNotice, State, StudyCategory, StudyKind,
+    headline_safety_factor, picked_faces,
 };
 
 const PANEL_WIDTH: f32 = 312.0;
@@ -43,6 +44,8 @@ struct MaterialPreset {
     conductivity_w_m_k: f64,
     /// Coefficient of thermal expansion, 1/K.
     expansion_1_k: f64,
+    /// Specific heat capacity, J/(kg·K).
+    specific_heat_j_kg_k: f64,
 }
 
 const MATERIAL_PRESETS: &[MaterialPreset] = &[
@@ -55,6 +58,7 @@ const MATERIAL_PRESETS: &[MaterialPreset] = &[
         yield_pa: 250e6,
         conductivity_w_m_k: 50.0,
         expansion_1_k: 12e-6,
+        specific_heat_j_kg_k: 490.0,
     },
     MaterialPreset {
         short: "Al 6061",
@@ -65,6 +69,7 @@ const MATERIAL_PRESETS: &[MaterialPreset] = &[
         yield_pa: 276e6,
         conductivity_w_m_k: 167.0,
         expansion_1_k: 23.6e-6,
+        specific_heat_j_kg_k: 896.0,
     },
     MaterialPreset {
         short: "Ti-6Al-4V",
@@ -75,6 +80,7 @@ const MATERIAL_PRESETS: &[MaterialPreset] = &[
         yield_pa: 880e6,
         conductivity_w_m_k: 6.7,
         expansion_1_k: 8.6e-6,
+        specific_heat_j_kg_k: 526.0,
     },
     MaterialPreset {
         short: "ABS",
@@ -85,14 +91,17 @@ const MATERIAL_PRESETS: &[MaterialPreset] = &[
         yield_pa: 40e6,
         conductivity_w_m_k: 0.18,
         expansion_1_k: 90e-6,
+        specific_heat_j_kg_k: 1300.0,
     },
 ];
 
+/// Preset `idx` (steel when out of range) as a complete material: every property any study kind
+/// reads, so picking a preset never leaves a property a heated or transient study needs unset.
 fn preset_material(idx: usize) -> WireMaterial {
     let p = MATERIAL_PRESETS.get(idx).unwrap_or(&MATERIAL_PRESETS[0]);
     WireMaterial {
         hardening_modulus_pa: None,
-        specific_heat_j_kg_k: None,
+        specific_heat_j_kg_k: Some(p.specific_heat_j_kg_k),
         name: p.label.to_owned(),
         young_pa: p.young_pa,
         poisson: p.poisson,
@@ -242,9 +251,10 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                             if let Some(active) = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)) {
                                 ui.add_space(t.space_4);
                                 let material = crate::solve_material(session, active);
-                                let readiness = crate::study_readiness_with(active, material.density_kg_m3, material.conductivity_w_m_k);
-                                let gap = crate::material_gap(active, material.density_kg_m3, material.conductivity_w_m_k);
-                                let fix = SolveFix { gap, material: &material };
+                                let readiness = crate::session_readiness(session, active);
+                                let gap = crate::material_gap_of(active, &material);
+                                let any_gap = crate::solve_materials(session, active).iter().find_map(|(_, m)| crate::material_gap_of(active, m));
+                                let fix = SolveFix { gap, any_gap, material: &material };
                                 show_solve_bar(st, active, &readiness, fix, ui, &mut actions, &mut start_solve_study, &mut cancel_solve);
                                 show_fallback_material_note(session, active, ui, &mut actions);
                                 show_results_section(st, Some(active), ui, &mut rebuild_overlay_needed);
@@ -637,8 +647,8 @@ impl StudyTemplate {
         analysis
     }
 
-    /// The [`MATERIAL_PRESETS`] index the template's material comes from (with its specific
-    /// heat), or `None` to keep the study's material.
+    /// The [`MATERIAL_PRESETS`] index the template's material comes from, or `None` to keep the
+    /// study's material.
     #[must_use]
     pub const fn material_preset(self) -> Option<usize> {
         match self {
@@ -657,9 +667,7 @@ pub fn template_params(study: &FeaStudy, template: StudyTemplate) -> Value {
     let mut params = kind_switch_params(study, template.kind());
     params["analysis"] = json!(template.analysis());
     if let Some(preset) = template.material_preset() {
-        let mut material = preset_material(preset);
-        material.specific_heat_j_kg_k = PRESET_SPECIFIC_HEAT.get(preset).copied();
-        params["material"] = json!(material);
+        params["material"] = json!(preset_material(preset));
         params["use_cad_material"] = json!(false);
     }
     params
@@ -1311,9 +1319,9 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         };
         let colour = if info.material.is_some() { t.text } else { t.warning };
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(colour)).wrap());
-        if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
+        if shows_material_properties(study) {
             let m = info.material.as_ref().unwrap_or(&study.material);
-            show_thermal_material(ui, m, study.analysis.is_thermal_stress(), study.analysis.is_transient_thermal());
+            show_thermal_material(ui, study, m);
         }
         if takes_plasticity(&study.analysis) {
             hint(ui, "Plasticity: untick Use CAD material to set a hardening modulus (the CAD material solves elastic).");
@@ -1328,7 +1336,7 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
                 }
             }
         });
-        if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
+        if shows_material_properties(study) {
             edit_thermal_material(study, ui, actions);
         }
         if takes_plasticity(&study.analysis) {
@@ -1399,8 +1407,15 @@ fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(Strin
     }
 }
 
+/// Whether the material section lists the material's physical properties for `study`: a thermal
+/// or heated airflow study (conductivity and expansion), or any study needing a property the
+/// presets' elastic summary does not show (density, specific heat).
+fn shows_material_properties(study: &FeaStudy) -> bool {
+    study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() || crate::reads_density(study) || crate::needs_specific_heat(study)
+}
+
 /// `k` in W/(m·K) and `α` in µm/(m·K) (µ/K) for display, plus the specific heat `c` in
-/// J/(kg·K) with `with_specific_heat` (a transient study); `—` when unset.
+/// J/(kg·K) with `with_specific_heat` (a study that stores heat); `—` when unset.
 #[must_use]
 pub fn thermal_material_text(m: &WireMaterial, with_specific_heat: bool) -> String {
     let k = m.conductivity_w_m_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
@@ -1413,58 +1428,84 @@ pub fn thermal_material_text(m: &WireMaterial, with_specific_heat: bool) -> Stri
     }
 }
 
-/// Whether the material has a usable specific heat (what a transient thermal study needs).
-fn has_specific_heat(m: &WireMaterial) -> bool {
-    m.specific_heat_j_kg_k.is_some_and(|c| c.is_finite() && c > 0.0)
+/// The material's mass density `ρ` in kg/m³ for display; `—` when unset.
+#[must_use]
+pub fn density_text(m: &WireMaterial) -> String {
+    let rho = m.density_kg_m3.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
+    format!("ρ = {rho} kg/m³")
 }
 
-/// The CAD material's thermal properties (read only), with a warning for what the study lacks.
-fn show_thermal_material(ui: &mut egui::Ui, m: &WireMaterial, needs_expansion: bool, transient: bool) {
+/// The CAD material's properties that `study` reads (read only), in the warning colour when it
+/// lacks one ([`crate::material_gap_of`]).
+fn show_thermal_material(ui: &mut egui::Ui, study: &FeaStudy, m: &WireMaterial) {
     let t = Tokens::get();
-    let missing = !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0)
-        || (needs_expansion && !m.thermal_expansion_1_k.is_some_and(f64::is_finite))
-        || (transient && !has_specific_heat(m));
-    let colour = if missing { t.warning } else { t.text };
-    ui.label(RichText::new(thermal_material_text(m, transient)).size(t.font_small).color(colour));
+    let colour = if crate::material_gap_of(study, m).is_some() { t.warning } else { t.text };
+    if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
+        ui.label(RichText::new(thermal_material_text(m, crate::needs_specific_heat(study))).size(t.font_small).color(colour));
+    } else if crate::needs_specific_heat(study) {
+        let c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_num);
+        ui.label(RichText::new(format!("c = {c} J/(kg·K)")).size(t.font_small).color(colour));
+    }
+    if crate::reads_density(study) {
+        ui.label(RichText::new(density_text(m)).size(t.font_small).color(colour));
+    }
 }
 
-/// The override material's thermal conductivity and expansion (and, for a transient study, its
-/// specific heat), editable.
+/// The override material's properties `study` needs, editable: thermal conductivity and expansion
+/// for a thermal or heated airflow study, the mass density when the analysis needs mass, and the
+/// specific heat when it stores heat (transient thermal, airflow heating the solid).
 fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let m = &study.material;
-    let transient = study.analysis.is_transient_thermal();
+    let thermal = study.analysis.uses_thermal() || study.analysis.is_cfd_thermal();
+    let stores_heat = crate::needs_specific_heat(study);
+    let needs_density = crate::reads_density(study);
     let mut next = m.clone();
     let mut changed = false;
     ui.push_id(("fx_fea_thermal_material", &study.id), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
-            let mut k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
-            let field = egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
-            let resp = unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None);
-            if edit_done(&resp) && k.is_finite() && Some(k) != m.conductivity_w_m_k {
-                next.conductivity_w_m_k = (k > 0.0).then_some(k);
-                changed = true;
-            }
-            ui.label(RichText::new("α:").size(t.font_small).color(t.text_dim));
-            let mut a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or(0.0, |v| v * 1e6);
-            let resp = ui.add(egui::DragValue::new(&mut a).speed(0.1).range(-1e4..=1e4).suffix(" µ/K"));
-            if edit_done(&resp) && a.is_finite() && Some(a * 1e-6) != m.thermal_expansion_1_k {
-                next.thermal_expansion_1_k = Some(a * 1e-6);
-                changed = true;
-            }
-        });
-        if transient {
+        if thermal {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("c_p:").size(t.font_small).color(t.text_dim))
-                    .backing_on_hover_text("Specific heat capacity: the heat stored per kilogram per kelvin");
-                let mut c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
-                let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
-                let field = egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None);
-                if edit_done(&resp) && c.is_finite() && Some(c) != m.specific_heat_j_kg_k {
-                    next.specific_heat_j_kg_k = fx_engine_fea::usable_specific_heat(c);
+                ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
+                let mut k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+                let field = egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
+                let resp = unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None);
+                if edit_done(&resp) && k.is_finite() && Some(k) != m.conductivity_w_m_k {
+                    next.conductivity_w_m_k = (k > 0.0).then_some(k);
                     changed = true;
+                }
+                ui.label(RichText::new("α:").size(t.font_small).color(t.text_dim));
+                let mut a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or(0.0, |v| v * 1e6);
+                let resp = ui.add(egui::DragValue::new(&mut a).speed(0.1).range(-1e4..=1e4).suffix(" µ/K"));
+                if edit_done(&resp) && a.is_finite() && Some(a * 1e-6) != m.thermal_expansion_1_k {
+                    next.thermal_expansion_1_k = Some(a * 1e-6);
+                    changed = true;
+                }
+            });
+        }
+        if needs_density || stores_heat {
+            ui.horizontal(|ui| {
+                if needs_density {
+                    ui.label(RichText::new("ρ:").size(t.font_small).color(t.text_dim))
+                        .backing_on_hover_text("Mass density: the mass per cubic metre");
+                    let mut rho = m.density_kg_m3.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    let field = egui::DragValue::new(&mut rho).speed(10.0).range(0.0..=MAX_PANEL_DENSITY_KG_M3).suffix(" kg/m³");
+                    let resp = unit_drag_value(ui, field, Some(FeaUnit::DensityKgM3), None);
+                    if edit_done(&resp) && rho.is_finite() && Some(rho) != m.density_kg_m3 {
+                        next.density_kg_m3 = (rho > 0.0).then_some(rho);
+                        changed = true;
+                    }
+                }
+                if stores_heat {
+                    ui.label(RichText::new("c_p:").size(t.font_small).color(t.text_dim))
+                        .backing_on_hover_text("Specific heat capacity: the heat stored per kilogram per kelvin");
+                    let mut c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
+                    let field = egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
+                    let resp = unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None);
+                    if edit_done(&resp) && c.is_finite() && Some(c) != m.specific_heat_j_kg_k {
+                        next.specific_heat_j_kg_k = fx_engine_fea::usable_specific_heat(c);
+                        changed = true;
+                    }
                 }
             });
         }
@@ -1472,16 +1513,27 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
     if changed {
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "material": next})));
     }
-    if !m.conductivity_w_m_k.is_some_and(|k| k.is_finite() && k > 0.0) {
-        ui.label(RichText::new("Set a thermal conductivity to solve heat flow.").size(t.font_small).color(t.warning));
+    if let Some(gap) = crate::material_gap_of(study, m) {
+        ui.label(RichText::new(material_gap_prompt(gap)).size(t.font_small).color(t.warning));
     }
-    if transient && !has_specific_heat(m) {
-        ui.label(RichText::new("Set a specific heat to solve heat flow over time.").size(t.font_small).color(t.warning));
+}
+
+/// The densest material the panel's density field accepts (kg/m³): what `sim.study.update` accepts.
+const MAX_PANEL_DENSITY_KG_M3: f64 = 1e6;
+
+/// The material section's prompt for the property the study still lacks.
+#[must_use]
+pub fn material_gap_prompt(gap: crate::MaterialGap) -> &'static str {
+    match gap {
+        crate::MaterialGap::Density => "Set a mass density: this study needs the part's mass.",
+        crate::MaterialGap::Conductivity => "Set a thermal conductivity to solve heat flow.",
+        crate::MaterialGap::SpecificHeat => "Set a specific heat to solve heat flow over time or heat the part in the airflow.",
+        crate::MaterialGap::Expansion => "Set a thermal expansion coefficient: it is this study's load.",
     }
 }
 
 /// The mesh section: global size, through-thickness layers and local face refinements.
-fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_mesh_section(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.label(RichText::new("Mesh (Tet10)").strong().size(t.font_small).color(t.text_dim));
     let mut mesh_mm = study.mesh.target_size_m.map_or(0.0, |m| m * 1000.0);
@@ -1521,7 +1573,7 @@ fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut e
             remove = Some(i);
         }
         if edit {
-            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::LocalSize(local.clone()) });
+            st.editing = (!editing_this).then(|| SetupEdit::new(owner, &study.id, i, SetupEditItem::LocalSize(local.clone())));
         }
         if editing_this && let Some(SetupEdit { item: SetupEditItem::LocalSize(work), .. }) = st.editing.as_mut() {
             let mut size = work.target_size_m;
@@ -1531,9 +1583,12 @@ fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut e
             work.target_size_m = size;
             match outcome {
                 Some(true) => {
+                    let saved = work.clone();
                     let mut next_mesh = study.mesh.clone();
-                    if let Some(slot) = next_mesh.local_sizes.get_mut(i) {
-                        *slot = work.clone();
+                    if draft_still_fits(st, owner, study)
+                        && let Some(slot) = next_mesh.local_sizes.get_mut(i)
+                    {
+                        *slot = saved;
                         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
                     }
                     st.editing = None;
@@ -1573,6 +1628,35 @@ fn show_mesh_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut e
     });
 }
 
+/// Save's check of the open draft against `study` in the design `owner` ([`SetupEdit::check`]):
+/// `true` when it may be written, else `false` with the setup notice saying why it was not.
+fn draft_still_fits(st: &mut State, owner: DraftOwner, study: &FeaStudy) -> bool {
+    let Some(edit) = st.editing.as_mut() else { return false };
+    match edit.check(owner, study) {
+        Ok(()) => true,
+        Err(why) => {
+            st.setup_notice = Some(SetupNotice { study_id: study.id.clone(), text: format!("Not saved: {why}. Edit it again.") });
+            false
+        }
+    }
+}
+
+/// The setup notice of `study`, if there is one, with `×` to dismiss it.
+fn show_setup_notice(st: &mut State, study: &FeaStudy, ui: &mut egui::Ui) {
+    let Some(notice) = st.setup_notice.as_ref().filter(|n| n.study_id == study.id) else { return };
+    let t = Tokens::get();
+    let mut dismiss = false;
+    ui.horizontal(|ui| {
+        if ui.small_button("×").backing_on_hover_text("Dismiss this note").clicked() {
+            dismiss = true;
+        }
+        ui.add(egui::Label::new(RichText::new(&notice.text).size(t.font_small).color(t.warning)).wrap());
+    });
+    if dismiss {
+        st.setup_notice = None;
+    }
+}
+
 fn show_study_editor(
     st: &mut State,
     session: &Session,
@@ -1582,17 +1666,18 @@ fn show_study_editor(
     actions: &mut Vec<(String, Value)>,
 ) {
     let t = Tokens::get();
-    // An edit of another study, or of an item that is gone, is dropped.
-    if st.editing.as_ref().is_some_and(|e| {
-        e.study_id != study.id
-            || match e.item {
-                SetupEditItem::Constraint(_) => e.index >= study.constraints.len(),
-                SetupEditItem::Load(_) => e.index >= study.loads.len(),
-                SetupEditItem::LocalSize(_) => e.index >= study.mesh.local_sizes.len(),
-            }
-    }) {
-        st.editing = None;
+    let owner = DraftOwner::of(session);
+    // A draft of another study is dropped; one of another design, or of a row that is gone or
+    // changed under it (an undo), is dropped with a note.
+    if let Some(edit) = st.editing.as_mut() {
+        if edit.study_id != study.id {
+            st.editing = None;
+        } else if let Err(why) = edit.check(owner, study) {
+            st.setup_notice = Some(SetupNotice { study_id: study.id.clone(), text: format!("Your edit was discarded: {why}.") });
+            st.editing = None;
+        }
     }
+    show_setup_notice(st, study, ui);
     // A single-body study binds faces on the placement it is bound to, whatever its name now
     // (none when that placement is gone).
     let body_name = if study.is_multibody() {
@@ -1606,12 +1691,12 @@ fn show_study_editor(
     show_analysis_section(session, study, &picks, ui, actions);
     if live.len() >= 2 || study.is_multibody() {
         ui.add_space(t.space_4);
-        show_bodies_section(session, study, &live, ui, actions);
+        show_bodies_section(st, session, study, &live, ui, actions);
     }
     ui.add_space(t.space_4);
     show_material_section(st, session, study, ui, actions);
     ui.add_space(t.space_4);
-    show_mesh_section(st, study, &picks, ui, actions);
+    show_mesh_section(st, owner, study, &picks, ui, actions);
     if offers_shell(study) {
         ui.add_space(t.space_4);
         show_shell_section(study, &picks, ui, actions);
@@ -1673,7 +1758,7 @@ fn show_study_editor(
     }
 
     if structural {
-        show_constraints(st, study, &picks, ui, actions);
+        show_constraints(st, owner, study, &picks, ui, actions);
         ui.add_space(t.space_4);
         if study.analysis.is_modal() {
             hint(ui, "Loads: not used. A modal study finds free vibration, which loads do not change.");
@@ -1684,7 +1769,7 @@ fn show_study_editor(
             if study.analysis.is_thermal_stress() {
                 hint(ui, "The thermal expansion loads the part; add supports, and any mechanical loads on top.");
             }
-            show_loads(st, study, &picks, ui, actions);
+            show_loads(st, owner, study, &picks, ui, actions);
         }
     } else {
         let ignored = study.constraints.iter().filter(|c| !c.is_thermal()).count() + study.loads.iter().filter(|l| !l.is_thermal()).count();
@@ -1697,7 +1782,7 @@ fn show_study_editor(
             ui.add_space(t.space_4);
             ui.label(RichText::new("Thermal BCs & Loads").strong().size(t.font_small).color(t.text_dim));
         }
-        show_thermal_section(st, study, &picks, ui, actions);
+        show_thermal_section(st, owner, study, &picks, ui, actions);
     } else {
         let ignored = study.constraints.iter().filter(|c| c.is_thermal()).count() + study.loads.iter().filter(|l| l.is_thermal()).count();
         if ignored > 0 {
@@ -1709,7 +1794,7 @@ fn show_study_editor(
 /// The thermal conditions and loads: fixed temperatures (stored with the supports), heat flux,
 /// convection and heat generation (stored with the loads), each edited in place, then the
 /// `+ Temperature`, `+ Heat Flux`, `+ Convection` and `+ Heat Gen` buttons.
-fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_thermal_section(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let mut remove_bc: Option<usize> = None;
     for (i, c) in study.constraints.iter().enumerate().filter(|(_, c)| c.is_thermal()) {
         let editing_this =
@@ -1722,7 +1807,7 @@ fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mu
             remove_bc = Some(i);
         }
         if edit {
-            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Constraint(c.clone()) });
+            st.editing = (!editing_this).then(|| SetupEdit::new(owner, &study.id, i, SetupEditItem::Constraint(c.clone())));
         }
         if editing_this && let Some(SetupEdit { item: SetupEditItem::Constraint(work), .. }) = st.editing.as_mut() {
             let mut params = work.clone();
@@ -1734,9 +1819,12 @@ fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mu
             (*n, *f, *r) = (name, names, refs);
             match outcome {
                 Some(true) => {
+                    let saved = work.clone();
                     let mut next = study.constraints.clone();
-                    if let Some(slot) = next.get_mut(i) {
-                        *slot = work.clone();
+                    if draft_still_fits(st, owner, study)
+                        && let Some(slot) = next.get_mut(i)
+                    {
+                        *slot = saved;
                         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
                     }
                     st.editing = None;
@@ -1758,7 +1846,7 @@ fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mu
             remove_load = Some(i);
         }
         if edit {
-            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Load(load.clone()) });
+            st.editing = (!editing_this).then(|| SetupEdit::new(owner, &study.id, i, SetupEditItem::Load(load.clone())));
         }
         if editing_this && let Some(SetupEdit { item: SetupEditItem::Load(work), .. }) = st.editing.as_mut() {
             let mut params = work.clone();
@@ -1782,9 +1870,12 @@ fn show_thermal_section(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mu
             }
             match outcome {
                 Some(true) => {
+                    let saved = work.clone();
                     let mut next = study.loads.clone();
-                    if let Some(slot) = next.get_mut(i) {
-                        *slot = work.clone();
+                    if draft_still_fits(st, owner, study)
+                        && let Some(slot) = next.get_mut(i)
+                    {
+                        *slot = saved;
                         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
                     }
                     st.editing = None;
@@ -1924,13 +2015,34 @@ pub fn with_body_added(study: &FeaStudy, primary: Option<&LiveBodyEntry>, entry:
     next
 }
 
-/// `study` without its body `index`: references to it go, later bodies' references shift down,
-/// and supports, loads, refinements and ties left with no faces are dropped.
+/// What removing a body leaves of a study ([`without_body`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyRemoval {
+    /// The study without the body.
+    pub study: FeaStudy,
+    /// What went with the body because it was bound only there, described for the panel's notice
+    /// (`heat generation `Coil``, `support `Fixed 1``, ...), in study order.
+    pub dropped: Vec<String>,
+}
+
+impl BodyRemoval {
+    /// The panel's notice of what went with body `label`, if anything did.
+    #[must_use]
+    pub fn notice(&self, label: &str) -> Option<String> {
+        (!self.dropped.is_empty()).then(|| format!("Removing `{label}` also removed what was only on it: {}.", self.dropped.join(", ")))
+    }
+}
+
+/// `study` without its body `index`: references to it go, later bodies' references shift down
+/// (face references and body-only heat generation alike), and what was bound only to the removed
+/// body is dropped and listed: supports, loads, heat sources, refinements, ties, contact pairs and,
+/// with body 0, the airflow openings (named on body 0). Heat generation in every body stays.
 #[must_use]
-pub fn without_body(study: &FeaStudy, index: usize) -> FeaStudy {
+pub fn without_body(study: &FeaStudy, index: usize) -> BodyRemoval {
     let mut next = study.clone();
+    let mut dropped = Vec::new();
     if index >= next.bodies.len() {
-        return next;
+        return BodyRemoval { study: next, dropped };
     }
     next.bodies.remove(index);
     let gone = u32::try_from(index).unwrap_or(u32::MAX);
@@ -1954,31 +2066,74 @@ pub fn without_body(study: &FeaStudy, index: usize) -> FeaStudy {
     };
     next.constraints.retain_mut(|c| {
         let (names, refs) = c.faces_mut();
-        keep(names, refs)
+        let kept = keep(names, refs);
+        if !kept {
+            let what = if c.is_thermal() { "temperature" } else { "support" };
+            dropped.push(format!("{what} `{}`", c.name()));
+        }
+        kept
     });
-    next.loads.retain_mut(|l| match l.faces_mut() {
-        Some((names, refs)) => keep(names, refs),
-        None => true,
+    next.loads.retain_mut(|l| {
+        let kept = match &mut *l {
+            // Heat in one body follows that body's index; heat in every body (`None`) stays.
+            WireLoad::HeatGeneration { body: Some(b), .. } if *b == gone => false,
+            WireLoad::HeatGeneration { body: Some(b), .. } => {
+                if *b > gone {
+                    *b -= 1;
+                }
+                true
+            }
+            other => match other.faces_mut() {
+                Some((names, refs)) => keep(names, refs),
+                None => true,
+            },
+        };
+        if !kept {
+            let what = if matches!(l, WireLoad::HeatGeneration { .. }) { "heat generation" } else { "load" };
+            dropped.push(format!("{what} `{}`", l.name()));
+        }
+        kept
     });
-    next.mesh.local_sizes.retain_mut(|l| keep(&mut l.face_names, &mut l.face_refs));
+    next.mesh.local_sizes.retain_mut(|l| {
+        let kept = keep(&mut l.face_names, &mut l.face_refs);
+        if !kept {
+            dropped.push(format!("refinement `{}`", l.name));
+        }
+        kept
+    });
     next.ties.retain_mut(|tie| {
         remap(&mut tie.main);
         remap(&mut tie.secondary);
-        !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body))
+        let kept = !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body));
+        if !kept {
+            dropped.push(format!("tie `{}`", tie.name));
+        }
+        kept
     });
+    let two_bodies = next.bodies.len() >= 2;
     next.contacts.retain_mut(|c| {
         remap(&mut c.main);
         remap(&mut c.secondary);
-        !c.main.is_empty() && !c.secondary.is_empty() && c.main.iter().all(|m| c.secondary.iter().all(|s| s.body != m.body))
-    });
-    if next.bodies.len() < 2 {
         // Contact pairs need two bodies.
-        next.contacts.clear();
+        let kept = two_bodies && !c.main.is_empty() && !c.secondary.is_empty() && c.main.iter().all(|m| c.secondary.iter().all(|s| s.body != m.body));
+        if !kept {
+            dropped.push(format!("contact pair `{}`", c.name));
+        }
+        kept
+    });
+    // Airflow openings are named on body 0: they go with it rather than land on the next body.
+    if gone == 0
+        && let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &mut next.analysis
+        && !(inlet_faces.is_empty() && outlet_faces.is_empty())
+    {
+        inlet_faces.clear();
+        outlet_faces.clear();
+        dropped.push("the airflow inlet and outlet faces".to_owned());
     }
     if let Some(first) = next.bodies.first() {
         next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.clone() };
     }
-    next
+    BodyRemoval { study: next, dropped }
 }
 
 /// A `sim.study.update` replacing a study's bodies and everything bound to them.
@@ -1994,14 +2149,24 @@ fn bodies_update(next: &FeaStudy) -> (String, Value) {
             "constraints": next.constraints,
             "loads": next.loads,
             "mesh": next.mesh,
+            "analysis": next.analysis,
         }),
     )
 }
 
 /// The Bodies section: which live bodies the study analyses (kept by stable instance key) and
 /// each one's material.
-fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntry], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_bodies_section(
+    st: &mut State,
+    session: &Session,
+    study: &FeaStudy,
+    live: &[LiveBodyEntry],
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
     let t = Tokens::get();
+    // What a removal took with it, for the setup notice.
+    let mut removed: Option<String> = None;
     ui.label(RichText::new("Bodies").strong().size(t.font_small).color(t.text_dim));
     hint(ui, "Tick the bodies to analyse together. Each part instance is kept by its placement, so renaming or reordering parts keeps it.");
     let primary_entry = if study.is_multibody() { None } else { fx_engine_fea::assembly::single_body_entry(&session.doc, live, study) };
@@ -2018,7 +2183,11 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
                 if resp.changed() {
                     let next = match (included, index) {
                         (true, None) => Some(with_body_added(study, primary_entry, entry)),
-                        (false, Some(i)) => Some(without_body(study, i)),
+                        (false, Some(i)) => {
+                            let removal = without_body(study, i);
+                            removed = removal.notice(&study_body_label(study, i));
+                            Some(removal.study)
+                        }
                         _ => None,
                     };
                     if let Some(next) = next {
@@ -2035,8 +2204,9 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
                     }
                     actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "bodies": next})));
                 }
+                let cad = use_cad.then(|| fx_engine_fea::cad_material::cad_material_for_body(session, &entry.world_name)).flatten();
+                let gap = crate::material_gap_of(study, &fx_engine_fea::body_solved_material(study, body, cad.clone()).0);
                 if use_cad {
-                    let cad = fx_engine_fea::cad_material::cad_material_for_body(session, &entry.world_name);
                     let (text, colour) = match cad {
                         Some(m) => (m.name, t.text_dim),
                         None => (format!("none ({})", body.material.as_ref().unwrap_or(&study.material).name), t.warning),
@@ -2054,6 +2224,11 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
                         }
                     }
                 }
+                if let Some(gap) = gap {
+                    let how = if use_cad { "untick CAD and pick a preset" } else { "pick a preset" };
+                    let text = format!("Lacks {}: {how}", gap.property());
+                    ui.label(RichText::new(text).size(t.font_small).color(t.warning));
+                }
             });
         });
     }
@@ -2066,9 +2241,14 @@ fn show_bodies_section(session: &Session, study: &FeaStudy, live: &[LiveBodyEntr
             let label = format!("{} (instance missing)", study_body_label(study, i));
             ui.label(RichText::new(label).size(t.font_small).color(t.form_error));
             if study.bodies.len() > 1 && ui.small_button("×").backing_on_hover_text("Remove the missing body from the study").clicked() {
-                actions.push(bodies_update(&without_body(study, i)));
+                let removal = without_body(study, i);
+                removed = removal.notice(&study_body_label(study, i));
+                actions.push(bodies_update(&removal.study));
             }
         });
+    }
+    if let Some(text) = removed {
+        st.setup_notice = Some(SetupNotice { study_id: study.id.clone(), text });
     }
 }
 
@@ -3925,7 +4105,7 @@ fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &m
     }
 }
 
-fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_constraints(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let mut remove: Option<usize> = None;
     for (i, c) in study.constraints.iter().enumerate().filter(|(_, c)| !c.is_thermal()) {
@@ -3939,7 +4119,7 @@ fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut eg
             remove = Some(i);
         }
         if edit {
-            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Constraint(c.clone()) });
+            st.editing = (!editing_this).then(|| SetupEdit::new(owner, &study.id, i, SetupEditItem::Constraint(c.clone())));
         }
         if editing_this && let Some(SetupEdit { item: SetupEditItem::Constraint(work), .. }) = st.editing.as_mut() {
             let mut params = work.clone();
@@ -3952,9 +4132,12 @@ fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut eg
             (*n, *f, *r) = (name, names, refs);
             match outcome {
                 Some(true) => {
+                    let saved = work.clone();
                     let mut next = study.constraints.clone();
-                    if let Some(slot) = next.get_mut(i) {
-                        *slot = work.clone();
+                    if draft_still_fits(st, owner, study)
+                        && let Some(slot) = next.get_mut(i)
+                    {
+                        *slot = saved;
                         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "constraints": next})));
                     }
                     st.editing = None;
@@ -3996,7 +4179,7 @@ fn show_constraints(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut eg
     constraint_params(ui, &mut st.draft_bc);
 }
 
-fn show_loads(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_loads(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let mut remove: Option<usize> = None;
     for (i, load) in study.loads.iter().enumerate().filter(|(_, l)| !l.is_thermal()) {
@@ -4009,7 +4192,7 @@ fn show_loads(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui
             remove = Some(i);
         }
         if edit {
-            st.editing = (!editing_this).then(|| SetupEdit { study_id: study.id.clone(), index: i, item: SetupEditItem::Load(load.clone()) });
+            st.editing = (!editing_this).then(|| SetupEdit::new(owner, &study.id, i, SetupEditItem::Load(load.clone())));
         }
         if editing_this && let Some(SetupEdit { item: SetupEditItem::Load(work), .. }) = st.editing.as_mut() {
             let mut params = work.clone();
@@ -4027,9 +4210,12 @@ fn show_loads(st: &mut State, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui
             }
             match outcome {
                 Some(true) => {
+                    let saved = work.clone();
                     let mut next = study.loads.clone();
-                    if let Some(slot) = next.get_mut(i) {
-                        *slot = work.clone();
+                    if draft_still_fits(st, owner, study)
+                        && let Some(slot) = next.get_mut(i)
+                    {
+                        *slot = saved;
                         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "loads": next})));
                     }
                     st.editing = None;
@@ -4128,6 +4314,8 @@ fn draw_status_badge(st: &State, ui: &mut egui::Ui) {
 #[derive(Clone, Copy)]
 struct SolveFix<'a> {
     gap: Option<crate::MaterialGap>,
+    /// The first property any of the study's bodies lacks (what the not-ready hint names).
+    any_gap: Option<crate::MaterialGap>,
     material: &'a WireMaterial,
 }
 
@@ -4155,7 +4343,7 @@ fn show_solve_bar(
     ui.separator();
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (st, readiness, start_solve_study, cancel_solve);
+        let _ = (st, readiness, start_solve_study, cancel_solve, fix.any_gap);
         ui.label(RichText::new("Native fea-worker is required to solve (browser solve not yet available).").size(t.font_small).color(t.text_dim));
         show_material_fixes(study, fix, ui, actions);
     }
@@ -4234,7 +4422,7 @@ fn show_solve_bar(
                     *start_solve_study = Some((study.clone(), true));
                 }
                 if !ready {
-                    ui.label(RichText::new(not_ready_hint(study, fix.gap)).size(t.font_small).color(t.text_dim));
+                    ui.label(RichText::new(not_ready_hint(study, fix.any_gap.or(fix.gap))).size(t.font_small).color(t.text_dim));
                 }
             });
             show_material_fixes(study, fix, ui, actions);
@@ -4248,6 +4436,8 @@ fn show_material_fixes(study: &FeaStudy, fix: SolveFix<'_>, ui: &mut egui::Ui, a
     let tip = match gap {
         crate::MaterialGap::Density => "Fill in the density, thermal conductivity and specific heat",
         crate::MaterialGap::Conductivity => "Fill in the thermal conductivity, specific heat and density",
+        crate::MaterialGap::SpecificHeat => "Fill in the specific heat, density and thermal conductivity",
+        crate::MaterialGap::Expansion => "Fill in the thermal expansion, conductivity, specific heat and density",
     };
     ui.horizontal_wrapped(|ui| {
         for (label, preset) in MATERIAL_FIXES {
@@ -4280,9 +4470,6 @@ pub fn fallback_fix_params(study: &FeaStudy) -> Value {
 /// The solve bar's one-click material fixes: the button text and its [`MATERIAL_PRESETS`] index.
 const MATERIAL_FIXES: [(&str, usize); 2] = [("Apply Steel defaults", 0), ("Apply Aluminium defaults", 1)];
 
-/// Specific heat (J/(kg·K)) of each [`MATERIAL_PRESETS`] entry, for the one-click fixes.
-const PRESET_SPECIFIC_HEAT: [f64; 4] = [490.0, 896.0, 526.0, 1300.0];
-
 /// `base` (the solved-with material) with preset `preset`'s physical properties: its density,
 /// thermal conductivity and specific heat, plus its expansion when `base` has none. The elastic
 /// properties and the name stay, so only what the study lacked changes.
@@ -4292,7 +4479,7 @@ pub fn material_with_defaults(base: &WireMaterial, preset: usize) -> WireMateria
     let mut m = base.clone();
     m.density_kg_m3 = Some(p.density_kg_m3);
     m.conductivity_w_m_k = Some(p.conductivity_w_m_k);
-    m.specific_heat_j_kg_k = PRESET_SPECIFIC_HEAT.get(preset).copied().or(Some(PRESET_SPECIFIC_HEAT[0]));
+    m.specific_heat_j_kg_k = Some(p.specific_heat_j_kg_k);
     if !m.thermal_expansion_1_k.is_some_and(f64::is_finite) {
         m.thermal_expansion_1_k = Some(p.expansion_1_k);
     }
@@ -4312,6 +4499,8 @@ pub fn not_ready_hint(study: &FeaStudy, gap: Option<crate::MaterialGap>) -> &'st
     let material = match gap {
         Some(crate::MaterialGap::Density) => "Needs a material density",
         Some(crate::MaterialGap::Conductivity) => "Needs a thermal conductivity",
+        Some(crate::MaterialGap::SpecificHeat) => "Needs a specific heat",
+        Some(crate::MaterialGap::Expansion) => "Needs a thermal expansion coefficient",
         None => "Check the material",
     };
     let shell = study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some());
@@ -7727,13 +7916,13 @@ mod tests {
             .chain(study.loads.iter().enumerate().map(|(i, l)| (i, SetupEditItem::Load(l.clone()))))
             .chain(study.mesh.local_sizes.iter().enumerate().map(|(i, l)| (i, SetupEditItem::LocalSize(l.clone()))));
         for (index, item) in edits {
-            st.editing = Some(SetupEdit { study_id: "all".into(), index, item });
+            st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "all", index, item));
             assert!(frame(&mut st, &s).is_empty());
             assert!(st.editing.is_some(), "an open editor stays open until Save or Cancel");
         }
 
         // An edit pointing past the list (the item was removed elsewhere) is dropped, not shown.
-        st.editing = Some(SetupEdit { study_id: "all".into(), index: 99, item: SetupEditItem::Load(load_template(0)) });
+        st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "all", 99, SetupEditItem::Load(load_template(0))));
         assert!(frame(&mut st, &s).is_empty());
         assert!(st.editing.is_none());
 
@@ -8005,6 +8194,236 @@ mod tests {
         (s, live)
     }
 
+    /// Three instances of a one-box part (`Block` and copies 40 and 80 mm along +y) and their live
+    /// entries.
+    fn three_instance_session() -> (Session, Vec<LiveBodyEntry>) {
+        let (mut s, _) = two_instance_session();
+        s.execute("occurrence.copy", &json!({"component": "Part", "translate": [0, 80, 0]})).unwrap();
+        let live = fx_engine_fea::assembly::list_live_bodies(&s.doc, &s.model.state());
+        assert_eq!(live.len(), 3);
+        (s, live)
+    }
+
+    #[test]
+    fn removing_a_body_keeps_each_heat_source_on_its_own_body() {
+        let (mut s, live) = three_instance_session();
+        s.execute("sim.study.create", &json!({"id": "heat", "name": "Heat", "body": live[0].world_name, "analysis": {"kind": "thermal"}})).unwrap();
+        let mut study = first_study(&s);
+        for entry in &live[1..] {
+            let primary = if study.is_multibody() { None } else { fx_engine_fea::assembly::single_body_entry(&s.doc, &live, &study) };
+            study = with_body_added(&study, primary, entry);
+        }
+        let (cmd, params) = bodies_update(&study);
+        s.execute(&cmd, &params).unwrap();
+        let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+        let heat = |name: &str, body: Option<u32>| WireLoad::HeatGeneration { name: name.into(), body, power_w_m3: 1e5 };
+        let air = WireLoad::Convection {
+            name: "Air A".into(),
+            face_names: vec!["F3:+z".into()],
+            face_refs: vec![r(0, "F3:+z")],
+            film_w_m2_k: 10.0,
+            ambient_temp_c: 20.0,
+        };
+        let cold = WireConstraint::Temperature {
+            name: "Cold B".into(),
+            face_names: vec!["F3:-z".into()],
+            face_refs: vec![r(1, "F3:-z")],
+            temperature_c: 20.0,
+        };
+        let loads = vec![heat("Coil B", Some(1)), heat("Everywhere", None), heat("Coil C", Some(2)), air];
+        s.execute("sim.study.update", &json!({"id": "heat", "loads": loads, "constraints": [cold]})).unwrap();
+        let study = first_study(&s);
+        let labels: Vec<String> = (0..3).map(|i| study_body_label(&study, i)).collect();
+        // Each heat source's body label, `*` for every body.
+        let heated = |st: &FeaStudy| -> Vec<(String, String)> {
+            st.loads
+                .iter()
+                .filter_map(|l| match l {
+                    WireLoad::HeatGeneration { name, body, .. } => {
+                        Some((name.clone(), body.map_or_else(|| "*".to_owned(), |b| study_body_label(st, b as usize))))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let on = |name: &str, body: &str| (name.to_owned(), body.to_owned());
+
+        // Before the heated body: B's and C's heat follow them down one index; heat everywhere stays.
+        let before = without_body(&study, 0);
+        assert_eq!(heated(&before.study), vec![on("Coil B", &labels[1]), on("Everywhere", "*"), on("Coil C", &labels[2])]);
+        assert_eq!(before.dropped, vec!["load `Air A`".to_owned()]);
+        // At the heated body: its heater and its temperature go with it, never to C, and the note says so.
+        let at = without_body(&study, 1);
+        assert_eq!(heated(&at.study), vec![on("Everywhere", "*"), on("Coil C", &labels[2])]);
+        assert_eq!(at.dropped, vec!["temperature `Cold B`".to_owned(), "heat generation `Coil B`".to_owned()]);
+        assert_eq!(
+            at.notice(&labels[1]).as_deref(),
+            Some(format!("Removing `{}` also removed what was only on it: temperature `Cold B`, heat generation `Coil B`.", labels[1]).as_str())
+        );
+        // After the heated body: B keeps its heater and index; only C's goes.
+        let after = without_body(&study, 2);
+        assert_eq!(heated(&after.study), vec![on("Coil B", &labels[1]), on("Everywhere", "*")]);
+        assert_eq!(after.dropped, vec!["heat generation `Coil C`".to_owned()]);
+        assert_eq!(without_body(&study, 9).notice("x"), None, "nothing removed, nothing to say");
+
+        // Every removal is a study the engine accepts, and it stores the heat where the panel put it.
+        for removal in [before, at, after] {
+            let (cmd, params) = bodies_update(&removal.study);
+            s.execute(&cmd, &params).unwrap();
+            assert_eq!(heated(&first_study(&s)), heated(&removal.study));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(first_study(&s), study);
+        }
+
+        // Airflow openings are named on body 0: they go with body 0 and stay with any other.
+        let mut cfd = study.clone();
+        cfd.analysis = StudyKind::Cfd.default_analysis();
+        if let WireAnalysisType::CfdFlow { mode, inlet_faces, outlet_faces, .. } = &mut cfd.analysis {
+            *mode = WireFlowMode::Internal;
+            *inlet_faces = vec!["F3:-x".into()];
+            *outlet_faces = vec!["F3:+x".into()];
+        }
+        let ports = |st: &FeaStudy| match &st.analysis {
+            WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } => (inlet_faces.len(), outlet_faces.len()),
+            _ => (9, 9),
+        };
+        let first_gone = without_body(&cfd, 0);
+        assert_eq!(ports(&first_gone.study), (0, 0));
+        assert!(first_gone.dropped.contains(&"the airflow inlet and outlet faces".to_owned()));
+        assert_eq!(ports(&without_body(&cfd, 1).study), (1, 1));
+    }
+
+    #[test]
+    fn setup_drafts_never_cross_designs_or_outlive_an_undo_of_their_row() {
+        let ctx = egui::Context::default();
+        let s = bar_study_session();
+        let study = first_study(&s);
+        let row = SetupEditItem::Load(study.loads[0].clone());
+        let edited = |owner: DraftOwner| {
+            let mut draft = SetupEdit::new(owner, "tpl", 0, row.clone());
+            if let SetupEditItem::Load(l) = &mut draft.item {
+                *load_parts_mut(l).0 = "Edited".into();
+            }
+            draft
+        };
+        let save = |texts: &[(String, Rect)]| texts.iter().find(|(t, _)| t == "Save").map(|(_, r)| *r);
+
+        // A draft in its own design saves over its row.
+        let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+        st.editing = Some(edited(DraftOwner::of(&s)));
+        let actions = click_card(&ctx, &mut st, &s, save);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0].1["loads"][0]["name"], json!("Edited"));
+        assert!(st.editing.is_none() && st.setup_notice.is_none());
+
+        // Another design tab with the same study id and the same row: the draft never reaches it.
+        let other = bar_study_session();
+        assert_eq!(first_study(&other).loads, study.loads);
+        st.editing = Some(edited(DraftOwner::of(&s)));
+        assert!(frame(&mut st, &other).is_empty());
+        assert!(st.editing.is_none());
+        let note = st.setup_notice.clone().map(|n| n.text).unwrap_or_default();
+        assert!(note.contains("another design"), "{note}");
+        // The tab switch itself drops the draft and the note.
+        let mut host = State { selected_study_id: Some("tpl".into()), ..Default::default() };
+        crate::tick(&mut host, &s, &ctx);
+        host.editing = Some(edited(DraftOwner::of(&s)));
+        host.setup_notice = Some(SetupNotice { study_id: "tpl".into(), text: "old".into() });
+        crate::tick(&mut host, &other, &ctx);
+        assert!(host.editing.is_none() && host.setup_notice.is_none());
+
+        // An unrelated edit keeps the draft open and moves it to the new revision.
+        let mut s = bar_study_session();
+        let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+        let mut force = study.loads[0].clone();
+        if let WireLoad::ForceOnFaces { force_n, .. } = &mut force {
+            force_n[0] = 42.0;
+        }
+        s.execute("sim.study.update", &json!({"id": "tpl", "loads": [force.clone()]})).unwrap();
+        let row = SetupEditItem::Load(force);
+        st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "tpl", 0, row.clone()));
+        s.execute("sim.study.update", &json!({"id": "tpl", "mesh": {"target_size_m": 0.004}})).unwrap();
+        assert!(frame(&mut st, &s).is_empty());
+        assert_eq!(st.editing.as_ref().map(|e| e.owner), Some(DraftOwner::of(&s)));
+
+        // An undo that changes the row under the draft: the draft is discarded with a note, and a
+        // Save of it is refused.
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let undone = first_study(&s);
+        assert_eq!(undone.loads, study.loads, "the force edit is undone");
+        let stale = st.editing.clone();
+        assert!(frame(&mut st, &s).is_empty());
+        assert!(st.editing.is_none());
+        let note = st.setup_notice.clone().map(|n| n.text).unwrap_or_default();
+        assert!(note.starts_with("Your edit was discarded") && note.contains("undo"), "{note}");
+        st.editing = stale;
+        assert!(!draft_still_fits(&mut st, DraftOwner::of(&s), &undone));
+        let note = st.setup_notice.clone().map(|n| n.text).unwrap_or_default();
+        assert!(note.starts_with("Not saved"), "{note}");
+        // A draft of a row that is gone is refused too.
+        st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "tpl", 5, row));
+        assert!(!draft_still_fits(&mut st, DraftOwner::of(&s), &undone));
+        // The note shows on the card and its `×` dismisses it.
+        st.setup_notice = Some(SetupNotice { study_id: "tpl".into(), text: "A note".into() });
+        st.editing = None;
+        let actions = click_card(&ctx, &mut st, &s, |texts| text_near(texts, "×", "A note"));
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(st.setup_notice.is_none());
+    }
+
+    #[test]
+    fn a_material_preset_keeps_a_template_study_solvable() {
+        let mut s = bar_study_session();
+        let study = first_study(&s);
+        s.execute("sim.study.update", &template_params(&study, StudyTemplate::HeatsinkCht)).unwrap();
+        let cht = first_study(&s);
+        assert!(crate::heats_cfd_solid(&cht) && crate::needs_specific_heat(&cht) && crate::reads_density(&cht));
+        assert_eq!(crate::session_readiness(&s, &cht), Ok(()));
+        // Every preset is complete: picking one keeps the heated airflow study solvable.
+        for (idx, preset) in MATERIAL_PRESETS.iter().enumerate() {
+            s.execute("sim.study.update", &json!({"id": "tpl", "material": preset_material(idx)})).unwrap();
+            let after = first_study(&s);
+            assert_eq!(after.material.name, preset.label);
+            assert_eq!(crate::session_readiness(&s, &after), Ok(()), "{}", preset.label);
+            assert_eq!(crate::material_gap_of(&after, &crate::solve_material(&s, &after)), None, "{}", preset.label);
+        }
+        // A material without specific heat is caught before the worker, named, and its field shows.
+        let bare = WireMaterial { specific_heat_j_kg_k: None, ..preset_material(1) };
+        s.execute("sim.study.update", &json!({"id": "tpl", "material": bare})).unwrap();
+        let after = first_study(&s);
+        let err = crate::session_readiness(&s, &after).unwrap_err();
+        assert!(err.contains("specific heat") && err.contains("Bar"), "{err}");
+        assert_eq!(crate::material_gap_of(&after, &bare), Some(crate::MaterialGap::SpecificHeat));
+        assert_eq!(not_ready_hint(&after, Some(crate::MaterialGap::SpecificHeat)), "Needs a specific heat");
+        let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+        let ctx = egui::Context::default();
+        let _ = card_frame_on(&ctx, &mut st, &s, Vec::new());
+        let (_, texts) = card_frame_on(&ctx, &mut st, &s, Vec::new());
+        assert!(has_text(&texts, "c_p:") && has_text(&texts, "ρ:"), "{texts:?}");
+        assert!(has_text(&texts, material_gap_prompt(crate::MaterialGap::SpecificHeat)), "{texts:?}");
+        // The one-click fix fills it.
+        let fixed = material_with_defaults(&bare, 1);
+        assert_eq!(crate::material_gap_of(&after, &fixed), None);
+
+        // Thermal stress needs the expansion; an unheated airflow study needs no specific heat.
+        let mut stress = after.clone();
+        stress.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let no_alpha = WireMaterial { thermal_expansion_1_k: None, ..preset_material(0) };
+        assert_eq!(crate::material_gap_of(&stress, &no_alpha), Some(crate::MaterialGap::Expansion));
+        assert_eq!(crate::material_gap_of(&stress, &preset_material(0)), None);
+        let mut unheated = after.clone();
+        if let WireAnalysisType::CfdFlow { solid_heat_power_w, .. } = &mut unheated.analysis {
+            *solid_heat_power_w = 0.0;
+        }
+        assert!(!crate::needs_specific_heat(&unheated) && crate::material_gap_of(&unheated, &bare).is_none());
+        // Each body of an assembly is checked, by name.
+        let mixed = [("Left".to_owned(), preset_material(1)), ("Right".to_owned(), bare.clone())];
+        let err = crate::materials_readiness(&after, &mixed).unwrap_err();
+        assert!(err.contains("`Right`") && err.contains("specific heat"), "{err}");
+        assert_eq!(crate::materials_readiness(&after, &mixed[..1]), Ok(()));
+    }
+
     #[test]
     fn multibody_card_renders_bodies_ties_suggestions_and_body_results_without_actions() {
         let (mut s, live) = two_instance_session();
@@ -8088,7 +8507,7 @@ mod tests {
         let manual = tie_from_picks(&study, &picks).unwrap();
         assert_eq!((manual.main, manual.secondary), (vec![r(0, "F3:+y")], vec![r(1, "F3:-y")]));
         assert!(tie_from_picks(&study, &Picks { refs: vec![r(0, "F3:+y")], ..picks.clone() }).is_none(), "one body is no tie");
-        st.editing = Some(SetupEdit { study_id: "one".into(), index: 0, item: SetupEditItem::Constraint(study.constraints[0].clone()) });
+        st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "one", 0, SetupEditItem::Constraint(study.constraints[0].clone())));
         assert!(frame(&mut st, &s).is_empty());
         st.editing = None;
 
@@ -8115,14 +8534,14 @@ mod tests {
         assert!(frame(&mut armed, &s).is_empty());
 
         // Dropping body 0 drops what was bound only there and renumbers the rest.
-        let fewer = without_body(&study, 0);
+        let fewer = without_body(&study, 0).study;
         assert_eq!(fewer.bodies.len(), 1);
         assert_eq!(fewer.bodies[0].key, b.key);
         assert!(fewer.constraints.is_empty() && fewer.ties.is_empty());
         assert_eq!(fewer.loads[0].resolved_face_refs(), vec![r(0, "F3:+y")]);
         assert_eq!(fewer.body, b.world_name);
         // Out-of-range removal changes nothing.
-        assert_eq!(without_body(&study, 9), study);
+        assert_eq!(without_body(&study, 9), BodyRemoval { study: study.clone(), dropped: Vec::new() });
     }
 
     #[test]
@@ -8278,7 +8697,7 @@ mod tests {
                 .map(|(i, c)| (i, SetupEditItem::Constraint(c.clone())))
                 .chain(study.loads.iter().enumerate().map(|(i, l)| (i, SetupEditItem::Load(l.clone()))));
             for (index, item) in edits {
-                st.editing = Some(SetupEdit { study_id: "heat".into(), index, item });
+                st.editing = Some(SetupEdit::new(DraftOwner::of(&s), "heat", index, item));
                 assert!(frame(&mut st, &s).is_empty());
                 assert!(st.editing.is_some());
             }
@@ -8376,7 +8795,7 @@ mod tests {
         assert!(kind_switch_params(&next, StudyKind::Nonlinear).get("contacts").is_none());
         assert!(kind_switch_params(&study_without_contacts(&next), StudyKind::Modal).get("contacts").is_none());
         // Dropping a body drops its contact pairs (they need two bodies).
-        let fewer = without_body(&next, 1);
+        let fewer = without_body(&next, 1).study;
         assert!(fewer.contacts.is_empty());
         let (cmd, params) = bodies_update(&fewer);
         assert_eq!(params["contacts"], json!([]));
@@ -8525,7 +8944,19 @@ mod tests {
     }
 
     #[test]
-    fn specific_heat_shows_only_for_a_transient_study() {
+    fn specific_heat_shows_only_for_a_study_storing_heat() {
+        let mut study: FeaStudy = serde_json::from_value(json!({"id": "t", "name": "T", "body": "Bar", "material": preset_material(0)})).unwrap();
+        for (kind, stores) in
+            [(StudyKind::Thermal, false), (StudyKind::ThermalStress, false), (StudyKind::TransientThermal, true), (StudyKind::Cfd, false)]
+        {
+            study.analysis = kind.default_analysis();
+            assert_eq!(crate::needs_specific_heat(&study), stores, "{kind:?}");
+        }
+        // Airflow stores heat only while it heats the solid.
+        if let WireAnalysisType::CfdFlow { thermal_coupling, solid_heat_power_w, .. } = &mut study.analysis {
+            (*thermal_coupling, *solid_heat_power_w) = (true, 5.0);
+        }
+        assert!(crate::needs_specific_heat(&study));
         let steel = WireMaterial {
             conductivity_w_m_k: Some(50.0),
             thermal_expansion_1_k: Some(12e-6),
@@ -8536,8 +8967,11 @@ mod tests {
         assert_eq!(thermal_material_text(&steel, true), "k = 50 W/(m·K), α = 12 µ/K, c = 490 J/(kg·K)");
         let bare = WireMaterial { specific_heat_j_kg_k: Some(f64::NAN), ..steel.clone() };
         assert!(thermal_material_text(&bare, true).ends_with("c = — J/(kg·K)"));
-        assert!(has_specific_heat(&steel) && !has_specific_heat(&bare));
-        assert!(!has_specific_heat(&WireMaterial { specific_heat_j_kg_k: Some(0.0), ..steel }));
+        // A heated airflow study takes only a finite, positive specific heat.
+        assert_eq!(crate::material_gap_of(&study, &steel), None);
+        assert_eq!(crate::material_gap_of(&study, &bare), Some(crate::MaterialGap::SpecificHeat));
+        let zero = WireMaterial { specific_heat_j_kg_k: Some(0.0), ..steel };
+        assert_eq!(crate::material_gap_of(&study, &zero), Some(crate::MaterialGap::SpecificHeat));
     }
 
     #[test]
@@ -10080,7 +10514,7 @@ mod tests {
         let mut actions = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             ui.set_width(PANEL_WIDTH - 40.0);
-            show_solve_bar(st, study, &Ok(()), SolveFix { gap: None, material: &material }, ui, &mut actions, &mut start, &mut cancel);
+            show_solve_bar(st, study, &Ok(()), SolveFix { gap: None, any_gap: None, material: &material }, ui, &mut actions, &mut start, &mut cancel);
         });
         out.textures_delta.clear();
         assert!(actions.is_empty() && !cancel);
