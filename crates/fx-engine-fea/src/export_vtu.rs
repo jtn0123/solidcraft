@@ -29,9 +29,10 @@ use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z,
-    FIELD_PLASTIC_STRAIN, FIELD_TEMPERATURE, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, PSD_FRAME_3SIGMA, SurfaceFrame,
-    WireDropSummary, WireResultSummary, WireSurfaceField,
+    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X,
+    FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN, FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FIELD_VELOCITY_X,
+    FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, PSD_FRAME_3SIGMA, SurfaceFrame,
+    WireDropSummary, WireResultSummary, WireSurfaceField, WireVolumeField,
 };
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
@@ -40,6 +41,8 @@ use crate::worker::{CancelHandle, ProgressSlot, SolveFailure};
 
 /// VTK cell type of a linear triangle.
 pub const VTK_TRIANGLE: u8 = 5;
+/// VTK cell type of a linear tetrahedron.
+pub const VTK_TETRA: u8 = 10;
 
 /// Longest file stem [`sanitize_file_stem`] keeps.
 const MAX_STEM: usize = 64;
@@ -476,6 +479,8 @@ fn frame_time_seconds_with_tol(label: &str) -> Option<(f64, f64)> {
     };
     let value = num_str.parse::<f64>().ok().filter(|v| v.is_finite())?;
     let scale = match unit {
+        "h" => 3600.0,
+        "min" => 60.0,
         "s" | "sec" => 1.0,
         "ms" => 1e-3,
         "µs" | "μs" | "us" => 1e-6,
@@ -513,6 +518,27 @@ fn nearest_time_frame(field: &WireSurfaceField, target_s: f64) -> Option<usize> 
 pub fn frame_label_value(label: &str) -> Option<f64> {
     let value = label.split_once('=').map_or(label, |(_, v)| v);
     value.split_whitespace().next()?.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Whether `label` is a time label (`t=…`, `t = …`): the form [`frame_time_seconds_with_tol`] reads.
+fn is_time_label(label: &str) -> bool {
+    label.split_once('=').is_some_and(|(lhs, _)| lhs.trim().eq_ignore_ascii_case("t"))
+}
+
+/// The ParaView timestep a frame label names, for a `.pvd` collection. A time label is converted
+/// to seconds whatever its unit, so a series whose labels switch from µs to ms (a drop test
+/// crossing 1 ms) keeps one unit. A time label that does not parse (`t = 3 fortnights`) has no
+/// timestep. Any other label keeps its number as [`frame_label_value`] reads it: a load factor
+/// (`λ = 0.50`), a frequency (`204.0 Hz`). `None`: no number to take.
+#[must_use]
+pub fn frame_timestep_value(label: &str) -> Option<f64> {
+    if is_time_label(label) {
+        let (seconds, _) = frame_time_seconds_with_tol(label)?;
+        // Scaling µs or ms by 1e-6 or 1e-3 leaves binary noise (263.16 µs is 0.00026316000000000004
+        // otherwise). Labels carry at most nanosecond digits, so twelve significant digits lose nothing.
+        return format!("{seconds:.12e}").parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    frame_label_value(label)
 }
 
 /// The frame whose label value ([`frame_label_value`]) is nearest `target` (frames without one
@@ -719,6 +745,311 @@ pub fn write_surface_vtu_frame(field: &WireSurfaceField, which: VtuFrame, path: 
     write_file(path, text.as_bytes())
 }
 
+/// Whether `study` idealizes thin walls as shells. The worker then runs its shell backend, which
+/// writes no volume mesh. Mirrors the job the study sends: a multi-body study carries its shells
+/// per body, a single body carries its study-level one.
+#[must_use]
+pub fn is_shell_study(study: &FeaStudy) -> bool {
+    (!study.is_multibody() && study.shell.is_some()) || study.bodies.iter().any(|b| b.shell.is_some())
+}
+
+/// Point-data unit of a volume field, as the surface writer's unit of the same field (`""` for
+/// none, so the array name carries no unit suffix).
+fn volume_unit(name: &str) -> &'static str {
+    match name {
+        FIELD_VELOCITY_MAG | FIELD_VELOCITY_X | FIELD_VELOCITY_Y | FIELD_VELOCITY_Z => "m/s",
+        FIELD_PRESSURE => "Pa",
+        FIELD_TEMPERATURE => "C",
+        FIELD_HEAT_FLUX_MAG | FIELD_HEAT_FLUX_X | FIELD_HEAT_FLUX_Y | FIELD_HEAT_FLUX_Z => "W/m^2",
+        FIELD_DISP_MAG | FIELD_DISP_X | FIELD_DISP_Y | FIELD_DISP_Z => "m",
+        _ => "",
+    }
+}
+
+/// Text safe inside a double-quoted XML attribute.
+fn xml_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The volume field as VTK XML `UnstructuredGrid` text (a `.vtu` for ParaView): linear
+/// tetrahedra ([`VTK_TETRA`]), the displacement vector (only when any node moves), every nodal
+/// scalar as a `Float32` point array named as the surface writer names that field, and each
+/// `<base>_x`, `<base>_y`, `<base>_z` trio also as one three-component vector named `<base>`
+/// (heat flux: [`VTU_HEAT_FLUX_VECTOR`], as on the surface). Non-finite values are written as 0.
+///
+/// # Errors
+/// The arrays disagree with the node count, a tetrahedron indexes past the nodes, or two arrays
+/// would share a name.
+pub fn volume_field_vtu_string(field: &WireVolumeField) -> Result<String, String> {
+    let nn = field.positions_m.len();
+    let nt = field.tet_corners.len();
+    if field.displacements_m.len() != nn {
+        return Err(format!("volume field has {} displacements for {nn} nodes", field.displacements_m.len()));
+    }
+    if field.tet_corners.iter().flatten().any(|&i| i as usize >= nn) {
+        return Err("volume field tetrahedron index out of bounds".into());
+    }
+    if let Some(f) = field.fields.iter().find(|f| f.values.len() != nn) {
+        return Err(format!("volume field '{}' has {} values for {nn} nodes", f.name, f.values.len()));
+    }
+    let moves = field.displacements_m.iter().any(|u| u.iter().any(|c| *c != 0.0));
+    let scalars: Vec<(String, &[f32])> =
+        field.fields.iter().map(|f| (field_array_name(&f.name, volume_unit(&f.name)), f.values.as_slice())).collect();
+    let mut vectors: Vec<(String, [&[f32]; 3])> = Vec::new();
+    for x in &field.fields {
+        let Some(base) = x.name.strip_suffix("_x").filter(|b| !b.is_empty()) else { continue };
+        if let (Some(y), Some(z)) = (field.field(&format!("{base}_y")), field.field(&format!("{base}_z"))) {
+            let name = if x.name == FIELD_HEAT_FLUX_X { VTU_HEAT_FLUX_VECTOR.to_owned() } else { array_name(base) };
+            vectors.push((name, [x.values.as_slice(), y.values.as_slice(), z.values.as_slice()]));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let names =
+        moves.then(|| "Displacement".to_owned()).into_iter().chain(scalars.iter().map(|s| s.0.clone())).chain(vectors.iter().map(|v| v.0.clone()));
+    for name in names {
+        if !seen.insert(name.clone()) {
+            return Err(format!("volume field arrays would both be named `{name}`"));
+        }
+    }
+
+    let mut out = String::with_capacity(160 + nn * 16 + nt * 24 + scalars.len() * nn * 12);
+    out.push_str("<?xml version=\"1.0\"?>\n");
+    out.push_str("<!-- SolidCraft FEA volume result: linear tetrahedra. Units: metres, pascals, degrees Celsius, W/m^2, m/s. -->\n");
+    out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n");
+    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{nn}\" NumberOfCells=\"{nt}\">");
+    out.push_str("      <PointData");
+    let vector_attr = if moves { Some("Displacement") } else { vectors.first().map(|v| v.0.as_str()) };
+    if let Some(name) = vector_attr {
+        let _ = write!(out, " Vectors=\"{}\"", xml_attr(name));
+    }
+    if let Some((name, _)) = scalars.first() {
+        let _ = write!(out, " Scalars=\"{}\"", xml_attr(name));
+    }
+    out.push_str(">\n");
+    if moves {
+        open_array(&mut out, "Float32", "Displacement", 3);
+        for u in &field.displacements_m {
+            u.iter().for_each(|c| push_f32(&mut out, *c));
+        }
+        close_array(&mut out);
+    }
+    for (name, values) in &scalars {
+        open_array(&mut out, "Float32", name, 1);
+        values.iter().for_each(|v| push_f32(&mut out, *v));
+        close_array(&mut out);
+    }
+    for (name, comps) in &vectors {
+        open_array(&mut out, "Float32", name, 3);
+        for i in 0..nn {
+            for c in comps {
+                push_f32(&mut out, c.get(i).copied().unwrap_or(0.0));
+            }
+        }
+        close_array(&mut out);
+    }
+    out.push_str("      </PointData>\n      <Points>\n");
+    open_array(&mut out, "Float32", "Points", 3);
+    for p in &field.positions_m {
+        p.iter().for_each(|c| push_f32(&mut out, *c));
+    }
+    close_array(&mut out);
+    out.push_str("      </Points>\n      <Cells>\n");
+    open_array(&mut out, "Int64", "connectivity", 1);
+    for t in &field.tet_corners {
+        for c in t {
+            let _ = write!(out, "{c} ");
+        }
+    }
+    close_array(&mut out);
+    open_array(&mut out, "Int64", "offsets", 1);
+    for i in 1..=nt {
+        let _ = write!(out, "{} ", i.saturating_mul(4));
+    }
+    close_array(&mut out);
+    open_array(&mut out, "UInt8", "types", 1);
+    for _ in 0..nt {
+        let _ = write!(out, "{VTK_TETRA} ");
+    }
+    close_array(&mut out);
+    out.push_str("      </Cells>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n");
+    Ok(out)
+}
+
+/// Every frame of `field` as its own surface `.vtu` text, in frame order. Each frame is written
+/// as [`VtuFrame::Single`]: a mode shape is one frame of its own, never a `Mode_*` array set.
+///
+/// # Errors
+/// The field's arrays disagree in length.
+pub fn surface_series_texts(field: &WireSurfaceField) -> Result<Vec<String>, String> {
+    (0..field.frames.len()).map(|k| surface_vtu_string_frame(field, VtuFrame::Single(k))).collect()
+}
+
+/// The ParaView timestep of each frame of `field`: its physical value ([`frame_timestep_value`] of
+/// its label: seconds for a time, a load factor, a frequency in Hz) when every frame has one and
+/// they strictly increase, else the frame index (0-based). Topology iterations (`iter 4`, `final`),
+/// mode shapes and PSD statistics have no such value, so they use the index.
+#[must_use]
+pub fn series_timesteps(field: &WireSurfaceField) -> Vec<f64> {
+    let physical: Option<Vec<f64>> = field.frames.iter().map(|f| frame_timestep_value(&f.label)).collect();
+    match physical {
+        Some(values) if values.windows(2).all(|w| w[0] < w[1]) => values,
+        _ => (0..field.frames.len()).map(|k| k as f64).collect(),
+    }
+}
+
+/// A ParaView `.pvd` collection that lists `files[i]` at timestep `timesteps[i]`.
+///
+/// # Errors
+/// The file and timestep counts differ.
+pub fn pvd_collection_string(files: &[String], timesteps: &[f64]) -> Result<String, String> {
+    if files.len() != timesteps.len() {
+        return Err(format!("{} frame files for {} timesteps", files.len(), timesteps.len()));
+    }
+    let mut out = String::with_capacity(160 + files.len() * 96);
+    out.push_str("<?xml version=\"1.0\"?>\n");
+    out.push_str("<!-- SolidCraft FEA frame series: open the .pvd in ParaView; each DataSet is one surface .vtu frame. -->\n");
+    out.push_str("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <Collection>\n");
+    for (file, t) in files.iter().zip(timesteps) {
+        let _ = writeln!(out, "    <DataSet timestep=\"{t}\" group=\"\" part=\"0\" file=\"{}\"/>", xml_attr(file));
+    }
+    out.push_str("  </Collection>\n</VTKFile>\n");
+    Ok(out)
+}
+
+/// The note a CFD volume export carries when it writes the coarse cached volume field instead of
+/// the full solver grid.
+pub const CFD_COARSE_VOLUME_NOTE: &str = "Coarse: written from the cached section-cut field (a resample of the CFD solver grid onto a small \
+tetrahedral grid), not the full solver grid. A result solved before the full grid was cached has only this. Solve the study again with \
+bypass_cache: true to write the full-resolution mesh.vtu; a grid too large for a volume .vtu stays coarse.";
+
+/// The volume `.vtu` of a prepared study: a verified cached `mesh.vtu` first; else, for CFD, the
+/// full mesh of one solve, or the coarse cached volume field with [`CFD_COARSE_VOLUME_NOTE`]; for a
+/// solid, a one-time re-solve that asks the worker for its full volume mesh.
+fn export_volume_vtu(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    out_path: Option<&Path>,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<VtuExport, SolveFailure> {
+    let solve_hash = prepared.staleness(study).solve_hash;
+    let (bytes, note) = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
+        Ok(Some(bytes)) => (bytes, None),
+        // A damaged cached mesh is solved afresh, which rewrites the entry.
+        loaded if study.analysis.is_cfd() => cfd_volume_vtu(prepared, study, worker_bin, cache_dir, loaded.is_err(), cancel, progress)?,
+        _ => (solid_volume_vtu(prepared, study, worker_bin, cache_dir, cancel, progress)?, None),
+    };
+    let path = crate::exports::publish(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes).map_err(SolveFailure::plain)?;
+    Ok(VtuExport { path, bytes: bytes.len(), volumetric: true, solve_hash, note: note.map(str::to_owned) })
+}
+
+/// A CFD result's volume `.vtu`, from the full mesh the solve wrote (a fresh solve, or the cache
+/// when it holds `mesh.vtu`). Without one (a result cached before the worker wrote meshes, or a
+/// grid the worker skipped as too large) it is the cached coarse volume field written as
+/// tetrahedra, with [`CFD_COARSE_VOLUME_NOTE`]. `repair` solves afresh (rewriting the cache) so a
+/// damaged mesh is replaced.
+fn cfd_volume_vtu(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    repair: bool,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<(Vec<u8>, Option<&'static str>), SolveFailure> {
+    let (done, fresh) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, repair, cancel, progress)?;
+    if let Some(bytes) = fresh {
+        return Ok((bytes, None));
+    }
+    let field = match done.volume_field {
+        Some(field) => field,
+        None => {
+            // An entry without its volume field (an older worker, or a damaged file): solve afresh
+            // once so the worker writes it again.
+            let (again, fresh) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
+            if let Some(bytes) = fresh {
+                return Ok((bytes, None));
+            }
+            again.volume_field.ok_or_else(|| {
+                SolveFailure::plain("fea-worker wrote no volume field (`results/volume_field.bin`) for this CFD result; rebuild fea-worker")
+            })?
+        }
+    };
+    let bytes = volume_field_vtu_string(&field).map(String::into_bytes).map_err(SolveFailure::plain)?;
+    Ok((bytes, Some(CFD_COARSE_VOLUME_NOTE)))
+}
+
+/// A solid result's volume `.vtu` when no verified `mesh.vtu` is cached: one solve that asks the
+/// worker for its full volume mesh, which the cache keeps for the next export.
+fn solid_volume_vtu(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<Vec<u8>, SolveFailure> {
+    const NO_MESH: &str = "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export";
+    let (done, fresh_bytes) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
+    if done.summary.volume_vtu_file.is_none() {
+        return Err(SolveFailure::plain(NO_MESH));
+    }
+    fresh_bytes.ok_or_else(|| SolveFailure::plain(NO_MESH))
+}
+
+/// What an all-frames export wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtuSeriesExport {
+    /// The `.pvd` collection; the frame files sit beside it.
+    pub path: PathBuf,
+    /// How many frame files the collection lists.
+    pub frames: usize,
+    /// Bytes written: every frame file plus the collection.
+    pub bytes: usize,
+    pub solve_hash: String,
+}
+
+/// [`export_study_vtu`] for every frame of a surface result: solve `study` (from cache when it
+/// can), then write one `.vtu` per frame and the ParaView `.pvd` collection that lists them (see
+/// [`crate::exports::publish_series`] for where they go). A volume export keeps one frame and is
+/// not part of this.
+///
+/// # Errors
+/// The solve failed, the result has no surface field, or a file could not be written.
+pub fn export_study_vtu_series(
+    doc_json: &str,
+    study: &FeaStudy,
+    tolerance: Tolerance,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    out_path: Option<&Path>,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<VtuSeriesExport, SolveFailure> {
+    let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
+    let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
+    let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
+    let frames = surface_series_texts(field).map_err(SolveFailure::plain)?;
+    let timesteps = series_timesteps(field);
+    let solve_hash = done.staleness.solve_hash.clone();
+    let published = crate::exports::publish_series(cache_dir, out_path, &study.id, &solve_hash, &frames, &timesteps).map_err(SolveFailure::plain)?;
+    Ok(VtuSeriesExport { path: published.pvd, frames: published.frames, bytes: published.bytes, solve_hash })
+}
+
 /// What an export wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtuExport {
@@ -726,6 +1057,8 @@ pub struct VtuExport {
     pub bytes: usize,
     pub volumetric: bool,
     pub solve_hash: String,
+    /// What the file is not, when that matters: a CFD volume written from the coarse cached field.
+    pub note: Option<String>,
 }
 
 /// Solve `study` (from cache when it can) and export its results as a `.vtu` to `out_path`
@@ -746,31 +1079,12 @@ pub fn export_study_vtu(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuExport, SolveFailure> {
+    if volumetric && is_shell_study(study) {
+        return Err(SolveFailure::plain("A shell study has no volume mesh; export the surface .vtu instead"));
+    }
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
     if volumetric {
-        let solve_hash = prepared.staleness(study).solve_hash;
-        let bytes = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) | Err(_) => {
-                let (done, fresh_bytes) = crate::solve_prepared_volume_vtu(&prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
-                if done.summary.volume_vtu_file.is_none() {
-                    return Err(SolveFailure::plain(
-                        "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export",
-                    ));
-                }
-                match fresh_bytes {
-                    Some(bytes) => bytes,
-                    None => {
-                        return Err(SolveFailure::plain(
-                            "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export",
-                        ));
-                    }
-                }
-            }
-        };
-        let path = crate::exports::publish(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes).map_err(SolveFailure::plain)?;
-        let written = bytes.len();
-        return Ok(VtuExport { path, bytes: written, volumetric: true, solve_hash });
+        return export_volume_vtu(&prepared, study, worker_bin, cache_dir, out_path, cancel, progress);
     }
     let done = crate::solve_prepared(&prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
@@ -778,7 +1092,7 @@ pub fn export_study_vtu(
     let path =
         crate::exports::publish(cache_dir, out_path, &study.id, &done.staleness.solve_hash, "vtu", text.as_bytes()).map_err(SolveFailure::plain)?;
     let bytes = text.len();
-    Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash })
+    Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash, note: None })
 }
 
 #[cfg(test)]
@@ -981,6 +1295,184 @@ mod tests {
         assert_eq!(field_array_name("von_mises_avg", "Pa"), "von_mises_avg_pa");
         assert_eq!(field_array_name("ratio", ""), "ratio");
         assert_eq!(array_name("a<b\"c"), "a_b_c");
+    }
+
+    /// A volume field: four nodes, two tetrahedra, CFD velocity components with their magnitude,
+    /// pressure, a heat-flux trio with its magnitude and temperature. `displaced` adds a motion
+    /// (one NaN component, written as 0).
+    fn volume_field(displaced: bool) -> WireVolumeField {
+        let scalar = |name: &str, values: Vec<f32>| fx_fea_types::WireVolumeScalar { name: name.into(), values };
+        WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+            displacements_m: if displaced { vec![[0.0; 3], [1e-5, 0.0, 0.0], [0.0, 2e-5, 0.0], [0.0, 0.0, f32::NAN]] } else { vec![[0.0; 3]; 4] },
+            tet_corners: vec![[0, 1, 2, 3], [1, 2, 3, 0]],
+            fields: vec![
+                scalar(FIELD_VELOCITY_X, vec![1.0, 2.0, f32::NAN, 4.0]),
+                scalar(FIELD_VELOCITY_Y, vec![0.5, 0.0, 0.25, 0.0]),
+                scalar(FIELD_VELOCITY_Z, vec![0.0, 0.0, 0.0, 1.0]),
+                scalar(FIELD_VELOCITY_MAG, vec![1.1, 2.0, 0.25, 4.1]),
+                scalar(FIELD_PRESSURE, vec![-3.0, 0.0, 1e3, 2.5]),
+                scalar(FIELD_TEMPERATURE, vec![20.0, 21.5, 22.0, 30.0]),
+                scalar(FIELD_HEAT_FLUX_X, vec![1.0, 0.0, 0.0, 0.0]),
+                scalar(FIELD_HEAT_FLUX_Y, vec![0.0, 1.0, 0.0, 0.0]),
+                scalar(FIELD_HEAT_FLUX_Z, vec![0.0, 0.0, 1.0, 0.0]),
+                scalar(FIELD_HEAT_FLUX_MAG, vec![1.0, 1.0, 1.0, 0.0]),
+            ],
+        }
+    }
+
+    #[test]
+    fn volume_vtu_is_well_formed_tetra_grid_with_every_field_and_vector() {
+        let xml = volume_field_vtu_string(&volume_field(true)).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\"?>"));
+        assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"));
+        assert!(xml.contains("<Piece NumberOfPoints=\"4\" NumberOfCells=\"2\">"), "{xml}");
+        assert!(xml.contains("<PointData Vectors=\"Displacement\" Scalars=\"velocity_x_m_s\">"), "{xml}");
+        // Linear tetrahedra: corner connectivity, end offsets and VTK_TETRA cell types.
+        assert_eq!(array(&xml, "connectivity"), ["0", "1", "2", "3", "1", "2", "3", "0"]);
+        assert_eq!(array(&xml, "offsets"), ["4", "8"]);
+        assert_eq!(array(&xml, "types"), ["10", "10"]);
+        assert_eq!(array(&xml, "Points").len(), 12);
+        // The displacement is 3 values per node; its NaN is written as 0.
+        let disp = array(&xml, "Displacement");
+        assert_eq!(disp.len(), 12);
+        assert!((disp[3].parse::<f32>().unwrap() - 1e-5).abs() < 1e-9);
+        assert_eq!(disp[11], "0");
+        // Every scalar keeps the surface writer's name: unit suffix, or the fixed thermal names.
+        assert_eq!(array(&xml, "velocity_mag_m_s")[0], "1.1");
+        assert_eq!(array(&xml, "velocity_x_m_s")[2], "0", "non-finite is written as 0");
+        assert_eq!(array(&xml, "pressure_pa")[2], "1000");
+        assert_eq!(array(&xml, "Temperature_C")[3], "30");
+        assert_eq!(array(&xml, "HeatFlux_W_m2")[0], "1");
+        assert_eq!(array(&xml, "heat_flux_x_w_m_2")[0], "1");
+        // Each complete axis trio is also one three-component vector, interleaved per node.
+        assert!(xml.contains("Name=\"velocity\" NumberOfComponents=\"3\""), "{xml}");
+        assert_eq!(array(&xml, "velocity"), ["1", "0.5", "0", "2", "0", "0", "0", "0.25", "0", "4", "0", "1"]);
+        assert_eq!(array(&xml, "HeatFlux_Vector_W_m2"), ["1", "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0"]);
+        // Tags balance, and the header comment holds no `--` beyond its own delimiters.
+        for tag in ["VTKFile", "UnstructuredGrid", "Piece", "PointData", "Points", "Cells"] {
+            assert_eq!(xml.matches(&format!("<{tag}")).count(), xml.matches(&format!("</{tag}>")).count(), "{tag}");
+        }
+        assert_eq!(xml.matches("<DataArray").count(), xml.matches("</DataArray>").count());
+        assert_eq!(xml.matches("--").count(), 2, "only the comment's own delimiters: {xml}");
+    }
+
+    #[test]
+    fn volume_vtu_omits_a_zero_displacement_and_writes_an_empty_volume() {
+        let xml = volume_field_vtu_string(&volume_field(false)).unwrap();
+        assert!(!xml.contains("Name=\"Displacement\""), "{xml}");
+        assert!(xml.contains("<PointData Vectors=\"velocity\" Scalars=\"velocity_x_m_s\">"), "the vector attribute names the velocity trio: {xml}");
+        let empty = volume_field_vtu_string(&WireVolumeField::default()).unwrap();
+        assert!(empty.contains("<Piece NumberOfPoints=\"0\" NumberOfCells=\"0\">"), "{empty}");
+        assert!(!empty.contains("Scalars="));
+        assert_eq!(empty.matches("<DataArray").count(), empty.matches("</DataArray>").count());
+    }
+
+    #[test]
+    fn volume_vtu_pairs_only_complete_axis_trios_and_refuses_inconsistent_fields() {
+        // Two axes make no vector.
+        let mut partial = volume_field(false);
+        partial.fields.retain(|f| f.name != FIELD_VELOCITY_Z);
+        let xml = volume_field_vtu_string(&partial).unwrap();
+        assert!(!xml.contains("Name=\"velocity\" NumberOfComponents"), "{xml}");
+
+        let mut bad = volume_field(false);
+        bad.displacements_m.pop();
+        assert!(volume_field_vtu_string(&bad).is_err(), "displacements must match the nodes");
+        let mut bad = volume_field(false);
+        bad.tet_corners[0] = [0, 1, 2, 9];
+        assert!(volume_field_vtu_string(&bad).is_err(), "a tetrahedron past the nodes is refused");
+        let mut bad = volume_field(false);
+        bad.fields[0].values.pop();
+        assert!(volume_field_vtu_string(&bad).is_err(), "a short field is refused");
+        let mut bad = volume_field(false);
+        let twin = bad.fields[0].clone();
+        bad.fields.push(twin);
+        let err = volume_field_vtu_string(&bad).unwrap_err();
+        assert!(err.contains("both be named `velocity_x_m_s`"), "{err}");
+        // A scalar named `velocity` and the velocity trio would both be the array `velocity`.
+        let mut clash = volume_field(false);
+        clash.fields.push(fx_fea_types::WireVolumeScalar { name: "velocity".into(), values: vec![0.0; 4] });
+        let err = volume_field_vtu_string(&clash).unwrap_err();
+        assert!(err.contains("both be named `velocity`"), "{err}");
+    }
+
+    #[test]
+    fn frame_series_timesteps_are_physical_when_increasing_else_frame_indices() {
+        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let mut sf = field();
+        sf.frames = vec![frame("t = 0.5 s"), frame("t = 1.0 s"), frame("t = 1.5 s")];
+        assert_eq!(series_timesteps(&sf), [0.5, 1.0, 1.5]);
+        // A repeated time, a static frame or a mode label has no series: the frame index.
+        sf.frames[1].label = "t = 0.5 s".into();
+        assert_eq!(series_timesteps(&sf), [0.0, 1.0, 2.0]);
+        sf.frames = vec![frame("Static")];
+        assert_eq!(series_timesteps(&sf), [0.0]);
+        sf.frames = vec![frame("Mode 1"), frame("Mode 2")];
+        assert_eq!(series_timesteps(&sf), [0.0, 1.0]);
+        // One surface text per frame; each names its own frame and carries no mode arrays.
+        let texts = surface_series_texts(&sf).unwrap();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[1].contains("Frame: Mode 2 (index 1 of 2).") && !texts[1].contains("Mode_"), "{}", texts[1]);
+        assert_eq!(array(&texts[1], "frame_index"), ["1"]);
+    }
+
+    #[test]
+    fn pvd_collection_lists_every_frame_in_order_with_escaped_names() {
+        let files = vec!["run&1_0000.vtu".to_owned(), "run&1_0001.vtu".to_owned()];
+        let xml = pvd_collection_string(&files, &[0.0, 0.25]).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\"?>\n"));
+        assert!(xml.contains("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <Collection>\n"), "{xml}");
+        assert_eq!(xml.matches("<DataSet ").count(), 2);
+        assert!(xml.contains("<DataSet timestep=\"0\" group=\"\" part=\"0\" file=\"run&amp;1_0000.vtu\"/>"), "{xml}");
+        assert!(xml.contains("<DataSet timestep=\"0.25\" group=\"\" part=\"0\" file=\"run&amp;1_0001.vtu\"/>"), "{xml}");
+        assert!(xml.trim_end().ends_with("</VTKFile>"));
+        assert!(pvd_collection_string(&files, &[0.0]).is_err(), "one timestep per file");
+    }
+
+    #[test]
+    fn drop_test_timesteps_are_seconds_across_the_one_millisecond_label_boundary() {
+        // The drop test's own labels (fea-worker `time_label`): µs below 1 ms, ms from 1 ms on.
+        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let mut sf = field();
+        sf.frames = vec![frame("t=263.16 µs"), frame("t=789.47 µs"), frame("t=1.053 ms"), frame("t=2.500 ms")];
+        let steps = series_timesteps(&sf);
+        assert_eq!(steps, [0.00026316, 0.00078947, 0.001053, 0.0025], "one unit, seconds, no index fallback");
+        // The collection writes the same seconds, in plain decimal notation.
+        let names: Vec<String> = (0..steps.len()).map(|k| format!("drop_{k:04}.vtu")).collect();
+        let xml = pvd_collection_string(&names, &steps).unwrap();
+        assert!(xml.contains("timestep=\"0.00026316\"") && xml.contains("timestep=\"0.001053\"") && xml.contains("timestep=\"0.0025\""), "{xml}");
+
+        // Zero, fractional ms, the `s` form, and the longer units read as seconds.
+        assert_eq!(frame_timestep_value("t=0.00 µs"), Some(0.0));
+        assert_eq!(frame_timestep_value("t=1.500 ms"), Some(0.0015));
+        assert_eq!(frame_timestep_value("t = 0.0015 s"), Some(0.0015));
+        assert_eq!(frame_timestep_value("t = 2 min"), Some(120.0));
+        assert_eq!(frame_timestep_value("t = 1 h"), Some(3600.0));
+        // A time label with a unit nobody wrote has no timestep (it is not read as a bare number).
+        assert_eq!(frame_timestep_value("t = 3 fortnights"), None);
+
+        // A run whose labels do not increase after the unit change falls back to the frame index.
+        sf.frames = vec![frame("t=900.00 µs"), frame("t=1.053 ms"), frame("t=800.00 µs")];
+        assert_eq!(series_timesteps(&sf), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn non_time_frame_labels_keep_their_value_in_a_collection() {
+        // Load factor, frequency: the number as written. Iterations, modes and PSD statistics: no
+        // value, so the frame index.
+        assert_eq!(frame_timestep_value("λ = 0.50"), Some(0.5));
+        assert_eq!(frame_timestep_value("204.0 Hz"), Some(204.0));
+        assert_eq!(frame_timestep_value("iter 4"), None);
+        assert_eq!(frame_timestep_value("final"), None);
+        assert_eq!(frame_timestep_value("Mode 2 (48.20 Hz)"), None);
+        assert_eq!(frame_timestep_value("1σ RMS"), None);
+        let frame = |label: &str| SurfaceFrame { label: label.into(), displacements_m: Vec::new(), max_displacement_m: 0.0, fields: Vec::new() };
+        let mut sf = field();
+        sf.frames = vec![frame("λ = 0.25"), frame("λ = 0.50"), frame("λ = 1.00")];
+        assert_eq!(series_timesteps(&sf), [0.25, 0.5, 1.0]);
+        sf.frames = vec![frame("iter 0"), frame("iter 3"), frame("final")];
+        assert_eq!(series_timesteps(&sf), [0.0, 1.0, 2.0]);
     }
 
     fn thermal_field(with_components: bool, with_stress: bool) -> WireSurfaceField {

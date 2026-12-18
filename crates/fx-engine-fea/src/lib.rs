@@ -327,7 +327,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_VTU_CONTRACT)
         .output(output_schema_for::<SimExportVtuResult>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.vtu), volumetric?, worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash"),
+        .params("study_id, out_path? (default <cache>/exports/<study>.vtu; with all_frames a .pvd name, default <study>.pvd), volumetric? (volume mesh; not for a shell study), all_frames? (one .vtu per frame plus a .pvd; surface only), worker_bin?, cache_dir? -> path, bytes, volumetric, solve_hash, frames?, note? (a coarse CFD volume)"),
     CommandSpec::new(EXPORT_STL_CMD, "Export Topology STL", solidcraft_engine::checked!("sim.export.stl", run_export_stl))
         .icon("mesh_body")
         .read_only()
@@ -2327,6 +2327,12 @@ fn solve_prepared_inner(
     progress: Option<&ProgressSlot>,
 ) -> std::result::Result<(CompletedSolve, Option<Vec<u8>>), SolveFailure> {
     let staleness = prepared.staleness(study);
+    // Every CFD solve asks for the full volume mesh: a re-solve is the costliest step to repeat, so
+    // the cache entry it leaves always holds the mesh. The solve key (`staleness`) is not affected.
+    // Only an explicitly requested mesh makes a failed cache write fail the solve: a CFD solve that
+    // asks for it implicitly still returns its result when the cache cannot keep it.
+    let require_cache_commit = export_volume_vtu;
+    let export_volume_vtu = export_volume_vtu || study.analysis.is_cfd();
     let job = WireJob {
         fatigue: study.fatigue.clone(),
         shell: if study.is_multibody() { None } else { study.shell.clone() },
@@ -2351,6 +2357,7 @@ fn solve_prepared_inner(
         &job,
         &staleness.solve_hash,
         expected_fingerprint,
+        require_cache_commit,
         worker_bin,
         cache_dir,
         bypass_cache,
@@ -2663,9 +2670,37 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(out) = &params.out_path {
         validate_path_text(EXPORT_VTU_CMD, "out_path", out)?;
     }
+    if params.all_frames && params.volumetric {
+        return Err(bad(EXPORT_VTU_CMD, "`all_frames` writes surface frames and a volume field keeps one frame: drop `volumetric` or `all_frames`"));
+    }
     let study = stored_study(EXPORT_VTU_CMD, s, &params.study_id)?;
     let cache_dir = params.cache_dir.as_deref();
     let doc_json = s.doc.to_json();
+    if params.all_frames {
+        let series = export_vtu::export_study_vtu_series(
+            &doc_json,
+            &study,
+            default_exchange_tolerance(),
+            params.worker_bin.as_deref(),
+            cache_dir,
+            params.out_path.as_deref().map(std::path::Path::new),
+            None,
+            None,
+        )
+        .map_err(|fail| solve_error(EXPORT_VTU_CMD, &fail))?;
+        return reply(
+            EXPORT_VTU_CMD,
+            SimExportVtuResult {
+                path: series.path.to_string_lossy().into_owned(),
+                bytes: series.bytes,
+                volumetric: false,
+                solve_hash: series.solve_hash,
+                frames: Some(series.frames),
+                note: None,
+                param_warnings: Vec::new(),
+            },
+        );
+    }
     let export = export_vtu::export_study_vtu(
         &doc_json,
         &study,
@@ -2685,6 +2720,8 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
             bytes: export.bytes,
             volumetric: export.volumetric,
             solve_hash: export.solve_hash,
+            frames: None,
+            note: export.note,
             param_warnings: Vec::new(),
         },
     )

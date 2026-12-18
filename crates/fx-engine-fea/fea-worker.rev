@@ -1,6 +1,1 @@
-# The jtn0123/fea-worker commit this SolidCraft FEA fork is built and tested against.
-# CI (.github/workflows/fx-fea.yml) checks out exactly this commit for the cross-repo end-to-end
-# tests and requires its wire-protocol goldens (crates/fx-sim-wire/tests/fixtures) to match
-# crates/fx-fea-types/tests/fixtures byte for byte. Bump it deliberately, in the same commit as
-# any mirrored fixture change. One 40-character SHA on the only non-comment line.
-b90202819e5a560459aff9b83dbb3c8cb00da3f5
+41ff7d210fe9e430e52f93c8410358065189772b

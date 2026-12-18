@@ -1818,9 +1818,12 @@ pub struct WireTopologySummary {
     pub compliance_final_j: f64,
     /// Optimality-criteria iterations run.
     pub iterations: u32,
-    /// The density change fell under the tolerance before the iteration limit.
+    /// The density change fell under the tolerance, or a crisp-edged design's compliance stopped
+    /// changing at full sharpness, before the iteration limit.
     pub converged: bool,
-    /// Compliance after each iteration (J), first to last.
+    /// Compliance after each iteration (J), first to the delivered design: when a run that did not
+    /// settle delivers an earlier, stiffer iterate (with a warning), the history ends there, so it
+    /// can be shorter than `iterations + 1` and its last value is `compliance_final_j`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_history_j: Vec<f64>,
     /// Grey measure `M_n = 4 Σ V ρ (1 − ρ) / Σ V` of the final layout over its optimized (not
@@ -2114,6 +2117,10 @@ pub const TOPOLOGY_PROJECTION_BETA_MAX: f64 = 64.0;
 pub const TOPOLOGY_THICKNESS_TO_RADIUS: f64 = 1.0;
 /// Fluid speed magnitude in m/s (Phase 5A CFD).
 pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
+/// Fluid velocity components in m/s (`"m/s"`, CFD `FXVF` only; zero inside solids).
+pub const FIELD_VELOCITY_X: &str = "velocity_x";
+pub const FIELD_VELOCITY_Y: &str = "velocity_y";
+pub const FIELD_VELOCITY_Z: &str = "velocity_z";
 /// Fluid gauge pressure in Pa (Phase 5A CFD).
 pub const FIELD_PRESSURE: &str = "pressure";
 
@@ -5829,6 +5836,8 @@ mod phase5a_tests {
         assert_eq!((WireFlowAxis::MinusY.unit(), WireFlowAxis::PlusZ.unit()), ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]));
         assert!(serde_json::from_str::<WireFlowAxis>(r#""sideways""#).is_err());
         assert_eq!((FIELD_VELOCITY_MAG, FIELD_PRESSURE), ("velocity_mag", "pressure"));
+        // The components pair into one vector as `<base>_x/_y/_z`, as the heat flux's do.
+        assert_eq!((FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z), ("velocity_x", "velocity_y", "velocity_z"));
     }
 
     #[test]

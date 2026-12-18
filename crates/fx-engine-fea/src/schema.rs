@@ -307,12 +307,23 @@ pub struct SimConvergeResult {
 pub struct SimExportVtuParams {
     /// Identifier of the study whose results to export.
     pub study_id: String,
-    /// Where to write the `.vtu` file (default: `<cache>/exports/<study>.vtu`).
+    /// Where to write the `.vtu` file (default: `<cache>/exports/<study>.vtu`). With `all_frames`,
+    /// the `.pvd` collection goes here (default `<cache>/exports/<study>.pvd`) and its frame files
+    /// sit beside it.
     #[serde(default)]
     pub out_path: Option<String>,
-    /// Export the whole volume mesh (asks the worker for it) instead of the surface field.
+    /// Export the volume mesh instead of the surface field. A cached full-resolution `mesh.vtu` is
+    /// used when there is one (every CFD solve asks the worker for it). Otherwise a CFD result
+    /// exports its coarse cached section field as tetrahedra, with a `note`; a solid result is
+    /// re-solved once for its mesh. A shell study has no volume mesh.
     #[serde(default)]
     pub volumetric: bool,
+    /// Export every frame of a frame series (nonlinear increments, transient times, harmonic
+    /// frequencies, topology iterations, drop-test times, PSD statistics) or every mode shape, as
+    /// one surface `.vtu` per frame plus a ParaView `.pvd` collection. Surface only: refused with
+    /// `volumetric`. Default `false`: one frame.
+    #[serde(default)]
+    pub all_frames: bool,
     /// Optional explicit path to the `fea-worker` executable.
     #[serde(default)]
     pub worker_bin: Option<String>,
@@ -321,13 +332,20 @@ pub struct SimExportVtuParams {
     pub cache_dir: Option<String>,
 }
 
-/// Result returned by `sim.export.vtu`.
+/// Result returned by `sim.export.vtu`. `path` is the `.pvd` collection with `all_frames`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SimExportVtuResult {
     pub path: String,
     pub bytes: usize,
     pub volumetric: bool,
     pub solve_hash: String,
+    /// The number of frame files an `all_frames` export wrote (absent for a single-frame export).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<usize>,
+    /// What the file is not, when that matters: a CFD volume export written from the coarse cached
+    /// volume field (a section-cut resample), with how to get the full grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

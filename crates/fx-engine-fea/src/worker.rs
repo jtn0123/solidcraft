@@ -1454,11 +1454,15 @@ pub(crate) struct ExecutedJob {
 /// Run a [`WireJob`] through the sidecar cache and out-of-process `fea-worker`, enforcing
 /// `expected_fingerprint` (when provided and non-empty) so replacing the worker executable
 /// between preparation and invocation can never cache a new solver's result under an old key.
+///
+/// `require_cache_commit`: a failed cache write fails the solve (an explicit volume export reads
+/// its mesh back from the cache entry); otherwise the result is still returned, uncached.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_job_for_fingerprint(
     job: &WireJob,
     solve_hash: &str,
     expected_fingerprint: Option<&str>,
+    require_cache_commit: bool,
     explicit_worker: Option<&str>,
     explicit_cache_dir: Option<&str>,
     bypass_cache: bool,
@@ -1491,7 +1495,7 @@ pub(crate) fn execute_job_for_fingerprint(
             output.volume_vtu.as_ref(),
             output.volume_field_bytes.as_deref(),
         );
-        if job.export_volume_vtu {
+        if require_cache_commit {
             cache_res.map_err(SolveFailure::plain)?;
         }
         Ok(ExecutedJob {
@@ -1519,7 +1523,7 @@ pub fn execute_job(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<(WireResultSummary, Option<WireSurfaceField>, bool), SolveFailure> {
-    execute_job_for_fingerprint(job, solve_hash, None, explicit_worker, explicit_cache_dir, bypass_cache, cancel, progress)
+    execute_job_for_fingerprint(job, solve_hash, None, job.export_volume_vtu, explicit_worker, explicit_cache_dir, bypass_cache, cancel, progress)
         .map(|done| (done.summary, done.surface_field, done.cached))
 }
 
@@ -2460,7 +2464,26 @@ cp '{0}/good.vtu' \"$2/results/mesh.vtu\"",
         assert!(!cached);
         assert_eq!(summary.job_id, hash);
         assert!(sf.is_some());
-        assert_eq!(load_cached_volume_vtu(&hash, Some(&exec_cache_str)).unwrap(), Some(good_vtu));
+        assert_eq!(load_cached_volume_vtu(&hash, Some(&exec_cache_str)).unwrap(), Some(good_vtu.clone()));
+
+        // 6. A cache that cannot keep the entry (`results` is a file, so the entry folder cannot be
+        // made): an explicitly requested volume mesh fails the solve, while a mesh asked for only
+        // implicitly (every CFD solve) still returns the fresh result and its mesh, uncached.
+        let blocked = temp_root("fresh-job-blocked-cache");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("results"), b"not a folder").unwrap();
+        let blocked_str = blocked.to_string_lossy().into_owned();
+        let ok = ok_worker.to_string_lossy().into_owned();
+        let err = execute_job_for_fingerprint(&job, &hash, None, true, Some(&ok), Some(&blocked_str), true, None, None)
+            .err()
+            .expect("a required cache write that fails must fail the solve");
+        assert!(err.message.contains("cache"), "{err}");
+        let done = execute_job_for_fingerprint(&job, &hash, None, false, Some(&ok), Some(&blocked_str), true, None, None)
+            .expect("an optional cache write that fails must not fail the solve");
+        assert!(!done.cached);
+        assert_eq!(done.summary.job_id, hash);
+        assert_eq!(done.volume_vtu_bytes, Some(good_vtu));
+        let _ = std::fs::remove_dir_all(&blocked);
 
         let _ = std::fs::remove_dir_all(&exec_cache);
         let _ = std::fs::remove_dir_all(&src);
@@ -2640,6 +2663,336 @@ exit 1",
         assert!(err.message.contains("wrote no volume mesh"), "{err}");
         assert!(!out_none.exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// [`counting_fake_worker`] for a CFD solve. It writes the surface field, the volume field its
+    /// summary names (`volume_field.bin`) when `vf_src` is given, and the full volume mesh
+    /// (`mesh.vtu`, named by the summary) when `mesh_src` is given and the request asks for it.
+    /// Each `run` is one line in `counter_file`; each run also appends `vtu` or `plain` to
+    /// `flag_file`, according to whether its `request.json` set `export_volume_vtu`.
+    #[cfg(unix)]
+    fn counting_cfd_fake_worker(
+        name: &str,
+        counter_file: &std::path::Path,
+        flag_file: &std::path::Path,
+        sf_src: &std::path::Path,
+        vf_src: Option<&std::path::Path>,
+        mesh_src: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        let version_json = format!(
+            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
+            fx_fea_types::PROTOCOL_VERSION
+        );
+        let (copy_vf, vf_json) = match vf_src {
+            Some(p) => (format!("cp '{}' \"$2/results/volume_field.bin\"\n", p.display()), r#","volume_field_file":"volume_field.bin""#),
+            None => (String::new(), ""),
+        };
+        let copy_mesh = match mesh_src {
+            Some(p) => format!("cp '{}' \"$2/results/mesh.vtu\"\n", p.display()),
+            None => String::new(),
+        };
+        let counter = counter_file.display();
+        let flags = flag_file.display();
+        let sf = sf_src.display();
+        let proto = fx_fea_types::PROTOCOL_VERSION;
+        let body = format!(
+            "if [ \"$1\" = \"version\" ]; then\n\
+  echo '{version_json}'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"run\" ]; then\n\
+  echo run >> '{counter}'\n\
+  JOB_ID=$(tr ',' '\\n' < \"$2/request.json\" | sed -n 's/.*\"job_id\":\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+  mkdir -p \"$2/results\"\n\
+  cp '{sf}' \"$2/results/surface_field.bin\"\n\
+  {copy_vf}\
+  VTU_FIELD=''\n\
+  if grep -q '\"export_volume_vtu\":true' \"$2/request.json\"; then\n\
+    echo vtu >> '{flags}'\n\
+    {copy_mesh}\
+    if [ -f \"$2/results/mesh.vtu\" ]; then VTU_FIELD=',\"volume_vtu_file\":\"mesh.vtu\"'; fi\n\
+  else\n\
+    echo plain >> '{flags}'\n\
+  fi\n\
+  printf '{{\"protocol_version\":{proto},\"job_id\":\"%s\",\"study_id\":\"cfd-test\",\"node_count\":4,\"element_count\":1,\"dof_count\":12,\"equation_count\":12,\"factor_entries\":1,\"mesh_volume_m3\":1e-6,\"cad_volume_error_rel\":null,\"min_scaled_jacobian\":0.5,\"straightened_edges\":0,\"unsnapped_vertices\":0,\"max_displacement_m\":1e-6,\"max_von_mises_pa\":1.0,\"min_safety_factor\":null,\"applied_force_n\":[0.0,0.0,0.0],\"reaction_force_n\":[0.0,0.0,0.0],\"equilibrium_error_rel\":0.0,\"strain_energy_j\":0.0,\"mesh_elapsed_ms\":1,\"solve_elapsed_ms\":1,\"warnings\":[],\"surface_field_file\":\"surface_field.bin\"{vf_json}%s}}' \"$JOB_ID\" \"$VTU_FIELD\" > \"$2/results/summary.json\"\n\
+  exit 0\n\
+fi\n\
+exit 1",
+        );
+        fake_worker(name, &body)
+    }
+
+    /// The study with its shell idealization set (the shell backend writes no volume mesh).
+    fn shell_study(mut study: fx_fea_types::FeaStudy) -> fx_fea_types::FeaStudy {
+        study.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.001, offset: 0.0 });
+        study
+    }
+
+    /// A CFD study on the simple box (airflow needs no supports or loads).
+    fn simple_cfd_doc_and_study() -> (String, fx_fea_types::FeaStudy) {
+        let (doc_json, mut study) = simple_box_doc_and_study();
+        study.analysis = fx_fea_types::WireAnalysisType::cfd_default();
+        study.constraints.clear();
+        study.loads.clear();
+        (doc_json, study)
+    }
+
+    /// A four-node CFD volume field with one tetrahedron: speed, its components and pressure.
+    fn cfd_volume_field_bytes() -> Vec<u8> {
+        let scalar = |name: &str, values: Vec<f32>| fx_fea_types::WireVolumeScalar { name: name.into(), values };
+        WireVolumeField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            displacements_m: vec![[0.0; 3]; 4],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![
+                scalar(fx_fea_types::FIELD_VELOCITY_MAG, vec![2.0, 1.0, 0.5, 0.0]),
+                scalar(fx_fea_types::FIELD_VELOCITY_X, vec![2.0, 1.0, 0.5, 0.0]),
+                scalar(fx_fea_types::FIELD_VELOCITY_Y, vec![0.0; 4]),
+                scalar(fx_fea_types::FIELD_VELOCITY_Z, vec![0.0; 4]),
+                scalar(fx_fea_types::FIELD_PRESSURE, vec![-1.0, 0.0, 0.5, 2.0]),
+            ],
+        }
+        .to_bytes()
+        .unwrap()
+    }
+
+    /// A CFD result's volume export reads the cached volume field through the normal solve path: a
+    /// cache hit runs no worker, and an entry whose volume field is damaged is solved afresh once.
+    #[cfg(unix)]
+    #[test]
+    fn cfd_volumetric_export_reads_the_cached_volume_field_without_a_solve() {
+        let (doc_json, study) = simple_cfd_doc_and_study();
+        let root = temp_root("cfd-vol-export");
+        let cache = root.join("cache");
+        let cache_str = cache.to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let vf_src = root.join("volume_field.bin");
+        let counter = root.join("runs.log");
+        std::fs::write(&sf_src, surface_field_bytes()).unwrap();
+        std::fs::write(&vf_src, cfd_volume_field_bytes()).unwrap();
+        let flags = root.join("flags.log");
+        let worker = counting_cfd_fake_worker("cfd-vol", &counter, &flags, &sf_src, Some(&vf_src), None);
+        let wb = worker.to_string_lossy().into_owned();
+        let tol = crate::default_exchange_tolerance();
+
+        // 1. Cold cache: the one solve writes the volume field, and the export reads it as tetrahedra.
+        let out1 = root.join("out1.vtu");
+        let exp1 = crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out1), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 1);
+        assert!(exp1.volumetric);
+        // This worker wrote no full mesh, so the export says it is the coarse section-cut field.
+        assert!(exp1.note.as_deref().is_some_and(|n| n.contains("coarse") && n.contains("bypass_cache: true")), "{:?}", exp1.note);
+        let xml = std::fs::read_to_string(&out1).unwrap();
+        assert!(xml.contains("NumberOfPoints=\"4\" NumberOfCells=\"1\""), "{xml}");
+        assert!(xml.contains("Name=\"velocity_mag_m_s\"") && xml.contains("Name=\"pressure_pa\""), "{xml}");
+        assert!(xml.contains("Name=\"velocity\" NumberOfComponents=\"3\""), "{xml}");
+        assert!(!xml.contains("Mode_") && !xml.contains("Displacement"), "no motion in a CFD volume: {xml}");
+
+        // 2. Warm cache: the same export serves from the cache and runs no worker.
+        let out2 = root.join("out2.vtu");
+        let exp2 = crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out2), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 1, "a cached CFD volume export must not run the worker");
+        assert_eq!(exp2.solve_hash, exp1.solve_hash);
+        assert_eq!(exp2.note, exp1.note, "the coarse fallback keeps its note");
+        assert_eq!(std::fs::read(&out2).unwrap(), std::fs::read(&out1).unwrap());
+
+        // 3. A damaged cached volume field is solved afresh once, then served from the repaired cache.
+        std::fs::write(cache.join("results").join(&exp1.solve_hash).join(native::VOLUME_FIELD_NAME), b"FXVF-damaged").unwrap();
+        let out3 = root.join("out3.vtu");
+        let exp3 = crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out3), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 2);
+        assert_eq!(std::fs::read(&out3).unwrap(), std::fs::read(&out1).unwrap());
+        assert_eq!(exp3.solve_hash, exp1.solve_hash);
+        let out4 = root.join("out4.vtu");
+        crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out4), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 2, "the repaired cache serves the next export");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every CFD solve asks the worker for its full volume mesh and the cache keeps it, whether or
+    /// not the caller asked; a structural solve asks only when the caller does. The solve key does
+    /// not depend on the request. The CFD volume export then reads that cached mesh, with no note
+    /// and no run.
+    #[cfg(unix)]
+    #[test]
+    fn cfd_solves_request_the_full_mesh_and_the_export_prefers_it() {
+        let (cfd_doc, cfd) = simple_cfd_doc_and_study();
+        let (solid_doc, solid) = simple_box_doc_and_study();
+        let root = temp_root("cfd-full-mesh");
+        let cache_str = root.join("cache").to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let vf_src = root.join("volume_field.bin");
+        let mesh_src = root.join("mesh.vtu");
+        let counter = root.join("runs.log");
+        let flags = root.join("flags.log");
+        let full = sample_volume_vtu("cfd-full-mesh-01");
+        std::fs::write(&sf_src, surface_field_bytes()).unwrap();
+        std::fs::write(&vf_src, cfd_volume_field_bytes()).unwrap();
+        std::fs::write(&mesh_src, &full).unwrap();
+        let worker = counting_cfd_fake_worker("cfd-full-mesh", &counter, &flags, &sf_src, Some(&vf_src), Some(&mesh_src));
+        let wb = worker.to_string_lossy().into_owned();
+        let tol = crate::default_exchange_tolerance();
+        let flag_lines = || std::fs::read_to_string(&flags).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<String>>();
+
+        // 1. A plain CFD solve (no volumetric request) asks for the mesh, and the cache keeps it.
+        let prepared = crate::prepare_study(&cfd_doc, &cfd, tol, Some(&wb), None).unwrap();
+        let done = crate::solve_prepared(&prepared, &cfd, Some(&wb), Some(&cache_str), false, false, None, None).unwrap();
+        assert_eq!(flag_lines(), ["vtu"], "a CFD solve requests the volume mesh");
+        assert_eq!(done.summary.volume_vtu_file.as_deref(), Some("mesh.vtu"));
+        assert_eq!(load_cached_volume_vtu(&done.staleness.solve_hash, Some(&cache_str)).unwrap(), Some(full.clone()));
+
+        // 2. Asking explicitly changes nothing: the same key, served from the cache, no run.
+        let asked = crate::solve_prepared(&prepared, &cfd, Some(&wb), Some(&cache_str), false, true, None, None).unwrap();
+        assert_eq!(asked.staleness.solve_hash, done.staleness.solve_hash, "the request is not part of the solve key");
+        assert!(asked.cached);
+        assert_eq!(run_count(&counter), 1);
+
+        // 3. The volume export prefers the cached full mesh: no run, no note, the mesh's own bytes.
+        let out = root.join("full.vtu");
+        let exp = crate::export_vtu::export_study_vtu(&cfd_doc, &cfd, tol, Some(&wb), Some(&cache_str), Some(&out), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 1, "a cached full mesh is not solved again");
+        assert_eq!(exp.note, None, "the full grid carries no note");
+        assert_eq!(std::fs::read(&out).unwrap(), full);
+
+        // 4. A structural solve asks for no mesh unless the caller does (bypassing the cache runs it).
+        let sprep = crate::prepare_study(&solid_doc, &solid, tol, Some(&wb), None).unwrap();
+        crate::solve_prepared(&sprep, &solid, Some(&wb), Some(&cache_str), false, false, None, None).unwrap();
+        assert_eq!(flag_lines(), ["vtu", "plain"]);
+        crate::solve_prepared(&sprep, &solid, Some(&wb), Some(&cache_str), true, true, None, None).unwrap();
+        assert_eq!(flag_lines(), ["vtu", "plain", "vtu"], "a structural solve asks when asked");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A full mesh that is damaged in the cache is solved afresh once, which rewrites it: the export
+    /// returns the authentic mesh, and the repaired cache serves the next export.
+    #[cfg(unix)]
+    #[test]
+    fn cfd_volumetric_export_repairs_a_damaged_full_mesh_with_one_solve() {
+        let (doc_json, study) = simple_cfd_doc_and_study();
+        let root = temp_root("cfd-mesh-repair");
+        let cache = root.join("cache");
+        let cache_str = cache.to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let vf_src = root.join("volume_field.bin");
+        let mesh_src = root.join("mesh.vtu");
+        let counter = root.join("runs.log");
+        let flags = root.join("flags.log");
+        let full = sample_volume_vtu("cfd-repair-01");
+        std::fs::write(&sf_src, surface_field_bytes()).unwrap();
+        std::fs::write(&vf_src, cfd_volume_field_bytes()).unwrap();
+        std::fs::write(&mesh_src, &full).unwrap();
+        let worker = counting_cfd_fake_worker("cfd-repair", &counter, &flags, &sf_src, Some(&vf_src), Some(&mesh_src));
+        let wb = worker.to_string_lossy().into_owned();
+        let tol = crate::default_exchange_tolerance();
+
+        let prepared = crate::prepare_study(&doc_json, &study, tol, Some(&wb), None).unwrap();
+        let done = crate::solve_prepared(&prepared, &study, Some(&wb), Some(&cache_str), false, false, None, None).unwrap();
+        assert_eq!(run_count(&counter), 1);
+        std::fs::write(cache.join("results").join(&done.staleness.solve_hash).join(native::VOLUME_VTU_NAME), b"damaged mesh").unwrap();
+
+        let out1 = root.join("repaired.vtu");
+        let exp1 = crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out1), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 2, "one fresh solve rewrites the damaged mesh");
+        assert_eq!(std::fs::read(&out1).unwrap(), full);
+        assert_eq!(exp1.note, None);
+
+        let out2 = root.join("after.vtu");
+        crate::export_vtu::export_study_vtu(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out2), true, None, None).unwrap();
+        assert_eq!(run_count(&counter), 2, "the repaired cache serves the next export");
+        assert_eq!(std::fs::read(&out2).unwrap(), full);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A shell study has no volume mesh: its volumetric export is refused before any solve.
+    #[cfg(unix)]
+    #[test]
+    fn shell_study_volumetric_export_is_refused_before_any_solve() {
+        let (doc_json, study) = simple_box_doc_and_study();
+        let shell = shell_study(study.clone());
+        assert!(crate::export_vtu::is_shell_study(&shell));
+        assert!(!crate::export_vtu::is_shell_study(&study));
+        let root = temp_root("shell-vol-refuse");
+        let cache_str = root.join("cache").to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        std::fs::write(&sf_src, surface_field_bytes()).unwrap();
+        let counter = root.join("runs.log");
+        let flags = root.join("flags.log");
+        let worker = counting_cfd_fake_worker("shell-vol", &counter, &flags, &sf_src, None, None);
+        let wb = worker.to_string_lossy().into_owned();
+        let out = root.join("out.vtu");
+        let err = crate::export_vtu::export_study_vtu(
+            &doc_json,
+            &shell,
+            crate::default_exchange_tolerance(),
+            Some(&wb),
+            Some(&cache_str),
+            Some(&out),
+            true,
+            None,
+            None,
+        )
+        .expect_err("a shell study has no volume mesh");
+        assert!(err.message.contains("A shell study has no volume mesh; export the surface .vtu instead"), "{err}");
+        assert_eq!(run_count(&counter), 0, "refused before any solve");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `all_frames`: one surface `.vtu` per frame beside a `.pvd` collection that lists them with
+    /// their physical times; a repeated export is served from the cache.
+    #[cfg(unix)]
+    #[test]
+    fn all_frames_export_writes_one_vtu_per_frame_beside_a_pvd_collection() {
+        let (doc_json, study) = simple_box_doc_and_study();
+        let root = temp_root("all-frames-export");
+        let cache_str = root.join("cache").to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let frame = |label: &str| fx_fea_types::SurfaceFrame {
+            label: label.into(),
+            displacements_m: vec![[0.0; 3]; 3],
+            max_displacement_m: 0.0,
+            fields: Vec::new(),
+        };
+        let series = WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            face_names: vec!["F".into()],
+            element_edges: Vec::new(),
+            frames: vec![frame("t = 0.5 s"), frame("t = 1 s"), frame("t = 1.5 s")],
+        };
+        std::fs::write(&sf_src, series.to_bytes().unwrap()).unwrap();
+        let counter = root.join("runs.log");
+        let worker = counting_fake_worker("all-frames", "series", &counter, &sf_src, None, false);
+        let wb = worker.to_string_lossy().into_owned();
+        let tol = crate::default_exchange_tolerance();
+
+        let out = root.join("series").join("drop.pvd");
+        let exp = crate::export_vtu::export_study_vtu_series(&doc_json, &study, tol, Some(&wb), Some(&cache_str), Some(&out), None, None).unwrap();
+        assert_eq!(exp.path, out);
+        assert_eq!(exp.frames, 3);
+        assert_eq!(run_count(&counter), 1);
+        let pvd = std::fs::read_to_string(&out).unwrap();
+        assert!(pvd.starts_with("<?xml version=\"1.0\"?>") && pvd.contains("<VTKFile type=\"Collection\""), "{pvd}");
+        assert_eq!(pvd.matches("<DataSet ").count(), 3);
+        let mut total = pvd.len();
+        for (k, t) in ["0.5", "1", "1.5"].iter().enumerate() {
+            let name = format!("drop_{k:04}.vtu");
+            assert!(pvd.contains(&format!("timestep=\"{t}\" group=\"\" part=\"0\" file=\"{name}\"")), "{pvd}");
+            let text = std::fs::read_to_string(out.with_file_name(&name)).unwrap();
+            assert!(text.contains("frame_index") && text.contains(&format!("Frame: t = {}", t.trim_end_matches(" s"))), "{text}");
+            total += text.len();
+        }
+        assert_eq!(exp.bytes, total, "the byte count covers every file written");
+
+        // The same study again, to the default folder: served from the cache, no second run.
+        let again = crate::export_vtu::export_study_vtu_series(&doc_json, &study, tol, Some(&wb), Some(&cache_str), None, None, None).unwrap();
+        assert_eq!(run_count(&counter), 1);
+        assert_eq!(again.frames, 3);
+        assert_eq!(again.path.extension().and_then(|e| e.to_str()), Some("pvd"));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), pvd, "the earlier collection is untouched");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -21,6 +21,7 @@ pub const MAX_CONCURRENT_EXPORTS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
     Vtu,
+    VtuSeries,
     Stl,
     Html,
 }
@@ -31,6 +32,7 @@ impl ExportKind {
     pub const fn progress_label(self) -> &'static str {
         match self {
             Self::Vtu => "Exporting .vtu…",
+            Self::VtuSeries => "Exporting all frames…",
             Self::Stl => "Exporting sculpted STL…",
             Self::Html => "Exporting HTML report…",
         }
@@ -79,6 +81,11 @@ pub(crate) enum ExportTask {
         selected_frame: usize,
         cache_dir: Option<String>,
     },
+    /// Every frame (or mode shape) of a surface result, one `.vtu` each beside a `.pvd` collection.
+    VtuSeries {
+        completed: Arc<CompletedSolve>,
+        cache_dir: Option<String>,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Stl {
         completed: Arc<CompletedSolve>,
@@ -92,6 +99,7 @@ impl ExportTask {
     const fn kind(&self) -> ExportKind {
         match self {
             Self::Vtu { .. } => ExportKind::Vtu,
+            Self::VtuSeries { .. } => ExportKind::VtuSeries,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Stl { .. } => ExportKind::Stl,
             Self::Html { .. } => ExportKind::Html,
@@ -180,6 +188,20 @@ fn run_export(task: ExportTask) -> ExportOutcome {
                 text.as_bytes(),
             )?;
             Ok(ExportCompletion { kind: ExportKind::Vtu, path, triangle_count: None, threshold: None })
+        }
+        ExportTask::VtuSeries { completed, cache_dir } => {
+            let field = completed.surface_field.as_ref().ok_or_else(|| "These results carry no surface field to export".to_owned())?;
+            let frames = fx_engine_fea::export_vtu::surface_series_texts(field)?;
+            let timesteps = fx_engine_fea::export_vtu::series_timesteps(field);
+            let published = fx_engine_fea::exports::publish_series(
+                cache_dir.as_deref(),
+                None,
+                &completed.study_id,
+                &completed.staleness.solve_hash,
+                &frames,
+                &timesteps,
+            )?;
+            Ok(ExportCompletion { kind: ExportKind::VtuSeries, path: published.pvd, triangle_count: None, threshold: None })
         }
         #[cfg(not(target_arch = "wasm32"))]
         ExportTask::Stl { completed, threshold, cache_dir } => {

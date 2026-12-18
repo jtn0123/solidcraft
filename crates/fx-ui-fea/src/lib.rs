@@ -2470,6 +2470,40 @@ pub fn export_vtu_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result
     started
 }
 
+fn build_vtu_series_export_task(st: &State, cache_dir: Option<&str>) -> Result<ExportTask, String> {
+    let completed = current_result_arc(st)?;
+    if completed.surface_field.is_none() {
+        return Err("These results carry no surface field to export".to_owned());
+    }
+    if !fx_engine_fea::export_vtu::is_frame_series_summary(&completed.summary) && !fx_engine_fea::export_vtu::is_mode_summary(&completed.summary) {
+        return Err("Export All Frames needs a frame series or mode shapes".to_owned());
+    }
+    let cache_dir = cache_dir.or(st.export_cache_dir.as_deref()).map(str::to_owned);
+    Ok(ExportTask::VtuSeries { completed, cache_dir })
+}
+
+/// The panel's Export All Frames: one surface `.vtu` per frame (or mode shape) beside a ParaView
+/// `.pvd` collection in `<cache>/exports/`, written off the window thread without overwriting an
+/// earlier export.
+///
+/// # Errors
+/// No current results, results without frames or mode shapes, or too many exports running.
+pub fn export_vtu_series_selected(st: &mut State) -> Result<(), String> {
+    export_vtu_series_selected_in(st, None)
+}
+
+/// [`export_vtu_series_selected`] into `cache_dir`'s `exports` folder (`None`: the FEA cache folder).
+///
+/// # Errors
+/// As [`export_vtu_series_selected`].
+pub fn export_vtu_series_selected_in(st: &mut State, cache_dir: Option<&str>) -> Result<(), String> {
+    let started = build_vtu_series_export_task(st, cache_dir).and_then(|task| st.start_export_task(task));
+    if let Err(why) = &started {
+        note_export_error(st, why);
+    }
+    started
+}
+
 /// The density threshold the topology Export Sculpted STL cuts at: the Solid Threshold while
 /// Isolate is on (what the view shows as solid), else
 /// [`fx_engine_fea::export_iso::DEFAULT_STL_THRESHOLD`]; always inside the exporter's range.
@@ -6724,6 +6758,46 @@ mod tests {
         assert!(!st.check_deferred);
         let job = st.check_job.as_ref().expect("deferred check starts once visible");
         assert_eq!((job.doc_revision, job.study_id.as_str()), (s.doc_revision(), "study-2"));
+    }
+
+    #[test]
+    fn export_all_frames_writes_one_vtu_per_frame_beside_a_pvd_and_refuses_a_single_state() {
+        use crate::tests_support::{armed_state, armed_transient_state, sample_completed_solve};
+        let dir = std::env::temp_dir().join(format!("fx-ui-fea-all-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        let session = Session::new(solidcraft_engine::doc::Document::new("DesignA"));
+
+        // A transient thermal series: three frames, labelled by time.
+        let mut st = armed_transient_state(&session, "shared", "Bar");
+        export_vtu_series_selected_in(&mut st, Some(&dir_s)).unwrap();
+        assert!(st.is_exporting_kind(ExportKind::VtuSeries));
+        let done = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        assert_eq!((done.kind, done.path.extension().and_then(|e| e.to_str())), (ExportKind::VtuSeries, Some("pvd")));
+        let pvd = std::fs::read_to_string(&done.path).unwrap();
+        assert_eq!(pvd.matches("<DataSet ").count(), 3, "one DataSet per frame: {pvd}");
+        assert!(pvd.contains("timestep=\"0\"") && pvd.contains("timestep=\"30\"") && pvd.contains("timestep=\"60\""), "{pvd}");
+        let files: Vec<String> = pvd.split("file=\"").skip(1).map(|rest| rest.split('"').next().unwrap_or_default().to_owned()).collect();
+        assert_eq!(files.len(), 3);
+        for file in &files {
+            assert!(!file.contains('/') && done.path.with_file_name(file).is_file(), "{file} sits beside the .pvd");
+        }
+        let first = std::fs::read_to_string(done.path.with_file_name(&files[0])).unwrap();
+        assert!(first.contains("<VTKFile type=\"UnstructuredGrid\""), "frame files are .vtu documents");
+
+        // A second export never overwrites the first collection or its frames.
+        export_vtu_series_selected_in(&mut st, Some(&dir_s)).unwrap();
+        let again = wait_for_exports(&mut st, &session, &ctx).pop().unwrap().unwrap();
+        assert_ne!(again.path, done.path, "a repeat export must not overwrite the collection");
+        assert_eq!(std::fs::read_to_string(&done.path).unwrap(), pvd, "original collection untouched");
+
+        // A single static state has no frame series: refused, and the notice says why.
+        let mut single = armed_state(&session, "shared", "Bar");
+        single.last_result = Some(Arc::new(sample_completed_solve("shared", "Bar")));
+        let why = export_vtu_series_selected_in(&mut single, Some(&dir_s)).unwrap_err();
+        assert_eq!(why, "Export All Frames needs a frame series or mode shapes");
+        assert!(single.export_notice_is_error && !single.is_exporting());
     }
 
     #[test]

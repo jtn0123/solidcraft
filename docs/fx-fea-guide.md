@@ -71,6 +71,23 @@ Setup: `cfd_flow` (`mode: "external"`, `thermal_coupling: true`, `inlet_velocity
 - **Worker self-test** (finer grid): solid rise `≈ 42 K`, `Cd ≈ 1.11`, energy-balance error `1.7 × 10⁻¹²`.
 - **Why this is a usable estimate:** the energy balance closes, the air never drops below its inlet, and the drag is in the range expected for a cube (about 1.05, raised by wind-tunnel blockage). These checks test the solver's numerics; they do not measure the physical cube. Refine the grid and compare before relying on a temperature margin.
 
+## Exporting results for ParaView (`sim.export.vtu`)
+
+- **Surface (default):** one `.vtu` of the exterior surface at the default frame (the one the panel opens on). The panel's Export .vtu saves the frame on screen instead.
+- **Volume (`volumetric: true`):** the whole volume mesh. Where the cache holds the worker's full-resolution `mesh.vtu`, that file is exported as the worker wrote it. Every CFD (airflow) solve asks the worker for it, so a CFD result exports at full solver resolution without a re-solve. That mesh is one `VTK_VOXEL` cell per solver cell (fluid and solid), with velocity (vector), speed, pressure, temperature (with heat), and `solid` and `body_id` cell markers. A solid study without a cached `mesh.vtu` is re-solved once to get one; if the worker still writes none, rebuild `fea-worker`.
+- **CFD result without the full grid:** a result cached before the worker wrote `mesh.vtu`, or a grid too large for a volume `.vtu`, exports from its cached section field instead. That field is a coarse tetrahedral grid (at most 22 × 18 × 18 vertices) with speed, velocity x/y/z, pressure and, with heat, temperature; CFD results have no heat flux. The response then carries a `note` saying it is coarse. To get the full grid, solve the study again with `bypass_cache: true`; a grid too large for a volume `.vtu` stays coarse. A cached `mesh.vtu` that fails its integrity check is solved afresh once, which rewrites it.
+- **Shell studies have no volume mesh.** `volumetric: true` on a `shell` study is refused: export the surface `.vtu` instead.
+- **Every frame (`all_frames: true`):** one surface `.vtu` per frame (per load increment, time step, frequency, drop-test time, PSD level, or mode shape), with a ParaView `.pvd` collection. `out_path` must name the collection: a missing extension gets `.pvd` (`out` becomes `out.pvd`); `run.vtu`, another extension, a folder (`out/`) or an empty name is refused before anything is written. The default is `<cache>/exports/<study>.pvd`; when a frame name is already taken (a single export of a study named `<study>_0000` took `<study>_0000.vtu`), the series takes the next free name, such as `<study>-<solve>-1.pvd`. The frame files sit beside the `.pvd` as `<stem>_0000.vtu`, `<stem>_0001.vtu`, and so on. An explicit series replaces earlier files of its names; a failed series leaves no collection and removes the frames it wrote. The result's `frames` field gives the count. `all_frames` is surface only; combining it with `volumetric` is refused.
+- **Timesteps (what ParaView shows as time):** each frame's timestep is its label's number when every frame has one and they strictly increase; otherwise it is the frame's index (0-based). A time is always in **seconds**, whatever unit its label uses, so a drop test that switches from µs to ms at 1 ms keeps one unit (`t = 263.16 µs` is `0.00026316`, `t = 1.053 ms` is `0.001053`). Per study type:
+  - Nonlinear static: the load factor (`λ = 0.50` is `0.5`).
+  - Transient thermal: seconds since the start (`t = 12.00 s`).
+  - Drop test: seconds since the drop started (`t = 0`).
+  - Harmonic: the frequency in Hz (`204.0 Hz` is `204`).
+  - Topology optimisation: the iteration index (0 is the uniform start). Its labels are `iter N` and `final`, so the index is used, not N.
+  - Modal and buckling mode shapes, random vibration (`1σ RMS`, `3σ Peak`), and CFD: the frame index (0 is the first frame).
+  - Labels are rounded (`λ = 0.50`, `t = 12.00 s`), so frames closer together than the rounding step fall back to the index.
+- **Panel:** Export .vtu saves the frame on screen. Export All Frames appears beside it for frame-series and mode-shape results and saves the full series with the same `.pvd` naming.
+
 ## Quick pre-decision checklist
 
 1. Read every entry in `summary.warnings` and `inferred_face_warnings`.

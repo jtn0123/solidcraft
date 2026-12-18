@@ -5,13 +5,13 @@ description: Use when running a finite element, CFD or topology study on a Solid
 
 # SolidCraft FEA
 
-Studies live in the design; `fea-worker` solves them. Call `sim.*` via `call_command`. SI: m, Pa, N, °C, s, Hz. Estimates vs. validated outputs & worked example: [docs/fx-fea-guide.md](../../docs/fx-fea-guide.md).
+Studies live in the design; `fea-worker` solves them. Call `sim.*` via `call_command`. SI: m, Pa, N, °C, s, Hz. Estimates vs. validated outputs & examples: [docs/fx-fea-guide.md](../../docs/fx-fea-guide.md).
 
 ## Before the first call
-1. `sim.ping`: `worker_available` must be true, else stop.
+1. `sim.ping`: `worker_available` must be true or stop.
 2. `sim.study.list`: reuse/update a study before creating one.
 3. `body_topology` gives face `name`s. Bind by `face_names` only; `inferred_face_warnings` means rebind.
-4. Material: CAD elastic material or `material`. Without either, it falls back to steel and warns: assign real data (`yield_pa` on every loaded body for margins) or ask.
+4. Material: CAD elastic material or `material`. Else it falls back to steel and warns: assign real data (`yield_pa` per loaded body) or ask.
 
 ## Study types (`analysis.kind`)
 - `static`; `modal`; `buckle`; `thermal`; `thermal_stress`.
@@ -29,13 +29,13 @@ Extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`); `shell` (`thic
 
 ## Solve and verify
 1. `sim.solve {"study_id"}`: check `summary`, `cached`, `warnings`. In the app, async jobs return `job_id`: poll `sim.status`; `sim.cancel` stops; `"wait": true` blocks.
-2. `sim.converge` on peak, `face_name` or `probe_point_m`. Rising corner stress is a singularity: probe away. Confirm mesh counts grow across levels.
-3. Hand check: 10× off is a setup error.
-4. `sim.report.html`; `sim.export.vtu`; `sim.export.stl` (`threshold` 0.5, mm).
+2. `sim.converge` on peak, `face_name` or `probe_point_m`. Rising corner stress is a singularity: probe away. Mesh counts must grow across levels.
+3. Hand check: 10× off = setup error.
+4. `sim.report.html`; `sim.export.vtu` (CFD `volumetric`: full grid or coarse + `note`; `all_frames`: `.pvd`); `sim.export.stl` (`threshold` 0.5, mm).
 
 ## Design iteration
-- Change user parameters, never raw dimensions; only stale stages re-solve.
-- `sim.sweep` (one parameter); `sim.optimize` (≤ 4 `variables`, `objective`, `constraints`; apply winner via `parameters.change`). Report winner, margin, candidates and convergence.
+- Change user parameters, not raw dimensions; only stale stages re-solve.
+- `sim.sweep` (one parameter); `sim.optimize` (≤ 4 `variables`, `objective`, `constraints`; apply winner via `parameters.change`). Report winner, margin, candidates, convergence.
 
 ## Red flags
 

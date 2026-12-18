@@ -323,6 +323,10 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
         let _ = crate::export_vtu_selected(st);
         ctx.request_repaint();
     }
+    if trust.export_all_frames {
+        let _ = crate::export_vtu_series_selected(st);
+        ctx.request_repaint();
+    }
     if trust.export_report {
         let _ = crate::export_report_selected(st, session);
         ctx.request_repaint();
@@ -1310,7 +1314,7 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
             let m = info.material.as_ref().unwrap_or(&study.material);
             show_thermal_material(ui, m, study.analysis.is_thermal_stress(), study.analysis.is_transient_thermal());
         }
-        if study.analysis.is_nonlinear() {
+        if takes_plasticity(&study.analysis) {
             hint(ui, "Plasticity: untick Use CAD material to set a hardening modulus (the CAD material solves elastic).");
         }
     } else {
@@ -1326,10 +1330,18 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
         if study.analysis.uses_thermal() || study.analysis.is_cfd_thermal() {
             edit_thermal_material(study, ui, actions);
         }
-        if study.analysis.is_nonlinear() {
+        if takes_plasticity(&study.analysis) {
             edit_plasticity(study, ui, actions);
         }
     }
+}
+
+/// Whether `analysis` solves a bilinear plastic material when it has a hardening modulus: a
+/// nonlinear static study or a drop test (the worker warns a drop test whose elastic peak passes
+/// yield to add one, so the control must be reachable there too).
+#[must_use]
+pub fn takes_plasticity(analysis: &fx_fea_types::WireAnalysisType) -> bool {
+    analysis.is_nonlinear() || analysis.is_drop_test()
 }
 
 /// Default hardening modulus when plasticity is switched on: this fraction of Young's modulus.
@@ -1347,7 +1359,7 @@ pub fn with_plasticity(m: &WireMaterial, on: bool) -> Option<WireMaterial> {
     Some(next)
 }
 
-/// The override material's plasticity for a nonlinear study: a toggle, then the hardening
+/// The override material's plasticity for a nonlinear study or drop test: a toggle, then the hardening
 /// modulus `H` in GPa (0 = perfectly plastic) once yielding starts at `σy`.
 fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
@@ -5977,6 +5989,7 @@ fn draw_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::R
 struct TrustActions {
     converge: bool,
     export_vtu: bool,
+    export_all_frames: bool,
     export_report: bool,
     /// Reveal or Open the last saved export.
     #[cfg(not(target_arch = "wasm32"))]
@@ -6775,6 +6788,18 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
             .clicked()
         {
             out.export_vtu = true;
+        }
+        // A frame series (transient, PSD, drop test) or mode shapes: every frame in one go.
+        let series = current.is_some_and(|r| {
+            fx_engine_fea::export_vtu::is_frame_series_summary(&r.summary) || fx_engine_fea::export_vtu::is_mode_summary(&r.summary)
+        });
+        if series
+            && ui
+                .add_enabled(can && !st.is_exporting_kind(ExportKind::VtuSeries), egui::Button::new("Export All Frames"))
+                .backing_on_hover_text("Save every frame or mode shape as its own .vtu, with a ParaView .pvd collection that plays them in order")
+                .clicked()
+        {
+            out.export_all_frames = true;
         }
         if ui
             .add_enabled(can && !st.is_exporting_kind(ExportKind::Html), egui::Button::new("HTML Report"))
@@ -8379,6 +8404,14 @@ mod tests {
         assert!(frame(&mut st, &s).is_empty());
         // Following the CAD material: the plasticity editor gives way to a hint.
         s.execute("sim.study.update", &json!({"id": "nl", "use_cad_material": true})).unwrap();
+        assert!(frame(&mut st, &s).is_empty());
+        // A drop test takes the same control (its elastic-above-yield warning asks for it), and
+        // the engine accepts the plastic material there; a linear static study does not show it.
+        assert!(takes_plasticity(&WireAnalysisType::drop_test_default()) && takes_plasticity(&WireAnalysisType::nonlinear_default()));
+        assert!(!takes_plasticity(&WireAnalysisType::Static));
+        s.execute("sim.study.create", &json!({"id": "drop", "name": "Drop", "body": "Bar", "material": on, "analysis": {"kind": "drop_test"}}))
+            .unwrap();
+        let mut st = State { open: true, selected_study_id: Some("drop".into()), ..Default::default() };
         assert!(frame(&mut st, &s).is_empty());
     }
 
@@ -10073,6 +10106,57 @@ mod tests {
         assert!(!offers_resolve(&st, &study));
         let (_, texts) = solve_bar_frame(&ctx, &st, &study, Vec::new());
         assert!(!has_text(&texts, "Re-solve"));
+    }
+
+    #[test]
+    fn export_all_frames_is_offered_only_for_frame_series_and_mode_results() {
+        use crate::tests_support::{sample_completed_modal, sample_completed_nonlinear, sample_completed_solve};
+        use fx_engine_fea::worker::CompletedSolve;
+        use std::sync::Arc;
+        let s = bar_study_session();
+        let study = first_study(&s);
+        // Runs the trust section once for `result` and returns the painted texts and the actions.
+        let frame = |result: Option<CompletedSolve>, events: Vec<egui::Event>| {
+            let mut st = State { open: true, selected_study_id: Some("tpl".into()), ..Default::default() };
+            if let Some(done) = result {
+                st.status = ResultStatus::UpToDate;
+                st.last_result = Some(Arc::new(done));
+            }
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+            let mut asked = TrustActions::default();
+            let mut texts = Vec::new();
+            // A layout pass first, so the events land on laid-out buttons.
+            for evs in [Vec::new(), events] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: evs, ..Default::default() }, |ui| {
+                    ui.set_width(PANEL_WIDTH - 40.0);
+                    show_trust_section(&st, &study, ui, &mut asked);
+                });
+                out.textures_delta.clear();
+                texts = painted_texts(&out);
+            }
+            (asked, texts)
+        };
+        let label = "Export All Frames";
+
+        // Static stress has one state, not a series: no button.
+        let (_, texts) = frame(Some(sample_completed_solve("tpl", "Bar")), Vec::new());
+        assert!(has_text(&texts, "Export .vtu") && !has_text(&texts, label), "{texts:?}");
+        // No result yet: no button.
+        let (_, texts) = frame(None, Vec::new());
+        assert!(!has_text(&texts, label));
+        // Mode shapes and a nonlinear load series both offer it.
+        for done in [sample_completed_modal("tpl", "Bar"), sample_completed_nonlinear("tpl", "Bar")] {
+            let (_, texts) = frame(Some(done), Vec::new());
+            assert!(has_text(&texts, label), "{texts:?}");
+        }
+        // Clicking it asks for the all-frames export.
+        let (_, texts) = frame(Some(sample_completed_nonlinear("tpl", "Bar")), Vec::new());
+        let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}`"));
+        let click =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        let (asked, _) = frame(Some(sample_completed_nonlinear("tpl", "Bar")), vec![egui::Event::PointerMoved(at), click(true), click(false)]);
+        assert!(asked.export_all_frames && !asked.export_vtu);
     }
 
     #[test]
