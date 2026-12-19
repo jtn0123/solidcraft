@@ -28,6 +28,7 @@ pub mod reveal;
 pub mod solver_status;
 pub mod units;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use fx_engine_fea::material_needs::{
@@ -423,6 +424,16 @@ pub struct State {
     pub style: ContourStyle,
     /// How the colour scale's range is chosen (Custom holds a fixed range in display units).
     pub scale_mode: ScaleMode,
+    /// Custom colour scale limits keyed by the effective rendered quantity (C1). When a frame
+    /// falls back to a different quantity (e.g. Heat Flux -> Temperature, Plastic Strain -> von
+    /// Mises), only limits stored for the actually rendered quantity apply, and stepping back
+    /// restores the original quantity's limits automatically.
+    pub custom_scale_limits: BTreeMap<ResultQuantity, (f32, f32)>,
+    /// Which rendered quantity `scale_mode = ScaleMode::Custom { .. }` currently represents.
+    custom_scale_owner: Option<ResultQuantity>,
+    /// Per-`(study_id, control_id)` numeric drag drafts held across frames until release/commit
+    /// so deferred-commit `DragValue` and slider widgets never revert on pointer release (C4).
+    pub drag_drafts: BTreeMap<(String, String), f64>,
     /// [`ScaleMode::Custom`]: highlight values past the scale.
     pub custom_highlight: bool,
     /// Iso-Clip: dim the safe region so only the critical one stays coloured.
@@ -559,6 +570,10 @@ pub struct State {
     sweep_job: Option<FeaSweepJob>,
     /// The last finished sweep (kept across parameter edits, so another point can be applied).
     pub sweep_report: Option<SweepReport>,
+    /// Study + non-varied model fingerprint captured when the sweep was launched (C2).
+    pub sweep_report_fingerprint: Option<DesignStudyFingerprint>,
+    /// Cached `(session_uid, doc_revision, study_id, is_stale)` check for `sweep_report`.
+    sweep_stale_cache: Option<(u64, u64, String, bool)>,
     /// Why the last sweep could not start or stopped.
     pub sweep_error: Option<String>,
     /// Points finished and points in all of the running sweep.
@@ -568,10 +583,57 @@ pub struct State {
     optimize_job: Option<FeaOptimizeJob>,
     /// The last finished optimization (kept across parameter edits, so its best design can be applied).
     pub optimize_report: Option<OptimizeReport>,
+    /// Study + non-varied model fingerprint captured when the optimization was launched (C2).
+    pub optimize_report_fingerprint: Option<DesignStudyFingerprint>,
+    /// Cached `(session_uid, doc_revision, study_id, is_stale)` check for `optimize_report`.
+    optimize_stale_cache: Option<(u64, u64, String, bool)>,
     /// Why the last optimization could not start or stopped.
     pub optimize_error: Option<String>,
     /// How far the running optimization is.
     pub optimize_progress: Option<OptimizeProgress>,
+}
+
+/// Deterministic fingerprint of a study's inputs plus the non-varied document state (excluding
+/// only the expressions of the swept/optimized parameter(s)), used to mark sweep and optimization
+/// reports historical/stale after edits to loads, supports, materials, or non-varied geometry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignStudyFingerprint {
+    pub study_digest: String,
+    pub model_digest: String,
+}
+
+/// Deterministic 128-bit FNV-1a digest + byte length, formatted as hex.
+fn fnv1a_128_digest(bytes: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}:{}", bytes.len())
+}
+
+/// Snapshot a deterministic fingerprint of `study_id`'s inputs (including effective solved
+/// materials) and the non-varied document state in `session`, ignoring only the expressions of
+/// user parameters listed in `varied_params` and unrelated studies in FEA metadata.
+#[must_use]
+pub fn design_study_fingerprint(session: &Session, study_id: &str, varied_params: &[&str]) -> DesignStudyFingerprint {
+    let study = fx_engine_fea::load_studies(&session.doc).studies.into_iter().find(|s| s.id == study_id);
+    let effective_materials = study.as_ref().map(|s| solve_materials(session, s));
+    let study_bytes = serde_json::to_vec(&(&study, &effective_materials)).unwrap_or_default();
+    let study_digest = fnv1a_128_digest(&study_bytes);
+
+    let mut normalized = (*session.doc).clone();
+    for p in &mut normalized.params {
+        if !p.model && varied_params.iter().any(|name| *name == p.name) {
+            p.expr.clear();
+        }
+    }
+    normalized.metadata.0.remove(fx_fea_types::FEA_METADATA_KEY);
+    let model_json = normalized.to_json();
+    let model_digest = fnv1a_128_digest(model_json.as_bytes());
+    DesignStudyFingerprint { study_digest, model_digest }
 }
 
 /// Fewest designs the panel's optimizer evaluates.
@@ -686,6 +748,8 @@ pub struct FeaOptimizeJob {
     pub study_id: String,
     pub session_uid: u64,
     pub doc_revision: u64,
+    /// Snapshot of study + non-varied document inputs when this job launched (C2).
+    pub fingerprint: Option<DesignStudyFingerprint>,
     total: usize,
     done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The best objective so far as `f64` bits (NaN: none yet).
@@ -702,6 +766,19 @@ impl FeaOptimizeJob {
     /// `(session_uid, doc_revision)`.
     #[must_use]
     pub fn start(doc_json: String, request: OptimizeRequest, doc_revision: u64, session_uid: u64) -> Self {
+        Self::start_with_fingerprint(doc_json, request, doc_revision, session_uid, None)
+    }
+
+    /// Spawn a background optimization carrying `fingerprint` so late completions after study or
+    /// model edits stay marked historical/stale.
+    #[must_use]
+    pub fn start_with_fingerprint(
+        doc_json: String,
+        request: OptimizeRequest,
+        doc_revision: u64,
+        session_uid: u64,
+        fingerprint: Option<DesignStudyFingerprint>,
+    ) -> Self {
         let study_id = request.study_id.clone();
         let total = request.max_evaluations.map_or(fx_fea_types::DEFAULT_OPTIMIZE_EVALS, |n| n as usize);
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -723,12 +800,22 @@ impl FeaOptimizeJob {
                 let outcome = fx_engine_fea::optimize::optimize_from_json(&doc_json, &request, Some(&cancel_bg), Some(&mut on_point));
                 let _ = tx.send(outcome);
             });
-            Self { study_id, session_uid, doc_revision, total, done, best_bits, cancel, rx }
+            Self { study_id, session_uid, doc_revision, fingerprint, total, done, best_bits, cancel, rx }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (doc_json, request);
-            Self { study_id, session_uid, doc_revision, total, done, best_bits, cancel, immediate: Some(Err(OPTIMIZE_BROWSER_REFUSAL.to_owned())) }
+            Self {
+                study_id,
+                session_uid,
+                doc_revision,
+                fingerprint,
+                total,
+                done,
+                best_bits,
+                cancel,
+                immediate: Some(Err(OPTIMIZE_BROWSER_REFUSAL.to_owned())),
+            }
         }
     }
 
@@ -775,6 +862,8 @@ pub struct FeaSweepJob {
     pub parameter: String,
     pub session_uid: u64,
     pub doc_revision: u64,
+    /// Snapshot of study + non-varied document inputs when this job launched (C2).
+    pub fingerprint: Option<DesignStudyFingerprint>,
     total: usize,
     done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     cancel: CancelHandle,
@@ -792,6 +881,19 @@ impl FeaSweepJob {
     /// `(session_uid, doc_revision)`.
     #[must_use]
     pub fn start(doc_json: String, request: SweepRequest, doc_revision: u64, session_uid: u64) -> Self {
+        Self::start_with_fingerprint(doc_json, request, doc_revision, session_uid, None)
+    }
+
+    /// Spawn a background sweep carrying `fingerprint` so late completions after study or model
+    /// edits stay marked historical/stale.
+    #[must_use]
+    pub fn start_with_fingerprint(
+        doc_json: String,
+        request: SweepRequest,
+        doc_revision: u64,
+        session_uid: u64,
+        fingerprint: Option<DesignStudyFingerprint>,
+    ) -> Self {
         let study_id = request.study_id.clone();
         let parameter = request.parameter.clone();
         let total = request.values.len();
@@ -810,12 +912,22 @@ impl FeaSweepJob {
                 let outcome = fx_engine_fea::sweep::sweep_from_json(&doc_json, &request, Some(&cancel_bg), Some(&mut on_point));
                 let _ = tx.send(outcome);
             });
-            Self { study_id, parameter, session_uid, doc_revision, total, done, cancel, rx }
+            Self { study_id, parameter, session_uid, doc_revision, fingerprint, total, done, cancel, rx }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (doc_json, request);
-            Self { study_id, parameter, session_uid, doc_revision, total, done, cancel, immediate: Some(Err(SWEEP_BROWSER_REFUSAL.to_owned())) }
+            Self {
+                study_id,
+                parameter,
+                session_uid,
+                doc_revision,
+                fingerprint,
+                total,
+                done,
+                cancel,
+                immediate: Some(Err(SWEEP_BROWSER_REFUSAL.to_owned())),
+            }
         }
     }
 
@@ -988,6 +1100,9 @@ impl Default for State {
             deform_scale: 0.0,
             style: ContourStyle::Smooth,
             scale_mode: ScaleMode::Auto,
+            custom_scale_limits: BTreeMap::new(),
+            custom_scale_owner: None,
+            drag_drafts: BTreeMap::new(),
             custom_highlight: true,
             iso_clip: false,
             solid_threshold: overlay::DEFAULT_SOLID_THRESHOLD,
@@ -1064,11 +1179,15 @@ impl Default for State {
             sweep_steps: DEFAULT_SWEEP_STEPS,
             sweep_job: None,
             sweep_report: None,
+            sweep_report_fingerprint: None,
+            sweep_stale_cache: None,
             sweep_error: None,
             sweep_progress: None,
             optimizer: OptimizerDraft::default(),
             optimize_job: None,
             optimize_report: None,
+            optimize_report_fingerprint: None,
+            optimize_stale_cache: None,
             optimize_error: None,
             optimize_progress: None,
         }
@@ -1196,6 +1315,8 @@ impl State {
     fn clear_sweep(&mut self) {
         self.cancel_sweep();
         self.sweep_report = None;
+        self.sweep_report_fingerprint = None;
+        self.sweep_stale_cache = None;
         self.sweep_error = None;
     }
 
@@ -1223,6 +1344,8 @@ impl State {
     fn clear_optimize(&mut self) {
         self.cancel_optimize();
         self.optimize_report = None;
+        self.optimize_report_fingerprint = None;
+        self.optimize_stale_cache = None;
         self.optimize_error = None;
     }
 
@@ -1231,8 +1354,11 @@ impl State {
         self.cancel_optimize();
         self.optimize_error = None;
         let total = request.max_evaluations.map_or(fx_fea_types::DEFAULT_OPTIMIZE_EVALS, |n| n as usize);
+        let varied: Vec<&str> = request.variables.iter().map(|v| v.name.as_str()).collect();
+        let fingerprint = design_study_fingerprint(session, &request.study_id, &varied);
         self.optimize_progress = Some(OptimizeProgress { done: 0, total, best_objective: None });
-        self.optimize_job = Some(FeaOptimizeJob::start(session.doc.to_json(), request, session.doc_revision(), session.uid));
+        self.optimize_job =
+            Some(FeaOptimizeJob::start_with_fingerprint(session.doc.to_json(), request, session.doc_revision(), session.uid, Some(fingerprint)));
         self.bump_revision();
     }
 
@@ -1241,9 +1367,93 @@ impl State {
         self.cancel_sweep();
         self.sweep_error = None;
         self.sweep_progress = Some((0, values.len()));
+        let fingerprint = design_study_fingerprint(session, study_id, &[parameter]);
         let request = SweepRequest { study_id: study_id.to_owned(), parameter: parameter.to_owned(), values, ..SweepRequest::default() };
-        self.sweep_job = Some(FeaSweepJob::start(session.doc.to_json(), request, session.doc_revision(), session.uid));
+        self.sweep_job =
+            Some(FeaSweepJob::start_with_fingerprint(session.doc.to_json(), request, session.doc_revision(), session.uid, Some(fingerprint)));
         self.bump_revision();
+    }
+
+    /// Store `report` together with a fingerprint captured from `session` right now.
+    pub fn record_sweep_report(&mut self, session: &Session, report: SweepReport) {
+        let fp = design_study_fingerprint(session, &report.study_id, &[report.parameter.as_str()]);
+        self.sweep_report = Some(report);
+        self.sweep_report_fingerprint = Some(fp);
+        self.sweep_stale_cache = None;
+        self.sweep_error = None;
+        self.bump_revision();
+    }
+
+    /// Store `report` together with a fingerprint captured from `session` right now.
+    pub fn record_optimize_report(&mut self, session: &Session, report: OptimizeReport) {
+        let varied: Vec<&str> = report.variables.iter().map(|v| v.name.as_str()).collect();
+        let fp = design_study_fingerprint(session, &report.study_id, &varied);
+        self.optimize_report = Some(report);
+        self.optimize_report_fingerprint = Some(fp);
+        self.optimize_stale_cache = None;
+        self.optimize_error = None;
+        self.bump_revision();
+    }
+
+    /// Pure check: whether the stored sweep report's launch fingerprint differs from `session`'s
+    /// current study inputs or non-varied model state (excluding the swept parameter expression).
+    #[must_use]
+    pub fn check_sweep_report_stale(&self, session: &Session) -> bool {
+        let (Some(report), Some(saved_fp)) = (self.sweep_report.as_ref(), self.sweep_report_fingerprint.as_ref()) else {
+            return false;
+        };
+        design_study_fingerprint(session, &report.study_id, &[report.parameter.as_str()]) != *saved_fp
+    }
+
+    /// Cached check (by session uid, doc revision, and study id) for [`Self::check_sweep_report_stale`].
+    pub fn is_sweep_report_stale(&mut self, session: &Session) -> bool {
+        let (Some(report), Some(saved_fp)) = (self.sweep_report.as_ref(), self.sweep_report_fingerprint.as_ref()) else {
+            return false;
+        };
+        let key_uid = session.uid;
+        let key_rev = session.doc_revision();
+        if let Some((uid, rev, ref study_id, stale)) = self.sweep_stale_cache
+            && uid == key_uid
+            && rev == key_rev
+            && *study_id == report.study_id
+        {
+            return stale;
+        }
+        let stale = design_study_fingerprint(session, &report.study_id, &[report.parameter.as_str()]) != *saved_fp;
+        self.sweep_stale_cache = Some((key_uid, key_rev, report.study_id.clone(), stale));
+        stale
+    }
+
+    /// Pure check: whether the stored optimization report's launch fingerprint differs from
+    /// `session`'s current study inputs or non-varied model state (excluding driven parameters).
+    #[must_use]
+    pub fn check_optimize_report_stale(&self, session: &Session) -> bool {
+        let (Some(report), Some(saved_fp)) = (self.optimize_report.as_ref(), self.optimize_report_fingerprint.as_ref()) else {
+            return false;
+        };
+        let varied: Vec<&str> = report.variables.iter().map(|v| v.name.as_str()).collect();
+        design_study_fingerprint(session, &report.study_id, &varied) != *saved_fp
+    }
+
+    /// Cached check (by session uid, doc revision, and study id) for
+    /// [`Self::check_optimize_report_stale`].
+    pub fn is_optimize_report_stale(&mut self, session: &Session) -> bool {
+        let (Some(report), Some(saved_fp)) = (self.optimize_report.as_ref(), self.optimize_report_fingerprint.as_ref()) else {
+            return false;
+        };
+        let key_uid = session.uid;
+        let key_rev = session.doc_revision();
+        if let Some((uid, rev, ref study_id, stale)) = self.optimize_stale_cache
+            && uid == key_uid
+            && rev == key_rev
+            && *study_id == report.study_id
+        {
+            return stale;
+        }
+        let varied: Vec<&str> = report.variables.iter().map(|v| v.name.as_str()).collect();
+        let stale = design_study_fingerprint(session, &report.study_id, &varied) != *saved_fp;
+        self.optimize_stale_cache = Some((key_uid, key_rev, report.study_id.clone(), stale));
+        stale
     }
 
     /// The mesh study of the results on screen, if one was run.
@@ -1455,9 +1665,10 @@ impl State {
     }
 
     /// Show frame `idx` of the frame-series result on screen (the default frame stays the
-    /// default: picking it stores `None`). A plastic strain or contact pressure view that frame
-    /// lacks (the worker writes plastic strain on the final state only) keeps its chip but
-    /// draws no zero band: it shows the von Mises stress until the final frame is back.
+    /// default: picking it stores `None`). A plastic strain, contact pressure, or heat-flux view
+    /// that frame lacks keeps its chip but draws the fallback quantity with that fallback's own
+    /// colour scale (never carrying wrong-unit custom limits across) and restores the prior
+    /// custom limits when returning to a frame that has the field.
     pub fn set_active_increment(&mut self, idx: usize) {
         let frames = self.increment_frame_count();
         if frames == 0 {
@@ -1468,7 +1679,9 @@ impl State {
         if next == self.active_increment && self.cached_overlay.as_ref().is_some_and(|o| o.frame.idx == idx) {
             return;
         }
+        self.capture_direct_custom_scale();
         self.active_increment = next;
+        self.sync_scale_mode_for_drawn();
         self.rebuild_overlay();
     }
 
@@ -1616,11 +1829,126 @@ impl State {
         self.palette_choice.resolve(self.drawn_quantity())
     }
 
-    /// The scale choices the panel holds.
+    /// Subtle fallback note shown in the panel when the active frame lacks the requested quantity
+    /// and temporarily renders a fallback quantity (e.g. Heat Flux -> Temperature, Plastic Strain
+    /// -> von Mises). `None` when the requested quantity is drawn directly.
+    #[must_use]
+    pub fn quantity_fallback_note(&self) -> Option<String> {
+        self.last_result.as_ref()?;
+        let requested = self.quantity;
+        let drawn = self.drawn_quantity();
+        if requested == drawn {
+            return None;
+        }
+        let is_mode = self.active_frame().is_mode;
+        Some(format!("Showing {} — {} unavailable on this frame", drawn.short_label_for(is_mode), requested.short_label_for(is_mode)))
+    }
+
+    /// Record any direct mutation to `self.scale_mode` under the previously rendered quantity
+    /// before switching frames or quantities.
+    fn capture_direct_custom_scale(&mut self) {
+        let prev_q = self.cached_overlay.as_ref().map_or_else(|| self.drawn_quantity(), |o| o.quantity);
+        match self.scale_mode {
+            ScaleMode::Custom { low, high } if low.is_finite() && high.is_finite() => {
+                let owner = self.custom_scale_owner.unwrap_or(prev_q);
+                self.custom_scale_limits.insert(owner, (low, high));
+                self.custom_scale_owner = Some(owner);
+            }
+            _ => {
+                if let Some(owner) = self.custom_scale_owner.take() {
+                    self.custom_scale_limits.remove(&owner);
+                }
+            }
+        }
+    }
+
+    /// Synchronise `self.scale_mode` and `self.custom_scale_owner` to the effective rendered
+    /// quantity of the current frame.
+    fn sync_scale_mode_for_drawn(&mut self) {
+        let drawn = self.drawn_quantity();
+        if let Some(&(low, high)) = self.custom_scale_limits.get(&drawn) {
+            self.scale_mode = ScaleMode::Custom { low, high };
+            self.custom_scale_owner = Some(drawn);
+        } else if matches!(self.scale_mode, ScaleMode::Custom { .. }) {
+            self.scale_mode = ScaleMode::Auto;
+            self.custom_scale_owner = None;
+        } else {
+            self.custom_scale_owner = None;
+        }
+    }
+
+    /// Clear all stored per-quantity custom limits and reset the scale mode to Auto.
+    fn reset_custom_scales(&mut self) {
+        self.custom_scale_limits.clear();
+        self.custom_scale_owner = None;
+        self.scale_mode = ScaleMode::Auto;
+    }
+
+    /// Set custom colour scale limits `(low, high)` for the currently rendered quantity.
+    pub fn set_custom_scale(&mut self, low: f32, high: f32) {
+        self.set_custom_scale_for(self.drawn_quantity(), low, high);
+    }
+
+    /// Set custom colour scale limits `(low, high)` keyed to `rendered`.
+    pub fn set_custom_scale_for(&mut self, rendered: ResultQuantity, low: f32, high: f32) {
+        if !low.is_finite() || !high.is_finite() {
+            return;
+        }
+        self.custom_scale_limits.insert(rendered, (low, high));
+        if rendered == self.drawn_quantity() {
+            self.scale_mode = ScaleMode::Custom { low, high };
+            self.custom_scale_owner = Some(rendered);
+        }
+        self.bump_revision();
+    }
+
+    /// Apply scale `mode` for `rendered`: stores custom limits under `rendered`, or removes
+    /// `rendered`'s custom limits when switching back to a non-custom mode.
+    pub fn set_scale_mode_for(&mut self, rendered: ResultQuantity, mode: ScaleMode) {
+        match mode {
+            ScaleMode::Custom { low, high } => self.set_custom_scale_for(rendered, low, high),
+            other => {
+                self.custom_scale_limits.remove(&rendered);
+                if self.custom_scale_owner == Some(rendered) {
+                    self.custom_scale_owner = None;
+                }
+                self.scale_mode = other;
+                self.bump_revision();
+            }
+        }
+    }
+
+    /// The effective [`ScaleMode`] for `rendered`: applies custom limits ONLY if stored for
+    /// `rendered` (auto-scaling when none exist for `rendered`).
+    #[must_use]
+    pub fn effective_scale_mode(&self, rendered: ResultQuantity) -> ScaleMode {
+        if self.custom_scale_owner == Some(rendered) {
+            return self.scale_mode;
+        }
+        if let Some(&(low, high)) = self.custom_scale_limits.get(&rendered) {
+            return ScaleMode::Custom { low, high };
+        }
+        if matches!(self.scale_mode, ScaleMode::Custom { .. }) {
+            let direct_matches = self.custom_scale_owner.is_none()
+                && self.cached_overlay.as_ref().is_none_or(|o| o.quantity == rendered)
+                && rendered == self.quantity
+                && rendered == self.drawn_quantity();
+            if direct_matches {
+                return self.scale_mode;
+            }
+            return ScaleMode::Auto;
+        }
+        self.scale_mode
+    }
+
+    /// The scale choices the panel holds for the currently rendered quantity.
     #[must_use]
     pub fn scale_settings(&self) -> ScaleSettings {
+        let drawn = self.drawn_quantity();
+        let mode = self.effective_scale_mode(drawn);
         ScaleSettings {
-            mode: self.scale_mode,
+            mode,
+            custom_quantity: matches!(mode, ScaleMode::Custom { .. }).then_some(drawn),
             iso_clip: self.iso_clip,
             custom_highlight: self.custom_highlight,
             solid_threshold: Some(self.solid_threshold),
@@ -1631,18 +1959,26 @@ impl State {
     #[must_use]
     pub fn resolved_scale(&self) -> Option<ResolvedScale> {
         let overlay = self.cached_overlay.as_ref()?;
-        Some(resolve_scale(overlay, self.palette(), self.scale_settings(), self.body_yields.min_mpa()))
+        let mode = self.effective_scale_mode(overlay.quantity);
+        let settings = ScaleSettings {
+            mode,
+            custom_quantity: matches!(mode, ScaleMode::Custom { .. }).then_some(overlay.quantity),
+            iso_clip: self.iso_clip,
+            custom_highlight: self.custom_highlight,
+            solid_threshold: Some(self.solid_threshold),
+        };
+        Some(resolve_scale(overlay, self.palette(), settings, self.body_yields.min_mpa()))
     }
 
-    /// Plot `quantity` (a typed Custom range does not carry over to another quantity).
+    /// Plot `quantity` (a typed Custom range does not carry over to another quantity; each
+    /// rendered quantity keeps its own custom limits).
     pub fn set_quantity(&mut self, quantity: ResultQuantity) {
         if self.quantity == quantity {
             return;
         }
+        self.capture_direct_custom_scale();
         self.quantity = quantity;
-        if matches!(self.scale_mode, ScaleMode::Custom { .. }) {
-            self.scale_mode = ScaleMode::Auto;
-        }
+        self.sync_scale_mode_for_drawn();
         self.rebuild_overlay();
     }
 
@@ -1716,6 +2052,9 @@ impl State {
     /// animation was reset.
     fn adopt_display_defaults(&mut self, completed: &CompletedSolve, fresh: bool) {
         let same_study = self.last_result.as_ref().is_some_and(|r| r.study_id == completed.study_id);
+        if !same_study {
+            self.reset_custom_scales();
+        }
         if self.last_result.as_ref().is_none_or(|prior| !same_study || prior.staleness.mesh_hash != completed.staleness.mesh_hash) {
             // Node numbers have no meaning across studies or remeshing.
             self.probe = None;
@@ -1732,7 +2071,7 @@ impl State {
             let keeps = matches!(self.quantity, ResultQuantity::Velocity | ResultQuantity::Pressure | ResultQuantity::TemperatureC);
             if !was_cfd || !same_study || !keeps {
                 self.quantity = ResultQuantity::Velocity;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             if fresh || !same_study || !was_cfd || self.anim_was_reset {
                 self.active_increment = None;
@@ -1751,7 +2090,7 @@ impl State {
             // The ghost was hidden (not switched off) for the airflow, so the user's choice returns.
             if self.quantity.is_cfd() {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
         }
         let Some(sf) = completed.surface_field.as_ref() else {
@@ -1779,7 +2118,7 @@ impl State {
             }
             if !was_topology || !same_study {
                 self.quantity = ResultQuantity::Density;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
                 self.iso_clip = true;
             }
             self.deform_scale = 0.0;
@@ -1790,7 +2129,7 @@ impl State {
             self.iso_clip = false;
             if self.quantity.is_topology() {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
         }
         if is_transient_solve(completed) {
@@ -1807,7 +2146,7 @@ impl State {
             }
             if !was_transient || !self.quantity.is_thermal() {
                 self.quantity = ResultQuantity::TemperatureC;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             self.deform_scale = 0.0;
             return;
@@ -1829,7 +2168,7 @@ impl State {
             }
             if !was_harmonic || !self.quantity.is_displacement() {
                 self.quantity = ResultQuantity::DisplacementMagMm;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             return;
         }
@@ -1858,7 +2197,7 @@ impl State {
                     && !(0..sf.frames.len()).any(|k| overlay::quantity_available(sf, FrameSel::increment(k), self.quantity)));
             if was_modal || was_harmonic || quantity_gone || (!same_study && !was_same_kind) {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             return;
         }
@@ -1878,7 +2217,7 @@ impl State {
             }
             if was_modal || quantity_gone || (!same_study && !was_nonlinear) {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             return;
         }
@@ -1891,13 +2230,13 @@ impl State {
                 self.anim_phase = PEAK_PHASE;
                 self.anim_last_time = None;
                 self.anim_was_reset = false;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
         } else if is_thermal_only_solve(completed) {
             // Temperatures do not move the part: no deformation, and a thermal field to show.
             if !same_study || was_modal || !was_thermal_only || !self.quantity.is_thermal() {
                 self.quantity = ResultQuantity::TemperatureC;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             self.deform_scale = 0.0;
             if !same_study || was_modal || was_series {
@@ -1909,13 +2248,13 @@ impl State {
                 self.quantity.is_nonlinear() || (self.quantity.is_fatigue() && !overlay::quantity_available(sf, FrameSel::STATIC, self.quantity));
             if nonlinear_gone {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
             if !same_study || was_modal || was_thermal_only || was_series {
                 self.deform_scale = auto_deform_scale(sf);
                 if was_modal || was_thermal_only || was_harmonic {
                     self.quantity = ResultQuantity::VonMisesAvgMpa;
-                    self.scale_mode = ScaleMode::Auto;
+                    self.reset_custom_scales();
                 }
                 self.reset_animation();
                 // A static result rests at full load (the reset ran for the previous kind).
@@ -1923,7 +2262,7 @@ impl State {
             }
             if thermal_gone {
                 self.quantity = ResultQuantity::VonMisesAvgMpa;
-                self.scale_mode = ScaleMode::Auto;
+                self.reset_custom_scales();
             }
         }
     }
@@ -2097,6 +2436,8 @@ impl State {
         self.hovered_load_idx = None;
         self.glyphs = None;
         self.glyph_key = None;
+        self.reset_custom_scales();
+        self.drag_drafts.clear();
         self.bump_revision();
     }
 
@@ -3295,6 +3636,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.clear_tie_suggestions();
         st.clear_trust();
         st.reset_animation();
+        st.drag_drafts.clear();
 
         let had_result = st.last_result.is_some() || st.cached_overlay.is_some() || st.status == ResultStatus::UpToDate;
         let active_study = find_selected_study(st, session);
@@ -3322,6 +3664,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.clear_tie_suggestions();
         st.clear_trust();
         st.reset_animation();
+        st.drag_drafts.clear();
         let active_study = find_selected_study(st, session);
         if st.result_study_id != st.selected_study_id {
             st.bump_revision();
@@ -3647,10 +3990,12 @@ fn tick_optimize(st: &mut State, cur_uid: u64, ctx: &egui::Context) {
     };
     let done_job = st.optimize_job.take();
     st.optimize_progress = None;
-    if done_job.is_some_and(|j| j.session_uid == cur_uid) {
+    if let Some(done) = done_job.filter(|j| j.session_uid == cur_uid) {
         match outcome {
             Ok(report) => {
                 st.optimize_report = Some(report);
+                st.optimize_report_fingerprint = done.fingerprint;
+                st.optimize_stale_cache = None;
                 st.optimize_error = None;
             }
             Err(why) => st.optimize_error = Some(why),
@@ -3675,10 +4020,12 @@ fn tick_sweep(st: &mut State, cur_uid: u64, ctx: &egui::Context) {
     };
     let done_job = st.sweep_job.take();
     st.sweep_progress = None;
-    if done_job.is_some_and(|j| j.session_uid == cur_uid) {
+    if let Some(done) = done_job.filter(|j| j.session_uid == cur_uid) {
         match outcome {
             Ok(report) => {
                 st.sweep_report = Some(report);
+                st.sweep_report_fingerprint = done.fingerprint;
+                st.sweep_stale_cache = None;
                 st.sweep_error = None;
             }
             Err(why) => st.sweep_error = Some(why),
@@ -3980,6 +4327,10 @@ pub(crate) mod tests_support {
                 modal: None,
                 buckling: None,
                 thermal: None,
+                equilibrium_force_residual_n: None,
+                equilibrium_force_scale_n: None,
+                moment_equilibrium_error_rel: None,
+                moment_equilibrium_residual_n_m: None,
             },
             surface_field: Some(sample_surface_field()),
         }
@@ -4106,6 +4457,9 @@ pub(crate) mod tests_support {
             heat_balance_error_rel: 0.008,
             reference_temp_c: stress.then_some(20.0),
             body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(0.1),
+            heat_flow_negligible: false,
+            boundary_heat_flows: Vec::new(),
         });
         if !stress {
             done.summary.max_von_mises_pa = 0.0;
@@ -4456,6 +4810,9 @@ pub(crate) mod tests_support {
                 point(3, 125.0, 0.08, 0.18, 4100.0),
                 point(4, 30.0, 0.22, 0.04, 300.0),
             ],
+            launch_speed_m_s: Some(4.43),
+            observed_impact_speed_m_s: Some(4.43),
+            floor_contact_detected: true,
         }
     }
 
@@ -7144,5 +7501,231 @@ mod tests {
         assert!(st_stl.last_result.is_none(), "export completion must not restore cleared state");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_color_limits_are_keyed_by_rendered_quantity_across_thermal_and_nonlinear_fallbacks() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+
+        // 1. Transient thermal: Heat Flux -> Temperature (earlier frame) -> Heat Flux.
+        let mut st = crate::tests_support::armed_transient_state(&session, "th-c1", "Bar");
+        // Final frame (2) carries both Temperature and Heat Flux.
+        assert_eq!(st.active_frame().idx, 2);
+        st.set_quantity(ResultQuantity::HeatFluxWm2);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::HeatFluxWm2);
+        assert_eq!(st.quantity_fallback_note(), None);
+
+        // Set custom Heat Flux limits (0 .. 50_000 W/m^2).
+        st.set_custom_scale(0.0, 50_000.0);
+        let flux_scale = st.resolved_scale().unwrap();
+        assert_eq!((flux_scale.low, flux_scale.high, flux_scale.mode), (0.0, 50_000.0, ScaleMode::Custom { low: 0.0, high: 50_000.0 }));
+
+        // Step to earlier frame (1) where Heat Flux is unavailable -> falls back to Temperature.
+        // Temperature must auto-scale (20 .. 60 C), NEVER using 0 .. 50_000 W/m^2!
+        st.set_active_increment(1);
+        assert_eq!(st.quantity, ResultQuantity::HeatFluxWm2, "requested quantity chip stays Heat Flux");
+        assert_eq!(st.drawn_quantity(), ResultQuantity::TemperatureC);
+        assert_eq!(st.quantity_fallback_note().as_deref(), Some("Showing Temperature — Heat Flux unavailable on this frame"));
+        let temp_scale = st.resolved_scale().unwrap();
+        assert_eq!(temp_scale.mode, ScaleMode::Auto);
+        assert!((temp_scale.low - 20.0).abs() < 1e-3 && (temp_scale.high - 60.0).abs() < 1e-3, "temp auto-scales: {temp_scale:?}");
+
+        // Step back to final frame (2) -> Heat Flux custom limits are automatically restored!
+        st.set_active_increment(2);
+        assert_eq!(st.drawn_quantity(), ResultQuantity::HeatFluxWm2);
+        assert_eq!(st.quantity_fallback_note(), None);
+        let flux_restored = st.resolved_scale().unwrap();
+        assert_eq!((flux_restored.low, flux_restored.high, flux_restored.mode), (0.0, 50_000.0, ScaleMode::Custom { low: 0.0, high: 50_000.0 }));
+
+        // Now set separate custom limits on Temperature while on fallback frame (1), and step
+        // in both directions: each rendered quantity keeps its own independent limits.
+        st.set_active_increment(1);
+        st.set_custom_scale(25.0, 75.0);
+        let temp_custom = st.resolved_scale().unwrap();
+        assert_eq!((temp_custom.low, temp_custom.high, temp_custom.mode), (25.0, 75.0, ScaleMode::Custom { low: 25.0, high: 75.0 }));
+        st.set_active_increment(2);
+        let flux_again = st.resolved_scale().unwrap();
+        assert_eq!((flux_again.low, flux_again.high), (0.0, 50_000.0));
+        st.set_active_increment(1);
+        let temp_again = st.resolved_scale().unwrap();
+        assert_eq!((temp_again.low, temp_again.high), (25.0, 75.0));
+
+        // 2. Nonlinear static: Plastic Strain -> von Mises (earlier increment) -> Plastic Strain.
+        let mut nl = crate::tests_support::armed_nonlinear_state(&session, "nl-c1", "Bar");
+        assert_eq!(nl.active_frame().idx, 2);
+        nl.set_quantity(ResultQuantity::PlasticStrain);
+        assert_eq!(nl.drawn_quantity(), ResultQuantity::PlasticStrain);
+        assert_eq!(nl.quantity_fallback_note(), None);
+        nl.set_custom_scale(0.0, 5.0);
+        let strain_scale = nl.resolved_scale().unwrap();
+        assert_eq!((strain_scale.low, strain_scale.high, strain_scale.mode), (0.0, 5.0, ScaleMode::Custom { low: 0.0, high: 5.0 }));
+
+        // Step to increment 0 (λ = 0.25): Plastic Strain unavailable -> falls back to von Mises.
+        nl.set_active_increment(0);
+        assert_eq!(nl.quantity, ResultQuantity::PlasticStrain);
+        assert_eq!(nl.drawn_quantity(), ResultQuantity::VonMisesAvgMpa);
+        assert_eq!(nl.quantity_fallback_note().as_deref(), Some("Showing von Mises (avg) — Plastic Strain unavailable on this frame"));
+        let stress_scale = nl.resolved_scale().unwrap();
+        assert_eq!(stress_scale.mode, ScaleMode::Auto);
+        assert!((stress_scale.low - 20.0).abs() < 1e-3 && (stress_scale.high - 60.0).abs() < 1e-3, "von Mises auto-scales: {stress_scale:?}");
+
+        // Set separate von Mises custom limits on increment 0, then return to increment 2 and back.
+        nl.set_custom_scale(10.0, 100.0);
+        assert_eq!((nl.resolved_scale().unwrap().low, nl.resolved_scale().unwrap().high), (10.0, 100.0));
+        nl.set_active_increment(2);
+        assert_eq!(nl.drawn_quantity(), ResultQuantity::PlasticStrain);
+        assert_eq!(nl.quantity_fallback_note(), None);
+        assert_eq!((nl.resolved_scale().unwrap().low, nl.resolved_scale().unwrap().high), (0.0, 5.0));
+        nl.set_active_increment(0);
+        assert_eq!(nl.drawn_quantity(), ResultQuantity::VonMisesAvgMpa);
+        assert_eq!((nl.resolved_scale().unwrap().low, nl.resolved_scale().unwrap().high), (10.0, 100.0));
+    }
+
+    #[test]
+    fn sweep_and_optimize_reports_track_study_and_model_staleness_excluding_varied_params() {
+        let mut session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        session.execute("parameters.change", &serde_json::json!({"name": "len", "expression": "100 mm"})).unwrap();
+        session.execute("parameters.change", &serde_json::json!({"name": "width", "expression": "20 mm"})).unwrap();
+        session.execute("solid.box", &serde_json::json!({"length": "len", "width": "width", "height": 10, "body_name": "Bar"})).unwrap();
+        session
+            .execute(
+                "sim.study.create",
+                &serde_json::json!({
+                    "id": "s1",
+                    "name": "Static",
+                    "body": "Bar",
+                    "constraints": [{"kind": "fixed", "name": "Fix", "face_names": ["F1:-x"]}],
+                    "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [100.0, 0.0, 0.0]}],
+                }),
+            )
+            .unwrap();
+        session.execute("sim.study.create", &serde_json::json!({"id": "s2", "name": "Other", "body": "Bar"})).unwrap();
+
+        let sweep_report = SweepReport {
+            study_id: "s1".into(),
+            parameter: "len".into(),
+            unit: "mm".into(),
+            original_expression: "100 mm".into(),
+            points: vec![fx_fea_types::SweepPoint::new(80.0, "80 mm")],
+            warnings: Vec::new(),
+            provisional_feasibility: false,
+        };
+        let opt_report = OptimizeReport {
+            study_id: "s1".into(),
+            study_name: "Static".into(),
+            variables: vec![OptimizeVariable { name: "len".into(), min: 50.0, max: 150.0, initial: None }],
+            units: vec!["mm".into()],
+            objective: OptimizeObjective::MinimizeMass,
+            constraints: OptimizeConstraints::default(),
+            evaluations: vec![fx_fea_types::OptimizePoint::new(0, vec![80.0], vec!["80 mm".into()])],
+            best_index: Some(0),
+            converged: true,
+            initial_objective: Some(0.08),
+            best_objective: Some(0.06),
+            warnings: Vec::new(),
+            provisional_feasibility: false,
+            valid_evaluations: 1,
+            termination_reason: None,
+        };
+
+        let mut st = State::default();
+        st.record_sweep_report(&session, sweep_report.clone());
+        st.record_optimize_report(&session, opt_report.clone());
+        assert!(!st.is_sweep_report_stale(&session));
+        assert!(!st.is_optimize_report_stale(&session));
+
+        // 1. Applying a swept/optimized parameter value keeps both reports current!
+        session.execute("parameters.change", &serde_json::json!({"name": "len", "expression": "80 mm"})).unwrap();
+        assert!(!st.is_sweep_report_stale(&session), "varying the swept parameter keeps sweep current");
+        assert!(!st.is_optimize_report_stale(&session), "varying the driven parameter keeps optimization current");
+
+        // 2. Editing an unrelated study `s2` does not stale `s1`'s reports.
+        session.execute("sim.study.update", &serde_json::json!({"id": "s2", "name": "Renamed Other"})).unwrap();
+        assert!(!st.is_sweep_report_stale(&session));
+        assert!(!st.is_optimize_report_stale(&session));
+
+        // 3. Changing a load on `s1` marks both reports stale!
+        session
+            .execute(
+                "sim.study.update",
+                &serde_json::json!({
+                    "id": "s1",
+                    "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [250.0, 0.0, 0.0]}],
+                }),
+            )
+            .unwrap();
+        assert!(st.is_sweep_report_stale(&session), "load edit must mark sweep stale");
+        assert!(st.is_optimize_report_stale(&session), "load edit must mark optimization stale");
+
+        // Re-recording under the updated study clears staleness; changing material or non-varied
+        // parameter marks them stale again.
+        st.record_sweep_report(&session, sweep_report.clone());
+        st.record_optimize_report(&session, opt_report.clone());
+        assert!(!st.is_sweep_report_stale(&session) && !st.is_optimize_report_stale(&session));
+
+        session.execute("parameters.change", &serde_json::json!({"name": "width", "expression": "30 mm"})).unwrap();
+        assert!(st.is_sweep_report_stale(&session), "non-varied parameter edit must mark sweep stale");
+        assert!(st.is_optimize_report_stale(&session), "non-varied parameter edit must mark optimization stale");
+
+        // Re-record, then change material assignment -> stale.
+        st.record_sweep_report(&session, sweep_report.clone());
+        st.record_optimize_report(&session, opt_report.clone());
+        session.execute("material.assign", &serde_json::json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        assert!(st.is_sweep_report_stale(&session), "CAD material edit must mark sweep stale");
+        assert!(st.is_optimize_report_stale(&session), "CAD material edit must mark optimization stale");
+
+        // 4. Mid-run completion: a job launched before a support edit finishes with its launch
+        //    fingerprint and stays marked historical/stale upon acceptance!
+        let launch_fp = design_study_fingerprint(&session, "s1", &["len"]);
+        session
+            .execute(
+                "sim.study.update",
+                &serde_json::json!({
+                    "id": "s1",
+                    "constraints": [{"kind": "frictionless", "name": "Slide", "face_names": ["F1:-x"]}],
+                }),
+            )
+            .unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rx, srx) = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(opt_report)).unwrap();
+            let (stx, srx) = std::sync::mpsc::channel();
+            stx.send(Ok(sweep_report)).unwrap();
+            (rx, srx)
+        };
+        st.optimize_job = Some(FeaOptimizeJob {
+            study_id: "s1".into(),
+            session_uid: session.uid,
+            doc_revision: session.doc_revision().saturating_sub(1),
+            fingerprint: Some(launch_fp.clone()),
+            total: 1,
+            done: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            best_bits: Arc::new(std::sync::atomic::AtomicU64::new(0.06f64.to_bits())),
+            cancel: CancelHandle::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            rx,
+            #[cfg(target_arch = "wasm32")]
+            immediate: Some(Ok(opt_report)),
+        });
+        st.sweep_job = Some(FeaSweepJob {
+            study_id: "s1".into(),
+            parameter: "len".into(),
+            session_uid: session.uid,
+            doc_revision: session.doc_revision().saturating_sub(1),
+            fingerprint: Some(launch_fp),
+            total: 1,
+            done: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            cancel: CancelHandle::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            rx: srx,
+            #[cfg(target_arch = "wasm32")]
+            immediate: Some(Ok(sweep_report)),
+        });
+        let ctx = egui::Context::default();
+        tick_optimize(&mut st, session.uid, &ctx);
+        tick_sweep(&mut st, session.uid, &ctx);
+        assert!(st.optimize_report.is_some() && st.is_optimize_report_stale(&session), "mid-run edited optimization finishes marked stale");
+        assert!(st.sweep_report.is_some() && st.is_sweep_report_stale(&session), "mid-run edited sweep finishes marked stale");
     }
 }

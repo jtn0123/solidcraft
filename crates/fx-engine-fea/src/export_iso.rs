@@ -224,15 +224,32 @@ pub fn extract_isosurface_triangles(vol: &WireVolumeField, field_name: &str, thr
     surface_at(vol, field_name, threshold, f64::from(threshold), scale)
 }
 
-/// The filtered density `ρ̃` whose projection `H_β(ρ̃)` (`β` = [`TOPOLOGY_PROJECTION_BETA_MAX`],
+/// The filtered density `ρ̃` whose projection `H_β(ρ̃)` (`β` = `beta`,
 /// `η` = [`TOPOLOGY_PROJECTION_ETA`]) equals `threshold`: the inverse of the smoothed Heaviside
 /// `H_β(ρ̃) = (tanh βη + tanh β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`.
+///
+/// Falls back to [`TOPOLOGY_PROJECTION_BETA_MAX`] only when `beta` is non-finite or `<= 0`.
+#[must_use]
+pub fn filtered_level_for_beta(threshold: f32, beta: f64) -> f64 {
+    let beta = if beta.is_finite() && beta > 0.0 { beta } else { TOPOLOGY_PROJECTION_BETA_MAX };
+    if beta < 1e-6 {
+        return f64::from(threshold);
+    }
+    let eta = TOPOLOGY_PROJECTION_ETA;
+    let (lo, hi) = (det::tanh(beta * eta), det::tanh(beta * (1.0 - eta)));
+    let denom = lo + hi;
+    if !denom.is_finite() || denom <= 0.0 {
+        return f64::from(threshold);
+    }
+    let y = (f64::from(threshold) * denom - lo).clamp(-1.0 + 1e-12, 1.0 - 1e-12);
+    eta + det::atanh(y) / beta
+}
+
+/// The filtered density `ρ̃` whose projection `H_β(ρ̃)` at full sharpness
+/// (`β` = [`TOPOLOGY_PROJECTION_BETA_MAX`], `η` = [`TOPOLOGY_PROJECTION_ETA`]) equals `threshold`.
 #[must_use]
 pub fn filtered_level(threshold: f32) -> f64 {
-    let (beta, eta) = (TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA);
-    let (lo, hi) = (det::tanh(beta * eta), det::tanh(beta * (1.0 - eta)));
-    let y = (f64::from(threshold) * (lo + hi) - lo).clamp(-1.0 + 1e-12, 1.0 - 1e-12);
-    eta + det::atanh(y) / beta
+    filtered_level_for_beta(threshold, TOPOLOGY_PROJECTION_BETA_MAX)
 }
 
 /// [`extract_isosurface_triangles`] of `field_name` at `level`, with `threshold` the solid
@@ -351,14 +368,22 @@ pub struct StlExport {
 }
 
 /// The STL bytes of the solid `ρ >= threshold` of a topology result, in millimetres, and its
-/// triangle count. A crisp-edged result is cut from its filtered density at
-/// [`filtered_level`]`(threshold)`; an older or grey-edged one from [`FIELD_DENSITY`].
+/// triangle count, inverting a crisp-edged result's Heaviside projection using the solved
+/// `projection_beta` (falling back to [`TOPOLOGY_PROJECTION_BETA_MAX`] only when `None` / legacy
+/// or invalid). An older or grey-edged result without [`FIELD_DENSITY_FILTERED`] is cut from
+/// [`FIELD_DENSITY`].
 ///
 /// # Errors
 /// As [`extract_isosurface_triangles`] and [`write_binary_stl`].
-pub fn topology_stl_bytes(vol: &WireVolumeField, threshold: f32, label: &str) -> Result<(Vec<u8>, usize), String> {
+pub fn topology_stl_bytes_with_beta(
+    vol: &WireVolumeField,
+    threshold: f32,
+    label: &str,
+    projection_beta: Option<f64>,
+) -> Result<(Vec<u8>, usize), String> {
     let tris = if vol.field(FIELD_DENSITY_FILTERED).is_some() {
-        surface_at(vol, FIELD_DENSITY_FILTERED, threshold, filtered_level(threshold), STL_SCALE_MM)?
+        let beta = projection_beta.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(TOPOLOGY_PROJECTION_BETA_MAX);
+        surface_at(vol, FIELD_DENSITY_FILTERED, threshold, filtered_level_for_beta(threshold, beta), STL_SCALE_MM)?
     } else {
         extract_isosurface_triangles(vol, FIELD_DENSITY, threshold, STL_SCALE_MM)?
     };
@@ -367,19 +392,46 @@ pub fn topology_stl_bytes(vol: &WireVolumeField, threshold: f32, label: &str) ->
     Ok((bytes, tris.len()))
 }
 
-/// Write the solid `ρ >= threshold` of a topology result to `path` as a binary STL in
-/// millimetres (creating its folder).
+/// The STL bytes of the solid `ρ >= threshold` of a topology result, in millimetres, and its
+/// triangle count. Assumes full sharpness ([`TOPOLOGY_PROJECTION_BETA_MAX`]) when `projection_beta`
+/// is not supplied; prefer [`topology_stl_bytes_with_beta`] when the solve summary is available.
 ///
 /// # Errors
-/// As [`topology_stl_bytes`], or the file could not be written.
+/// As [`extract_isosurface_triangles`] and [`write_binary_stl`].
+pub fn topology_stl_bytes(vol: &WireVolumeField, threshold: f32, label: &str) -> Result<(Vec<u8>, usize), String> {
+    topology_stl_bytes_with_beta(vol, threshold, label, None)
+}
+
+/// Write the solid `ρ >= threshold` of a topology result to `path` as a binary STL in
+/// millimetres (creating its folder), using the solved `projection_beta` when provided.
+///
+/// # Errors
+/// As [`topology_stl_bytes_with_beta`], or the file could not be written.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn export_topology_stl_to_path(vol: &WireVolumeField, threshold: f32, label: &str, path: &std::path::Path) -> Result<StlExport, String> {
-    let (bytes, triangle_count) = topology_stl_bytes(vol, threshold, label)?;
+pub fn export_topology_stl_to_path_with_beta(
+    vol: &WireVolumeField,
+    threshold: f32,
+    label: &str,
+    projection_beta: Option<f64>,
+    path: &std::path::Path,
+) -> Result<StlExport, String> {
+    let (bytes, triangle_count) = topology_stl_bytes_with_beta(vol, threshold, label, projection_beta)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create folder `{}`: {e}", parent.display()))?;
     }
     std::fs::write(path, &bytes).map_err(|e| format!("write `{}`: {e}", path.display()))?;
     Ok(StlExport { path: path.to_path_buf(), triangle_count, threshold, bytes: bytes.len() })
+}
+
+/// Write the solid `ρ >= threshold` of a topology result to `path` as a binary STL in
+/// millimetres (creating its folder). Prefer [`export_topology_stl_to_path_with_beta`] when the
+/// solve summary's `projection_beta` is known.
+///
+/// # Errors
+/// As [`topology_stl_bytes`], or the file could not be written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_topology_stl_to_path(vol: &WireVolumeField, threshold: f32, label: &str, path: &std::path::Path) -> Result<StlExport, String> {
+    export_topology_stl_to_path_with_beta(vol, threshold, label, None, path)
 }
 
 #[cfg(test)]
@@ -638,6 +690,69 @@ mod tests {
         assert_eq!(&stl[132..134], &[0, 0], "attribute count");
         let long = write_binary_stl(&[tri], &"x".repeat(500)).unwrap();
         assert_eq!(long.len(), 134);
+    }
+
+    #[test]
+    fn topology_stl_matches_solved_projection_beta_and_rejects_above_max_density() {
+        // B4 reproduction: a short 1-iteration crisp run finished at beta = 1.0 with max filtered
+        // density ~0.5073 (max projected density ~0.5079 < 0.70). Exporting at threshold 0.70 must
+        // refuse cleanly (0 solid volume / error), never fabricate false triangles from beta = 64.
+        let eta = TOPOLOGY_PROJECTION_ETA;
+        let project =
+            |beta: f64, x: f64| (det::tanh(beta * eta) + det::tanh(beta * (x - eta))) / (det::tanh(beta * eta) + det::tanh(beta * (1.0 - eta)));
+
+        assert!((filtered_level_for_beta(0.7, 1.0) - 0.6869964108670013).abs() < 1e-6);
+        assert!((filtered_level_for_beta(0.8, 1.0) - 0.7847225980214214).abs() < 1e-6);
+        assert!((project(1.0, filtered_level_for_beta(0.7, 1.0)) - f64::from(0.7_f32)).abs() < 1e-12);
+        assert!((project(1.0, filtered_level_for_beta(0.8, 1.0)) - f64::from(0.8_f32)).abs() < 1e-12);
+        assert!((filtered_level_for_beta(0.5, 1.0) - 0.5).abs() < 1e-12);
+        assert!((filtered_level_for_beta(0.7, 1e-9) - f64::from(0.7_f32)).abs() < 1e-12);
+        assert!((filtered_level_for_beta(0.7, f64::NAN) - filtered_level(0.7)).abs() < 1e-12);
+        assert!((filtered_level_for_beta(0.7, -2.0) - filtered_level(0.7)).abs() < 1e-12);
+
+        let low_filtered = |p: [f32; 3]| 0.3073_f32 + 0.20_f32 * p[0]; // range [0.3073, 0.5073]
+        let mut short_vol = kuhn_grid(6, 1.0 / 6.0, |p| project(1.0, f64::from(low_filtered(p))) as f32);
+        short_vol
+            .fields
+            .push(WireVolumeScalar { name: FIELD_DENSITY_FILTERED.into(), values: kuhn_grid(6, 1.0 / 6.0, low_filtered).fields[0].values.clone() });
+        let max_rho = short_vol.field(FIELD_DENSITY).unwrap().values.iter().copied().fold(0.0_f32, f32::max);
+        assert!((f64::from(max_rho) - 0.5079).abs() < 1e-3, "max projected density {max_rho}");
+        let err = topology_stl_bytes_with_beta(&short_vol, 0.7, "cant-b1", Some(1.0)).unwrap_err();
+        assert!(err.contains("no part of the mesh is solid at ρ >= 0.7"), "{err}");
+
+        // Compare thresholds 0.2 / 0.5 / 0.8 on a linear ramp in filtered density [0, 1] at
+        // beta = 1.0, beta = 4.0 and beta = 64.0: every beta satisfies H_beta(level) == threshold,
+        // volumes strictly decrease with threshold, and short runs (beta = 1 / 4) move much further
+        // across thresholds than a fully sharpened beta = 64 run.
+        let mut ramp = kuhn_grid(10, 0.1, |p| p[0]);
+        ramp.fields.push(WireVolumeScalar { name: FIELD_DENSITY_FILTERED.into(), values: ramp.fields[0].values.clone() });
+        let mut spans = Vec::new();
+        for beta in [1.0_f64, 4.0, TOPOLOGY_PROJECTION_BETA_MAX] {
+            let mut vols = Vec::new();
+            for t in [0.2_f32, 0.5, 0.8] {
+                let level = filtered_level_for_beta(t, beta);
+                assert!((project(beta, level) - f64::from(t)).abs() < 1e-9, "beta={beta}, t={t}");
+                let (bytes, count) = topology_stl_bytes_with_beta(&ramp, t, "ramp", Some(beta)).unwrap();
+                assert_eq!(bytes.len(), 84 + 50 * count);
+                let tris = surface_at(&ramp, FIELD_DENSITY_FILTERED, t, level, 1.0).unwrap();
+                assert_eq!(tris.len(), count);
+                assert_watertight(&tris);
+                let v = enclosed_volume(&tris);
+                // On a unit cube with rho_tilde(x) = x, solid region x >= level has exact volume 1 - level.
+                assert!((v - (1.0 - level)).abs() < 1e-5, "beta={beta} t={t}: volume {v} vs {}", 1.0 - level);
+                vols.push(v);
+            }
+            assert!(vols[0] > vols[1] && vols[1] > vols[2], "distinct strictly decreasing cuts for beta={beta}: {vols:?}");
+            spans.push(vols[0] - vols[2]);
+        }
+        assert!(spans[0] > spans[1] && spans[1] > spans[2], "shorter runs have wider threshold spans: {spans:?}");
+        assert!(spans[0] > 0.50 && spans[1] > 0.25 && spans[2] < 0.05, "unexpected spans: {spans:?}");
+
+        // Legacy fallback (None) matches TOPOLOGY_PROJECTION_BETA_MAX.
+        assert_eq!(
+            topology_stl_bytes_with_beta(&ramp, 0.7, "ramp", None).unwrap(),
+            topology_stl_bytes_with_beta(&ramp, 0.7, "ramp", Some(TOPOLOGY_PROJECTION_BETA_MAX)).unwrap()
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

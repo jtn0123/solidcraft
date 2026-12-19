@@ -9,9 +9,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use fx_fea_types::{
-    StalenessKeys, WireAnalysisType, WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField,
-    WireTieSuggestion, WireVolumeField, WireWorkerInfo,
+    CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_PER_BODY, CAP_SHELL_OFFSET_END_LOAD,
+    CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireDropVelocityMode,
+    WireError, WireErrorCode, WireJob, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion, WireVolumeField,
+    WireWorkerInfo,
 };
+
+/// What to do about a worker in another protocol version or missing a required solver capability.
+pub(crate) const UPDATE_WORKER_HINT: &str =
+    "Update fea-worker to the release that matches this SolidCraft FEA (or rebuild it from source), so both speak the same wire protocol";
 
 /// Environment variable overriding the `fea-worker` binary path.
 pub const WORKER_BIN_ENV: &str = "FX_FEA_WORKER_BIN";
@@ -133,6 +139,38 @@ pub struct RuntimeProbe {
     pub worker_path: Option<String>,
     pub worker_info: Option<WireWorkerInfo>,
     pub cache_dir: Option<String>,
+    /// Solver capabilities advertised by the probed worker (empty when unavailable or pre-v4).
+    pub capabilities: Vec<String>,
+    /// Capabilities from [`fx_fea_types::WORKER_CAPABILITIES`] missing from the probed worker
+    /// (empty when unavailable or when all expected capabilities are advertised).
+    pub missing_capabilities: Vec<String>,
+    /// Handshake or protocol error when a worker binary exists at `worker_path` but failed
+    /// verification (for example a protocol-version mismatch).
+    pub worker_error: Option<String>,
+}
+
+impl RuntimeProbe {
+    /// Why this worker cannot run studies, in the words a solve refusal uses, or `None` when it is
+    /// compatible. A worker that fails its handshake (for example protocol 3 against protocol 4)
+    /// is unavailable. A worker that lacks solver capabilities stays available, since only a study
+    /// that needs a missing capability is refused; the reason still says which are missing.
+    #[must_use]
+    pub fn unavailable_reason(&self) -> Option<String> {
+        if let Some(error) = &self.worker_error {
+            return Some(error.clone());
+        }
+        let info = self.worker_info.as_ref()?;
+        if self.missing_capabilities.is_empty() {
+            return None;
+        }
+        let noun = if self.missing_capabilities.len() == 1 { "capability" } else { "capabilities" };
+        Some(format!(
+            "fea-worker ({} rev {}) is missing required solver {noun}: {}; a study that needs one is refused before it runs",
+            info.worker_version,
+            info.worker_git_rev,
+            self.missing_capabilities.join(", ")
+        ))
+    }
 }
 
 /// Outcome of an off-thread staleness and boundary-condition check ([`FeaCheckJob`]).
@@ -225,12 +263,44 @@ impl ProgressSlot {
     }
 }
 
-/// Non-blocking cancellation handle shared with the worker runner.
+/// Lifecycle phase of a cancellable background operation, synchronizing cancellation with
+/// final output publication so a job never reports `cancelled: true` after file replacement starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelPhase {
+    /// Normal work in progress; cancellation is permitted and prevents publication.
+    Running,
+    /// Cancellation has been requested; final publication will be refused.
+    Cancelling,
+    /// Final publication/commit has started; cancellation is now too late.
+    Committing,
+}
+
+/// Proof that a cancellable operation entered its final atomic publication/commit critical
+/// section before any cancellation arrived.
+#[derive(Debug)]
+pub struct CommitGuard {
+    _private: (),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CancelState {
+    phase: CancelPhase,
+    child_stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for CancelState {
+    fn default() -> Self {
+        Self { phase: CancelPhase::Running, child_stdin: None }
+    }
+}
+
+/// Non-blocking cancellation handle and commit gate shared with the worker runner and exporters.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    child_stdin: std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>,
+    state: std::sync::Arc<std::sync::Mutex<CancelState>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,41 +313,132 @@ impl CancelHandle {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Request cancellation and immediately close the worker's stdin pipe so its EOF watchdog exits.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut guard = self.child_stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.take();
+    /// Current synchronized lifecycle phase of the operation.
+    #[must_use]
+    pub fn phase(&self) -> CancelPhase {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phase
     }
 
-    fn attach_stdin(&self, stdin: Option<std::process::ChildStdin>) {
-        let mut guard = self.child_stdin.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_cancelled() {
-            drop(stdin);
-        } else {
-            *guard = stdin;
+    /// Atomically transition `Running -> Cancelling` and close the worker's stdin pipe so its EOF
+    /// watchdog exits.
+    ///
+    /// Returns `true` if this call stopped a running operation before commit began, or `false` if
+    /// it was already cancelling or had already entered [`CancelPhase::Committing`].
+    #[must_use]
+    pub fn try_cancel(&self) -> bool {
+        let stdin_to_drop = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.phase != CancelPhase::Running {
+                return false;
+            }
+            guard.phase = CancelPhase::Cancelling;
+            self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            guard.child_stdin.take()
+        };
+        drop(stdin_to_drop);
+        true
+    }
+
+    /// Request cancellation and immediately close the worker's stdin pipe so its EOF watchdog exits.
+    pub fn cancel(&self) {
+        let _ = self.try_cancel();
+    }
+
+    /// Atomically enter the final publication/commit critical section (`Running -> Committing`).
+    ///
+    /// Returns `Some(CommitGuard)` if publication may proceed (any subsequent [`Self::try_cancel`]
+    /// returns `false`), or `None` if cancellation was already requested (caller must abort
+    /// without publishing and clean up staged temporary files).
+    #[must_use]
+    pub fn try_begin_commit(&self) -> Option<CommitGuard> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.phase {
+            CancelPhase::Running => {
+                guard.phase = CancelPhase::Committing;
+                Some(CommitGuard { _private: () })
+            }
+            CancelPhase::Committing => Some(CommitGuard { _private: () }),
+            CancelPhase::Cancelling => None,
         }
     }
 
+    fn attach_stdin(&self, stdin: Option<std::process::ChildStdin>) {
+        let to_drop = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.phase == CancelPhase::Cancelling { stdin } else { std::mem::replace(&mut guard.child_stdin, stdin) }
+        };
+        drop(to_drop);
+    }
+
     fn detach_stdin(&self) {
-        let mut guard = self.child_stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.take();
+        let to_drop = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.child_stdin.take()
+        };
+        drop(to_drop);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-#[derive(Clone, Default)]
-pub struct CancelHandle;
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    phase: std::sync::Arc<std::sync::Mutex<CancelPhase>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 impl CancelHandle {
     pub fn new() -> Self {
-        Self
+        Self {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            phase: std::sync::Arc::new(std::sync::Mutex::new(CancelPhase::Running)),
+        }
     }
+
     pub fn is_cancelled(&self) -> bool {
-        false
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
-    pub fn cancel(&self) {}
+
+    #[must_use]
+    pub fn phase(&self) -> CancelPhase {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[must_use]
+    pub fn try_cancel(&self) -> bool {
+        let mut guard = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != CancelPhase::Running {
+            return false;
+        }
+        *guard = CancelPhase::Cancelling;
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.try_cancel();
+    }
+
+    #[must_use]
+    pub fn try_begin_commit(&self) -> Option<CommitGuard> {
+        let mut guard = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            CancelPhase::Running => {
+                *guard = CancelPhase::Committing;
+                Some(CommitGuard { _private: () })
+            }
+            CancelPhase::Committing => Some(CommitGuard { _private: () }),
+            CancelPhase::Cancelling => None,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -296,13 +457,12 @@ mod native {
     };
     use sha2::{Digest, Sha256};
 
-    use super::{CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure, WORKER_BIN_ENV};
+    use super::{
+        CACHE_DIR_ENV, CancelHandle, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, ORPHAN_JOB_AGE_SECS, ProgressSlot, SolveFailure, UPDATE_WORKER_HINT,
+        WORKER_BIN_ENV,
+    };
 
     static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    /// What to do about a worker in another protocol version (or one that refuses a job field).
-    pub(crate) const UPDATE_WORKER_HINT: &str =
-        "Update fea-worker to the release that matches this SolidCraft FEA (or rebuild it from source), so both speak the same wire protocol";
 
     type WorkerInfoCache = HashMap<(PathBuf, String), WireWorkerInfo>;
     static WORKER_INFO_CACHE: OnceLock<Mutex<WorkerInfoCache>> = OnceLock::new();
@@ -1342,20 +1502,129 @@ pub fn probe_worker_info(worker_bin: &std::path::Path) -> Result<WireWorkerInfo,
     native::probe_worker_info(worker_bin)
 }
 
-/// Probe worker availability, version/protocol handshake, and cache directory.
+/// Solver capabilities required by `job` before dispatching it to `fea-worker` (F1).
+///
+/// Checking these against [`WireWorkerInfo::missing_capabilities`] before launching the worker
+/// turns late or cryptic incompatibilities on older binaries into an actionable pre-dispatch error.
+#[must_use]
+pub fn required_capabilities(job: &WireJob) -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    match &job.analysis {
+        WireAnalysisType::CfdFlow { inlet_face_refs, outlet_face_refs, inlet_faces, outlet_faces, .. } => {
+            let has_body_ports = !inlet_face_refs.is_empty()
+                || !outlet_face_refs.is_empty()
+                || inlet_faces.iter().any(|f| f.contains("::"))
+                || outlet_faces.iter().any(|f| f.contains("::"));
+            if has_body_ports {
+                caps.push(CAP_CFD_BODY_PORTS);
+            }
+        }
+        WireAnalysisType::DropTest { velocity_mode, initial_velocity_m_s, .. }
+            if *velocity_mode == Some(WireDropVelocityMode::ReplaceDropHeight) || initial_velocity_m_s.iter().any(|&v| v != 0.0) =>
+        {
+            caps.push(CAP_DROP_VELOCITY_MODE);
+        }
+        _ => {}
+    }
+    if job.fatigue.is_some() {
+        caps.push(CAP_FATIGUE_DESIGN_LIFE_SF);
+        if job.bodies.len() > 1 {
+            caps.push(CAP_FATIGUE_PER_BODY);
+        }
+    }
+    let has_offset_shell =
+        job.shell.as_ref().is_some_and(|s| s.offset != 0.0) || job.bodies.iter().any(|b| b.shell.as_ref().is_some_and(|s| s.offset != 0.0));
+    if has_offset_shell {
+        caps.push(CAP_SHELL_OFFSET_END_LOAD);
+    }
+    if job.analysis.uses_thermal() {
+        caps.push(CAP_THERMAL_BOUNDARY_HEAT);
+    }
+    if job.export_volume_vtu {
+        caps.push(CAP_VOLUME_ALIGNED_FIELDS);
+    }
+    caps
+}
+
+/// Verify that `info` speaks [`PROTOCOL_VERSION`] and advertises every capability in
+/// [`required_capabilities`] for `job`, returning a structured [`WireErrorCode::ProtocolMismatch`]
+/// failure naming the mismatch or missing capability before launching the worker.
+///
+/// # Errors
+/// `info.protocol_version != PROTOCOL_VERSION` or one or more required capabilities are missing.
+pub fn check_worker_capabilities(info: &WireWorkerInfo, job: &WireJob) -> Result<(), SolveFailure> {
+    if info.protocol_version != PROTOCOL_VERSION {
+        return Err(SolveFailure::from_wire(WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code: WireErrorCode::ProtocolMismatch,
+            message: format!("fea-worker protocol mismatch: worker reports protocol_version {}, expected {PROTOCOL_VERSION}", info.protocol_version),
+            owner: None,
+            hint: Some(UPDATE_WORKER_HINT.into()),
+            free_motions: Vec::new(),
+        }));
+    }
+    let required = required_capabilities(job);
+    let missing = info.missing_capabilities(&required);
+    if !missing.is_empty() {
+        let noun = if missing.len() == 1 { "capability" } else { "capabilities" };
+        return Err(SolveFailure::from_wire(WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code: WireErrorCode::ProtocolMismatch,
+            message: format!(
+                "fea-worker ({} rev {}) is missing required solver {noun} for this study: {}",
+                info.worker_version,
+                info.worker_git_rev,
+                missing.join(", ")
+            ),
+            owner: None,
+            hint: Some(UPDATE_WORKER_HINT.into()),
+            free_motions: Vec::new(),
+        }));
+    }
+    Ok(())
+}
+
+/// Probe worker availability, version/protocol handshake, advertised capabilities, and cache directory.
 pub fn probe_runtime(explicit_worker: Option<&str>) -> RuntimeProbe {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let worker_bin = native::find_worker_binary(explicit_worker);
         let worker_path = worker_bin.as_ref().map(|p| p.to_string_lossy().into_owned());
-        let worker_info = worker_bin.as_deref().and_then(|p| native::probe_worker_info(p).ok());
+        let (worker_info, worker_error) = match worker_bin.as_deref() {
+            Some(p) => match native::probe_worker_info(p) {
+                Ok(info) => (Some(info), None),
+                Err(err) => (None, Some(err)),
+            },
+            None => (None, None),
+        };
+        let capabilities = worker_info.as_ref().map(|info| info.capabilities.clone()).unwrap_or_default();
+        let missing_capabilities = worker_info
+            .as_ref()
+            .map(|info| info.missing_capabilities(fx_fea_types::WORKER_CAPABILITIES).into_iter().map(str::to_owned).collect())
+            .unwrap_or_default();
         let cache_dir = native::resolve_cache_dir(None).ok().map(|p| p.to_string_lossy().into_owned());
-        RuntimeProbe { worker_available: worker_info.is_some(), worker_path, worker_info, cache_dir }
+        RuntimeProbe {
+            worker_available: worker_info.is_some(),
+            worker_path,
+            worker_info,
+            cache_dir,
+            capabilities,
+            missing_capabilities,
+            worker_error,
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = explicit_worker;
-        RuntimeProbe { worker_available: false, worker_path: None, worker_info: None, cache_dir: None }
+        RuntimeProbe {
+            worker_available: false,
+            worker_path: None,
+            worker_info: None,
+            cache_dir: None,
+            capabilities: Vec::new(),
+            missing_capabilities: Vec::new(),
+            worker_error: None,
+        }
     }
 }
 
@@ -1399,11 +1668,11 @@ pub(crate) fn require_worker_identity_full(explicit_worker: Option<&str>) -> Res
         Err(msg) => {
             if msg.contains("protocol mismatch") {
                 Err(SolveFailure::from_wire(WireError {
-                    protocol_version: fx_fea_types::PROTOCOL_VERSION,
+                    protocol_version: PROTOCOL_VERSION,
                     code: WireErrorCode::ProtocolMismatch,
                     message: msg,
                     owner: None,
-                    hint: Some(native::UPDATE_WORKER_HINT.into()),
+                    hint: Some(UPDATE_WORKER_HINT.into()),
                     free_motions: Vec::new(),
                 }))
             } else {
@@ -1523,34 +1792,208 @@ pub fn load_cached_volume_field(solve_hash: &str, explicit_cache_dir: Option<&st
     }
 }
 
-/// Rewrite the request-specific labels of a summary read from the shared cache for the request
-/// reading it. Two studies (or one study under two names) with identical numerics share one
-/// cache entry, so the stored `study_id` and per-body ids are those of whichever solve wrote it.
-/// `body_ids` are the reader's body ids in solve order; per-body summaries are relabelled only
-/// when they line up one-to-one, and a warning naming an old body id in quotes or backticks
-/// names the new one (all names at once, so two bodies that swapped names stay apart).
+/// Rewrite the request-specific labels of a cached summary (without a surface field) for the
+/// request reading it. Prefer [`relabel_cached_result`] whenever a cached [`WireSurfaceField`] is
+/// present so qualified face names stay consistent across summaries, warnings, convergence checks,
+/// and exports.
 pub fn relabel_cached_summary(summary: &mut WireResultSummary, study_id: &str, body_ids: &[String]) {
+    relabel_cached_result(summary, None, study_id, body_ids);
+}
+
+/// Rewrite every request-specific body and qualified face label across a cached summary and
+/// optional [`WireSurfaceField`] for the request reading it (E1).
+///
+/// Two studies (or one study after a component/body rename) with identical numerics share one
+/// cache entry, so the stored `study_id`, per-body ids, `stress_jump.max_jump_faces`, fatigue
+/// per-body rows, warnings, thermal boundary labels, and `surface_field.face_names` retain the
+/// names of whichever solve wrote the cache entry. `body_ids` are the reader's body ids in solve
+/// order; all renames are applied simultaneously (longest prefix first) so swapped body names and
+/// body ids that are prefixes of one another never collide.
+pub fn relabel_cached_result(summary: &mut WireResultSummary, surface_field: Option<&mut WireSurfaceField>, study_id: &str, body_ids: &[String]) {
+    relabel_cached_result_with_bodies(summary, surface_field, study_id, body_ids, None);
+}
+
+/// Rewrite qualified face names (`<body id>::<face>`) in a cached [`WireSurfaceField`] given the
+/// cached solve's body ids and the reader's current body ids in matching solve order.
+pub fn relabel_cached_surface_field(surface_field: &mut WireSurfaceField, old_body_ids: &[String], new_body_ids: &[String]) {
+    if old_body_ids.len() != new_body_ids.len() || old_body_ids.is_empty() {
+        return;
+    }
+    if old_body_ids.iter().zip(new_body_ids).all(|(old, new)| old == new) {
+        return;
+    }
+    let mut sorted_pairs: Vec<(String, String)> = old_body_ids.iter().cloned().zip(new_body_ids.iter().cloned()).collect();
+    sorted_pairs.sort_by_key(|(old, _)| std::cmp::Reverse(old.len()));
+    for face in &mut surface_field.face_names {
+        *face = relabel_qualified_face(face, &sorted_pairs);
+    }
+}
+
+/// Relabel a cached result using `job`'s study id, body ids, and per-body face lists (which also
+/// recovers old body prefixes for multi-body studies with empty `body_summaries`, such as CFD).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn relabel_cached_result_for_job(summary: &mut WireResultSummary, surface_field: Option<&mut WireSurfaceField>, job: &WireJob) {
+    let body_ids: Vec<String> = job.bodies.iter().map(|b| b.id.clone()).collect();
+    let wire_bodies = (!job.bodies.is_empty()).then_some(job.bodies.as_slice());
+    relabel_cached_result_with_bodies(summary, surface_field, &job.study_id, &body_ids, wire_bodies);
+}
+
+fn relabel_cached_result_with_bodies(
+    summary: &mut WireResultSummary,
+    surface_field: Option<&mut WireSurfaceField>,
+    study_id: &str,
+    body_ids: &[String],
+    wire_bodies: Option<&[WireBody]>,
+) {
     summary.study_id = study_id.to_owned();
-    if summary.body_summaries.len() != body_ids.len() {
+    if body_ids.is_empty() {
         return;
     }
-    let mut renames: Vec<(String, String)> = Vec::new();
-    for (body, new_id) in summary.body_summaries.iter_mut().zip(body_ids) {
-        if body.id == *new_id {
-            continue;
-        }
-        let old_id = std::mem::replace(&mut body.id, new_id.clone());
-        for (open, close) in [('\'', '\''), ('`', '`')] {
-            renames.push((format!("{open}{old_id}{close}"), format!("{open}{new_id}{close}")));
+    let old_body_ids = if summary.body_summaries.len() == body_ids.len() {
+        Some(summary.body_summaries.iter().map(|b| b.id.clone()).collect::<Vec<_>>())
+    } else if let Some(fatigue) = summary.fatigue.as_ref().filter(|f| f.body_results.len() == body_ids.len()) {
+        Some(fatigue.body_results.iter().map(|b| b.body_name.clone()).collect::<Vec<_>>())
+    } else if let Some(sf) = surface_field.as_deref() {
+        infer_old_body_ids_from_surface_field(sf, body_ids.len(), wire_bodies)
+    } else {
+        None
+    };
+    let Some(old_body_ids) = old_body_ids else {
+        return;
+    };
+    apply_body_renames(summary, surface_field, &old_body_ids, body_ids);
+}
+
+/// Recover the cached solve's body ids in solve order from `sf.face_names` when `body_summaries`
+/// is empty (for example a multi-body CFD solve). Prefers exact geometry-order face suffix
+/// matching when `wire_bodies` is provided, falling back to first-seen `<body id>::` prefix order.
+fn infer_old_body_ids_from_surface_field(sf: &WireSurfaceField, expected_count: usize, wire_bodies: Option<&[WireBody]>) -> Option<Vec<String>> {
+    if expected_count <= 1 {
+        return None;
+    }
+    if let Some(bodies) = wire_bodies
+        && bodies.len() == expected_count
+        && let Some(exact) = infer_old_body_ids_from_geometry(sf, bodies)
+    {
+        return Some(exact);
+    }
+    let mut prefixes: Vec<String> = Vec::new();
+    for face in &sf.face_names {
+        if let Some((prefix, _)) = face.split_once("::")
+            && !prefixes.iter().any(|p| p == prefix)
+        {
+            prefixes.push(prefix.to_owned());
         }
     }
-    if renames.is_empty() {
+    (prefixes.len() == expected_count).then_some(prefixes)
+}
+
+fn infer_old_body_ids_from_geometry(sf: &WireSurfaceField, bodies: &[WireBody]) -> Option<Vec<String>> {
+    let mut old_ids = Vec::with_capacity(bodies.len());
+    let mut offset = 0usize;
+    for body in bodies {
+        let count = body.geometry.faces.len();
+        if count == 0 {
+            return None;
+        }
+        let end = offset.checked_add(count)?;
+        let slice = sf.face_names.get(offset..end)?;
+        let mut body_prefix: Option<&str> = None;
+        for (cached_face, local_face) in slice.iter().zip(&body.geometry.faces) {
+            let prefix = cached_face.strip_suffix(local_face.persistent_name.as_str())?.strip_suffix("::")?;
+            match body_prefix {
+                None => body_prefix = Some(prefix),
+                Some(prev) if prev == prefix => {}
+                Some(_) => return None,
+            }
+        }
+        old_ids.push(body_prefix?.to_owned());
+        offset = end;
+    }
+    Some(old_ids)
+}
+
+/// Rewrite a single qualified face name `<old_id>::<face>` using `sorted_pairs` (all bodies,
+/// ordered by descending `old_id.len()` so longer prefixes win and unchanged bodies stay exact).
+fn relabel_qualified_face(name: &str, sorted_pairs: &[(String, String)]) -> String {
+    for (old_id, new_id) in sorted_pairs {
+        if let Some(rest) = name.strip_prefix(old_id.as_str()).and_then(|s| s.strip_prefix("::")) {
+            return if old_id == new_id { name.to_owned() } else { format!("{new_id}::{rest}") };
+        }
+    }
+    name.to_owned()
+}
+
+fn apply_body_renames(
+    summary: &mut WireResultSummary,
+    surface_field: Option<&mut WireSurfaceField>,
+    old_body_ids: &[String],
+    new_body_ids: &[String],
+) {
+    if old_body_ids.len() != new_body_ids.len() || old_body_ids.is_empty() {
         return;
     }
-    // The longest quoted name wins where two start at the same place.
-    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let pairs: Vec<(String, String)> = old_body_ids.iter().cloned().zip(new_body_ids.iter().cloned()).collect();
+    if pairs.iter().all(|(old, new)| old == new) {
+        return;
+    }
+
+    if summary.body_summaries.len() == new_body_ids.len() {
+        for (body, new_id) in summary.body_summaries.iter_mut().zip(new_body_ids) {
+            body.id = new_id.clone();
+        }
+    }
+
+    if let Some(fatigue) = summary.fatigue.as_mut() {
+        if fatigue.body_results.len() == new_body_ids.len() && fatigue.body_results.iter().zip(old_body_ids).all(|(row, old)| row.body_name == *old) {
+            for (row, new_id) in fatigue.body_results.iter_mut().zip(new_body_ids) {
+                row.body_name = new_id.clone();
+            }
+        } else {
+            for row in &mut fatigue.body_results {
+                if let Some((_, new_id)) = pairs.iter().find(|(old, _)| *old == row.body_name) {
+                    row.body_name = new_id.clone();
+                }
+            }
+        }
+    }
+
+    let mut sorted_pairs = pairs.clone();
+    sorted_pairs.sort_by_key(|(old, _)| std::cmp::Reverse(old.len()));
+
+    if let Some(sj) = summary.stress_jump.as_mut() {
+        for face in &mut sj.max_jump_faces {
+            *face = relabel_qualified_face(face, &sorted_pairs);
+        }
+        sj.max_jump_faces.sort();
+    }
+
+    // Include every body (renamed and unchanged) so longer body ids shadow shorter prefixes when
+    // scanning quoted body names and quoted `<body id>::<face>` labels simultaneously.
+    let mut text_renames: Vec<(String, String)> = Vec::with_capacity(pairs.len() * 6);
+    for (old_id, new_id) in &pairs {
+        for (open, close) in [('\'', '\''), ('`', '`'), ('"', '"')] {
+            text_renames.push((format!("{open}{old_id}{close}"), format!("{open}{new_id}{close}")));
+            text_renames.push((format!("{open}{old_id}::"), format!("{open}{new_id}::")));
+        }
+    }
+    text_renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+
     for warning in &mut summary.warnings {
-        *warning = replace_all_at_once(warning, &renames);
+        *warning = replace_all_at_once(warning, &text_renames);
+    }
+
+    if let Some(thermal) = summary.thermal.as_mut() {
+        for flow in &mut thermal.boundary_heat_flows {
+            let qualified = relabel_qualified_face(&flow.name, &sorted_pairs);
+            flow.name = replace_all_at_once(&qualified, &text_renames);
+        }
+    }
+
+    if let Some(sf) = surface_field {
+        for face in &mut sf.face_names {
+            *face = relabel_qualified_face(face, &sorted_pairs);
+        }
     }
 }
 
@@ -1606,9 +2049,8 @@ pub(crate) fn execute_job_for_fingerprint(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let cache_root = native::resolve_cache_dir(explicit_cache_dir).map_err(SolveFailure::plain)?;
-        if !bypass_cache && let Some((mut cached_summary, cached_sf)) = native::read_cached(&cache_root, solve_hash) {
-            let body_ids: Vec<String> = job.bodies.iter().map(|b| b.id.clone()).collect();
-            relabel_cached_summary(&mut cached_summary, &job.study_id, &body_ids);
+        if !bypass_cache && let Some((mut cached_summary, mut cached_sf)) = native::read_cached(&cache_root, solve_hash) {
+            relabel_cached_result_for_job(&mut cached_summary, cached_sf.as_mut(), job);
             return Ok(ExecutedJob { summary: cached_summary, surface_field: cached_sf, cached: true, volume_vtu_bytes: None });
         }
         let identity = require_worker_identity_full(explicit_worker)?;
@@ -1622,6 +2064,7 @@ pub(crate) fn execute_job_for_fingerprint(
                 identity.fingerprint
             )));
         }
+        check_worker_capabilities(&identity.info, job)?;
         let output = native::invoke_worker(&identity.bin, Some(&identity.binary_sha256), &cache_root, solve_hash, job, cancel, progress)?;
         let cache_res = native::commit_cache_entry(
             &cache_root,
@@ -2038,6 +2481,7 @@ impl FeaSuggestJob {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+    use fx_fea_types::WORKER_CAPABILITIES;
     use std::time::Duration;
 
     /// A fresh, empty temporary folder for one test.
@@ -2704,10 +3148,7 @@ mod tests {
         job.job_id = hash.clone();
         job.export_volume_vtu = true;
 
-        let version_json = format!(
-            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
-            fx_fea_types::PROTOCOL_VERSION
-        );
+        let version_json = worker_version_json(PROTOCOL_VERSION, WORKER_CAPABILITIES);
         let mismatch_worker = fake_worker(
             "exec-wrong-job-id",
             &format!(
@@ -2778,6 +3219,18 @@ cp '{0}/good.vtu' \"$2/results/mesh.vtu\"",
         (doc_json, study)
     }
 
+    /// JSON payload returned by a fake worker for `version --json`.
+    fn worker_version_json(protocol_version: u32, capabilities: &[&str]) -> String {
+        serde_json::to_string(&WireWorkerInfo {
+            protocol_version,
+            worker_version: "0.1.0".into(),
+            worker_git_rev: "760f1b3d".into(),
+            fieldcraft_rev: "cd61ee70".into(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        })
+        .unwrap()
+    }
+
     /// Build a shell fake worker that answers `version --json` and `run <job_dir>`, recording
     /// every `run` invocation as one line in `counter_file`.
     #[cfg(unix)]
@@ -2789,10 +3242,7 @@ cp '{0}/good.vtu' \"$2/results/mesh.vtu\"",
         vtu_src: Option<&std::path::Path>,
         include_vtu_field: bool,
     ) -> std::path::PathBuf {
-        let version_json = format!(
-            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
-            fx_fea_types::PROTOCOL_VERSION
-        );
+        let version_json = worker_version_json(PROTOCOL_VERSION, WORKER_CAPABILITIES);
         let vtu_json_field = if include_vtu_field { r#","volume_vtu_file":"mesh.vtu""# } else { "" };
         let copy_vtu = match vtu_src {
             Some(p) => format!("cp '{}' \"$2/results/mesh.vtu\"\n", p.display()),
@@ -2949,10 +3399,7 @@ exit 1",
         vf_src: Option<&std::path::Path>,
         mesh_src: Option<&std::path::Path>,
     ) -> std::path::PathBuf {
-        let version_json = format!(
-            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
-            fx_fea_types::PROTOCOL_VERSION
-        );
+        let version_json = worker_version_json(PROTOCOL_VERSION, WORKER_CAPABILITIES);
         let (copy_vf, vf_json) = match vf_src {
             Some(p) => (format!("cp '{}' \"$2/results/volume_field.bin\"\n", p.display()), r#","volume_field_file":"volume_field.bin""#),
             None => (String::new(), ""),
@@ -3416,10 +3863,7 @@ exit 1",
 
         // 2. Deterministic mid-invocation replacement: a worker binary replaced on disk while
         // `run` is executing must never cache its output under the pre-swap solve hash.
-        let version_json = format!(
-            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
-            fx_fea_types::PROTOCOL_VERSION
-        );
+        let version_json = worker_version_json(PROTOCOL_VERSION, WORKER_CAPABILITIES);
         let replacement_script = root.join("self-swap-replacement.sh");
         std::fs::write(&replacement_script, format!("#!/bin/sh\n# replaced-body\necho '{version_json}'\n")).unwrap();
         std::fs::set_permissions(&replacement_script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3554,10 +3998,7 @@ exit 1",
         std::fs::write(&sf_src, &sf).unwrap();
         std::fs::write(&vtu_src, &vtu_a).unwrap();
 
-        let version_json = format!(
-            r#"{{"protocol_version":{},"worker_version":"0.1.0","worker_git_rev":"760f1b3d","fieldcraft_rev":"cd61ee70"}}"#,
-            fx_fea_types::PROTOCOL_VERSION
-        );
+        let version_json = worker_version_json(PROTOCOL_VERSION, WORKER_CAPABILITIES);
         let mode_aware_body = format!(
             "if [ \"$1\" = \"version\" ]; then echo '{version_json}'; exit 0; fi\n\
 if [ \"$1\" = \"run\" ]; then\n\
@@ -3632,5 +4073,408 @@ exit 1",
         assert!(load_cached_volume_vtu(&race_hash, Some(&e2e_cache_str)).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// E1: renaming a component/body refreshes qualified face names across `summary.body_summaries`,
+    /// `summary.stress_jump.max_jump_faces`, `summary.warnings`, `summary.fatigue.body_results`,
+    /// `summary.thermal.boundary_heat_flows`, AND `surface_field.face_names`, with zero leftover
+    /// old names, including name swaps, prefix shadowing, and multi-body CFD without `body_summaries`.
+    #[test]
+    fn cached_assembly_rename_refreshes_summary_and_surface_field_face_names() {
+        let mut summary: WireResultSummary = serde_json::from_str(&summary_json("h")).unwrap();
+        let body = |id: &str| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 4,
+            element_count: 1,
+            max_displacement_m: 1e-6,
+            max_von_mises_pa: 6.6e6,
+            min_safety_factor: Some(37.7),
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+        summary.study_id = "pair".into();
+        summary.body_summaries = vec![body("Block"), body("Block (Part:2)")];
+        summary.stress_jump = Some(fx_fea_types::WireStressJumpStats {
+            max_jump_pa: 2.1e6,
+            max_jump_rel: 0.322,
+            rms_jump_rel: 0.048,
+            max_jump_pos_m: [0.036, 0.01, 0.0],
+            max_jump_faces: vec!["Block (Part:2)::F3:+y".into(), "Block (Part:2)::F3:-z".into()],
+            max_unaveraged_von_mises_pa: 6.7e6,
+        });
+        summary.warnings = vec![
+            "Large element-to-element stress jump (32.2% of peak) near face 'Block (Part:2)::F3:+y', 'Block (Part:2)::F3:-z' — refine the mesh"
+                .into(),
+            "Clamp: bound to inferred face 'Block (Part:2)::F3:+x' (topology may shift after CAD edits)".into(),
+            "Body `Block (Part:2)` has no CAD material with elastic data".into(),
+        ];
+        summary.fatigue = Some(fx_fea_types::WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
+            min_life_cycles: 1e5,
+            max_damage: 0.1,
+            min_fatigue_sf: 2.0,
+            design_cycles: 1e4,
+            infinite_life: false,
+            endurance_safety_factor: Some(1.5),
+            body_results: vec![
+                fx_fea_types::WireFatigueBodySummary {
+                    body_name: "Block".into(),
+                    max_von_mises_pa: 5e6,
+                    max_stress_amplitude_pa: 5e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 40.0,
+                    endurance_safety_factor: Some(40.0),
+                    yield_pa: Some(250e6),
+                    uts_pa: Some(500e6),
+                },
+                fx_fea_types::WireFatigueBodySummary {
+                    body_name: "Block (Part:2)".into(),
+                    max_von_mises_pa: 6.6e6,
+                    max_stress_amplitude_pa: 6.6e6,
+                    min_cycles: 1e5,
+                    max_damage: 0.1,
+                    min_safety_factor: 2.0,
+                    endurance_safety_factor: Some(1.5),
+                    yield_pa: Some(250e6),
+                    uts_pa: Some(500e6),
+                },
+            ],
+        });
+        summary.thermal = Some(fx_fea_types::WireThermalSummary {
+            min_temperature_c: 20.0,
+            max_temperature_c: 80.0,
+            max_heat_flux_w_m2: 1e4,
+            total_heat_in_w: 2.0,
+            total_heat_out_w: 2.0,
+            heat_balance_error_rel: 0.0,
+            reference_temp_c: None,
+            body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(0.0),
+            heat_flow_negligible: false,
+            boundary_heat_flows: vec![fx_fea_types::WireBoundaryHeatFlow { name: "Block (Part:2)::F3:+x".into(), net_heat_w: 2.0 }],
+        });
+        let mut sf = WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![2],
+            face_names: vec!["Block::F3:-x".into(), "Block::F3:+x".into(), "Block (Part:2)::F3:+y".into(), "Block (Part:2)::F3:-z".into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        };
+
+        let new_bodies = vec!["Block".to_owned(), "Block (Widget:2)".to_owned()];
+        relabel_cached_result(&mut summary, Some(&mut sf), "pair", &new_bodies);
+
+        assert_eq!(summary.body_summaries.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["Block", "Block (Widget:2)"]);
+        assert_eq!(summary.stress_jump.as_ref().unwrap().max_jump_faces, ["Block (Widget:2)::F3:+y", "Block (Widget:2)::F3:-z"]);
+        assert_eq!(sf.face_names, ["Block::F3:-x", "Block::F3:+x", "Block (Widget:2)::F3:+y", "Block (Widget:2)::F3:-z"]);
+        assert_eq!(
+            summary.fatigue.as_ref().unwrap().body_results.iter().map(|r| r.body_name.as_str()).collect::<Vec<_>>(),
+            ["Block", "Block (Widget:2)"]
+        );
+        assert_eq!(summary.thermal.as_ref().unwrap().boundary_heat_flows[0].name, "Block (Widget:2)::F3:+x");
+        let summary_text = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_text.contains("Part"), "zero leftover Part in cached summary: {summary_text}");
+        assert!(sf.face_names.iter().all(|f| !f.contains("Part")), "zero leftover Part in surface_field: {:?}", sf.face_names);
+
+        // Prefix shadowing and name swapping stay disjoint in a single pass.
+        let mut prefix_sf = WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            face_names: vec!["A::F1".into(), "A::B::F1".into(), "Fluid Slice".into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        };
+        relabel_cached_surface_field(&mut prefix_sf, &["A".into(), "A::B".into()], &["X".into(), "A::B".into()]);
+        assert_eq!(prefix_sf.face_names, ["X::F1", "A::B::F1", "Fluid Slice"]);
+
+        let mut swap_sf = prefix_sf.clone();
+        swap_sf.face_names = vec!["Part::F1".into(), "Widget::F2".into()];
+        relabel_cached_surface_field(&mut swap_sf, &["Part".into(), "Widget".into()], &["Widget".into(), "Part".into()]);
+        assert_eq!(swap_sf.face_names, ["Widget::F1", "Part::F2"]);
+
+        // Multi-body CFD (empty `body_summaries`) infers body order from `surface_field.face_names`
+        // and keeps synthetic non-qualified faces like `Fluid Slice` untouched.
+        let mut cfd_summary: WireResultSummary = serde_json::from_str(&summary_json("h")).unwrap();
+        cfd_summary.body_summaries.clear();
+        cfd_summary.warnings = vec!["inlet face 'Part::F1' clipped".into()];
+        let mut cfd_sf = WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            face_names: vec!["Block::F1".into(), "Part::F1".into(), "Fluid Slice".into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        };
+        relabel_cached_result(&mut cfd_summary, Some(&mut cfd_sf), "cfd", &["Block".into(), "Widget".into()]);
+        assert_eq!(cfd_sf.face_names, ["Block::F1", "Widget::F1", "Fluid Slice"]);
+        assert_eq!(cfd_summary.warnings[0], "inlet face 'Widget::F1' clipped");
+    }
+
+    /// E1 end-to-end cache hit: after solving with `Block (Part:2)`, a cache hit with
+    /// `Block (Widget:2)` returns updated `summary` AND `surface_field.face_names` without
+    /// re-running the worker.
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_cache_hit_refreshes_surface_field_and_stress_jump_after_rename() {
+        let root = temp_root("e1-cache-rename-hit");
+        let cache = root.join("cache");
+        let cache_str = cache.to_string_lossy().into_owned();
+        let hash = hash_name(51);
+
+        let sf_part = WireSurfaceField {
+            positions_m: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            tri_indices: vec![[0, 1, 2]],
+            tri_face: vec![1],
+            face_names: vec!["Block::F3:-x".into(), "Block (Part:2)::F3:+y".into()],
+            element_edges: Vec::new(),
+            frames: Vec::new(),
+        };
+        let sf_bytes = sf_part.to_bytes().unwrap();
+
+        let mut summary: WireResultSummary = serde_json::from_str(&summary_json(&hash)).unwrap();
+        summary.study_id = "pair".into();
+        summary.body_summaries = vec![
+            fx_fea_types::WireBodySummary {
+                id: "Block".into(),
+                node_count: 4,
+                element_count: 1,
+                max_displacement_m: 1e-6,
+                max_von_mises_pa: 5e6,
+                min_safety_factor: Some(50.0),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            fx_fea_types::WireBodySummary {
+                id: "Block (Part:2)".into(),
+                node_count: 4,
+                element_count: 1,
+                max_displacement_m: 1e-6,
+                max_von_mises_pa: 6.6e6,
+                min_safety_factor: Some(37.7),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        summary.stress_jump = Some(fx_fea_types::WireStressJumpStats {
+            max_jump_pa: 2e6,
+            max_jump_rel: 0.32,
+            rms_jump_rel: 0.04,
+            max_jump_pos_m: [0.0; 3],
+            max_jump_faces: vec!["Block (Part:2)::F3:+y".into()],
+            max_unaveraged_von_mises_pa: 6.7e6,
+        });
+        summary.warnings = vec!["Large element-to-element stress jump (32.0% of peak) near face 'Block (Part:2)::F3:+y'".into()];
+        let summary_text = serde_json::to_string(&summary).unwrap();
+        write_entry(&cache, &hash, &summary_text, Some(&sf_bytes), None);
+
+        let mut job = any_job();
+        job.study_id = "pair".into();
+        job.job_id = hash.clone();
+        job.bodies = vec![
+            WireBody { id: "Block".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: None, shell: None },
+            WireBody { id: "Block (Widget:2)".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: None, shell: None },
+        ];
+
+        // Notice no worker binary is needed because the cache hits.
+        let (hit_summary, hit_sf, cached) = execute_job(&job, &hash, Some("/nonexistent-worker"), Some(&cache_str), false, None, None).unwrap();
+        assert!(cached);
+        let hit_sf = hit_sf.expect("cached surface field");
+        assert_eq!(hit_summary.body_summaries[1].id, "Block (Widget:2)");
+        assert_eq!(hit_summary.stress_jump.as_ref().unwrap().max_jump_faces, ["Block (Widget:2)::F3:+y"]);
+        assert_eq!(hit_summary.warnings[0], "Large element-to-element stress jump (32.0% of peak) near face 'Block (Widget:2)::F3:+y'");
+        assert_eq!(hit_sf.face_names, ["Block::F3:-x", "Block (Widget:2)::F3:+y"]);
+        assert!(hit_sf.face_names.iter().all(|n| !n.contains("Part")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F1: `required_capabilities` maps each v4 solver feature to its exact capability token, and
+    /// `check_worker_capabilities` rejects both protocol-3 workers and protocol-4 workers missing
+    /// a required capability before dispatching.
+    #[test]
+    fn required_capabilities_and_capability_checks_cover_all_v4_features() {
+        let base = any_job();
+        assert!(required_capabilities(&base).is_empty(), "plain static job requires no v4-only capability");
+
+        // Body-qualified CFD ports.
+        let mut cfd_ports = base.clone();
+        let mut cfd = WireAnalysisType::cfd_default();
+        if let WireAnalysisType::CfdFlow { mode, inlet_face_refs, .. } = &mut cfd {
+            *mode = fx_fea_types::WireFlowMode::Internal;
+            inlet_face_refs.push(fx_fea_types::WireFaceRef { body: 1, face: "F1:-x".into() });
+        }
+        cfd_ports.analysis = cfd;
+        assert_eq!(required_capabilities(&cfd_ports), [CAP_CFD_BODY_PORTS]);
+
+        // Drop test: default zero velocity needs no capability; ReplaceDropHeight or non-zero velocity does.
+        let mut drop_default = base.clone();
+        drop_default.analysis = WireAnalysisType::drop_test_default();
+        assert!(required_capabilities(&drop_default).is_empty());
+
+        let mut drop_replace = drop_default.clone();
+        if let WireAnalysisType::DropTest { velocity_mode, .. } = &mut drop_replace.analysis {
+            *velocity_mode = Some(WireDropVelocityMode::ReplaceDropHeight);
+        }
+        assert_eq!(required_capabilities(&drop_replace), [CAP_DROP_VELOCITY_MODE]);
+
+        let mut drop_vel = drop_default;
+        if let WireAnalysisType::DropTest { initial_velocity_m_s, .. } = &mut drop_vel.analysis {
+            *initial_velocity_m_s = [0.0, 0.0, -0.5];
+        }
+        assert_eq!(required_capabilities(&drop_vel), [CAP_DROP_VELOCITY_MODE]);
+
+        // Fatigue single-body vs multi-body.
+        let mut fat = base.clone();
+        fat.fatigue = Some(fx_fea_types::WireFatigueConfig {
+            load_ratio: -1.0,
+            ultimate_pa: 500e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 1e5,
+            mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
+        });
+        assert_eq!(required_capabilities(&fat), [CAP_FATIGUE_DESIGN_LIFE_SF]);
+        fat.bodies = vec![
+            WireBody { id: "A".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },
+            WireBody { id: "B".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },
+        ];
+        assert_eq!(required_capabilities(&fat), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_PER_BODY]);
+
+        // Offset shell (single-body and multi-body) vs centered shell.
+        let mut shell_centered = base.clone();
+        shell_centered.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.001, offset: 0.0 });
+        assert!(required_capabilities(&shell_centered).is_empty());
+        let mut shell_offset = shell_centered;
+        shell_offset.shell.as_mut().unwrap().offset = 0.5;
+        assert_eq!(required_capabilities(&shell_offset), [CAP_SHELL_OFFSET_END_LOAD]);
+
+        // Thermal and volume export.
+        let mut thermal = base.clone();
+        thermal.analysis = WireAnalysisType::Thermal;
+        thermal.export_volume_vtu = true;
+        assert_eq!(required_capabilities(&thermal), [CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS]);
+
+        // Protocol-3 worker declaration is rejected even on a plain static job.
+        let proto3 = WireWorkerInfo {
+            protocol_version: 3,
+            worker_version: "0.1.0".into(),
+            worker_git_rev: "47ed7b89".into(),
+            fieldcraft_rev: "cd61ee70".into(),
+            capabilities: Vec::new(),
+        };
+        let err = check_worker_capabilities(&proto3, &base).expect_err("protocol 3 must be rejected");
+        assert_eq!(err.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::ProtocolMismatch));
+        assert!(err.message.contains("protocol_version 3") && err.message.contains("expected 4"), "{err}");
+
+        // Protocol-4 worker missing `cfd_body_ports` is accepted for plain static, rejected for body-port CFD.
+        let partial_v4 = WireWorkerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            worker_version: "0.2.0".into(),
+            worker_git_rev: "partial4".into(),
+            fieldcraft_rev: "cd61ee70".into(),
+            capabilities: WORKER_CAPABILITIES.iter().copied().filter(|&c| c != CAP_CFD_BODY_PORTS).map(str::to_owned).collect(),
+        };
+        assert!(check_worker_capabilities(&partial_v4, &base).is_ok());
+        let err = check_worker_capabilities(&partial_v4, &cfd_ports).expect_err("missing cfd_body_ports must be rejected");
+        assert_eq!(err.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::ProtocolMismatch));
+        assert!(err.message.contains(CAP_CFD_BODY_PORTS), "{err}");
+    }
+
+    /// F1 end-to-end pre-dispatch checks: both a mocked protocol-3 worker AND a mocked protocol-4
+    /// worker missing `cfd_body_ports` are refused BEFORE `fea-worker run` is ever spawned, and
+    /// `probe_runtime` surfaces capability gaps cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn incompatible_protocol_3_and_missing_capability_workers_are_refused_before_dispatch() {
+        let root = temp_root("f1-pre-dispatch-caps");
+        let cache_str = root.join("cache").to_string_lossy().into_owned();
+        let counter_p3 = root.join("runs-p3.log");
+        let counter_p4 = root.join("runs-p4.log");
+
+        // 1. Mocked protocol-3 worker declaration (pre-v4, no capabilities field).
+        let p3_reply = r#"{"protocol_version":3,"worker_version":"0.1.0","worker_git_rev":"47ed7b89","fieldcraft_rev":"cd61ee70"}"#;
+        let worker_p3 = fake_worker(
+            "f1-proto3",
+            &format!(
+                "if [ \"$1\" = \"version\" ]; then echo '{p3_reply}'; exit 0; fi\n\
+echo run >> '{}'\nexit 1",
+                counter_p3.display()
+            ),
+        );
+        let wb_p3 = worker_p3.to_string_lossy().into_owned();
+        let probe_p3 = probe_runtime(Some(&wb_p3));
+        assert!(!probe_p3.worker_available);
+        assert!(probe_p3.worker_info.is_none());
+        assert!(probe_p3.worker_error.as_deref().is_some_and(|e| e.contains("protocol_version 3")), "{probe_p3:?}");
+        let reason_p3 = probe_p3.unavailable_reason().expect("protocol-3 worker must report why it is unavailable");
+        assert_eq!(Some(reason_p3.as_str()), probe_p3.worker_error.as_deref(), "{probe_p3:?}");
+
+        let hash = hash_name(61);
+        let mut cfd_job = any_job();
+        cfd_job.job_id = hash.clone();
+        let mut cfd = WireAnalysisType::cfd_default();
+        if let WireAnalysisType::CfdFlow { mode, inlet_face_refs, .. } = &mut cfd {
+            *mode = fx_fea_types::WireFlowMode::Internal;
+            inlet_face_refs.push(fx_fea_types::WireFaceRef { body: 1, face: "F1:-x".into() });
+        }
+        cfd_job.analysis = cfd;
+
+        let err_p3 = execute_job(&cfd_job, &hash, Some(&wb_p3), Some(&cache_str), true, None, None)
+            .expect_err("protocol-3 worker must be refused before spawning run");
+        assert_eq!(err_p3.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::ProtocolMismatch));
+        assert!(err_p3.message.contains("protocol_version 3"), "{err_p3}");
+        assert_eq!(run_count(&counter_p3), 0, "protocol-3 worker must never be invoked");
+
+        // 2. Mocked protocol-4 worker advertising all capabilities EXCEPT `cfd_body_ports`.
+        let caps_without_cfd: Vec<&str> = WORKER_CAPABILITIES.iter().copied().filter(|&c| c != CAP_CFD_BODY_PORTS).collect();
+        let p4_reply = worker_version_json(PROTOCOL_VERSION, &caps_without_cfd);
+        let worker_p4 = fake_worker(
+            "f1-proto4-no-cfd-ports",
+            &format!(
+                "if [ \"$1\" = \"version\" ]; then echo '{p4_reply}'; exit 0; fi\n\
+echo run >> '{}'\nexit 1",
+                counter_p4.display()
+            ),
+        );
+        let wb_p4 = worker_p4.to_string_lossy().into_owned();
+        let probe_p4 = probe_runtime(Some(&wb_p4));
+        assert!(probe_p4.worker_available);
+        assert!(probe_p4.worker_error.is_none());
+        assert!(!probe_p4.capabilities.iter().any(|c| c == CAP_CFD_BODY_PORTS));
+        assert_eq!(probe_p4.missing_capabilities, [CAP_CFD_BODY_PORTS]);
+        let reason_p4 = probe_p4.unavailable_reason().expect("missing-capability worker must report the gap");
+        assert!(reason_p4.contains("missing required solver capability: cfd_body_ports"), "{reason_p4}");
+
+        let err_p4 = execute_job(&cfd_job, &hash, Some(&wb_p4), Some(&cache_str), true, None, None)
+            .expect_err("protocol-4 worker missing cfd_body_ports must be refused before dispatch");
+        assert_eq!(err_p4.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::ProtocolMismatch));
+        assert!(err_p4.message.contains(CAP_CFD_BODY_PORTS), "{err_p4}");
+        assert!(err_p4.to_string().contains("Update fea-worker"), "{err_p4}");
+        assert_eq!(run_count(&counter_p4), 0, "incompatible protocol-4 worker must never be invoked");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// E2: `CancelHandle` atomically arbitrates `Running -> Cancelling` vs `Running -> Committing`.
+    #[test]
+    fn cancel_handle_commit_gate_is_mutually_exclusive() {
+        let before_commit = CancelHandle::new();
+        assert_eq!(before_commit.phase(), CancelPhase::Running);
+        assert!(before_commit.try_cancel());
+        assert!(!before_commit.try_cancel(), "second cancel returns false");
+        assert_eq!(before_commit.phase(), CancelPhase::Cancelling);
+        assert!(before_commit.is_cancelled());
+        assert!(before_commit.try_begin_commit().is_none(), "commit refused once cancelling");
+
+        let after_commit = CancelHandle::new();
+        let _guard = after_commit.try_begin_commit().expect("commit enters from Running");
+        assert_eq!(after_commit.phase(), CancelPhase::Committing);
+        assert!(!after_commit.try_cancel(), "cancel too late once committing");
+        assert!(!after_commit.is_cancelled());
+        assert!(after_commit.try_begin_commit().is_some(), "re-entering commit is idempotent");
     }
 }

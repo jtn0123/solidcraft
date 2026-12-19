@@ -37,10 +37,10 @@ use std::path::Path;
 
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary,
-    WireDropHistoryPoint, WireDropSummary, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary,
-    WireIncrementPoint, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary,
-    WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary,
-    WireWorkerInfo,
+    WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint,
+    WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
+    WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary,
+    WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -71,6 +71,50 @@ pub struct HtmlReportInput<'a> {
     pub convergence: Option<&'a ConvergenceReport>,
     /// A PNG screenshot to embed (refused unless it starts with [`PNG_MAGIC`]).
     pub screenshot_png: Option<&'a [u8]>,
+}
+
+/// Optional preparation and provenance metadata attached to an HTML report without altering
+/// [`HtmlReportInput`] struct literals in existing callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportMeta {
+    /// Effective curve tessellation tolerance used during geometry preparation
+    /// (e.g. `"Relative 0.01"` or `"Absolute 0.05 mm"`).
+    pub curve_tolerance: Option<String>,
+    /// Requested or base/Medium solve hash when the report also ran mesh convergence and reports
+    /// headline values from the Fine mesh level.
+    pub base_solve_hash: Option<String>,
+}
+
+impl ReportMeta {
+    /// Format a [`solidcraft_exchange::Tolerance`] into a human-readable curve-tolerance label.
+    #[must_use]
+    pub fn format_tolerance(tolerance: solidcraft_exchange::Tolerance) -> String {
+        match tolerance {
+            solidcraft_exchange::Tolerance::Relative(rel) => format!("Relative {}", fmt_sig(rel)),
+            solidcraft_exchange::Tolerance::Absolute(mm) => format!("Absolute {} mm", fmt_sig(mm)),
+            _ => "Custom".to_owned(),
+        }
+    }
+
+    /// Build metadata carrying the formatted effective geometry curve tolerance.
+    #[must_use]
+    pub fn with_curve_tolerance(tolerance: solidcraft_exchange::Tolerance) -> Self {
+        Self { curve_tolerance: Some(Self::format_tolerance(tolerance)), base_solve_hash: None }
+    }
+
+    /// Build metadata carrying a pre-formatted geometry curve tolerance label.
+    #[must_use]
+    pub fn with_curve_tolerance_label(label: impl Into<String>) -> Self {
+        Self { curve_tolerance: Some(label.into()), base_solve_hash: None }
+    }
+
+    /// Attach the requested or base/Medium solve hash (displayed alongside the Fine headline hash
+    /// when a convergence study is included).
+    #[must_use]
+    pub fn with_base_solve_hash(mut self, hash: impl Into<String>) -> Self {
+        self.base_solve_hash = Some(hash.into());
+        self
+    }
 }
 
 /// Escape text for HTML element content and quoted attributes.
@@ -154,8 +198,9 @@ color:#3b4456;border:1px solid #9aa3b5}.elastic{background:#e3eefb;color:#0d3c78
 .margin{background:#e7f6ec;color:#1b4d20;border:1px solid #2e7d32}\
 img.shot{max-width:100%;border:1px solid #d5d9e0;border-radius:4px}footer{margin-top:32px;font-size:12px;color:#5b6475}";
 
-/// One support's or load's row: its kind, name and faces, then its other values.
-fn item_rows(out: &mut String, items: &[Value]) {
+/// One support's or load's row: its kind, name and faces (resolving body-qualified `face_refs`
+/// cleanly as `Body :: Face`), then its remaining SI values.
+fn item_rows(out: &mut String, input: &HtmlReportInput<'_>, items: &[Value]) {
     if items.is_empty() {
         out.push_str("<p class=\"sub\">None.</p>\n");
         return;
@@ -163,16 +208,37 @@ fn item_rows(out: &mut String, items: &[Value]) {
     out.push_str("<table class=\"grid\"><tr><th>Kind</th><th>Name</th><th>Faces</th><th>Values (SI)</th></tr>\n");
     for item in items {
         let get = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        let faces = item
-            .get("face_names")
+        let ref_faces: Vec<String> = item
+            .get("face_refs")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
-            .unwrap_or_else(|| "(whole body)".to_owned());
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<fx_fea_types::WireFaceRef>(v.clone()).ok())
+                    .map(|r| face_ref_label(input, &r))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let faces = if !ref_faces.is_empty() {
+            ref_faces.join(", ")
+        } else if let Some(names) = item.get("face_names").and_then(Value::as_array) {
+            let list: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+            if !list.is_empty() && input.study.is_multibody() {
+                let body0 = input.completed.bodies.first().cloned().unwrap_or_else(|| crate::assembly::study_body_label(input.study, 0));
+                list.into_iter().map(|f| format!("{body0} :: {f}")).collect::<Vec<_>>().join(", ")
+            } else {
+                list.join(", ")
+            }
+        } else if let Some(body_idx) = item.get("body").and_then(Value::as_u64).and_then(|u| usize::try_from(u).ok()) {
+            let bname = input.completed.bodies.get(body_idx).cloned().unwrap_or_else(|| crate::assembly::study_body_label(input.study, body_idx));
+            format!("(body: {bname})")
+        } else {
+            "(whole body)".to_owned()
+        };
         let values = item
             .as_object()
             .map(|o| {
                 o.iter()
-                    .filter(|(k, _)| !matches!(k.as_str(), "kind" | "name" | "face_names"))
+                    .filter(|(k, _)| !matches!(k.as_str(), "kind" | "name" | "face_names" | "face_refs"))
                     .map(|(k, v)| format!("{k} = {v}"))
                     .collect::<Vec<_>>()
                     .join("; ")
@@ -188,6 +254,70 @@ fn item_rows(out: &mut String, items: &[Value]) {
         );
     }
     out.push_str("</table>\n");
+}
+
+/// Whether every body in `study` is solved with a thin-wall shell idealization.
+fn is_all_shell(study: &FeaStudy) -> bool {
+    if study.is_multibody() { !study.bodies.is_empty() && study.bodies.iter().all(|b| b.shell.is_some()) } else { study.shell.is_some() }
+}
+
+/// Whether at least one body in `study` uses a thin-wall shell idealization.
+fn has_any_shell(study: &FeaStudy) -> bool {
+    study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())
+}
+
+/// Short element-family tag shown in the Mesh summary row (never calls a shell mesh `Tet10`).
+fn mesh_element_tag(study: &FeaStudy) -> String {
+    let solid = if study.mesh.quadratic { "Tet10" } else { "Tet4" };
+    if is_all_shell(study) {
+        "Shell (Tri3)".to_owned()
+    } else if has_any_shell(study) {
+        format!("Mixed Shell / {solid}")
+    } else {
+        solid.to_owned()
+    }
+}
+
+/// Descriptive element-family label for the Mesh settings table.
+fn element_family_label(study: &FeaStudy) -> String {
+    let solid = if study.mesh.quadratic { "Quadratic (Tet10)" } else { "Linear (Tet4)" };
+    if is_all_shell(study) {
+        "Thin-wall shell (DKT/MITC triangular shell, 6 DOF/node)".to_owned()
+    } else if has_any_shell(study) {
+        format!("Mixed: thin-wall shell (DKT/MITC Tri) and {solid} solid bodies")
+    } else {
+        solid.to_owned()
+    }
+}
+
+/// Format the faces targeted by a local mesh refinement, resolving body-qualified `face_refs`
+/// cleanly as `Body :: Face`.
+fn local_size_faces(input: &HtmlReportInput<'_>, local: &WireLocalMeshSize, body_index: Option<usize>) -> String {
+    if !local.face_refs.is_empty() {
+        return local.face_refs.iter().map(|r| face_ref_label(input, r)).collect::<Vec<_>>().join(", ");
+    }
+    if let Some(bi) = body_index {
+        let bname = input.completed.bodies.get(bi).cloned().unwrap_or_else(|| crate::assembly::study_body_label(input.study, bi));
+        return local.face_names.iter().map(|f| format!("{bname} :: {f}")).collect::<Vec<_>>().join(", ");
+    }
+    if input.study.is_multibody() && !local.face_names.is_empty() {
+        let body0 = input.completed.bodies.first().cloned().unwrap_or_else(|| crate::assembly::study_body_label(input.study, 0));
+        return local.face_names.iter().map(|f| format!("{body0} :: {f}")).collect::<Vec<_>>().join(", ");
+    }
+    local.face_names.join(", ")
+}
+
+/// Human-readable source label for body `index`'s solved material in a multi-body study.
+fn body_material_source(study: &FeaStudy, index: usize, from_cad: bool) -> &'static str {
+    if from_cad {
+        return "CAD body material";
+    }
+    match study.bodies.get(index) {
+        Some(sb) if sb.use_cad_material => "Fallback: CAD body has no material",
+        Some(sb) if sb.material.is_some() => "Body override",
+        Some(_) => "Study default",
+        None => "Study override",
+    }
 }
 
 /// Inline SVG bar chart of the five scaled-Jacobian bins.
@@ -279,6 +409,13 @@ pub fn safety_factor_withheld(input: &HtmlReportInput<'_>) -> bool {
 /// The report as one self-contained HTML document.
 #[must_use]
 pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
+    render_html_report_with_meta(input, &ReportMeta::default())
+}
+
+/// Render the self-contained HTML report with optional geometry curve-tolerance and base-solve
+/// provenance metadata ([`ReportMeta`]).
+#[must_use]
+pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMeta) -> String {
     let study = input.study;
     let done = input.completed;
     let sum = &done.summary;
@@ -465,42 +602,106 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         out.push_str(&convergence_chart_svg(c));
     }
 
-    // Setup.
-    out.push_str("<h2>Material</h2>\n<table>\n");
-    let m = input.material;
-    row(&mut out, "Name", &m.name);
-    let source = match (input.material_from_cad, input.study.use_cad_material) {
-        (true, _) => "CAD body material",
-        // Followed CAD, but the body had none: say so, not "override" (the Warnings repeat it).
-        (false, true) => "Fallback: the CAD body has no material",
-        (false, false) => "Study override",
-    };
-    row(&mut out, "Source", source);
-    row(&mut out, "Young's modulus", &format!("{} GPa", fmt_sig(m.young_pa * 1e-9)));
-    row(&mut out, "Poisson's ratio", &fmt_sig(m.poisson));
-    row(&mut out, "Density", &m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d))));
-    row(&mut out, "Yield strength", &m.yield_pa.map_or_else(|| "—".to_owned(), mpa));
-    if let Some(h) = m.hardening_modulus_pa {
-        let text = if h > 0.0 { format!("{} GPa (bilinear isotropic)", fmt_sig(h * 1e-9)) } else { "0 (perfectly plastic)".to_owned() };
-        row(&mut out, "Hardening modulus", &text);
+    // Setup: Material (per-body table for multi-body assemblies, vertical table for single-body).
+    out.push_str("<h2>Material</h2>\n");
+    if !input.body_materials.is_empty() {
+        let any_hardening = input.body_materials.iter().any(|(_, m, _)| m.hardening_modulus_pa.is_some());
+        let any_thermal = study.analysis.uses_thermal()
+            || input.body_materials.iter().any(|(_, m, _)| m.conductivity_w_m_k.is_some() || m.thermal_expansion_1_k.is_some());
+        let any_cp = study.analysis.is_transient_thermal() || input.body_materials.iter().any(|(_, m, _)| m.specific_heat_j_kg_k.is_some());
+        let any_ref_t = input.body_materials.iter().any(|(_, m, _)| m.reference_temp_c.is_some());
+        out.push_str("<table class=\"grid\" id=\"material-table\"><tr><th>Body</th><th>Material</th><th>Source</th><th>Young&#39;s modulus</th><th>Poisson&#39;s ratio</th><th>Density</th><th>Yield strength</th>");
+        if any_hardening {
+            out.push_str("<th>Hardening</th>");
+        }
+        if any_thermal {
+            out.push_str("<th>Conductivity</th><th>Thermal expansion</th>");
+        }
+        if any_cp {
+            out.push_str("<th>Specific heat</th>");
+        }
+        if any_ref_t {
+            out.push_str("<th>Ref. temp</th>");
+        }
+        out.push_str("</tr>\n");
+        for (index, (body_name, m, from_cad)) in input.body_materials.iter().enumerate() {
+            let source = body_material_source(study, index, *from_cad);
+            let _ = write!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{} GPa</td><td>{}</td><td>{}</td><td>{}</td>",
+                html_escape(body_name),
+                html_escape(&m.name),
+                html_escape(source),
+                html_escape(&fmt_sig(m.young_pa * 1e-9)),
+                html_escape(&fmt_sig(m.poisson)),
+                html_escape(&m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d)))),
+                html_escape(&m.yield_pa.map_or_else(|| "—".to_owned(), mpa)),
+            );
+            if any_hardening {
+                let text = match m.hardening_modulus_pa {
+                    Some(h) if h > 0.0 => format!("{} GPa", fmt_sig(h * 1e-9)),
+                    Some(_) => "0 (perfectly plastic)".to_owned(),
+                    None => "—".to_owned(),
+                };
+                let _ = write!(out, "<td>{}</td>", html_escape(&text));
+            }
+            if any_thermal {
+                let k = m.conductivity_w_m_k.map_or_else(|| "—".to_owned(), |k| format!("{} W/(m·K)", fmt_sig(k)));
+                let a = m.thermal_expansion_1_k.map_or_else(|| "—".to_owned(), |a| format!("{} µm/(m·K)", fmt_sig(a * 1e6)));
+                let _ = write!(out, "<td>{}</td><td>{}</td>", html_escape(&k), html_escape(&a));
+            }
+            if any_cp {
+                let cp = m.specific_heat_j_kg_k.map_or_else(|| "—".to_owned(), |c| format!("{} J/(kg·K)", fmt_sig(c)));
+                let _ = write!(out, "<td>{}</td>", html_escape(&cp));
+            }
+            if any_ref_t {
+                let rt = m.reference_temp_c.map_or_else(|| "—".to_owned(), celsius);
+                let _ = write!(out, "<td>{}</td>", html_escape(&rt));
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</table>\n");
+    } else {
+        out.push_str("<table>\n");
+        let m = input.material;
+        row(&mut out, "Name", &m.name);
+        let source = match (input.material_from_cad, input.study.use_cad_material) {
+            (true, _) => "CAD body material",
+            // Followed CAD, but the body had none: say so, not "override" (the Warnings repeat it).
+            (false, true) => "Fallback: the CAD body has no material",
+            (false, false) => "Study override",
+        };
+        row(&mut out, "Source", source);
+        row(&mut out, "Young's modulus", &format!("{} GPa", fmt_sig(m.young_pa * 1e-9)));
+        row(&mut out, "Poisson's ratio", &fmt_sig(m.poisson));
+        row(&mut out, "Density", &m.density_kg_m3.map_or_else(|| "—".to_owned(), |d| format!("{} kg/m³", fmt_sig(d))));
+        row(&mut out, "Yield strength", &m.yield_pa.map_or_else(|| "—".to_owned(), mpa));
+        if let Some(h) = m.hardening_modulus_pa {
+            let text = if h > 0.0 { format!("{} GPa (bilinear isotropic)", fmt_sig(h * 1e-9)) } else { "0 (perfectly plastic)".to_owned() };
+            row(&mut out, "Hardening modulus", &text);
+        }
+        if study.analysis.uses_thermal() || m.conductivity_w_m_k.is_some() || m.thermal_expansion_1_k.is_some() {
+            row(&mut out, "Thermal conductivity", &m.conductivity_w_m_k.map_or_else(|| "—".to_owned(), |k| format!("{} W/(m·K)", fmt_sig(k))));
+            row(&mut out, "Thermal expansion", &m.thermal_expansion_1_k.map_or_else(|| "—".to_owned(), |a| format!("{} µm/(m·K)", fmt_sig(a * 1e6))));
+        }
+        if study.analysis.is_transient_thermal() || m.specific_heat_j_kg_k.is_some() {
+            row(&mut out, "Specific heat", &m.specific_heat_j_kg_k.map_or_else(|| "—".to_owned(), |c| format!("{} J/(kg·K)", fmt_sig(c))));
+        }
+        if let Some(t) = m.reference_temp_c {
+            row(&mut out, "Material reference temperature", &celsius(t));
+        }
+        out.push_str("</table>\n");
     }
-    if study.analysis.uses_thermal() || m.conductivity_w_m_k.is_some() || m.thermal_expansion_1_k.is_some() {
-        row(&mut out, "Thermal conductivity", &m.conductivity_w_m_k.map_or_else(|| "—".to_owned(), |k| format!("{} W/(m·K)", fmt_sig(k))));
-        row(&mut out, "Thermal expansion", &m.thermal_expansion_1_k.map_or_else(|| "—".to_owned(), |a| format!("{} µm/(m·K)", fmt_sig(a * 1e6))));
-    }
-    if study.analysis.is_transient_thermal() || m.specific_heat_j_kg_k.is_some() {
-        row(&mut out, "Specific heat", &m.specific_heat_j_kg_k.map_or_else(|| "—".to_owned(), |c| format!("{} J/(kg·K)", fmt_sig(c))));
-    }
-    if let Some(t) = m.reference_temp_c {
-        row(&mut out, "Material reference temperature", &celsius(t));
-    }
-    out.push_str("</table>\n");
     let to_values = |v: Vec<Value>| v;
     if study.analysis.uses_thermal() {
         out.push_str("<h2>Thermal Boundary Conditions</h2>\n");
-        item_rows(&mut out, &to_values(study.constraints.iter().filter(|c| c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect()));
+        item_rows(
+            &mut out,
+            input,
+            &to_values(study.constraints.iter().filter(|c| c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect()),
+        );
         out.push_str("<h2>Thermal Loads</h2>\n");
-        item_rows(&mut out, &to_values(study.loads.iter().filter(|l| l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect()));
+        item_rows(&mut out, input, &to_values(study.loads.iter().filter(|l| l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect()));
         if let WireAnalysisType::ThermalStress { reference_temp_c } = &study.analysis {
             // The study's value is only the fallback: a body whose material sets its own
             // reference temperature is stress-free at that one (as the worker reports it).
@@ -523,11 +724,11 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     if is_cfd {
         cfd_setup(&mut out, input);
     } else if is_drop {
-        drop_setup(&mut out, study);
+        drop_setup(&mut out, input);
     } else if is_psd {
-        psd_setup(&mut out, study);
+        psd_setup(&mut out, input);
     } else if !pure_thermal {
-        mechanical_setup(&mut out, study, modal.is_some() && !is_harmonic, buckling.is_some() && !is_harmonic);
+        mechanical_setup(&mut out, input, modal.is_some() && !is_harmonic, buckling.is_some() && !is_harmonic);
     }
     if let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis {
         out.push_str("<h2>Modal settings</h2>\n<table>\n");
@@ -563,7 +764,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         out.push_str("</table>\n");
     }
     if !study.contacts.is_empty() {
-        contact_setup(&mut out, study);
+        contact_setup(&mut out, input);
     }
     if let WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } = &study.analysis {
         out.push_str("<h2>Harmonic settings</h2>\n<table id=\"harmonic-settings\">\n");
@@ -609,22 +810,81 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "Load-factor shift", &shift.map_or_else(|| "—".to_owned(), fmt_sig));
         out.push_str("</table>\n");
     }
-    out.push_str("<h2>Mesh settings</h2>\n<table>\n");
-    row(&mut out, "Target element size", &study.mesh.target_size_m.map_or_else(|| "Automatic".to_owned(), mm));
-    row(&mut out, "Element order", if study.mesh.quadratic { "Quadratic (Tet10)" } else { "Linear (Tet4)" });
+    out.push_str("<h2>Mesh settings</h2>\n<table id=\"mesh-settings\">\n");
+    if let Some(tol) = meta.curve_tolerance.as_deref().filter(|s| !s.trim().is_empty()) {
+        row(&mut out, "Geometry curve tolerance", tol);
+    }
+    let fine_level = input.convergence.and_then(|c| c.levels.last());
+    let med_level = input.convergence.and_then(|c| {
+        c.levels.iter().find(|l| l.label.eq_ignore_ascii_case("Medium")).or_else(|| c.levels.len().checked_sub(2).and_then(|i| c.levels.get(i)))
+    });
+    let fine_scale = match (fine_level, med_level) {
+        (Some(f), Some(m)) if f.target_size_m.is_finite() && f.target_size_m > 0.0 && m.target_size_m.is_finite() && m.target_size_m > 0.0 => {
+            Some(f.target_size_m / m.target_size_m)
+        }
+        (Some(_), _) => crate::converge::LEVELS.last().map(|(_, factor)| *factor),
+        _ => None,
+    };
+    if let Some(fine) = fine_level {
+        let base_desc = study
+            .mesh
+            .target_size_m
+            .map_or_else(|| med_level.map_or_else(|| "Automatic".to_owned(), |m| format!("{} (automatic base)", mm(m.target_size_m))), mm);
+        row(&mut out, "Target element size (effective Fine mesh)", &format!("{} (base/Medium: {base_desc})", mm(fine.target_size_m)));
+    } else {
+        row(&mut out, "Target element size", &study.mesh.target_size_m.map_or_else(|| "Automatic".to_owned(), mm));
+    }
+    if has_any_shell(study) {
+        row(&mut out, "Element family", &element_family_label(study));
+    } else {
+        row(&mut out, "Element order", if study.mesh.quadratic { "Quadratic (Tet10)" } else { "Linear (Tet4)" });
+    }
     row(&mut out, "Element cap", &study.mesh.max_tets.to_string());
     if let Some(layers) = study.mesh.layers_through_thickness {
         row(&mut out, "Layers through thickness", &fmt_sig(layers));
     }
     for local in &study.mesh.local_sizes {
-        row(&mut out, &format!("Local size “{}”", local.name), &format!("{} on {}", mm(local.target_size_m), local.face_names.join(", ")));
+        let faces = local_size_faces(input, local, None);
+        let size_desc = match fine_scale {
+            Some(scale) => format!("{} (Fine; base {})", mm(local.target_size_m * scale), mm(local.target_size_m)),
+            None => mm(local.target_size_m),
+        };
+        row(&mut out, &format!("Local size “{}”", local.name), &format!("{size_desc} on {faces}"));
     }
     if let Some(shell) = &study.shell {
         row(&mut out, "Thin-wall shell", &shell_label(shell));
     }
     for (index, body) in study.bodies.iter().enumerate() {
+        let bname = input.completed.bodies.get(index).cloned().unwrap_or_else(|| crate::assembly::study_body_label(study, index));
+        if let Some(bmesh) = &body.mesh {
+            let target_desc = match (bmesh.target_size_m.filter(|h| h.is_finite() && *h > 0.0), fine_scale) {
+                (Some(h), Some(scale)) => format!("{} (Fine; base {})", mm(h * scale), mm(h)),
+                (Some(h), None) => mm(h),
+                (None, _) => "Automatic".to_owned(),
+            };
+            let order_desc = if body.shell.is_some() {
+                "Shell (Tri3)"
+            } else if bmesh.quadratic {
+                "Quadratic (Tet10)"
+            } else {
+                "Linear (Tet4)"
+            };
+            let mut parts = vec![format!("target {target_desc}"), order_desc.to_owned()];
+            if let Some(layers) = bmesh.layers_through_thickness {
+                parts.push(format!("{} layers through thickness", fmt_sig(layers)));
+            }
+            row(&mut out, &format!("Mesh override ({bname})"), &parts.join(", "));
+            for local in &bmesh.local_sizes {
+                let faces = local_size_faces(input, local, Some(index));
+                let size_desc = match fine_scale {
+                    Some(scale) => format!("{} (Fine; base {})", mm(local.target_size_m * scale), mm(local.target_size_m)),
+                    None => mm(local.target_size_m),
+                };
+                row(&mut out, &format!("Local size “{}” ({bname})", local.name), &format!("{size_desc} on {faces}"));
+            }
+        }
         if let Some(shell) = &body.shell {
-            row(&mut out, &format!("Thin-wall shell (body {})", index + 1), &shell_label(shell));
+            row(&mut out, &format!("Thin-wall shell ({bname})"), &shell_label(shell));
         }
     }
     out.push_str("</table>\n");
@@ -654,7 +914,7 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
     }
 
     // Reproducibility.
-    out.push_str("<h2>Reproducibility</h2>\n<table>\n");
+    out.push_str("<h2>Reproducibility</h2>\n<table id=\"reproducibility\">\n");
     row(&mut out, "SolidCraft version", input.solidcraft_version);
     row(&mut out, "Wire protocol", &PROTOCOL_VERSION.to_string());
     if let Some(info) = input.worker_info {
@@ -663,11 +923,25 @@ pub fn render_html_report(input: &HtmlReportInput<'_>) -> String {
         row(&mut out, "fieldcraft revision", &info.fieldcraft_rev);
     }
     row(&mut out, "Worker fingerprint", if sum.worker_fingerprint.is_empty() { "—" } else { &sum.worker_fingerprint });
+    if let Some(tol) = meta.curve_tolerance.as_deref().filter(|s| !s.trim().is_empty()) {
+        row(&mut out, "Geometry curve tolerance", tol);
+    }
     row(&mut out, "Job id", &sum.job_id);
     row(&mut out, "Geometry hash", &done.staleness.geometry_hash);
     row(&mut out, "Mesh hash", &done.staleness.mesh_hash);
     row(&mut out, "Stiffness hash", &done.staleness.stiffness_hash);
-    row(&mut out, "Solve hash", &done.staleness.solve_hash);
+    if input.convergence.is_some() {
+        row(&mut out, "Headline solve level", "Fine (mesh convergence study)");
+        row(&mut out, "Solve hash (Fine headline)", &done.staleness.solve_hash);
+        if let Some(base_hash) = meta.base_solve_hash.as_deref().or_else(|| med_level.map(|l| l.solve_hash.as_str())) {
+            row(&mut out, "Base / Medium solve hash", base_hash);
+        }
+    } else {
+        row(&mut out, "Solve hash", &done.staleness.solve_hash);
+        if let Some(base_hash) = meta.base_solve_hash.as_deref().filter(|h| *h != done.staleness.solve_hash) {
+            row(&mut out, "Requested solve hash", base_hash);
+        }
+    }
     row(&mut out, "Result source", if done.cached { "Cache" } else { "Fresh solve" });
     out.push_str("</table>\n");
     out.push_str(if is_cfd {
@@ -761,8 +1035,39 @@ fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
     row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
     row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
     row(out, "Max Damage D", &fmt_sig(f.max_damage));
-    row(out, "Min Fatigue SF", &fmt_sig(f.min_fatigue_sf));
+    row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
+    if let Some(endurance_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
+        row(out, "Infinite-life endurance SF", &fmt_sig(endurance_sf));
+    }
     out.push_str("</table>\n");
+    if !f.body_results.is_empty() {
+        out.push_str(
+            "<h3>Per-body fatigue breakdown</h3>\n<table class=\"grid num\" id=\"fatigue-body-table\"><tr><th>Body</th><th>Peak Stress</th>\
+             <th>Stress Amp.</th><th>Yield / UTS</th><th>Min Life</th><th>Max Damage</th><th>Design-life SF</th><th>Endurance SF</th></tr>\n",
+        );
+        for b in &f.body_results {
+            let yield_uts = format!(
+                "{} / {}",
+                b.yield_pa.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), mpa),
+                b.uts_pa.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), mpa)
+            );
+            let body_infinite = b.max_damage.is_finite() && b.max_damage == 0.0 && b.min_cycles.is_finite() && b.min_cycles >= INFINITE_LIFE_CYCLES;
+            let end_sf = b.endurance_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_sig);
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&b.body_name),
+                mpa(b.max_von_mises_pa),
+                mpa(b.max_stress_amplitude_pa),
+                html_escape(&yield_uts),
+                html_escape(&cycles_label(b.min_cycles, body_infinite)),
+                fmt_sig(b.max_damage),
+                fmt_sig(b.min_safety_factor),
+                html_escape(&end_sf),
+            );
+        }
+        out.push_str("</table>\n");
+    }
 }
 
 /// Where a body's stress-free temperature in a thermal-stress study comes from.
@@ -910,17 +1215,7 @@ fn transient_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wir
     if let Some(th) = &sum.thermal {
         row(out, "Maximum heat flux (final time)", &heat_flux(th.max_heat_flux_w_m2));
     }
-    row(
-        out,
-        "Mesh",
-        &format!(
-            "{} nodes, {} elements ({}), {} DOFs",
-            sum.node_count,
-            sum.element_count,
-            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
-            sum.dof_count
-        ),
-    );
+    row(out, "Mesh", &format!("{} nodes, {} elements ({}), {} DOFs", sum.node_count, sum.element_count, mesh_element_tag(study), sum.dof_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
     if !tr.history.is_empty() {
@@ -1134,17 +1429,19 @@ pub fn frf_amplitude_svg(sweep: &[WireHarmonicPoint], peak_frequency_hz: f64) ->
 }
 
 /// The drop test setup: the supports (usually none: the part falls freely), a note that loads
-/// are not used, and the drop settings.
-fn drop_setup(out: &mut String, study: &FeaStudy) {
+/// are not used, and only the active velocity inputs for the selected velocity mode.
+fn drop_setup(out: &mut String, input: &HtmlReportInput<'_>) {
+    let study = input.study;
     let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
     if !supports.is_empty() {
         out.push_str("<h2>Supports</h2>\n");
-        item_rows(out, &supports);
+        item_rows(out, input, &supports);
     }
     out.push_str("<h2>Loads</h2>\n<p class=\"sub\">A drop test needs no loads: the part falls under gravity onto a rigid floor.</p>\n");
     if let WireAnalysisType::DropTest {
         drop_height_m,
         initial_velocity_m_s,
+        velocity_mode,
         floor_normal,
         floor_offset_m,
         floor_friction,
@@ -1155,9 +1452,20 @@ fn drop_setup(out: &mut String, study: &FeaStudy) {
     } = &study.analysis
     {
         out.push_str("<h2>Drop test settings</h2>\n<table id=\"drop-settings\">\n");
-        row(out, "Drop height", &format!("{} m", fmt_sig(*drop_height_m)));
-        if initial_velocity_m_s.iter().any(|v| *v != 0.0) {
-            row(out, "Extra initial velocity", &vec3(*initial_velocity_m_s, "m/s"));
+        // A study saved before the mode existed shows the mode it runs with.
+        match WireDropVelocityMode::resolve(*velocity_mode, *initial_velocity_m_s) {
+            WireDropVelocityMode::AddToDropHeight => {
+                row(out, "Velocity mode", "Add to drop height (fall speed plus extra initial velocity)");
+                row(out, "Drop height", &format!("{} m", fmt_sig(*drop_height_m)));
+                if initial_velocity_m_s.iter().any(|v| *v != 0.0) {
+                    row(out, "Extra initial velocity", &vec3(*initial_velocity_m_s, "m/s"));
+                }
+            }
+            WireDropVelocityMode::ReplaceDropHeight => {
+                row(out, "Velocity mode", "Replace drop height (explicit launch velocity only)");
+                row(out, "Launch velocity", &vec3(*initial_velocity_m_s, "m/s"));
+                row(out, "Drop height", "Inactive (replaced by explicit launch velocity)");
+            }
         }
         row(out, "Floor normal", &vec3(*floor_normal, ""));
         row(out, "Floor clearance", &mm(*floor_offset_m));
@@ -1172,10 +1480,11 @@ fn drop_setup(out: &mut String, study: &FeaStudy) {
 
 /// The random vibration setup: the supports (the shaker mounts), a note that loads are not used,
 /// and the PSD settings with the breakpoint table.
-fn psd_setup(out: &mut String, study: &FeaStudy) {
+fn psd_setup(out: &mut String, input: &HtmlReportInput<'_>) {
+    let study = input.study;
     let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
     out.push_str("<h2>Supports</h2>\n");
-    item_rows(out, &supports);
+    item_rows(out, input, &supports);
     out.push_str("<h2>Loads</h2>\n<p class=\"sub\">A random vibration study needs no loads: the base acceleration PSD drives the supports.</p>\n");
     if let WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, log_log, max_modes } = &study.analysis {
         out.push_str("<h2>Random vibration settings</h2>\n<table id=\"psd-settings\">\n");
@@ -1445,23 +1754,45 @@ fn ms(t: f64) -> String {
     format!("{} ms", fmt_sig(t * 1e3))
 }
 
-/// The Drop Test Results section: impact velocity, duration, peak stress, deceleration and
-/// contact force, the energy balance and the energy and stress against time charts.
+/// The Drop Test Results section: launch speed separate from observed impact speed, duration,
+/// peak stress, deceleration and contact force, the energy balance and time charts.
 fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &WireDropSummary) {
     let balance_ok = d.energy_balance_rel.is_finite() && d.energy_balance_rel <= DROP_ENERGY_BALANCE_WARN;
-    let _ = writeln!(
-        out,
-        "<div class=\"banner {}\" id=\"drop-summary\"><strong>Peak von Mises {}</strong> at an impact of {} m/s: peak deceleration {} g, \
-         peak floor force {} N, energy balance {}.</div>",
-        if balance_ok { "ok" } else { "warn" },
-        mpa(d.peak_von_mises_pa),
-        fmt_sig(d.impact_velocity_m_s),
-        fmt_sig(d.peak_deceleration_g),
-        fmt_sig(d.peak_contact_force_n),
-        pct(d.energy_balance_rel)
-    );
+    let has_v4_speed_fields = d.launch_speed_m_s.is_some() || d.observed_impact_speed_m_s.is_some() || d.floor_contact_detected;
+    let launch_speed = d.launch_speed_m_s.unwrap_or(d.impact_velocity_m_s);
+    let contact_detected =
+        if has_v4_speed_fields { d.floor_contact_detected } else { d.peak_contact_force_n.is_finite() && d.peak_contact_force_n > 0.0 };
+    let observed_impact = if contact_detected { d.observed_impact_speed_m_s.or(Some(d.impact_velocity_m_s)) } else { None };
+    if let Some(impact_speed) = observed_impact {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner {}\" id=\"drop-summary\"><strong>Peak von Mises {}</strong> at observed floor impact of {} m/s (launch speed {} m/s): \
+             peak deceleration {} g, peak floor force {} N, energy balance {}.</div>",
+            if balance_ok { "ok" } else { "warn" },
+            mpa(d.peak_von_mises_pa),
+            fmt_sig(impact_speed),
+            fmt_sig(launch_speed),
+            fmt_sig(d.peak_deceleration_g),
+            fmt_sig(d.peak_contact_force_n),
+            pct(d.energy_balance_rel)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"drop-summary\"><strong>No floor contact during simulated interval</strong> (launch speed {} m/s): \
+             peak von Mises {}, peak floor force {} N, energy balance {}.</div>",
+            fmt_sig(launch_speed),
+            mpa(d.peak_von_mises_pa),
+            fmt_sig(d.peak_contact_force_n),
+            pct(d.energy_balance_rel)
+        );
+    }
     out.push_str("<h2>Drop Test Results</h2>\n<table id=\"drop-results\">\n");
-    row(out, "Impact velocity", &format!("{} m/s", fmt_sig(d.impact_velocity_m_s)));
+    row(out, "Launch speed", &format!("{} m/s", fmt_sig(launch_speed)));
+    match observed_impact {
+        Some(v) => row(out, "Observed impact speed", &format!("{} m/s", fmt_sig(v))),
+        None => row(out, "Observed impact speed", "No floor contact during simulated interval"),
+    }
     row(out, "Duration", &ms(d.duration_s));
     row(out, "Time increments", &d.increments.to_string());
     row(out, "Smallest time increment", &format!("{} µs", fmt_sig(d.min_dt_s * 1e6)));
@@ -1748,9 +2079,14 @@ pub fn modal_rms_svg(frequencies_hz: &[f64], modal_rms: &[f64]) -> String {
 }
 
 /// The Contact Pairs table of the setup: name, both sides, friction and penalty scale.
-fn contact_setup(out: &mut String, study: &FeaStudy) {
+fn contact_setup(out: &mut String, input: &HtmlReportInput<'_>) {
+    let study = input.study;
     let side = |refs: &[fx_fea_types::WireFaceRef]| -> String {
-        refs.iter().map(|r| format!("body {} {}", r.body + 1, html_escape(&r.face))).collect::<Vec<_>>().join(", ")
+        if study.is_multibody() {
+            refs.iter().map(|r| html_escape(&face_ref_label(input, r))).collect::<Vec<_>>().join(", ")
+        } else {
+            refs.iter().map(|r| format!("body {} {}", r.body + 1, html_escape(&r.face))).collect::<Vec<_>>().join(", ")
+        }
     };
     out.push_str(
         "<h2>Contact pairs</h2>\n<table class=\"grid\" id=\"contact-setup\"><tr><th>Name</th><th>Main faces</th><th>Secondary faces</th>\
@@ -1860,10 +2196,11 @@ pub fn load_displacement_svg(history: &[WireIncrementPoint]) -> String {
 }
 
 /// The mechanical Supports and Loads tables (thermal conditions are listed on their own).
-fn mechanical_setup(out: &mut String, study: &FeaStudy, modal: bool, buckling: bool) {
+fn mechanical_setup(out: &mut String, input: &HtmlReportInput<'_>, modal: bool, buckling: bool) {
+    let study = input.study;
     let supports: Vec<Value> = study.constraints.iter().filter(|c| !c.is_thermal()).filter_map(|c| serde_json::to_value(c).ok()).collect();
     out.push_str("<h2>Supports</h2>\n");
-    item_rows(out, &supports);
+    item_rows(out, input, &supports);
     out.push_str("<h2>Loads</h2>\n");
     if modal {
         out.push_str("<p class=\"sub\">A modal analysis computes free vibration: loads do not affect natural frequencies.</p>\n");
@@ -1873,7 +2210,7 @@ fn mechanical_setup(out: &mut String, study: &FeaStudy, modal: bool, buckling: b
         out.push_str("<p class=\"sub\">The buckling preload: every load factor (λ) multiplies these loads.</p>\n");
     }
     let loads: Vec<Value> = study.loads.iter().filter(|l| !l.is_thermal()).filter_map(|l| serde_json::to_value(l).ok()).collect();
-    item_rows(out, &loads);
+    item_rows(out, input, &loads);
 }
 
 /// Heat flux in W/m², switching to kW/m² or MW/m² for large values.
@@ -1888,7 +2225,9 @@ fn heat_flux(q: f64) -> String {
     }
 }
 
-/// The Thermal Results section: temperature range, peak heat flux and the heat balance.
+/// The Thermal Results section: temperature range, peak heat flux, heat balance (reporting the
+/// absolute residual without spurious relative-error alerts when net heat flow is negligible), and
+/// per-boundary net heat transfers when reported.
 fn thermal_results(
     out: &mut String,
     study: &FeaStudy,
@@ -1897,16 +2236,21 @@ fn thermal_results(
     bodies: &[(String, &WireMaterial)],
 ) {
     let balance = thermal.heat_balance_error_rel;
-    let (class, verdict) = if !balance.is_finite() || balance > 0.05 {
-        ("warn", "Heat balance error is above 5%: refine the mesh or check the thermal conditions")
+    let abs_residual =
+        thermal.heat_balance_abs_w.filter(|v| v.is_finite()).unwrap_or_else(|| (thermal.total_heat_in_w - thermal.total_heat_out_w).abs());
+    let (class, verdict) = if thermal.heat_flow_negligible {
+        ("ok", format!("No appreciable net heat flow (uniform temperature; absolute residual {} W)", fmt_sig(abs_residual)))
+    } else if !balance.is_finite() || balance > 0.05 {
+        ("warn", "Heat balance error is above 5%: refine the mesh or check the thermal conditions".to_owned())
     } else {
-        ("ok", "Heat in and heat out balance")
+        ("ok", "Heat in and heat out balance".to_owned())
     };
     let _ = writeln!(
         out,
-        "<div class=\"banner {class}\" id=\"thermal-summary\"><strong>Temperature {} to {}</strong> {verdict}.</div>",
+        "<div class=\"banner {class}\" id=\"thermal-summary\"><strong>Temperature {} to {}</strong> {}.</div>",
         celsius(thermal.min_temperature_c),
-        celsius(thermal.max_temperature_c)
+        celsius(thermal.max_temperature_c),
+        html_escape(&verdict)
     );
     out.push_str("<h2>Thermal Results</h2>\n<table id=\"thermal-results\">\n");
     row(out, "Minimum temperature", &celsius(thermal.min_temperature_c));
@@ -1914,7 +2258,14 @@ fn thermal_results(
     row(out, "Maximum heat flux", &heat_flux(thermal.max_heat_flux_w_m2));
     row(out, "Total heat in", &format!("{} W", fmt_sig(thermal.total_heat_in_w)));
     row(out, "Total heat out", &format!("{} W", fmt_sig(thermal.total_heat_out_w)));
-    row(out, "Heat balance error", &pct(balance));
+    if thermal.heat_flow_negligible {
+        row(out, "Heat balance residual", &format!("{} W (negligible net heat flow; relative error not applicable)", fmt_sig(abs_residual)));
+    } else {
+        row(out, "Heat balance error", &pct(balance));
+        if let Some(abs_w) = thermal.heat_balance_abs_w.filter(|v| v.is_finite()) {
+            row(out, "Heat balance residual (absolute)", &format!("{} W", fmt_sig(abs_w)));
+        }
+    }
     if let Some(t) = thermal.reference_temp_c {
         row(out, "Study reference temperature (fallback)", &celsius(t));
         if thermal.body_reference_temps_c.is_empty() {
@@ -1928,20 +2279,29 @@ fn thermal_results(
         }
     }
     if study.analysis.is_thermal() {
-        row(
-            out,
-            "Mesh",
-            &format!(
-                "{} nodes, {} elements ({}), {} DOFs",
-                sum.node_count,
-                sum.element_count,
-                if study.mesh.quadratic { "Tet10" } else { "Tet4" },
-                sum.dof_count
-            ),
-        );
+        row(out, "Mesh", &format!("{} nodes, {} elements ({}), {} DOFs", sum.node_count, sum.element_count, mesh_element_tag(study), sum.dof_count));
         row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     }
     out.push_str("</table>\n");
+    if !thermal.boundary_heat_flows.is_empty() {
+        out.push_str(
+            "<h3>Net heat transfer by boundary</h3>\n<table class=\"grid num\" id=\"boundary-heat-flows\">\
+             <tr><th>Boundary / Source</th><th>Net heat transfer</th><th>Direction</th></tr>\n",
+        );
+        for b in &thermal.boundary_heat_flows {
+            let dir = if !b.net_heat_w.is_finite() {
+                "—"
+            } else if b.net_heat_w > 1e-12 {
+                "Into solid (+)"
+            } else if b.net_heat_w < -1e-12 {
+                "Out of solid (−)"
+            } else {
+                "Negligible (~0)"
+            };
+            let _ = writeln!(out, "<tr><td>{}</td><td>{} W</td><td>{dir}</td></tr>", html_escape(&b.name), fmt_sig(b.net_heat_w));
+        }
+        out.push_str("</table>\n");
+    }
 }
 
 /// The static banner and Results table (von Mises, safety factor, equilibrium).
@@ -1982,7 +2342,16 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     }
 
     // Results.
-    out.push_str("<h2>Results</h2>\n<table>\n");
+    out.push_str("<h2>Results</h2>\n");
+    if input.convergence.is_some() {
+        out.push_str(
+            "<p class=\"sub\" id=\"headline-source\">Headline values below come from the <strong>Fine</strong> mesh convergence level.</p>\n",
+        );
+    }
+    out.push_str("<table>\n");
+    if input.convergence.is_some() {
+        row(out, "Headline mesh level", "Fine (mesh convergence study)");
+    }
     row(out, "Peak von Mises (nodal averaged)", &mpa(sum.max_von_mises_pa));
     if sum.surface_max_von_mises_pa > 0.0 {
         row(out, "Peak von Mises on the surface (nodal averaged)", &mpa(sum.surface_max_von_mises_pa));
@@ -2011,6 +2380,23 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     row(out, "Applied force", &vec3(sum.applied_force_n, "N"));
     row(out, "Reaction force", &vec3(sum.reaction_force_n, "N"));
     row(out, "Equilibrium error (relative)", &format!("{:.3e}", sum.equilibrium_error_rel));
+    if let Some(res_n) = sum.equilibrium_force_residual_n.filter(|v| v.is_finite()) {
+        let scale_note =
+            sum.equilibrium_force_scale_n.filter(|v| v.is_finite()).map_or_else(String::new, |s| format!(" (gross load scale {} N)", fmt_sig(s)));
+        row(out, "Force equilibrium residual", &format!("{} N{scale_note}", fmt_sig(res_n)));
+    }
+    if sum.moment_equilibrium_error_rel.is_some() || sum.moment_equilibrium_residual_n_m.is_some() {
+        let mut parts = Vec::new();
+        if let Some(rel) = sum.moment_equilibrium_error_rel.filter(|v| v.is_finite()) {
+            parts.push(format!("{rel:.3e} relative"));
+        }
+        if let Some(res) = sum.moment_equilibrium_residual_n_m.filter(|v| v.is_finite()) {
+            parts.push(format!("{} N·m residual", fmt_sig(res)));
+        }
+        if !parts.is_empty() {
+            row(out, "Moment equilibrium", &parts.join(" / "));
+        }
+    }
     row(out, "Strain energy", &format!("{} J", fmt_sig(sum.strain_energy_j)));
     row(
         out,
@@ -2019,7 +2405,7 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
             "{} nodes, {} elements ({}), {} DOFs, {} equations",
             sum.node_count,
             sum.element_count,
-            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
+            mesh_element_tag(study),
             sum.dof_count,
             sum.equation_count
         ),
@@ -2043,8 +2429,15 @@ fn face_ref_label(input: &HtmlReportInput<'_>, r: &fx_fea_types::WireFaceRef) ->
 fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
     let sum = &input.completed.summary;
     if !sum.body_summaries.is_empty() {
-        let structural = input.study.analysis.uses_structural();
+        let is_modal_or_buckle =
+            (sum.modal.is_some() || input.study.analysis.is_modal() || sum.buckling.is_some() || input.study.analysis.is_buckle())
+                && !input.study.analysis.is_harmonic()
+                && sum.harmonic.is_none();
+        // Modal and buckling studies compute normalized mode shapes, not per-body physical stress
+        // or displacement: omit those columns rather than printing misleading zeros.
+        let structural = input.study.analysis.uses_structural() && !is_modal_or_buckle;
         let temperatures = input.study.analysis.uses_thermal() || sum.body_summaries.iter().any(|b| b.max_temperature_c.is_some());
+        let sf_withheld = structural && safety_factor_withheld(input);
         out.push_str("<h2>Bodies</h2>\n");
         out.push_str("<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>");
         if temperatures {
@@ -2055,12 +2448,27 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
         }
         out.push_str("</tr>\n");
         for body in &sum.body_summaries {
-            let material = input
-                .body_materials
-                .iter()
-                .find(|(name, _, _)| *name == body.id)
-                .map_or_else(|| "—".to_owned(), |(_, m, from_cad)| if *from_cad { format!("{} (CAD)", m.name) } else { m.name.clone() });
-            let sf = body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(|| "—".to_owned(), fmt_sig);
+            let material = input.body_materials.iter().enumerate().find(|(_, (name, _, _))| *name == body.id).map_or_else(
+                || "—".to_owned(),
+                |(idx, (_, m, from_cad))| {
+                    if *from_cad {
+                        format!("{} (CAD)", m.name)
+                    } else if input.study.bodies.get(idx).is_some_and(|sb| sb.use_cad_material) {
+                        format!("{} (fallback)", m.name)
+                    } else {
+                        m.name.clone()
+                    }
+                },
+            );
+            let sf = if sf_withheld {
+                if body.min_safety_factor.is_some() || body.max_von_mises_pa > 0.0 {
+                    "WITHHELD (probable singularity)".to_owned()
+                } else {
+                    "—".to_owned()
+                }
+            } else {
+                body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(|| "—".to_owned(), fmt_sig)
+            };
             let _ = write!(
                 out,
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
@@ -2079,6 +2487,12 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
             out.push_str("</tr>\n");
         }
         out.push_str("</table>\n");
+        if sf_withheld {
+            out.push_str(
+                "<p class=\"sub\" id=\"body-sf-withheld-note\">Per-body safety factors are withheld because the mesh convergence study flagged a \
+                 probable stress singularity: resolve the singularity or verify part margins with a converged local check.</p>\n",
+            );
+        }
     }
     let ties = &input.study.ties;
     if !ties.is_empty() {
@@ -2110,36 +2524,59 @@ fn pct(ratio: f64) -> String {
 
 /// The modal banner, mass summary, natural-frequency table and frequency chart.
 fn modal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, modal: &WireModalSummary) {
+    let (min_filter, max_filter) = match &study.analysis {
+        WireAnalysisType::Modal { min_hz, max_hz, .. } => (min_hz.filter(|f| f.is_finite()), max_hz.filter(|f| f.is_finite())),
+        _ => (None, None),
+    };
     let elastic = modal.modes.iter().filter(|m| !m.is_rigid_body).count();
     let first_elastic = modal.modes.iter().find(|m| !m.is_rigid_body);
+    let headline_detail = match first_elastic {
+        None => " No elastic mode was found in the requested range.".to_owned(),
+        Some(m) => match (min_filter, max_filter) {
+            (Some(lo), Some(hi)) => format!(
+                " First mode in [{}, {} Hz]: {} Hz (mode {}; lower modes below {} Hz are excluded by the frequency filter).",
+                fmt_sig(lo),
+                fmt_sig(hi),
+                fmt_sig(m.frequency_hz),
+                m.mode_number,
+                fmt_sig(lo)
+            ),
+            (Some(lo), None) => format!(
+                " First mode in requested range (≥ {} Hz): {} Hz (mode {}; lower modes below {} Hz are excluded by the frequency filter).",
+                fmt_sig(lo),
+                fmt_sig(m.frequency_hz),
+                m.mode_number,
+                fmt_sig(lo)
+            ),
+            (None, Some(hi)) => {
+                format!(" First mode in requested range (≤ {} Hz): {} Hz (mode {}).", fmt_sig(hi), fmt_sig(m.frequency_hz), m.mode_number)
+            }
+            (None, None) => format!(" First elastic natural frequency: {} Hz (mode {}).", fmt_sig(m.frequency_hz), m.mode_number),
+        },
+    };
     let _ = writeln!(
         out,
         "<div class=\"banner ok\" id=\"modal-summary\"><strong>{} mode{} extracted</strong>{}</div>",
         modal.modes.len(),
         if modal.modes.len() == 1 { "" } else { "s" },
-        first_elastic.map_or_else(
-            || " No elastic mode was found in the requested range.".to_owned(),
-            |m| format!(" First elastic natural frequency: {} Hz (mode {}).", fmt_sig(m.frequency_hz), m.mode_number)
-        )
+        html_escape(&headline_detail)
     );
     out.push_str("<h2>Modal Analysis Results</h2>\n<table>\n");
+    match (min_filter, max_filter) {
+        (Some(lo), Some(hi)) => {
+            row(out, "Requested frequency range", &format!("[{}, {} Hz] (modes below {} Hz excluded)", fmt_sig(lo), fmt_sig(hi), fmt_sig(lo)))
+        }
+        (Some(lo), None) => row(out, "Requested frequency range", &format!("≥ {} Hz (lower modes excluded)", fmt_sig(lo))),
+        (None, Some(hi)) => row(out, "Requested frequency range", &format!("≤ {} Hz", fmt_sig(hi))),
+        (None, None) => {}
+    }
     row(out, "Total mass", &format!("{} kg", fmt_sig(modal.total_mass_kg)));
     let com = modal.center_of_mass_m;
     row(out, "Centre of mass", &vec3([com[0] * 1e3, com[1] * 1e3, com[2] * 1e3], "mm"));
     row(out, "Modes (elastic / rigid-body)", &format!("{elastic} / {}", modal.rigid_body_mode_count));
     let cum = modal.cumulative_mass_ratio;
     row(out, "Cumulative effective mass (X / Y / Z)", &format!("{} / {} / {}", pct(cum[0]), pct(cum[1]), pct(cum[2])));
-    row(
-        out,
-        "Mesh",
-        &format!(
-            "{} nodes, {} elements ({}), {} DOFs",
-            sum.node_count,
-            sum.element_count,
-            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
-            sum.dof_count
-        ),
-    );
+    row(out, "Mesh", &format!("{} nodes, {} elements ({}), {} DOFs", sum.node_count, sum.element_count, mesh_element_tag(study), sum.dof_count));
     row(out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
@@ -2155,10 +2592,22 @@ fn modal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireRes
         );
     }
     if cum.iter().any(|c| c.is_finite() && *c < 0.8) && elastic > 0 {
-        out.push_str(
-            "<p class=\"sub\">Less than 80% of the mass participates along at least one axis: extract more modes if the \
-             response along that axis matters.</p>\n",
-        );
+        if let Some(lo) = min_filter {
+            let _ = writeln!(
+                out,
+                "<p class=\"sub\" id=\"modal-participation-note\">Cumulative effective mass covers only the modes inside the requested \
+                 frequency window (≥ {} Hz): lower elastic and rigid-body modes below {} Hz are excluded by the frequency filter (for a \
+                 free-free model, translational mass participation sits in the excluded rigid-body modes). Clear or lower the minimum \
+                 frequency filter to inspect full modal mass participation.</p>",
+                html_escape(&fmt_sig(lo)),
+                html_escape(&fmt_sig(lo))
+            );
+        } else {
+            out.push_str(
+                "<p class=\"sub\">Less than 80% of the mass participates along at least one axis: extract more modes if the \
+                 response along that axis matters.</p>\n",
+            );
+        }
     }
 
     out.push_str("<h2>Natural Frequencies</h2>\n");
@@ -2247,17 +2696,7 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
     if let Some(below) = buckling.below_shift {
         row(out, "Load factors below the shift", &below.to_string());
     }
-    row(
-        out,
-        "Mesh",
-        &format!(
-            "{} nodes, {} elements ({}), {} DOFs",
-            sum.node_count,
-            sum.element_count,
-            if study.mesh.quadratic { "Tet10" } else { "Tet4" },
-            sum.dof_count
-        ),
-    );
+    row(out, "Mesh", &format!("{} nodes, {} elements ({}), {} DOFs", sum.node_count, sum.element_count, mesh_element_tag(study), sum.dof_count));
     row(out, "Mesh volume", &format!("{} mm³", fmt_sig(sum.mesh_volume_m3 * 1e9)));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
@@ -2385,7 +2824,15 @@ pub fn mode_frequency_svg(modes: &[WireModeInfo]) -> String {
 /// # Errors
 /// The file could not be written.
 pub fn write_html_report(input: &HtmlReportInput<'_>, path: &Path) -> Result<usize, String> {
-    let html = render_html_report(input);
+    write_html_report_with_meta(input, &ReportMeta::default(), path)
+}
+
+/// Render the report with optional [`ReportMeta`] and write it to `path`; returns bytes written.
+///
+/// # Errors
+/// The file could not be written.
+pub fn write_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMeta, path: &Path) -> Result<usize, String> {
+    let html = render_html_report_with_meta(input, meta);
     crate::exports::publish(None, Some(path), &input.study.id, &input.completed.staleness.solve_hash, "html", html.as_bytes())?;
     Ok(html.len())
 }
@@ -2516,7 +2963,13 @@ mod tests {
     }
 
     fn info() -> WireWorkerInfo {
-        WireWorkerInfo { protocol_version: 2, worker_version: "0.3.0".into(), worker_git_rev: "abc".into(), fieldcraft_rev: "def".into() }
+        WireWorkerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            worker_version: "0.3.0".into(),
+            worker_git_rev: "abc".into(),
+            fieldcraft_rev: "def".into(),
+            capabilities: Vec::new(),
+        }
     }
 
     #[test]
@@ -2729,7 +3182,7 @@ mod tests {
             "Eff. Mass X %",
             "Participation Z",
             "id=\"mode-frequency-chart\"",
-            "First elastic natural frequency: 812.5 Hz (mode 2)",
+            "First mode in requested range (≤ 5000 Hz): 812.5 Hz (mode 2).",
             "Modes requested",
             "5000 Hz",
             // Kept from the static report: diagnostics, warnings and reproducibility.
@@ -2862,6 +3315,9 @@ mod tests {
             heat_balance_error_rel: 0.02,
             reference_temp_c: reference,
             body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: None,
+            heat_flow_negligible: false,
+            boundary_heat_flows: Vec::new(),
         }
     }
 
@@ -3383,6 +3839,8 @@ mod tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            endurance_safety_factor: Some(0.8),
+            body_results: Vec::new(),
         });
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
@@ -3394,7 +3852,8 @@ mod tests {
             "250000 cycles",
             "Max Damage D",
             "<td>4</td>",
-            "Min Fatigue SF",
+            "Safety factor (at 1.0000e6 cycles)",
+            "Infinite-life endurance SF",
             "<td>0.8</td>",
             "banner warn\" id=\"fatigue-summary",
             "Shell t = 2 mm",
@@ -3545,6 +4004,9 @@ mod tests {
             peak_deceleration_g: 410.0,
             energy_balance_rel: 0.012,
             history: drop_history(),
+            launch_speed_m_s: Some(4.429),
+            observed_impact_speed_m_s: Some(4.43),
+            floor_contact_detected: true,
         });
         let info = info();
         let html = render_html_report(&input(&st, &done, None, &info));
@@ -3553,7 +4015,8 @@ mod tests {
             "<h2>Drop Test Results</h2>",
             "banner ok\" id=\"drop-summary\"",
             "Peak von Mises 180 MPa",
-            "4.43 m/s",
+            "Launch speed</th><td>4.429 m/s",
+            "Observed impact speed</th><td>4.43 m/s",
             "Duration</th><td>2 ms",
             "410 g",
             "3200 N",
@@ -3963,5 +4426,450 @@ mod tests {
         write_html_report(&input(&no_yield_st, &no_yield_done, None, &info), &path).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("— (no yield strength)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h1_withheld_singularity_suppresses_per_body_safety_factors() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireBodySummary};
+        let mut st = study();
+        st.bodies = vec![
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "LBracket".into(), occurrence_path: Vec::new() },
+                label: "LBracket".into(),
+                use_cad_material: false,
+                material: Some(st.material.clone()),
+                mesh: None,
+                shell: None,
+            },
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "TipBlock".into(), occurrence_path: Vec::new() },
+                label: "TipBlock".into(),
+                use_cad_material: false,
+                material: Some(WireMaterial { name: "Aluminum".into(), young_pa: 70e9, yield_pa: Some(150e6), ..st.material.clone() }),
+                mesh: None,
+                shell: None,
+            },
+        ];
+        let mut done = completed();
+        done.bodies = vec!["LBracket".into(), "TipBlock".into()];
+        done.summary.body_summaries = vec![
+            WireBodySummary {
+                id: "LBracket".into(),
+                node_count: 3730,
+                element_count: 2068,
+                max_displacement_m: 3.025e-4,
+                max_von_mises_pa: 266.1e6,
+                min_safety_factor: Some(0.9395),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            WireBodySummary {
+                id: "TipBlock".into(),
+                node_count: 1341,
+                element_count: 751,
+                max_displacement_m: 4.992e-4,
+                max_von_mises_pa: 55.18e6,
+                min_safety_factor: Some(2.7184),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        let mats = vec![("LBracket".to_owned(), st.material.clone(), false), ("TipBlock".to_owned(), st.bodies[1].material.clone().unwrap(), false)];
+        let conv = report(ConvergenceVerdict::ProbablySingular, true);
+        let info = info();
+        let html = render_html_report(&HtmlReportInput { body_materials: &mats, ..input(&st, &done, Some(&conv), &info) });
+        assert!(html.contains("WITHHELD (probable singularity)"), "body table must mark per-body SF withheld");
+        assert!(html.contains("id=\"body-sf-withheld-note\""));
+        assert!(!html.contains("<td>0.9395</td>"), "suspect part bare SF 0.9395 must not leak in body table");
+        assert!(!html.contains("<td>2.7184</td>"), "adjacent part bare SF 2.7184 must not leak while singular");
+    }
+
+    #[test]
+    fn h2_convergence_report_shows_fine_and_base_solve_hashes_and_effective_fine_sizes() {
+        let mut st = study();
+        st.mesh.target_size_m = Some(0.005);
+        st.mesh.local_sizes =
+            vec![WireLocalMeshSize { name: "ClampRef".into(), face_names: vec!["F1:-x".into()], face_refs: Vec::new(), target_size_m: 0.003 }];
+        let mut done = completed();
+        done.staleness.solve_hash = "fine-hash-6a3d6127".into();
+        done.summary.job_id = "fine-hash-6a3d6127".into();
+        let mut conv = report(ConvergenceVerdict::Converged, false);
+        conv.levels[0].target_size_m = 0.0075;
+        conv.levels[0].solve_hash = "coarse-hash-426d".into();
+        conv.levels[1].target_size_m = 0.005;
+        conv.levels[1].solve_hash = "base-med-hash-e221c5c8".into();
+        conv.levels[2].target_size_m = 0.00325;
+        conv.levels[2].solve_hash = "fine-hash-6a3d6127".into();
+        let info = info();
+        let html = render_html_report(&input(&st, &done, Some(&conv), &info));
+        for needle in [
+            "id=\"headline-source\"",
+            "Fine</strong> mesh convergence level",
+            "Headline mesh level</th><td>Fine (mesh convergence study)",
+            "Target element size (effective Fine mesh)</th><td>3.25 mm (base/Medium: 5 mm)",
+            "Local size “ClampRef”</th><td>1.95 mm (Fine; base 3 mm) on F1:-x",
+            "Headline solve level</th><td>Fine (mesh convergence study)",
+            "Solve hash (Fine headline)</th><td>fine-hash-6a3d6127",
+            "Base / Medium solve hash</th><td>base-med-hash-e221c5c8",
+        ] {
+            assert!(html.contains(needle), "H2 convergence report lacks `{needle}`");
+        }
+    }
+
+    #[test]
+    fn h3_filtered_modal_report_labels_range_omits_zero_body_stress_and_qualifies_participation() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireBodySummary};
+        let mut st = study();
+        st.analysis = WireAnalysisType::Modal { modes: 6, min_hz: Some(2000.0), max_hz: None };
+        st.bodies = vec![
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "PartA".into(), occurrence_path: Vec::new() },
+                label: "PartA".into(),
+                use_cad_material: false,
+                material: Some(st.material.clone()),
+                mesh: None,
+                shell: None,
+            },
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "PartB".into(), occurrence_path: Vec::new() },
+                label: "PartB".into(),
+                use_cad_material: false,
+                material: Some(WireMaterial { name: "Aluminum".into(), young_pa: 70e9, ..st.material.clone() }),
+                mesh: None,
+                shell: None,
+            },
+        ];
+        let mut done = modal_completed();
+        done.bodies = vec!["PartA".into(), "PartB".into()];
+        done.summary.body_summaries = vec![
+            WireBodySummary {
+                id: "PartA".into(),
+                node_count: 673,
+                element_count: 300,
+                max_displacement_m: 0.0,
+                max_von_mises_pa: 0.0,
+                min_safety_factor: None,
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            WireBodySummary {
+                id: "PartB".into(),
+                node_count: 728,
+                element_count: 323,
+                max_displacement_m: 0.0,
+                max_von_mises_pa: 0.0,
+                min_safety_factor: None,
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        if let Some(m) = done.summary.modal.as_mut() {
+            m.modes = vec![fx_fea_types::WireModeInfo {
+                mode_number: 1,
+                frequency_hz: 3619.4315,
+                eigenvalue: 5.17e8,
+                is_rigid_body: false,
+                participation: [0.0; 3],
+                effective_mass_kg: [0.0; 3],
+                effective_mass_ratio: [0.0; 3],
+                rotation_participation: [0.0; 3],
+                rotation_effective_mass: [0.0; 3],
+            }];
+            m.cumulative_mass_ratio = [0.0; 3];
+            m.rigid_body_mode_count = 0;
+        }
+        let mats = vec![("PartA".to_owned(), st.material.clone(), false), ("PartB".to_owned(), st.bodies[1].material.clone().unwrap(), false)];
+        let info = info();
+        let html = render_html_report(&HtmlReportInput { body_materials: &mats, ..input(&st, &done, None, &info) });
+        assert!(html.contains("First mode in requested range (≥ 2000 Hz): 3619.4315 Hz"), "filtered modal banner: {html}");
+        assert!(!html.contains("First elastic natural frequency"), "must not call filtered mode the lowest elastic natural frequency");
+        assert!(html.contains("id=\"modal-participation-note\"") && html.contains("excluded by the frequency filter"));
+        assert!(!html.contains("<th>Peak Stress</th>") && !html.contains("<td>0 MPa</td>") && !html.contains("<td>0 mm</td>"));
+
+        // Both min_hz and max_hz set -> range bracket notation.
+        st.analysis = WireAnalysisType::Modal { modes: 6, min_hz: Some(2000.0), max_hz: Some(5000.0) };
+        let html_band = render_html_report(&HtmlReportInput { body_materials: &mats, ..input(&st, &done, None, &info) });
+        assert!(html_band.contains("First mode in [2000, 5000 Hz]: 3619.4315 Hz"));
+    }
+
+    #[test]
+    fn h4_reports_two_material_assembly_by_body_and_shell_element_family() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireBodySummary, WireFaceRef, WireShellSection};
+        let info = info();
+
+        // 1. Two-material assembly with explicit overrides (study.use_cad_material == true,
+        //    body overrides set -> must NEVER print "Fallback: the CAD body has no material").
+        let mut st = study();
+        st.use_cad_material = true;
+        let alu = WireMaterial { name: "Aluminum".into(), young_pa: 70e9, yield_pa: Some(150e6), ..st.material.clone() };
+        st.bodies = vec![
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "LBracket".into(), occurrence_path: Vec::new() },
+                label: "LBracket".into(),
+                use_cad_material: false,
+                material: Some(st.material.clone()),
+                mesh: Some(WireMeshSettings { target_size_m: Some(0.004), ..WireMeshSettings::default() }),
+                shell: None,
+            },
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "TipBlock".into(), occurrence_path: Vec::new() },
+                label: "TipBlock".into(),
+                use_cad_material: false,
+                material: Some(alu.clone()),
+                mesh: None,
+                shell: None,
+            },
+        ];
+        st.constraints = vec![WireConstraint::Fixed {
+            name: "TopClamp".into(),
+            face_names: Vec::new(),
+            face_refs: vec![WireFaceRef { body: 0, face: "F2:+y".into() }],
+        }];
+        st.loads = vec![WireLoad::ForceOnFaces {
+            name: "TipLoad".into(),
+            face_names: Vec::new(),
+            face_refs: vec![WireFaceRef { body: 1, face: "F4:+x".into() }],
+            force_n: [0.0, -500.0, 0.0],
+        }];
+        st.mesh.local_sizes = vec![WireLocalMeshSize {
+            name: "CornerRef".into(),
+            face_names: Vec::new(),
+            face_refs: vec![WireFaceRef { body: 0, face: "F1:+y".into() }],
+            target_size_m: 0.003,
+        }];
+        let mut done = completed();
+        done.bodies = vec!["LBracket".into(), "TipBlock".into()];
+        done.summary.body_summaries = vec![
+            WireBodySummary {
+                id: "LBracket".into(),
+                node_count: 300,
+                element_count: 150,
+                max_displacement_m: 1e-4,
+                max_von_mises_pa: 100e6,
+                min_safety_factor: Some(2.5),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            WireBodySummary {
+                id: "TipBlock".into(),
+                node_count: 200,
+                element_count: 100,
+                max_displacement_m: 2e-4,
+                max_von_mises_pa: 50e6,
+                min_safety_factor: Some(3.0),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        let mats = vec![("LBracket".to_owned(), st.material.clone(), false), ("TipBlock".to_owned(), alu, false)];
+        let html = render_html_report(&HtmlReportInput { material_from_cad: false, body_materials: &mats, ..input(&st, &done, None, &info) });
+        assert!(!html.contains("Fallback: the CAD body has no material"), "explicit body overrides must never be labeled fallback");
+        assert!(!html.contains("face_refs ="), "face_refs must not dump raw JSON into Values column");
+        for needle in [
+            "id=\"material-table\"",
+            "<td>LBracket</td><td>Steel</td><td>Body override</td>",
+            "<td>TipBlock</td><td>Aluminum</td><td>Body override</td>",
+            "<td>LBracket :: F2:+y</td>",
+            "<td>TipBlock :: F4:+x</td>",
+            "Local size “CornerRef”</th><td>3 mm on LBracket :: F1:+y",
+            "Mesh override (LBracket)</th><td>target 4 mm, Quadratic (Tet10)",
+        ] {
+            assert!(html.contains(needle), "H4 assembly report lacks `{needle}`");
+        }
+
+        // 2. Shell study: must show Shell (Tri3) / DKT/MITC and NEVER "Tet10".
+        let mut sh = study();
+        sh.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.5 });
+        let sh_done = completed();
+        let sh_html = render_html_report(&input(&sh, &sh_done, None, &info));
+        assert!(sh_html.contains("elements (Shell (Tri3))"), "shell summary row must name Shell (Tri3)");
+        assert!(sh_html.contains("Element family</th><td>Thin-wall shell (DKT/MITC triangular shell, 6 DOF/node)"));
+        assert!(!sh_html.contains("Tet10"), "shell report must NEVER label shell elements as Tet10");
+    }
+
+    #[test]
+    fn h5_records_effective_curve_tolerance_relative_and_absolute() {
+        let (st, done, info) = (study(), completed(), info());
+        let rel01 = render_html_report_with_meta(
+            &input(&st, &done, None, &info),
+            &ReportMeta::with_curve_tolerance(solidcraft_exchange::Tolerance::Relative(0.01)),
+        );
+        let rel05 = render_html_report_with_meta(
+            &input(&st, &done, None, &info),
+            &ReportMeta::with_curve_tolerance(solidcraft_exchange::Tolerance::Relative(0.05)),
+        );
+        let abs05 = render_html_report_with_meta(
+            &input(&st, &done, None, &info),
+            &ReportMeta::with_curve_tolerance(solidcraft_exchange::Tolerance::Absolute(0.05)),
+        );
+        assert!(rel01.contains("Geometry curve tolerance</th><td>Relative 0.01</td>"));
+        assert!(rel05.contains("Geometry curve tolerance</th><td>Relative 0.05</td>"));
+        assert!(abs05.contains("Geometry curve tolerance</th><td>Absolute 0.05 mm</td>"));
+        assert_ne!(rel01, rel05);
+    }
+
+    #[test]
+    fn b1_drop_report_shows_active_velocity_inputs_and_handles_no_floor_contact() {
+        let info = info();
+        let mut st = study();
+        st.analysis = WireAnalysisType::DropTest {
+            drop_height_m: 1.0,
+            initial_velocity_m_s: [1.0, 0.0, 0.0],
+            velocity_mode: Some(WireDropVelocityMode::ReplaceDropHeight),
+            floor_normal: [0.0, 0.0, 1.0],
+            floor_offset_m: 0.0005,
+            floor_friction: 0.2,
+            duration_s: 0.002,
+            frames: 10,
+            dt_scale: 0.85,
+            nonlinear_geometry: true,
+        };
+        let mut done = completed();
+        done.summary.drop_test = Some(WireDropSummary {
+            impact_velocity_m_s: 1.001,
+            duration_s: 0.002,
+            increments: 400,
+            min_dt_s: 5e-6,
+            peak_von_mises_pa: 0.0,
+            peak_displacement_m: 0.002,
+            peak_contact_force_n: 0.0,
+            peak_deceleration_g: 0.0,
+            energy_balance_rel: 0.0,
+            history: Vec::new(),
+            launch_speed_m_s: Some(1.0),
+            observed_impact_speed_m_s: None,
+            floor_contact_detected: false,
+        });
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Replace drop height (explicit launch velocity only)",
+            "Launch velocity</th><td>(1, 0, 0) m/s",
+            "Drop height</th><td>Inactive (replaced by explicit launch velocity)",
+            "Launch speed</th><td>1 m/s",
+            "Observed impact speed</th><td>No floor contact during simulated interval",
+            "banner warn\" id=\"drop-summary\"",
+        ] {
+            assert!(html.contains(needle), "B1 no-contact replace-mode report lacks `{needle}`");
+        }
+        assert!(!html.contains("Drop height</th><td>1 m</td>"), "inactive drop height must not appear as active");
+    }
+
+    #[test]
+    fn b3_and_b5_fatigue_report_shows_design_life_endurance_and_per_body_breakdown() {
+        use fx_fea_types::{WireFatigueBodySummary, WireFatigueSummary, WireMeanStressCorrection};
+        let (st, mut done, info) = (study(), completed(), info());
+        done.summary.fatigue = Some(WireFatigueSummary {
+            load_ratio: 0.0,
+            mean_stress: WireMeanStressCorrection::Soderberg,
+            min_life_cycles: 149_448.0,
+            max_damage: 0.0669,
+            min_fatigue_sf: 1.35,
+            design_cycles: 10_000.0,
+            infinite_life: false,
+            endurance_safety_factor: Some(0.8),
+            body_results: vec![
+                WireFatigueBodySummary {
+                    body_name: "SteelBar".into(),
+                    max_von_mises_pa: 150e6,
+                    max_stress_amplitude_pa: 75e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 1.87,
+                    endurance_safety_factor: Some(1.87),
+                    yield_pa: Some(250e6),
+                    uts_pa: Some(400e6),
+                },
+                WireFatigueBodySummary {
+                    body_name: "SoftSpacer".into(),
+                    max_von_mises_pa: 1e3,
+                    max_stress_amplitude_pa: 500.0,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 999.0,
+                    endurance_safety_factor: Some(999.0),
+                    yield_pa: Some(30e6),
+                    uts_pa: Some(60e6),
+                },
+            ],
+        });
+        let html = render_html_report(&input(&st, &done, None, &info));
+        for needle in [
+            "Safety factor (at 10000 cycles)</th><td>1.35",
+            "Infinite-life endurance SF</th><td>0.8",
+            "id=\"fatigue-body-table\"",
+            "<td>SteelBar</td>",
+            "<td>250 MPa / 400 MPa</td>",
+            "<td>SoftSpacer</td>",
+            "<td>30 MPa / 60 MPa</td>",
+        ] {
+            assert!(html.contains(needle), "B3/B5 fatigue report lacks `{needle}`");
+        }
+    }
+
+    #[test]
+    fn b10_and_b13_thermal_report_handles_uniform_negligible_heat_and_boundary_heat_flows() {
+        use fx_fea_types::WireBoundaryHeatFlow;
+        let mut st = study();
+        st.analysis = WireAnalysisType::Thermal;
+        let info = info();
+
+        // 1. Uniform-temperature bar (35 °C on both ends, heat_flow_negligible = true):
+        //    no spurious "%" error and no mesh-refinement alert!
+        let mut uniform_done = completed();
+        uniform_done.summary.thermal = Some(WireThermalSummary {
+            min_temperature_c: 35.0,
+            max_temperature_c: 35.0,
+            max_heat_flux_w_m2: 1.8e-8,
+            total_heat_in_w: 2.47e-13,
+            total_heat_out_w: 1.16e-12,
+            heat_balance_error_rel: 0.0,
+            reference_temp_c: None,
+            body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(9.13e-13),
+            heat_flow_negligible: true,
+            boundary_heat_flows: vec![
+                WireBoundaryHeatFlow { name: "End-".into(), net_heat_w: 2.47e-13 },
+                WireBoundaryHeatFlow { name: "End+".into(), net_heat_w: -1.16e-12 },
+            ],
+        });
+        let uniform_html = render_html_report(&input(&st, &uniform_done, None, &info));
+        assert!(uniform_html.contains("banner ok\" id=\"thermal-summary\""));
+        assert!(uniform_html.contains("No appreciable net heat flow"));
+        assert!(uniform_html.contains("Heat balance residual</th><td>9.1300e-13 W (negligible net heat flow"));
+        assert!(!uniform_html.contains("Heat balance error is above 5%"), "uniform T must not emit mesh warning");
+        assert!(!uniform_html.contains("Heat balance error</th>"), "uniform T must not print a spurious % balance row");
+        assert!(uniform_html.contains("id=\"boundary-heat-flows\""));
+
+        // 2. 1 W gradient control (35 °C -> 15 °C, heat_flow_negligible = false):
+        //    shows net boundary flows + 0.0% balance.
+        let mut grad_done = completed();
+        grad_done.summary.thermal = Some(WireThermalSummary {
+            min_temperature_c: 15.0,
+            max_temperature_c: 35.0,
+            max_heat_flux_w_m2: 1e4,
+            total_heat_in_w: 1.0,
+            total_heat_out_w: 1.0,
+            heat_balance_error_rel: 1.13e-13,
+            reference_temp_c: None,
+            body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(1.13e-13),
+            heat_flow_negligible: false,
+            boundary_heat_flows: vec![
+                WireBoundaryHeatFlow { name: "End-".into(), net_heat_w: 1.0 },
+                WireBoundaryHeatFlow { name: "End+".into(), net_heat_w: -1.0 },
+            ],
+        });
+        let grad_html = render_html_report(&input(&st, &grad_done, None, &info));
+        for needle in [
+            "banner ok\" id=\"thermal-summary\"",
+            "Heat in and heat out balance",
+            "Heat balance error</th><td>0.0%",
+            "Heat balance residual (absolute)</th><td>1.1300e-13 W",
+            "id=\"boundary-heat-flows\"",
+            "<tr><td>End-</td><td>1 W</td><td>Into solid (+)</td></tr>",
+            "<tr><td>End+</td><td>-1 W</td><td>Out of solid (−)</td></tr>",
+        ] {
+            assert!(grad_html.contains(needle), "1 W control thermal report lacks `{needle}`");
+        }
     }
 }

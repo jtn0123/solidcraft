@@ -31,6 +31,12 @@ const NO_UNIT: [&str; 2] = ["", "none"];
 const MODAL_RETRY_STEP: u32 = 6;
 /// Hard cap on modal all-rigid retry iterations (covers stepping from 1 up to [`crate::MAX_MODAL_MODES`]).
 const MAX_MODAL_RETRIES: usize = (crate::MAX_MODAL_MODES as usize).div_ceil(MODAL_RETRY_STEP as usize);
+/// Relative difference above which a shell study's CAD solid mass and modeled shell mass emit a
+/// mismatch warning.
+const SHELL_MASS_MISMATCH_REL: f64 = 0.05;
+/// Prefix identifying per-point shell-vs-CAD mass mismatch warnings (used to avoid duplicating
+/// per-point numbers across a multi-point report summary).
+pub(crate) const SHELL_MASS_WARNING_PREFIX: &str = "CAD solid mass (";
 
 /// One user parameter a sweep may drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +171,146 @@ pub(crate) fn study_mass_kg(prepared: &PreparedStudy, summary: &WireResultSummar
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
+/// Whether `study` (or any body in a multi-body study) uses a thin-wall shell idealization.
+pub(crate) fn has_shell_idealization(study: &FeaStudy) -> bool {
+    study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some())
+}
+
+/// Modeled solver/shell mass (kg), distinct from CAD solid [`study_mass_kg`] when the structural
+/// model uses a thin-wall shell thickness or when a modal solve directly reports its assembled
+/// mass matrix total (`summary.modal.total_mass_kg`).
+///
+/// A static shell's mass is the worker's own: it reports the shell's volume as
+/// `mesh_volume_m3` (its shell mesh's area times the thickness), so this is that times the
+/// density, whatever faces it meshed (both skins of a wall, picked by mistake, count twice in the
+/// model as well, and the worker warns about that). `None` when the worker cannot have modeled
+/// a shell: no faces picked (the worker refuses that) or an assembly (shells are single-body only).
+pub(crate) fn study_modeled_mass_kg(study: &FeaStudy, prepared: &PreparedStudy, summary: &WireResultSummary) -> Option<f64> {
+    if let Some(modal_mass) = summary.modal.as_ref().map(|m| m.total_mass_kg).filter(|m| m.is_finite() && *m > 0.0) {
+        return Some(modal_mass);
+    }
+    if !has_shell_idealization(study) || study.is_multibody() || !prepared.rest.is_empty() {
+        return None;
+    }
+    let shell = study.shell.as_ref()?;
+    if !(shell.thickness_m.is_finite() && shell.thickness_m > 0.0) || shell.face_names.is_empty() {
+        return None;
+    }
+    let density = prepared.primary.material.density_kg_m3.filter(|d| d.is_finite() && *d > 0.0)?;
+    let volume = Some(summary.mesh_volume_m3).filter(|v| v.is_finite() && *v > 0.0)?;
+    let total = volume * density;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+/// Append `warning` to `warnings` if non-empty and not already present.
+pub(crate) fn push_unique_warning(warnings: &mut Vec<String>, warning: String) {
+    if !warning.is_empty() && !warnings.iter().any(|existing| existing == &warning) {
+        warnings.push(warning);
+    }
+}
+
+/// Whether a completed solve relied on provisional assumptions (fallback material, inferred face
+/// bindings, or unsettled / indicative CFD airflow) rather than fully verified inputs.
+pub(crate) fn is_provisional_solve(prepared: &PreparedStudy, completed: &CompletedSolve) -> bool {
+    let fallback_material = prepared.bodies().any(|b| b.material_fallback)
+        || completed.summary.warnings.iter().any(|w| w.contains("has no CAD material") || w.contains("solved with the fallback"));
+    let inferred_faces = !prepared.inferred_face_warnings.is_empty() || !completed.inferred_face_warnings.is_empty();
+    let unsettled_cfd = completed.summary.cfd.as_ref().is_some_and(|c| !c.steady_converged || c.solid_temperature_indicative());
+    fallback_material || inferred_faces || unsettled_cfd
+}
+
+/// Relative mismatch between CAD solid mass and modeled shell mass when a shell idealization is
+/// active and the two masses differ by more than [`SHELL_MASS_MISMATCH_REL`].
+pub(crate) fn shell_mass_mismatch_rel(study: &FeaStudy, cad_mass: Option<f64>, modeled_mass: Option<f64>) -> Option<f64> {
+    if !has_shell_idealization(study) {
+        return None;
+    }
+    let (Some(cad), Some(modeled)) = (cad_mass, modeled_mass) else {
+        return None;
+    };
+    if !cad.is_finite() || !modeled.is_finite() || cad <= 0.0 || modeled <= 0.0 {
+        return None;
+    }
+    let rel = (cad - modeled).abs() / cad.max(modeled);
+    (rel.is_finite() && rel > SHELL_MASS_MISMATCH_REL).then_some(rel)
+}
+
+/// Collect body-specific fallback-material, inferred-face, solver, unsettled-airflow, and
+/// shell-vs-CAD mass mismatch warnings for a solved design point.
+pub(crate) fn collect_point_warnings(
+    study: &FeaStudy,
+    prepared: &PreparedStudy,
+    completed: &CompletedSolve,
+    cad_mass: Option<f64>,
+    modeled_mass: Option<f64>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for w in crate::fallback_material_warnings(prepared.bodies()) {
+        push_unique_warning(&mut warnings, w);
+    }
+    for w in prepared.inferred_face_warnings.iter().chain(completed.inferred_face_warnings.iter()) {
+        push_unique_warning(&mut warnings, w.clone());
+    }
+    for w in &completed.summary.warnings {
+        push_unique_warning(&mut warnings, w.clone());
+    }
+    if completed.summary.cfd.as_ref().is_some_and(|c| !c.steady_converged) {
+        let already_noted = warnings.iter().any(|w| {
+            let lower = w.to_ascii_lowercase();
+            lower.contains("not converged") || lower.contains("steady") || lower.contains("unsettled")
+        });
+        if !already_noted {
+            push_unique_warning(&mut warnings, "CFD airflow did not reach a steady state (unsettled flow)".to_owned());
+        }
+    }
+    if let (Some(cad), Some(modeled), Some(rel)) = (cad_mass, modeled_mass, shell_mass_mismatch_rel(study, cad_mass, modeled_mass)) {
+        push_unique_warning(
+            &mut warnings,
+            format!(
+                "{SHELL_MASS_WARNING_PREFIX}{cad:.4} kg) differs from fixed-thickness shell modeled mass ({modeled:.4} kg) by {:.1}%: `mass_kg` tracks CAD solid volume while the solver uses the shell section's fixed thickness (sweeping or optimizing a thickness parameter changes CAD solid mass without changing shell thickness)",
+                rel * 100.0
+            ),
+        );
+    }
+    warnings
+}
+
+/// Aggregate warnings across all sweep points into a report-level list, deduplicating verbatim
+/// warnings and collapsing varying per-point shell-mass numbers into one clear summary notice.
+pub(crate) fn aggregate_sweep_warnings(study: &FeaStudy, points: &[SweepPoint]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut shell_warnings: Vec<&str> = Vec::new();
+    let mut max_shell_rel = 0.0_f64;
+    for pt in points {
+        if let Some(rel) = shell_mass_mismatch_rel(study, pt.mass_kg, pt.modeled_mass_kg) {
+            max_shell_rel = max_shell_rel.max(rel);
+        }
+        for w in &pt.warnings {
+            if w.starts_with(SHELL_MASS_WARNING_PREFIX) {
+                if !shell_warnings.contains(&w.as_str()) {
+                    shell_warnings.push(w.as_str());
+                }
+            } else {
+                push_unique_warning(&mut warnings, w.clone());
+            }
+        }
+    }
+    if shell_warnings.len() == 1 {
+        if let Some(only) = shell_warnings.first() {
+            push_unique_warning(&mut warnings, (*only).to_owned());
+        }
+    } else if shell_warnings.len() > 1 {
+        push_unique_warning(
+            &mut warnings,
+            format!(
+                "Shell study: CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% across swept points; sweeping a wall-thickness parameter changes CAD solid mass without changing the shell section's fixed thickness",
+                max_shell_rel * 100.0
+            ),
+        );
+    }
+    warnings
+}
+
 /// A finite metric, else none.
 fn finite(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
@@ -278,11 +424,13 @@ pub(crate) fn solve_for_metrics(
     Ok((solve_study, prepared, completed))
 }
 
-/// Fill `point`'s headline metrics from a completed solve of `study`.
+/// Fill `point`'s headline metrics, warnings, modeled mass, and provisional flag from a completed
+/// solve of `study`.
 pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedStudy, completed: &CompletedSolve) {
     let summary = &completed.summary;
     point.solve_hash = Some(completed.staleness.solve_hash.clone());
     point.mass_kg = study_mass_kg(prepared, summary);
+    point.modeled_mass_kg = study_modeled_mass_kg(study, prepared, summary);
     match study.analysis {
         WireAnalysisType::Static
         | WireAnalysisType::ThermalStress { .. }
@@ -339,6 +487,8 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         point.min_safety_factor = None;
         point.error = Some(why);
     }
+    point.warnings = collect_point_warnings(study, prepared, completed, point.mass_kg, point.modeled_mass_kg);
+    point.provisional_feasibility = point.error.is_none() && is_provisional_solve(prepared, completed);
 }
 
 /// Why a nonlinear static result is not comparable with results at the requested load: the
@@ -442,12 +592,16 @@ fn run_plan(
         }
         points.push(point);
     }
+    let warnings = aggregate_sweep_warnings(&plan.study, &points);
+    let provisional_feasibility = points.iter().any(|p| p.provisional_feasibility);
     Ok(SweepReport {
         study_id: plan.study.id,
         parameter: plan.parameter.name,
         unit: plan.parameter.unit,
         original_expression: plan.parameter.expression,
         points,
+        warnings,
+        provisional_feasibility,
     })
 }
 
@@ -1146,5 +1300,229 @@ mod tests {
         .unwrap();
         assert_eq!(asked, vec![6]);
         assert_eq!(unfiltered_first_freq_hz(&solved_study, &completed.summary), None);
+    }
+
+    #[test]
+    fn b6_fallback_steel_inferred_faces_and_unsettled_cfd_propagate_warnings_and_provisional_flag() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar"})).unwrap();
+        let study = plan(&s.doc, "bar", "len").unwrap().study;
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &study, default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let mut primary = bodies.remove(0);
+        primary.material.density_kg_m3 = Some(7850.0);
+        // Simulate a body with no CAD material that fell back to Structural Steel.
+        primary.material_fallback = true;
+        let prepared = PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+        let staleness = prepared.staleness(&study);
+        let make_completed = |sum: WireResultSummary, inferred: Vec<String>| CompletedSolve {
+            volume_field: None,
+            study_id: "bar".into(),
+            body: "Bar".into(),
+            bodies: vec!["Bar".into()],
+            cached: false,
+            staleness: staleness.clone(),
+            inferred_face_warnings: inferred,
+            summary: sum,
+            surface_field: None,
+        };
+
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &study, &prepared, &make_completed(summary(), Vec::new()));
+        assert!(pt.provisional_feasibility, "fallback-steel sweep point must be marked provisional");
+        assert!(
+            pt.warnings.iter().any(|w| w.contains("Body `Bar`") && w.contains("fallback")),
+            "expected body-specific fallback warning, got {:?}",
+            pt.warnings
+        );
+        let agg = aggregate_sweep_warnings(&study, std::slice::from_ref(&pt));
+        assert!(agg.iter().any(|w| w.contains("Body `Bar`") && w.contains("fallback")), "{agg:?}");
+
+        // Explicit verified material (not fallback), no inferred faces, settled solve -> not provisional.
+        let mut verified_prepared = prepared;
+        verified_prepared.primary.material_fallback = false;
+        let mut verified_pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut verified_pt, &study, &verified_prepared, &make_completed(summary(), Vec::new()));
+        assert!(!verified_pt.provisional_feasibility);
+        assert!(verified_pt.warnings.is_empty(), "{:?}", verified_pt.warnings);
+
+        // Inferred face warning marks point provisional and propagates warning.
+        let mut inf_pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut inf_pt, &study, &verified_prepared, &make_completed(summary(), vec!["Pull: inferred face F1:+x".into()]));
+        assert!(inf_pt.provisional_feasibility);
+        assert!(inf_pt.warnings.iter().any(|w| w.contains("inferred face")), "{:?}", inf_pt.warnings);
+
+        // Unsettled CFD airflow marks point provisional and emits an unsettled-flow warning even if
+        // the worker omitted a warning string.
+        let mut cfd_study = study.clone();
+        cfd_study.analysis = WireAnalysisType::cfd_default();
+        let mut cfd_sum = summary();
+        cfd_sum.cfd = serde_json::from_value(json!({
+            "mode": "external", "grid_dims": [10, 10, 10], "cell_size_m": 0.005, "fluid_cells": 900,
+            "steps_run": 1000, "steady_converged": false, "max_velocity_m_s": 1.2,
+            "mean_inlet_pressure_pa": 1.0, "mean_outlet_pressure_pa": 0.0, "pressure_drop_pa": 1.0,
+            "drag_force_n": 0.1, "lift_force_n": 0.0, "total_force_n": [0.1, 0.0, 0.0], "reynolds_number": 500.0
+        }))
+        .unwrap();
+        let mut cfd_pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut cfd_pt, &cfd_study, &verified_prepared, &make_completed(cfd_sum, Vec::new()));
+        assert!(cfd_pt.provisional_feasibility);
+        assert!(cfd_pt.warnings.iter().any(|w| w.to_ascii_lowercase().contains("steady")), "{:?}", cfd_pt.warnings);
+    }
+
+    #[test]
+    fn c3_shell_sweep_distinguishes_cad_solid_mass_from_modeled_shell_mass_and_warns() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar"})).unwrap();
+        let mut study = plan(&s.doc, "bar", "len").unwrap().study;
+        // 100 × 10 × 10 mm solid bar (CAD mass 78.5 g) with 2 mm shell on top face (modeled mass 15.7 g).
+        study.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.5 });
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &study, default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let mut primary = bodies.remove(0);
+        primary.material.density_kg_m3 = Some(7850.0);
+        primary.material_fallback = false;
+        let prepared = PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+        let make_completed = |sum: WireResultSummary| CompletedSolve {
+            volume_field: None,
+            study_id: "bar".into(),
+            body: "Bar".into(),
+            bodies: vec!["Bar".into()],
+            cached: false,
+            staleness: prepared.staleness(&study),
+            inferred_face_warnings: Vec::new(),
+            summary: sum,
+            surface_field: None,
+        };
+
+        // 1. Static shell study (no modal block): modeled_mass_kg comes from shell face area × thickness × density.
+        let mut static_sum = summary();
+        static_sum.mesh_volume_m3 = 2.0e-6;
+        let mut pt1 = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt1, &study, &prepared, &make_completed(static_sum));
+        assert!((pt1.mass_kg.unwrap() - 0.0785).abs() < 1e-6, "CAD solid mass: {:?}", pt1.mass_kg);
+        assert!((pt1.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6, "modeled shell mass: {:?}", pt1.modeled_mass_kg);
+        assert!(
+            pt1.warnings.iter().any(|w| w.contains("CAD solid mass") && w.contains("fixed-thickness shell")),
+            "expected shell mass mismatch warning, got {:?}",
+            pt1.warnings
+        );
+        assert!(!pt1.provisional_feasibility, "shell mismatch warns without marking verified material provisional");
+
+        // 2. Modal shell study: modeled_mass_kg uses summary.modal.total_mass_kg directly.
+        let mut modal_study = study.clone();
+        modal_study.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        let mut modal_sum = summary();
+        modal_sum.modal = serde_json::from_value(json!({
+            "total_mass_kg": 0.0157, "total_mass_axis_kg": [0.0157, 0.0157, 0.0157],
+            "center_of_mass_m": [0.05, 0.005, 0.01], "cumulative_mass_ratio": [0.9, 0.9, 0.9],
+            "rigid_body_mode_count": 0, "modes": [{
+                "mode_number": 1, "frequency_hz": 164.17, "eigenvalue": 1.06e6, "is_rigid_body": false,
+                "participation": [0.0, 0.0, 0.1], "effective_mass_kg": [0.0, 0.0, 0.01],
+                "effective_mass_ratio": [0.0, 0.0, 0.6]
+            }]
+        }))
+        .unwrap();
+        let mut pt2 = SweepPoint::new(110.0, "110 mm");
+        record_metrics(&mut pt2, &modal_study, &prepared, &make_completed(modal_sum));
+        assert!((pt2.mass_kg.unwrap() - 0.0785).abs() < 1e-6);
+        assert!((pt2.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
+        assert!(pt2.warnings.iter().any(|w| w.contains("fixed-thickness shell")));
+
+        // Aggregating two points with different CAD masses collapses into a single summary warning.
+        let mut pt3 = pt2.clone();
+        pt3.mass_kg = Some(0.1256);
+        pt3.warnings = collect_point_warnings(&modal_study, &prepared, &make_completed(summary()), pt3.mass_kg, pt3.modeled_mass_kg);
+        let agg = aggregate_sweep_warnings(&modal_study, &[pt2, pt3]);
+        assert_eq!(agg.len(), 1, "multiple differing per-point shell warnings should collapse cleanly: {agg:?}");
+        assert!(agg[0].contains("fixed-thickness shell") && agg[0].contains("modeled_mass_kg"), "{agg:?}");
+    }
+
+    /// C3: a static shell's modeled mass is the shell volume the worker reports (its shell mesh's
+    /// area times the thickness) times the density, never a guess from the picked CAD faces: a
+    /// shell with no faces picked has none (the worker refuses it), so no mass-mismatch warning,
+    /// and both skins of a wall count twice exactly as they do in the worker's model.
+    #[test]
+    fn c3_shell_modeled_mass_is_the_workers_shell_volume_not_a_face_guess() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar"})).unwrap();
+        let mut study = plan(&s.doc, "bar", "len").unwrap().study;
+        study.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.5 });
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &study, default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let mut primary = bodies.remove(0);
+        primary.material.density_kg_m3 = Some(7850.0);
+        primary.material_fallback = false;
+        let prepared = PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+        let completed = |study: &FeaStudy, sum: WireResultSummary| CompletedSolve {
+            volume_field: None,
+            study_id: "bar".into(),
+            body: "Bar".into(),
+            bodies: vec!["Bar".into()],
+            cached: false,
+            staleness: prepared.staleness(study),
+            inferred_face_warnings: Vec::new(),
+            summary: sum,
+            surface_field: None,
+        };
+
+        // No faces picked: the worker refuses the shell, so there is no modeled mass to compare.
+        // The 100 × 10 × 10 mm bar's whole skin (4200 mm² × 2 mm × 7850 kg/m³ ≈ 66 g) is not it.
+        let mut no_faces = study.clone();
+        no_faces.shell = Some(fx_fea_types::WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+        let mut sum = summary();
+        sum.mesh_volume_m3 = 8.4e-6;
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &no_faces, &prepared, &completed(&no_faces, sum));
+        assert_eq!(pt.modeled_mass_kg, None);
+        assert!(pt.warnings.iter().all(|w| !w.contains("fixed-thickness shell")), "{:?}", pt.warnings);
+
+        // Both skins of the bar's top/bottom wall: the worker meshes both (2 × 1000 mm² × 2 mm)
+        // and warns the wall counts twice; the modeled mass is that model's, 31.4 g.
+        let mut both = study.clone();
+        both.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into(), "F1:-z".into()], thickness_m: 0.002, offset: 0.5 });
+        let mut sum = summary();
+        sum.mesh_volume_m3 = 4.0e-6;
+        let skins = "Shell faces F1:+z and F1:-z face each other 10.000 mm apart, about one wall thickness: if they are the two skins of one wall, keep only one of them, or the wall counts twice and comes out too stiff";
+        sum.warnings.push(skins.into());
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &both, &prepared, &completed(&both, sum));
+        assert!((pt.modeled_mass_kg.unwrap() - 0.0314).abs() < 1e-9, "{:?}", pt.modeled_mass_kg);
+        assert!(pt.warnings.iter().any(|w| w == skins), "{:?}", pt.warnings);
+
+        // The worker's own shell volume, not the picked faces' CAD area: a refined curved wall's
+        // mesh area differs from the CAD area, and the model is the mesh.
+        let mut sum = summary();
+        sum.mesh_volume_m3 = 1.9e-6;
+        assert!((study_modeled_mass_kg(&study, &prepared, &sum).unwrap() - 1.9e-6 * 7850.0).abs() < 1e-12);
+        // A summary with no shell volume gives no modeled mass rather than a made-up one.
+        sum.mesh_volume_m3 = 0.0;
+        assert_eq!(study_modeled_mass_kg(&study, &prepared, &sum), None);
+        sum.mesh_volume_m3 = f64::NAN;
+        assert_eq!(study_modeled_mass_kg(&study, &prepared, &sum), None);
     }
 }

@@ -173,6 +173,14 @@ impl FeaExportJob {
     }
 }
 
+/// Extract the solved Heaviside projection sharpness `β` carried by a topology optimization
+/// summary so crisp STL export inverts the projection using the actual solved sharpness (B4).
+#[cfg(any(test, not(target_arch = "wasm32")))]
+#[must_use]
+pub(crate) fn stl_projection_beta(completed: &CompletedSolve) -> Option<f64> {
+    completed.summary.topology.as_ref().and_then(|t| t.projection_beta).filter(|b| b.is_finite() && *b > 0.0)
+}
+
 fn run_export(task: ExportTask) -> ExportOutcome {
     match task {
         ExportTask::Vtu { completed, selected_frame, cache_dir } => {
@@ -191,15 +199,16 @@ fn run_export(task: ExportTask) -> ExportOutcome {
         }
         ExportTask::VtuSeries { completed, cache_dir } => {
             let field = completed.surface_field.as_ref().ok_or_else(|| "These results carry no surface field to export".to_owned())?;
-            let frames = fx_engine_fea::export_vtu::surface_series_texts(field)?;
-            let timesteps = fx_engine_fea::export_vtu::series_timesteps(field);
-            let published = fx_engine_fea::exports::publish_series(
+            // Stream one frame at a time, like the `sim.export` command, so a long animation never
+            // holds every expanded frame in memory at once (G1). The panel's export job has no
+            // cancel control, so there is no cancel handle to pass.
+            let published = fx_engine_fea::export_vtu::publish_surface_vtu_series(
+                field,
                 cache_dir.as_deref(),
                 None,
                 &completed.study_id,
                 &completed.staleness.solve_hash,
-                &frames,
-                &timesteps,
+                None,
             )?;
             Ok(ExportCompletion { kind: ExportKind::VtuSeries, path: published.pvd, triangle_count: None, threshold: None })
         }
@@ -209,7 +218,9 @@ fn run_export(task: ExportTask) -> ExportOutcome {
                 .volume_field
                 .as_deref()
                 .ok_or_else(|| "These results carry no volume field to sculpt (solve the study again)".to_owned())?;
-            let (bytes, triangle_count) = fx_engine_fea::export_iso::topology_stl_bytes(vol, threshold, &completed.study_id)?;
+            let projection_beta = stl_projection_beta(&completed);
+            let (bytes, triangle_count) =
+                fx_engine_fea::export_iso::topology_stl_bytes_with_beta(vol, threshold, &completed.study_id, projection_beta)?;
             let path =
                 fx_engine_fea::exports::publish(cache_dir.as_deref(), None, &completed.study_id, &completed.staleness.solve_hash, "stl", &bytes)?;
             Ok(ExportCompletion { kind: ExportKind::Stl, path, triangle_count: Some(triangle_count), threshold: Some(threshold) })
@@ -234,5 +245,98 @@ fn run_export(task: ExportTask) -> ExportOutcome {
                 fx_engine_fea::exports::publish(cache_dir.as_deref(), None, &study.id, &completed.staleness.solve_hash, "html", html.as_bytes())?;
             Ok(ExportCompletion { kind: ExportKind::Html, path, triangle_count: None, threshold: None })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stl_projection_beta_reads_positive_finite_solved_sharpness() {
+        let mut completed = crate::tests_support::sample_completed_topology("topo", "Bar");
+        assert_eq!(stl_projection_beta(&completed), Some(64.0));
+        if let Some(topo) = completed.summary.topology.as_mut() {
+            topo.projection_beta = Some(1.0);
+        }
+        assert_eq!(stl_projection_beta(&completed), Some(1.0));
+        for bad in [None, Some(0.0), Some(-2.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            if let Some(topo) = completed.summary.topology.as_mut() {
+                topo.projection_beta = bad;
+            }
+            assert_eq!(stl_projection_beta(&completed), None, "{bad:?}");
+        }
+        completed.summary.topology = None;
+        assert_eq!(stl_projection_beta(&completed), None);
+    }
+
+    /// G1: the panel's all-frames export streams through the same publisher as the `sim.export`
+    /// command, so both write the same files, and each frame is byte for byte the single-frame
+    /// `.vtu` text the panel used to build in memory for every frame at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn panel_all_frames_export_writes_the_command_paths_files() {
+        let mut completed = crate::tests_support::sample_completed_solve("series-g1", "Bar");
+        let field = crate::tests_support::sample_drop_field();
+        assert!(field.frames.len() > 1, "a multi-frame field");
+        completed.surface_field = Some(field.clone());
+        let root = std::env::temp_dir().join(format!("fx-ui-series-g1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (panel_cache, command_cache) = (root.join("panel"), root.join("command"));
+
+        let panel =
+            run_export(ExportTask::VtuSeries { completed: Arc::new(completed.clone()), cache_dir: panel_cache.to_str().map(str::to_owned) }).unwrap();
+        assert_eq!(panel.kind, ExportKind::VtuSeries);
+        let command = fx_engine_fea::export_vtu::publish_surface_vtu_series(
+            &field,
+            command_cache.to_str(),
+            None,
+            &completed.study_id,
+            &completed.staleness.solve_hash,
+            None,
+        )
+        .unwrap();
+
+        let listing = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let (panel_dir, command_dir) = (panel.path.parent().unwrap(), command.pvd.parent().unwrap());
+        let names = listing(panel_dir);
+        assert_eq!(names, listing(command_dir), "same file names");
+        assert_eq!(names.len(), field.frames.len() + 1, "one .vtu per frame plus the .pvd: {names:?}");
+        for name in &names {
+            assert_eq!(std::fs::read(panel_dir.join(name)).unwrap(), std::fs::read(command_dir.join(name)).unwrap(), "{name}");
+        }
+        let stem = panel.path.file_stem().unwrap().to_string_lossy().into_owned();
+        for k in 0..field.frames.len() {
+            let expected = fx_engine_fea::export_vtu::surface_vtu_string_frame(&field, fx_engine_fea::export_vtu::VtuFrame::Single(k)).unwrap();
+            let written = std::fs::read_to_string(panel_dir.join(format!("{stem}_{k:04}.vtu"))).unwrap();
+            assert_eq!(written, expected, "frame {k}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stl_export_job_uses_solved_projection_beta_for_short_crisp_runs() {
+        let mut completed = crate::tests_support::sample_completed_topology("topo-b4", "Bar");
+        if let Some(topo) = completed.summary.topology.as_mut() {
+            // Short 1-iteration crisp run finished at beta = 1.0 (not beta = 64.0).
+            topo.projection_beta = Some(1.0);
+        }
+        // Filtered densities peaking at 0.55: under beta = 1.0, H_1(0.55) < 0.70 (empty solid at
+        // threshold 0.70!), whereas using hardcoded beta = 64 would invert 0.70 down to ~0.5066
+        // and spuriously export triangles.
+        completed.volume_field = Some(Arc::new(fx_fea_types::WireVolumeField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]],
+            displacements_m: vec![[0.0; 3]; 4],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![fx_fea_types::WireVolumeScalar { name: fx_fea_types::FIELD_DENSITY_FILTERED.into(), values: vec![0.45, 0.55, 0.52, 0.50] }],
+        }));
+        let err = run_export(ExportTask::Stl { completed: Arc::new(completed), threshold: 0.70, cache_dir: None })
+            .expect_err("short crisp run at beta=1 must produce no solid above threshold 0.70");
+        assert!(err.contains("no part of the mesh is solid"), "unexpected error: {err}");
     }
 }

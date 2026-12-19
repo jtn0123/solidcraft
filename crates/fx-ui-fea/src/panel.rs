@@ -1,13 +1,16 @@
 //! Floating Simulation (FEA) workspace card rendered through `solidcraft_ui_kit::Container`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, FeaStudyBody, WireAnalysisType, WireBucklingSummary, WireConstraint, WireContact, WireError,
-    WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality, WireMeshSettings, WireModalSummary,
-    WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion, default_reference_temp_c,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, FeaStudyBody, WireAnalysisType, WireBucklingSummary, WireConstraint, WireContact,
+    WireDropVelocityMode, WireError, WireErrorCode, WireFaceRef, WireIncrementPoint, WireLoad, WireLocalMeshSize, WireMaterial, WireMeshQuality,
+    WireMeshSettings, WireModalSummary, WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion,
+    default_reference_temp_c,
 };
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
 use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode, WireSymmetryAxis};
@@ -983,6 +986,80 @@ fn describe_load_in(l: &WireLoad, labels: &[String]) -> String {
     }
 }
 
+/// Per-`(study_id, control_id)` draft values held across frames while dragging deferred-commit
+/// numeric controls (stored on [`State::drag_drafts`]).
+type DragDrafts = BTreeMap<(String, String), f64>;
+
+/// Run a deferred-commit numeric widget (`DragValue` or slider) backed by `drafts` keyed by
+/// `(study_id, control_id)`.
+///
+/// While dragging, stores the live dragged value in `drafts` and feeds it back on every frame so
+/// the widget never reverts to the unmodified `saved` value on release; on release (`drag_stopped`),
+/// focus loss with a pending draft, or a non-drag change (e.g. typed Enter), commits the final
+/// finite value once if it differs from `saved` and clears the draft entry. Pressing Escape
+/// discards the draft.
+fn deferred_number_edit(
+    drafts: &mut DragDrafts,
+    study_id: &str,
+    control_id: &str,
+    saved: f64,
+    ui: &mut egui::Ui,
+    widget: impl FnOnce(&mut egui::Ui, &mut f64) -> egui::Response,
+) -> Option<f64> {
+    let existing = if drafts.is_empty() { None } else { drafts.get(&(study_id.to_owned(), control_id.to_owned())).copied() };
+    let had_draft = existing.is_some();
+    let mut current = existing.filter(|v| v.is_finite()).unwrap_or(saved);
+    let resp = widget(ui, &mut current);
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if had_draft {
+            drafts.remove(&(study_id.to_owned(), control_id.to_owned()));
+        }
+        return None;
+    }
+    if resp.dragged() {
+        if current.is_finite() {
+            drafts.insert((study_id.to_owned(), control_id.to_owned()), current);
+        }
+        return None;
+    }
+    if resp.drag_stopped() {
+        let removed = if had_draft { drafts.remove(&(study_id.to_owned(), control_id.to_owned())) } else { None };
+        let final_val = if current.is_finite() { current } else { removed.unwrap_or(saved) };
+        return (final_val.is_finite() && final_val != saved).then_some(final_val);
+    }
+    if resp.changed() {
+        if had_draft {
+            drafts.remove(&(study_id.to_owned(), control_id.to_owned()));
+        }
+        return (current.is_finite() && current != saved).then_some(current);
+    }
+    if had_draft && (resp.lost_focus() || (!resp.has_focus() && !ui.input(|i| i.pointer.any_down()))) {
+        let final_val = drafts.remove(&(study_id.to_owned(), control_id.to_owned())).unwrap_or(current);
+        return (final_val.is_finite() && final_val != saved).then_some(final_val);
+    }
+    None
+}
+
+/// Deferred-commit integer `DragValue` backed by [`deferred_number_edit`].
+fn deferred_u32_edit(
+    drafts: &mut DragDrafts,
+    study_id: &str,
+    control_id: &str,
+    saved: u32,
+    range: std::ops::RangeInclusive<u32>,
+    speed: f64,
+    ui: &mut egui::Ui,
+) -> Option<u32> {
+    let v = deferred_number_edit(drafts, study_id, control_id, f64::from(saved), ui, |ui, val| {
+        let mut n = val.round().clamp(f64::from(*range.start()), f64::from(*range.end())) as u32;
+        let resp = ui.add(egui::DragValue::new(&mut n).speed(speed).range(range.clone()));
+        *val = f64::from(n);
+        resp
+    })?;
+    let n = v.round().clamp(f64::from(*range.start()), f64::from(*range.end())) as u32;
+    (n != saved).then_some(n)
+}
+
 /// Adds a `DragValue` for a quantity shown in `unit`. Typed text goes through the unit parser, so `2 in`
 /// reads as 50.8 in a millimetre field. A physical quantity says what it accepts on hover; a dimensionless
 /// one (`Scalar`) parses but needs no hint, and `None` keeps egui's plain number parser.
@@ -1339,10 +1416,10 @@ fn show_material_section(st: &mut State, session: &Session, study: &FeaStudy, ui
             }
         });
         if shows_material_properties(study) {
-            edit_thermal_material(study, ui, actions);
+            edit_thermal_material(&mut st.drag_drafts, study, ui, actions);
         }
         if takes_plasticity(&study.analysis) {
-            edit_plasticity(study, ui, actions);
+            edit_plasticity(&mut st.drag_drafts, study, ui, actions);
         }
     }
 }
@@ -1372,7 +1449,7 @@ pub fn with_plasticity(m: &WireMaterial, on: bool) -> Option<WireMaterial> {
 
 /// The override material's plasticity for a nonlinear study or drop test: a toggle, then the hardening
 /// modulus `H` in GPa (0 = perfectly plastic) once yielding starts at `σy`.
-fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn edit_plasticity(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let m = &study.material;
     let has_yield = m.yield_pa.is_some_and(|y| y.is_finite() && y > 0.0);
@@ -1390,10 +1467,12 @@ fn edit_plasticity(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(Strin
                 ui.label(RichText::new("H:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("Hardening modulus: the stress-strain slope after yield (0 = perfectly plastic)");
                 let top = if m.young_pa.is_finite() && m.young_pa > 0.0 { m.young_pa * 0.999e-9 } else { 1e3 };
-                let mut gpa = if h.is_finite() { h * 1e-9 } else { 0.0 };
-                let field = egui::DragValue::new(&mut gpa).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::ModulusGPa), None);
-                if edit_done(&resp) && gpa.is_finite() && gpa * 1e9 != h {
+                let saved_gpa = if h.is_finite() { h * 1e-9 } else { 0.0 };
+                if let Some(gpa) = deferred_number_edit(drafts, &study.id, "plasticity:H", saved_gpa, ui, |ui, v| {
+                    let field = egui::DragValue::new(v).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa");
+                    unit_drag_value(ui, field, Some(FeaUnit::ModulusGPa), None)
+                }) && gpa * 1e9 != h
+                {
                     let mut m2 = m.clone();
                     m2.hardening_modulus_pa = Some((gpa * 1e9).max(0.0));
                     next = Some(m2);
@@ -1456,7 +1535,7 @@ fn show_thermal_material(ui: &mut egui::Ui, study: &FeaStudy, m: &WireMaterial) 
 /// The override material's properties `study` needs, editable: thermal conductivity and expansion
 /// for a thermal or heated airflow study, the mass density when the analysis needs mass, and the
 /// specific heat when it stores heat (transient thermal, airflow heating the solid).
-fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn edit_thermal_material(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let m = &study.material;
     let thermal = study.analysis.uses_thermal() || study.analysis.is_cfd_thermal();
@@ -1468,17 +1547,21 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
         if thermal {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
-                let mut k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
-                let field = egui::DragValue::new(&mut k).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None);
-                if edit_done(&resp) && k.is_finite() && Some(k) != m.conductivity_w_m_k {
+                let saved_k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+                if let Some(k) = deferred_number_edit(drafts, &study.id, "mat:k", saved_k, ui, |ui, v| {
+                    let field = egui::DragValue::new(v).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
+                    unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None)
+                }) && Some(k) != m.conductivity_w_m_k
+                {
                     next.conductivity_w_m_k = (k > 0.0).then_some(k);
                     changed = true;
                 }
                 ui.label(RichText::new("α:").size(t.font_small).color(t.text_dim));
-                let mut a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or(0.0, |v| v * 1e6);
-                let resp = ui.add(egui::DragValue::new(&mut a).speed(0.1).range(-1e4..=1e4).suffix(" µ/K"));
-                if edit_done(&resp) && a.is_finite() && Some(a * 1e-6) != m.thermal_expansion_1_k {
+                let saved_a = m.thermal_expansion_1_k.filter(|v| v.is_finite()).map_or(0.0, |v| v * 1e6);
+                if let Some(a) = deferred_number_edit(drafts, &study.id, "mat:alpha", saved_a, ui, |ui, v| {
+                    ui.add(egui::DragValue::new(v).speed(0.1).range(-1e4..=1e4).suffix(" µ/K"))
+                }) && Some(a * 1e-6) != m.thermal_expansion_1_k
+                {
                     next.thermal_expansion_1_k = Some(a * 1e-6);
                     changed = true;
                 }
@@ -1489,10 +1572,12 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                 if needs_density {
                     ui.label(RichText::new("ρ:").size(t.font_small).color(t.text_dim))
                         .backing_on_hover_text("Mass density: the mass per cubic metre");
-                    let mut rho = m.density_kg_m3.filter(|v| v.is_finite()).unwrap_or(0.0);
-                    let field = egui::DragValue::new(&mut rho).speed(10.0).range(0.0..=MAX_PANEL_DENSITY_KG_M3).suffix(" kg/m³");
-                    let resp = unit_drag_value(ui, field, Some(FeaUnit::DensityKgM3), None);
-                    if edit_done(&resp) && rho.is_finite() && Some(rho) != m.density_kg_m3 {
+                    let saved_rho = m.density_kg_m3.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    if let Some(rho) = deferred_number_edit(drafts, &study.id, "mat:rho", saved_rho, ui, |ui, v| {
+                        let field = egui::DragValue::new(v).speed(10.0).range(0.0..=MAX_PANEL_DENSITY_KG_M3).suffix(" kg/m³");
+                        unit_drag_value(ui, field, Some(FeaUnit::DensityKgM3), None)
+                    }) && Some(rho) != m.density_kg_m3
+                    {
                         next.density_kg_m3 = (rho > 0.0).then_some(rho);
                         changed = true;
                     }
@@ -1500,11 +1585,13 @@ fn edit_thermal_material(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<
                 if stores_heat {
                     ui.label(RichText::new("c_p:").size(t.font_small).color(t.text_dim))
                         .backing_on_hover_text("Specific heat capacity: the heat stored per kilogram per kelvin");
-                    let mut c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    let saved_c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
                     let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
-                    let field = egui::DragValue::new(&mut c).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
-                    let resp = unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None);
-                    if edit_done(&resp) && c.is_finite() && Some(c) != m.specific_heat_j_kg_k {
+                    if let Some(c) = deferred_number_edit(drafts, &study.id, "mat:cp", saved_c, ui, |ui, v| {
+                        let field = egui::DragValue::new(v).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
+                        unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None)
+                    }) && Some(c) != m.specific_heat_j_kg_k
+                    {
                         next.specific_heat_j_kg_k = fx_engine_fea::usable_specific_heat(c);
                         changed = true;
                     }
@@ -1538,10 +1625,11 @@ pub fn material_gap_prompt(gap: crate::MaterialGap) -> &'static str {
 fn show_mesh_section(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.label(RichText::new("Mesh (Tet10)").strong().size(t.font_small).color(t.text_dim));
-    let mut mesh_mm = study.mesh.target_size_m.map_or(0.0, |m| m * 1000.0);
+    let saved_mm = study.mesh.target_size_m.map_or(0.0, |m| m * 1000.0);
     let slider_opts = Slider { format: format_mm, ..Default::default() };
-    let mesh_resp = solidcraft_ui_kit::slider(ui, &mut mesh_mm, 0.0..=25.0, slider_opts);
-    if mesh_resp.drag_stopped() || (mesh_resp.changed() && !mesh_resp.dragged()) {
+    if let Some(mesh_mm) = deferred_number_edit(&mut st.drag_drafts, &study.id, "mesh:global_size_mm", saved_mm, ui, |ui, v| {
+        solidcraft_ui_kit::slider(ui, v, 0.0..=25.0, slider_opts)
+    }) {
         let mut next_mesh = study.mesh.clone();
         next_mesh.target_size_m = (mesh_mm > 0.05).then_some(mesh_mm * 1e-3);
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "mesh": next_mesh})));
@@ -1690,7 +1778,7 @@ fn show_study_editor(
     let picks = study_picks(study, &body_name, picked);
     let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
     ui.separator();
-    show_analysis_section(session, study, &picks, ui, actions);
+    show_analysis_section(&mut st.drag_drafts, session, study, &picks, ui, actions);
     if live.len() >= 2 || study.is_multibody() {
         ui.add_space(t.space_4);
         show_bodies_section(st, session, study, &live, ui, actions);
@@ -1701,11 +1789,11 @@ fn show_study_editor(
     show_mesh_section(st, owner, study, &picks, ui, actions);
     if offers_shell(study) {
         ui.add_space(t.space_4);
-        show_shell_section(study, &picks, ui, actions);
+        show_shell_section(&mut st.drag_drafts, study, &picks, ui, actions);
     }
     if fx_engine_fea::supports_fatigue(&study.analysis) {
         ui.add_space(t.space_4);
-        show_fatigue_section(study, ui, actions);
+        show_fatigue_section(&mut st.drag_drafts, study, ui, actions);
     }
     if study.bodies.len() >= 2 {
         ui.add_space(t.space_4);
@@ -2017,7 +2105,7 @@ pub fn with_body_added(study: &FeaStudy, primary: Option<&LiveBodyEntry>, entry:
     next
 }
 
-pub use fx_engine_fea::assembly::{BodyRemoval, without_body};
+pub use fx_engine_fea::assembly::{BodyRemoval, without_body, without_body_report};
 
 /// A `sim.study.update` replacing a study's bodies and everything bound to them.
 fn bodies_update(next: &FeaStudy) -> (String, Value) {
@@ -2067,7 +2155,7 @@ fn show_bodies_section(
                     let next = match (included, index) {
                         (true, None) => Some(with_body_added(study, primary_entry, entry)),
                         (false, Some(i)) => {
-                            let removal = without_body(study, i);
+                            let removal = without_body_report(study, i);
                             removed = removal.notice(&study_body_label(study, i));
                             Some(removal.study)
                         }
@@ -2124,7 +2212,7 @@ fn show_bodies_section(
             let label = format!("{} (instance missing)", study_body_label(study, i));
             ui.label(RichText::new(label).size(t.font_small).color(t.form_error));
             if study.bodies.len() > 1 && ui.small_button("×").backing_on_hover_text("Remove the missing body from the study").clicked() {
-                let removal = without_body(study, i);
+                let removal = without_body_report(study, i);
                 removed = removal.notice(&study_body_label(study, i));
                 actions.push(bodies_update(&removal.study));
             }
@@ -2203,13 +2291,13 @@ fn show_contacts_section(st: &mut State, session: &Session, study: &FeaStudy, pi
                     if ui.small_button("×").backing_on_hover_text("Remove this contact pair").clicked() {
                         remove = Some(i);
                     }
-                    let mut mu = if c.friction.is_finite() { c.friction } else { 0.0 };
-                    let field = egui::DragValue::new(&mut mu).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ ");
-                    let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), Some(session.doc.as_ref()))
-                        .backing_on_hover_text("Coulomb friction coefficient (0 = frictionless)");
-                    if edit_done(&resp)
-                        && mu.is_finite()
-                        && mu != c.friction
+                    let saved_mu = if c.friction.is_finite() { c.friction } else { 0.0 };
+                    let ctrl = format!("contact:friction:{i}");
+                    if let Some(mu) = deferred_number_edit(&mut st.drag_drafts, &study.id, &ctrl, saved_mu, ui, |ui, v| {
+                        let field = egui::DragValue::new(v).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ ");
+                        unit_drag_value(ui, field, Some(FeaUnit::Scalar), Some(session.doc.as_ref()))
+                            .backing_on_hover_text("Coulomb friction coefficient (0 = frictionless)")
+                    }) && mu != c.friction
                         && let Some(slot) = next.get_mut(i)
                     {
                         slot.friction = mu.clamp(0.0, MAX_PANEL_FRICTION);
@@ -2396,14 +2484,16 @@ fn show_pair_suggestions(st: &State, study: &FeaStudy, ui: &mut egui::Ui, action
     }
 }
 
-/// Whether an edit of a number field is finished: a drag released, or a typed or stepped change.
-fn edit_done(resp: &egui::Response) -> bool {
-    resp.drag_stopped() || (resp.changed() && !resp.dragged())
-}
-
 /// The study type (Static | Modal | Buckling) and its settings: the modal mode count and
 /// frequency window, or the buckling mode count and shift.
-fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_analysis_section(
+    drafts: &mut DragDrafts,
+    session: &Session,
+    study: &FeaStudy,
+    picks: &Picks,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
     let t = Tokens::get();
     let current = StudyKind::of(&study.analysis);
     let mut idx = current.index();
@@ -2412,39 +2502,39 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui:
         actions.push(("sim.study.update".to_owned(), kind_switch_params(study, StudyKind::from_index(idx))));
     }
     if let WireAnalysisType::NonlinearStatic { .. } = &study.analysis {
-        show_nonlinear_settings(study, ui, actions);
+        show_nonlinear_settings(drafts, study, ui, actions);
         return;
     }
     if let WireAnalysisType::Buckle { modes, shift } = &study.analysis {
-        show_buckle_settings(study, *modes, *shift, ui, actions);
+        show_buckle_settings(drafts, study, *modes, *shift, ui, actions);
         return;
     }
     if study.analysis.is_transient_thermal() {
-        show_transient_settings(study, ui, actions);
+        show_transient_settings(drafts, study, ui, actions);
         return;
     }
     if study.analysis.is_harmonic() {
-        show_harmonic_settings(session, study, ui, actions);
+        show_harmonic_settings(drafts, session, study, ui, actions);
         return;
     }
     if study.analysis.is_topology() {
-        show_topology_settings(study, ui, actions);
+        show_topology_settings(drafts, study, ui, actions);
         return;
     }
     if study.analysis.is_drop_test() {
-        show_drop_settings(session, study, ui, actions);
+        show_drop_settings(drafts, session, study, ui, actions);
         return;
     }
     if study.analysis.is_random_vibration() {
-        show_psd_settings(session, study, ui, actions);
+        show_psd_settings(drafts, session, study, ui, actions);
         return;
     }
     if study.analysis.is_cfd() {
-        show_cfd_settings(session, study, picks, ui, actions);
+        show_cfd_settings(drafts, session, study, picks, ui, actions);
         return;
     }
     if study.analysis.uses_thermal() {
-        show_thermal_settings(session, study, ui, actions);
+        show_thermal_settings(drafts, session, study, ui, actions);
         return;
     }
     let WireAnalysisType::Modal { modes, min_hz, max_hz } = &study.analysis else {
@@ -2457,7 +2547,7 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui:
             actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
         }
     };
-    if let Some(n) = modes_stepper(ui, *modes) {
+    if let Some(n) = modes_stepper(drafts, &study.id, ui, *modes) {
         push(actions, n, *min_hz, *max_hz);
     }
     ui.horizontal_wrapped(|ui| {
@@ -2471,9 +2561,14 @@ fn show_analysis_section(session: &Session, study: &FeaStudy, picks: &Picks, ui:
             }
             if let Some(v) = slot.as_mut() {
                 let lo = if label == "Max Hz" { 0.001 } else { 0.0 };
-                let field = egui::DragValue::new(v).speed(1.0).range(lo..=1e9).suffix(" Hz");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::FreqHz), Some(session.doc.as_ref()));
-                changed |= edit_done(&resp);
+                let ctrl = format!("modal:{label}");
+                if let Some(next_v) = deferred_number_edit(drafts, &study.id, &ctrl, *v, ui, |ui, val| {
+                    let field = egui::DragValue::new(val).speed(1.0).range(lo..=1e9).suffix(" Hz");
+                    unit_drag_value(ui, field, Some(FeaUnit::FreqHz), Some(session.doc.as_ref()))
+                }) {
+                    *v = next_v;
+                    changed = true;
+                }
             }
         }
         if changed && window != [*min_hz, *max_hz] {
@@ -2526,7 +2621,7 @@ pub const DEFAULT_SHELL_THICKNESS_M: f64 = 0.002;
 /// with none, the section asks for faces and Solve waits for them
 /// ([`crate::shell_needs_faces`]): every face of the solid would make a closed box of
 /// full-thickness shells, several times too stiff.
-fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_shell_section(drafts: &mut DragDrafts, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     ui.push_id(("fx_fea_shell", &study.id), |ui| {
         let mut on = study.shell.is_some();
@@ -2545,11 +2640,12 @@ fn show_shell_section(study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, action
         let Some(shell) = &study.shell else { return };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Thickness:").size(t.font_small).color(t.text_dim));
-            let mut mm = if shell.thickness_m.is_finite() { shell.thickness_m * 1e3 } else { DEFAULT_SHELL_THICKNESS_M * 1e3 };
+            let saved_mm = if shell.thickness_m.is_finite() { shell.thickness_m * 1e3 } else { DEFAULT_SHELL_THICKNESS_M * 1e3 };
             let max_mm = fx_engine_fea::MAX_SHELL_THICKNESS_M * 1e3;
-            let field = egui::DragValue::new(&mut mm).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm");
-            let resp = unit_drag_value(ui, field, Some(FeaUnit::Mm), None);
-            if edit_done(&resp) {
+            if let Some(mm) = deferred_number_edit(drafts, &study.id, "shell:thickness_mm", saved_mm, ui, |ui, v| {
+                let field = egui::DragValue::new(v).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm");
+                unit_drag_value(ui, field, Some(FeaUnit::Mm), None)
+            }) {
                 let next = WireShellSection { thickness_m: mm * 1e-3, ..shell.clone() };
                 if let Some(action) = shell_update(study, &next) {
                     actions.push(action);
@@ -2634,7 +2730,7 @@ pub fn fatigue_update(study: &FeaStudy, next: &WireFatigueConfig) -> Option<(Str
 
 /// The fatigue (S–N) evaluation, folded: an enable toggle, the load ratio, the mean stress
 /// correction, the ultimate strength and endurance limit (MPa) and the design life (cycles).
-fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     egui::CollapsingHeader::new(RichText::new("Fatigue (S–N)").strong().size(t.font_small).color(t.text_dim))
         .id_salt(("fx_fea_fatigue", &study.id))
@@ -2671,10 +2767,10 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
                 }
                 if idx == 2 {
                     let (lo, hi) = fx_engine_fea::FATIGUE_LOAD_RATIO_RANGE;
-                    let mut r = next.load_ratio;
-                    let field = egui::DragValue::new(&mut r).speed(0.01).range(lo..=hi).max_decimals(2);
-                    let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
-                    if edit_done(&resp) {
+                    if let Some(r) = deferred_number_edit(drafts, &study.id, "fatigue:load_ratio", next.load_ratio, ui, |ui, v| {
+                        let field = egui::DragValue::new(v).speed(0.01).range(lo..=hi).max_decimals(2);
+                        unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+                    }) {
                         next.load_ratio = r;
                     }
                 }
@@ -2693,28 +2789,31 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("S_ut:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Ultimate tensile strength");
-                let mut ult = next.ultimate_pa * 1e-6;
-                let field = egui::DragValue::new(&mut ult).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None);
-                if edit_done(&resp) {
+                let saved_ult = next.ultimate_pa * 1e-6;
+                if let Some(ult) = deferred_number_edit(drafts, &study.id, "fatigue:sut_mpa", saved_ult, ui, |ui, v| {
+                    let field = egui::DragValue::new(v).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa");
+                    unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
+                }) {
                     next.ultimate_pa = ult * 1e6;
                     next.endurance_pa = next.endurance_pa.min(next.ultimate_pa);
                 }
                 ui.label(RichText::new("S_e:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("Endurance limit: the alternating stress the part survives forever");
-                let mut se = next.endurance_pa * 1e-6;
-                let field = egui::DragValue::new(&mut se).speed(1.0).range(0.1..=next.ultimate_pa * 1e-6).max_decimals(1).suffix(" MPa");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None);
-                if edit_done(&resp) {
+                let saved_se = next.endurance_pa * 1e-6;
+                let max_se = next.ultimate_pa * 1e-6;
+                if let Some(se) = deferred_number_edit(drafts, &study.id, "fatigue:se_mpa", saved_se, ui, |ui, v| {
+                    let field = egui::DragValue::new(v).speed(1.0).range(0.1..=max_se).max_decimals(1).suffix(" MPa");
+                    unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
+                }) {
                     next.endurance_pa = se * 1e6;
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Design N:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Load cycles the part must survive");
-                let mut n = next.design_cycles;
-                let field = egui::DragValue::new(&mut n).speed(1000.0).range(1.0..=1e12).custom_formatter(|v, _| format!("{v:.2e}"));
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
-                if edit_done(&resp) {
+                if let Some(n) = deferred_number_edit(drafts, &study.id, "fatigue:design_cycles", next.design_cycles, ui, |ui, v| {
+                    let field = egui::DragValue::new(v).speed(1000.0).range(1.0..=1e12).custom_formatter(|x, _| format!("{x:.2e}"));
+                    unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+                }) {
                     next.design_cycles = n;
                 }
                 ui.label(RichText::new("cycles").size(t.font_small).color(t.text_dim));
@@ -2726,7 +2825,9 @@ fn show_fatigue_section(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(
 }
 
 /// The fatigue results' text lines and whether each is a warning: the shortest life, the
-/// largest damage (past 1: fails before the design life) and the lowest fatigue safety factor.
+/// largest damage (past 1: fails before the design life), the design-life fatigue safety factor
+/// (evaluated at `design_cycles`), and — when present — the separate infinite-life endurance
+/// safety factor.
 #[must_use]
 pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     // Only the worker's flag says a life is infinite: `min_life_cycles` is capped at 10⁹ for
@@ -2742,11 +2843,20 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     };
     let damage_warn = !f.max_damage.is_finite() || f.max_damage > 1.0;
     let sf_warn = !f.min_fatigue_sf.is_finite() || f.min_fatigue_sf < 1.0;
-    vec![
+    let design_label = if f.design_cycles.is_finite() && f.design_cycles > 0.0 {
+        format!("Min Design-Life SF (at {:.2e} cycles): {}", f.design_cycles, fmt_value(f.min_fatigue_sf as f32))
+    } else {
+        format!("Min Design-Life SF: {}", fmt_value(f.min_fatigue_sf as f32))
+    };
+    let mut lines = vec![
         (format!("Min Life: {life}"), damage_warn),
         (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn),
-        (format!("Min Fatigue SF: {}", fmt_value(f.min_fatigue_sf as f32)), sf_warn),
-    ]
+        (design_label, sf_warn),
+    ];
+    if let Some(end_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
+        lines.push((format!("Endurance Limit SF (∞ life): {}", fmt_value(end_sf as f32)), false));
+    }
+    lines
 }
 
 /// The fatigue (S–N) results card.
@@ -2762,7 +2872,7 @@ fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, value_color: 
 /// The nonlinear static settings: large deformation, line search, the first load step (as a
 /// percentage of the full load), the most increments, the arc-length (Riks) continuation and the
 /// bolt preload sequence (the two exclude each other).
-fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_nonlinear_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search, arc_length, preload_loads } =
         &study.analysis
@@ -2783,21 +2893,22 @@ fn show_nonlinear_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Ve
         ui.horizontal(|ui| {
             ui.label(RichText::new("Step:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("First load increment, as a share of the full load (smaller steps after a cut-back)");
-            let mut pct = if initial_increment.is_finite() { initial_increment * 100.0 } else { 25.0 };
-            let field = egui::DragValue::new(&mut pct).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %");
-            let resp = unit_drag_value(ui, field, Some(FeaUnit::Percent), None);
-            if edit_done(&resp) && pct.is_finite() {
+            let saved_pct = if initial_increment.is_finite() { initial_increment * 100.0 } else { 25.0 };
+            if let Some(pct) = deferred_number_edit(drafts, &study.id, "nonlinear:step_pct", saved_pct, ui, |ui, v| {
+                let field = egui::DragValue::new(v).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %");
+                unit_drag_value(ui, field, Some(FeaUnit::Percent), None)
+            }) {
                 next.1 = (pct / 100.0).clamp(0.01, 1.0);
             }
             ui.label(RichText::new("Max Steps:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("Most load increments, cut-backs included");
-            let mut n = max_increments;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_NONLINEAR_INCREMENTS));
-            if edit_done(&resp) {
+            if let Some(n) =
+                deferred_u32_edit(drafts, &study.id, "nonlinear:max_steps", max_increments, 1..=fx_engine_fea::MAX_NONLINEAR_INCREMENTS, 0.2, ui)
+            {
                 next.2 = n.clamp(1, fx_engine_fea::MAX_NONLINEAR_INCREMENTS);
             }
         });
-        show_arc_length_row(ui, &mut next_arc, preload_loads.is_empty());
+        show_arc_length_row(drafts, &study.id, ui, &mut next_arc, preload_loads.is_empty());
         show_preload_row(study, ui, &mut next_preload, arc_length.is_none());
     });
     if next != (nonlinear_geometry, initial_increment, max_increments, line_search) || next_arc != *arc_length || next_preload != *preload_loads {
@@ -2827,7 +2938,7 @@ pub const MIN_ARC_LOAD_FACTOR: f64 = 0.01;
 
 /// The Arc-Length (Riks) row: the switch, then (on) the constraint's shape and the stop load
 /// factor. Off while a bolt preload sequence is set (`allowed` false).
-fn show_arc_length_row(ui: &mut egui::Ui, arc: &mut Option<fx_fea_types::WireArcLength>, allowed: bool) {
+fn show_arc_length_row(drafts: &mut DragDrafts, study_id: &str, ui: &mut egui::Ui, arc: &mut Option<fx_fea_types::WireArcLength>, allowed: bool) {
     let t = Tokens::get();
     ui.horizontal_wrapped(|ui| {
         let mut on = arc.is_some();
@@ -2849,17 +2960,46 @@ fn show_arc_length_row(ui: &mut egui::Ui, arc: &mut Option<fx_fea_types::WireArc
             }
         }
         let tip = "Stop once the load factor reaches this multiple of the full load";
-        if let Some(v) = settings_value(ui, "Max λ:", tip, a.max_load_factor, 0.05, MIN_ARC_LOAD_FACTOR..=fx_engine_fea::MAX_ARC_LOAD_FACTOR, "") {
+        if let Some(v) = settings_value(
+            drafts,
+            study_id,
+            "arc:max_load_factor",
+            ui,
+            "Max λ:",
+            tip,
+            a.max_load_factor,
+            0.05,
+            MIN_ARC_LOAD_FACTOR..=fx_engine_fea::MAX_ARC_LOAD_FACTOR,
+            "",
+        ) {
             a.max_load_factor = fit_arc_max_load_factor(v);
         }
     });
 }
 
+/// Load names that appear more than once across `loads` (whether mechanical–mechanical or
+/// mechanical–thermal), which are ambiguous for bolt preload selection (B2).
+#[must_use]
+pub fn duplicate_load_names(loads: &[WireLoad]) -> BTreeSet<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for load in loads {
+        *counts.entry(load.name()).or_insert(0) += 1;
+    }
+    counts.into_iter().filter(|&(_, n)| n > 1).map(|(name, _)| name.to_owned()).collect()
+}
+
+/// Hover hint shown on ambiguous duplicate preload rows (B2).
+pub const DUPLICATE_PRELOAD_HINT: &str = "Rename duplicate load before selecting as preload";
+
 /// The Bolt Preload Sequence row: a chip per mechanical load of the study; the chosen ones ramp
 /// to their full value first and hold while the others ramp. Off with arc-length (`allowed`).
+/// Duplicate load names (across mechanical or thermal loads) are flagged and disabled for
+/// selection until renamed.
 fn show_preload_row(study: &FeaStudy, ui: &mut egui::Ui, preload: &mut Vec<String>, allowed: bool) {
     let t = Tokens::get();
     let names: Vec<&str> = study.loads.iter().filter(|l| !l.is_thermal()).map(WireLoad::name).collect();
+    let dupes = duplicate_load_names(&study.loads);
+    let mut any_dup_shown = false;
     ui.horizontal_wrapped(|ui| {
         let tip = if allowed {
             "Loads tightened first: they ramp up and hold while the service loads ramp to full"
@@ -2871,14 +3011,32 @@ fn show_preload_row(study: &FeaStudy, ui: &mut egui::Ui, preload: &mut Vec<Strin
             ui.label(RichText::new("no loads yet").size(t.font_small).color(t.text_dim));
             return;
         }
-        for name in names {
+        for (i, name) in names.iter().enumerate() {
+            let is_dup = dupes.contains(*name);
+            any_dup_shown |= is_dup;
             let on = preload.iter().any(|n| n == name);
-            let chip = egui::Button::selectable(on, RichText::new(name).size(t.font_small));
-            if ui.add_enabled(allowed || on, chip).backing_on_hover_text(tip).clicked() {
+            // Ambiguous duplicate names cannot be newly selected, though an already-selected
+            // ambiguous entry can still be clicked to deselect it.
+            let enabled = if is_dup { on } else { allowed || on };
+            let label = if is_dup {
+                RichText::new(format!("{name} (duplicate)")).size(t.font_small).color(t.warning)
+            } else {
+                RichText::new(*name).size(t.font_small)
+            };
+            let chip_tip = if is_dup { DUPLICATE_PRELOAD_HINT } else { tip };
+            let clicked = ui
+                .push_id(("fx_fea_preload_chip", i, *name), |ui| {
+                    ui.add_enabled(enabled, egui::Button::selectable(on, label)).backing_on_hover_text(chip_tip).clicked()
+                })
+                .inner;
+            if clicked {
                 toggle_preload(preload, name);
             }
         }
     });
+    if any_dup_shown {
+        ui.add(egui::Label::new(RichText::new(DUPLICATE_PRELOAD_HINT).size(t.font_small).color(t.warning)).wrap());
+    }
     if !preload.is_empty() {
         hint(ui, "Preload loads ramp in over the first half of the run, then hold while the service loads ramp to full.");
     }
@@ -2895,7 +3053,7 @@ pub fn toggle_preload(preload: &mut Vec<String>, name: &str) {
 
 /// The thermal settings: a thermal stress study's stress-free reference temperature, and what
 /// the study still lacks.
-fn show_thermal_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_thermal_settings(drafts: &mut DragDrafts, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     if let WireAnalysisType::ThermalStress { reference_temp_c } = study.analysis {
         ui.push_id(("fx_fea_reference_temp", &study.id), |ui| {
@@ -2904,10 +3062,12 @@ fn show_thermal_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui,
                     "Stress-free temperature: the part has no thermal stress where it sits at this temperature. A body whose \
                      material sets its own reference temperature uses that one instead",
                 );
-                let mut v = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
-                let field = egui::DragValue::new(&mut v).speed(0.5).range(-273.15..=10_000.0).suffix(" °C");
-                let resp = unit_drag_value(ui, field, Some(FeaUnit::TempC), None);
-                if edit_done(&resp) && v.is_finite() && v != reference_temp_c {
+                let saved = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
+                if let Some(v) = deferred_number_edit(drafts, &study.id, "thermal:t_ref", saved, ui, |ui, val| {
+                    let field = egui::DragValue::new(val).speed(0.5).range(-273.15..=10_000.0).suffix(" °C");
+                    unit_drag_value(ui, field, Some(FeaUnit::TempC), None)
+                }) && v != reference_temp_c
+                {
                     let analysis = WireAnalysisType::ThermalStress { reference_temp_c: v };
                     actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
                 }
@@ -2993,9 +3153,13 @@ pub fn fit_harmonic(start_hz: f64, stop_hz: f64, points: u32, damping_ratio: f64
     }
 }
 
-/// A labelled number field (`End:` `600 s`) in the settings rows; returns the new value once an
-/// edit is finished and it differs.
+/// A labelled number field (`End:` `600 s`) in the settings rows backed by `drafts`; returns the
+/// new value once a drag release or typed edit finishes and it differs from `value`.
+#[allow(clippy::too_many_arguments)]
 fn settings_value(
+    drafts: &mut DragDrafts,
+    study_id: &str,
+    control_id: &str,
     ui: &mut egui::Ui,
     label: &str,
     tip: &str,
@@ -3005,16 +3169,21 @@ fn settings_value(
     suffix: &str,
 ) -> Option<f64> {
     let t = Tokens::get();
-    ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
-    let mut v = if value.is_finite() { value } else { *range.start() };
-    let field = egui::DragValue::new(&mut v).speed(speed).range(range).max_decimals(4).suffix(suffix);
-    let resp = unit_drag_value(ui, field, FeaUnit::from_display(suffix), None);
-    (edit_done(&resp) && v.is_finite() && v != value).then_some(v)
+    if !label.is_empty() {
+        ui.label(RichText::new(label).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
+    }
+    let saved = if value.is_finite() { value } else { *range.start() };
+    let unit = FeaUnit::from_display(suffix);
+    deferred_number_edit(drafts, study_id, control_id, saved, ui, |ui, v| {
+        let field = egui::DragValue::new(v).speed(speed).range(range).max_decimals(4).suffix(suffix);
+        unit_drag_value(ui, field, unit, None)
+    })
+    .filter(|v| *v != value)
 }
 
 /// The transient thermal settings: the time span, the step, the uniform start temperature and
 /// θ, then what the study still lacks.
-fn show_transient_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_transient_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } = study.analysis else {
         return;
     };
@@ -3022,21 +3191,43 @@ fn show_transient_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Ve
     ui.push_id(("fx_fea_transient", &study.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             let top = fx_engine_fea::MAX_TRANSIENT_END_TIME_S;
-            if let Some(v) = settings_value(ui, "End:", "Simulated time span", end_time_s, 1.0, MIN_TRANSIENT_END_TIME_S..=top, " s") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "transient:end_s",
+                ui,
+                "End:",
+                "Simulated time span",
+                end_time_s,
+                1.0,
+                MIN_TRANSIENT_END_TIME_S..=top,
+                " s",
+            ) {
                 next.0 = v;
             }
-            if let Some(v) = settings_value(ui, "dt:", "Fixed time step (at most 1000 steps over the span)", dt_s, 0.1, 1e-9..=top, " s") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "transient:dt_s",
+                ui,
+                "dt:",
+                "Fixed time step (at most 1000 steps over the span)",
+                dt_s,
+                0.1,
+                1e-9..=top,
+                " s",
+            ) {
                 next.1 = v;
             }
         });
         ui.horizontal_wrapped(|ui| {
             let tip = "Uniform temperature of the whole part at t = 0";
-            if let Some(v) = settings_value(ui, "T₀:", tip, initial_temp_c, 0.5, -273.15..=10_000.0, " °C") {
+            if let Some(v) = settings_value(drafts, &study.id, "transient:t0_c", ui, "T₀:", tip, initial_temp_c, 0.5, -273.15..=10_000.0, " °C") {
                 next.2 = v;
             }
             let (lo, hi) = fx_engine_fea::THETA_RANGE;
             let tip = "Time integration: 0.5 Crank–Nicolson (more accurate), 1.0 backward Euler (never oscillates)";
-            if let Some(v) = settings_value(ui, "θ:", tip, theta, 0.01, lo..=hi, "") {
+            if let Some(v) = settings_value(drafts, &study.id, "transient:theta", ui, "θ:", tip, theta, 0.01, lo..=hi, "") {
                 next.3 = v;
             }
         });
@@ -3069,7 +3260,7 @@ pub fn transient_steps_text(end_time_s: f64, dt_s: f64) -> String {
 
 /// The harmonic sweep settings: start and stop frequency, the number of frequencies, the damping
 /// ratio and the spacing, then what the study still lacks.
-fn show_harmonic_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_harmonic_settings(drafts: &mut DragDrafts, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } = study.analysis else {
         return;
@@ -3078,22 +3269,42 @@ fn show_harmonic_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui
     ui.push_id(("fx_fea_harmonic", &study.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             let top = fx_engine_fea::MAX_HARMONIC_HZ;
-            if let Some(v) = settings_value(ui, "Start:", "First frequency of the sweep", start_hz, 1.0, MIN_HARMONIC_HZ..=top, " Hz") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "harmonic:start_hz",
+                ui,
+                "Start:",
+                "First frequency of the sweep",
+                start_hz,
+                1.0,
+                MIN_HARMONIC_HZ..=top,
+                " Hz",
+            ) {
                 next.0 = v;
             }
-            if let Some(v) = settings_value(ui, "Stop:", "Last frequency of the sweep", stop_hz, 1.0, MIN_HARMONIC_HZ..=top, " Hz") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "harmonic:stop_hz",
+                ui,
+                "Stop:",
+                "Last frequency of the sweep",
+                stop_hz,
+                1.0,
+                MIN_HARMONIC_HZ..=top,
+                " Hz",
+            ) {
                 next.1 = v;
             }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Points:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Frequencies solved over the sweep");
-            let mut n = points;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_HARMONIC_POINTS));
-            if edit_done(&resp) && n != points {
+            if let Some(n) = deferred_u32_edit(drafts, &study.id, "harmonic:points", points, 1..=fx_engine_fea::MAX_HARMONIC_POINTS, 0.2, ui) {
                 next.2 = n;
             }
             let tip = "Damping ratio ζ of every mode (0.02 = 2%, typical for metal parts)";
-            if let Some(v) = settings_value(ui, "Damping ζ:", tip, damping_ratio, 0.001, 0.0..=1.0, "") {
+            if let Some(v) = settings_value(drafts, &study.id, "harmonic:damping", ui, "Damping ζ:", tip, damping_ratio, 0.001, 0.0..=1.0, "") {
                 next.3 = v;
             }
             ui.checkbox(&mut next.4, "Log").backing_on_hover_text("Space the frequencies evenly on a logarithmic scale");
@@ -3127,24 +3338,46 @@ pub const MAX_PANEL_FLOOR_CLEARANCE_MM: f64 = 1000.0;
 /// Shortest simulated drop span the panel offers (ms).
 pub const MIN_PANEL_DROP_DURATION_MS: f64 = 0.01;
 
-/// The drop test settings `(drop_height_m, floor_normal, floor_offset_m, floor_friction,
-/// duration_s, frames, nonlinear_geometry)` brought to the nearest values the engine accepts (a
-/// non-finite value takes the new-study default; a zero normal is `+Z`). The initial velocity and
-/// time-step fraction are kept from `current` (fitted the same way).
+/// Largest initial velocity component the drop test panel offers (m/s).
+pub const MAX_PANEL_DROP_VELOCITY_M_S: f64 = 1000.0;
+/// Standard gravity used when converting a drop height to an equivalent default launch speed (m/s²).
+const STANDARD_GRAVITY_M_S2: f64 = 9.80665;
+
+/// The drop test settings brought to the nearest values the engine accepts (a non-finite value
+/// takes the new-study default; a zero normal is `+Z`). The time-step fraction is kept from
+/// `current` (fitted the same way).
 #[must_use]
 pub fn fit_drop(current: &WireAnalysisType, next: DropEdit) -> WireAnalysisType {
     let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
-    let (velocity, dt_scale) = match current {
-        WireAnalysisType::DropTest { initial_velocity_m_s, dt_scale, .. } => (*initial_velocity_m_s, *dt_scale),
-        _ => ([0.0; 3], fx_fea_types::default_drop_dt_scale()),
+    let dt_scale = match current {
+        WireAnalysisType::DropTest { dt_scale, .. } => *dt_scale,
+        _ => fx_fea_types::default_drop_dt_scale(),
     };
-    let velocity = velocity.map(|v| if v.is_finite() { v } else { 0.0 });
+    let mut velocity =
+        next.initial_velocity_m_s.map(|v| if v.is_finite() { v.clamp(-MAX_PANEL_DROP_VELOCITY_M_S, MAX_PANEL_DROP_VELOCITY_M_S) } else { 0.0 });
     let normal = next.floor_normal.map(|v| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 });
     let normal = if normal.iter().all(|v| *v == 0.0) { fx_fea_types::default_floor_normal() } else { normal };
     let mut height = or(next.drop_height_m, fx_fea_types::default_drop_height_m()).clamp(0.0, MAX_PANEL_DROP_HEIGHT_M);
-    if height == 0.0 && velocity.iter().all(|v| *v == 0.0) {
-        // Nothing would move: the engine needs a height or a start velocity.
-        height = fx_fea_types::default_drop_height_m();
+    match next.velocity_mode {
+        WireDropVelocityMode::AddToDropHeight => {
+            if height == 0.0 && velocity.iter().all(|v| *v == 0.0) {
+                // Nothing would move: the engine needs a height or a start velocity.
+                height = fx_fea_types::default_drop_height_m();
+            }
+        }
+        WireDropVelocityMode::ReplaceDropHeight => {
+            if velocity.iter().all(|v| *v == 0.0) {
+                // In Replace mode, drop height is ignored: seed a non-zero launch velocity
+                // matching the current drop height (or 1 m/s) downward along `-floor_normal`.
+                let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+                let speed = if height > 0.0 { (2.0 * STANDARD_GRAVITY_M_S2 * height).sqrt() } else { 1.0 };
+                if len > 0.0 && len.is_finite() {
+                    velocity = [-normal[0] / len * speed, -normal[1] / len * speed, -normal[2] / len * speed];
+                } else {
+                    velocity = [0.0, 0.0, -speed];
+                }
+            }
+        }
     }
     let (f_lo, f_hi) = fx_engine_fea::DROP_FRICTION_RANGE;
     let (n_lo, n_hi) = fx_engine_fea::DROP_FRAMES_RANGE;
@@ -3153,6 +3386,8 @@ pub fn fit_drop(current: &WireAnalysisType, next: DropEdit) -> WireAnalysisType 
     WireAnalysisType::DropTest {
         drop_height_m: height,
         initial_velocity_m_s: velocity,
+        // Always explicit: the panel never leaves a study to the older no-mode rule.
+        velocity_mode: Some(next.velocity_mode),
         floor_normal: normal,
         floor_offset_m: or(next.floor_offset_m, fx_fea_types::default_floor_offset_m()).clamp(0.0, MAX_PANEL_FLOOR_CLEARANCE_MM * 1e-3),
         floor_friction: or(next.floor_friction, fx_fea_types::default_floor_friction()).clamp(f_lo, f_hi),
@@ -3168,6 +3403,8 @@ pub fn fit_drop(current: &WireAnalysisType, next: DropEdit) -> WireAnalysisType 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DropEdit {
     pub drop_height_m: f64,
+    pub initial_velocity_m_s: [f64; 3],
+    pub velocity_mode: WireDropVelocityMode,
     pub floor_normal: [f64; 3],
     pub floor_offset_m: f64,
     pub floor_friction: f64,
@@ -3182,24 +3419,125 @@ pub fn floor_normal_preset(normal: [f64; 3]) -> Option<&'static str> {
     FLOOR_NORMAL_PRESETS.iter().find(|(_, n)| *n == normal).map(|(label, _)| *label)
 }
 
-/// The drop test settings: height, the floor's up direction (presets or a custom vector), the
-/// start clearance, friction, the simulated span, the output frames and large deformation.
-fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+/// The drop test settings: velocity mode (`Add to drop height` vs `Replace drop height`), active
+/// height/velocity inputs, the floor's up direction, clearance, friction, span, frames, and
+/// large deformation.
+fn show_drop_settings(drafts: &mut DragDrafts, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
-    let WireAnalysisType::DropTest { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry, .. } =
-        study.analysis
+    let WireAnalysisType::DropTest {
+        drop_height_m,
+        initial_velocity_m_s,
+        velocity_mode,
+        floor_normal,
+        floor_offset_m,
+        floor_friction,
+        duration_s,
+        frames,
+        nonlinear_geometry,
+        ..
+    } = study.analysis
     else {
         return;
     };
-    let now = DropEdit { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry };
+    // A study saved before the mode existed shows the mode it runs with.
+    let velocity_mode = WireDropVelocityMode::resolve(velocity_mode, initial_velocity_m_s);
+    let now = DropEdit {
+        drop_height_m,
+        initial_velocity_m_s,
+        velocity_mode,
+        floor_normal,
+        floor_offset_m,
+        floor_friction,
+        duration_s,
+        frames,
+        nonlinear_geometry,
+    };
     let mut next = now;
     ui.push_id(("fx_fea_drop", &study.id), |ui| {
         ui.horizontal_wrapped(|ui| {
-            let tip = "Free-fall height of the part's lowest point above the floor";
-            if let Some(v) = settings_value(ui, "Drop Height:", tip, drop_height_m, 0.01, 0.0..=MAX_PANEL_DROP_HEIGHT_M, " m") {
-                next.drop_height_m = v;
+            ui.label(RichText::new("Velocity Mode:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("How initial velocity combines with Drop Height");
+            for (mode, label, tip) in [
+                (
+                    WireDropVelocityMode::AddToDropHeight,
+                    "Add to drop height",
+                    "Start with free-fall speed from Drop Height plus any extra velocity vector",
+                ),
+                (WireDropVelocityMode::ReplaceDropHeight, "Replace drop height", "Use Launch Velocity directly and ignore Drop Height"),
+            ] {
+                if ui.selectable_label(velocity_mode == mode, RichText::new(label).size(t.font_small)).backing_on_hover_text(tip).clicked() {
+                    next.velocity_mode = mode;
+                }
             }
         });
+        match velocity_mode {
+            WireDropVelocityMode::AddToDropHeight => {
+                ui.horizontal_wrapped(|ui| {
+                    let tip = "Free-fall height of the part's lowest point above the floor";
+                    if let Some(v) = settings_value(
+                        drafts,
+                        &study.id,
+                        "drop:height_m",
+                        ui,
+                        "Drop Height:",
+                        tip,
+                        drop_height_m,
+                        0.01,
+                        0.0..=MAX_PANEL_DROP_HEIGHT_M,
+                        " m",
+                    ) {
+                        next.drop_height_m = v;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Extra Velocity (m/s):").size(t.font_small).color(t.text_dim))
+                        .backing_on_hover_text("Optional velocity vector added on top of the drop-height fall speed (model axes)");
+                    for (k, (axis, ctrl)) in [("Vx:", "drop:vel_x"), ("Vy:", "drop:vel_y"), ("Vz:", "drop:vel_z")].iter().enumerate() {
+                        let val = initial_velocity_m_s.get(k).copied().unwrap_or(0.0);
+                        if let Some(v) = settings_value(
+                            drafts,
+                            &study.id,
+                            ctrl,
+                            ui,
+                            axis,
+                            "Extra velocity component added to free-fall speed (m/s)",
+                            val,
+                            0.05,
+                            -MAX_PANEL_DROP_VELOCITY_M_S..=MAX_PANEL_DROP_VELOCITY_M_S,
+                            "",
+                        ) && let Some(slot) = next.initial_velocity_m_s.get_mut(k)
+                        {
+                            *slot = v;
+                        }
+                    }
+                });
+            }
+            WireDropVelocityMode::ReplaceDropHeight => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Launch Velocity (m/s):").size(t.font_small).color(t.text_dim))
+                        .backing_on_hover_text("Direct initial velocity vector replacing Drop Height (model axes)");
+                    for (k, (axis, ctrl)) in [("Vx:", "drop:vel_x"), ("Vy:", "drop:vel_y"), ("Vz:", "drop:vel_z")].iter().enumerate() {
+                        let val = initial_velocity_m_s.get(k).copied().unwrap_or(0.0);
+                        if let Some(v) = settings_value(
+                            drafts,
+                            &study.id,
+                            ctrl,
+                            ui,
+                            axis,
+                            "Direct launch velocity component (m/s)",
+                            val,
+                            0.05,
+                            -MAX_PANEL_DROP_VELOCITY_M_S..=MAX_PANEL_DROP_VELOCITY_M_S,
+                            "",
+                        ) && let Some(slot) = next.initial_velocity_m_s.get_mut(k)
+                        {
+                            *slot = v;
+                        }
+                    }
+                });
+                hint(ui, "Drop height is ignored when replacing drop height with Launch Velocity.");
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Floor Normal:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("The floor's up direction: the part falls against it (model axes)");
@@ -3218,10 +3556,10 @@ fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, ac
         });
         if floor_normal_preset(floor_normal).is_none() {
             ui.horizontal_wrapped(|ui| {
-                for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                for (k, (axis, ctrl)) in [("X:", "drop:normal_x"), ("Y:", "drop:normal_y"), ("Z:", "drop:normal_z")].iter().enumerate() {
                     let tip = "Component of the floor's up direction (the length does not matter)";
                     let value = floor_normal.get(k).copied().unwrap_or(0.0);
-                    if let Some(v) = settings_value(ui, &format!("{axis}:"), tip, value, 0.01, -1.0..=1.0, "")
+                    if let Some(v) = settings_value(drafts, &study.id, ctrl, ui, axis, tip, value, 0.01, -1.0..=1.0, "")
                         && let Some(slot) = next.floor_normal.get_mut(k)
                     {
                         *slot = v;
@@ -3232,27 +3570,57 @@ fn show_drop_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, ac
         ui.horizontal_wrapped(|ui| {
             let tip = "Gap between the part and the floor when the simulation starts (just before impact)";
             let mm = floor_offset_m * 1e3;
-            if let Some(v) = settings_value(ui, "Floor Clearance:", tip, mm, 0.05, 0.0..=MAX_PANEL_FLOOR_CLEARANCE_MM, " mm") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "drop:clearance_mm",
+                ui,
+                "Floor Clearance:",
+                tip,
+                mm,
+                0.05,
+                0.0..=MAX_PANEL_FLOOR_CLEARANCE_MM,
+                " mm",
+            ) {
                 next.floor_offset_m = v * 1e-3;
             }
             let (lo, hi) = fx_engine_fea::DROP_FRICTION_RANGE;
-            if let Some(v) = settings_value(ui, "Friction μ:", "Coulomb friction between the part and the floor", floor_friction, 0.01, lo..=hi, "")
-            {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "drop:friction",
+                ui,
+                "Friction μ:",
+                "Coulomb friction between the part and the floor",
+                floor_friction,
+                0.01,
+                lo..=hi,
+                "",
+            ) {
                 next.floor_friction = v;
             }
         });
         ui.horizontal_wrapped(|ui| {
             let top_ms = fx_engine_fea::MAX_DROP_DURATION_S * 1e3;
             let tip = "Simulated time from the start of contact (a few milliseconds covers the impact)";
-            if let Some(v) = settings_value(ui, "Duration:", tip, duration_s * 1e3, 0.05, MIN_PANEL_DROP_DURATION_MS..=top_ms, " ms") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "drop:duration_ms",
+                ui,
+                "Duration:",
+                tip,
+                duration_s * 1e3,
+                0.05,
+                MIN_PANEL_DROP_DURATION_MS..=top_ms,
+                " ms",
+            ) {
                 next.duration_s = v * 1e-3;
             }
             ui.label(RichText::new("Output Frames:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("Moments saved over the span (the time scrubber's steps)");
             let (lo, hi) = fx_engine_fea::DROP_FRAMES_RANGE;
-            let mut n = frames;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(lo..=hi));
-            if edit_done(&resp) && n != frames {
+            if let Some(n) = deferred_u32_edit(drafts, &study.id, "drop:frames", frames, lo..=hi, 0.2, ui) {
                 next.frames = n;
             }
         });
@@ -3497,7 +3865,14 @@ pub fn set_cfd_port(next: &mut CfdEdit, inlet: bool, picks: &Picks) {
 /// The CFD settings: flow mode and direction, the fluid (presets or custom properties), the
 /// inlet speed and outlet pressure, the grid cell (Auto or a size), the step limit, the
 /// turbulence model and conjugate heat transfer (inlet temperature and solid heat power).
-fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_cfd_settings(
+    drafts: &mut DragDrafts,
+    session: &Session,
+    study: &FeaStudy,
+    picks: &Picks,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
     let t = Tokens::get();
     let Some(now) = CfdEdit::of(&study.analysis) else { return };
     let mut next = now.clone();
@@ -3566,17 +3941,52 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
         });
         ui.horizontal_wrapped(|ui| {
             let [rho, mu, k, cp] = now.fluid;
-            if let Some(v) = settings_value(ui, "ρ:", "Fluid density", rho, 0.01, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[0], " kg/m³") {
+            if let Some(v) =
+                settings_value(drafts, &study.id, "cfd:rho", ui, "ρ:", "Fluid density", rho, 0.01, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[0], " kg/m³")
+            {
                 next.fluid[0] = v;
             }
-            if let Some(v) = settings_value(ui, "μ:", "Fluid dynamic viscosity", mu, 1e-6, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[1], " Pa·s") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "cfd:mu",
+                ui,
+                "μ:",
+                "Fluid dynamic viscosity",
+                mu,
+                1e-6,
+                MIN_PANEL_FLUID..=MAX_PANEL_FLUID[1],
+                " Pa·s",
+            ) {
                 next.fluid[1] = v;
             }
             if now.thermal_coupling {
-                if let Some(v) = settings_value(ui, "k:", "Fluid thermal conductivity", k, 0.001, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[2], " W/(m·K)") {
+                if let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "cfd:k",
+                    ui,
+                    "k:",
+                    "Fluid thermal conductivity",
+                    k,
+                    0.001,
+                    MIN_PANEL_FLUID..=MAX_PANEL_FLUID[2],
+                    " W/(m·K)",
+                ) {
                     next.fluid[2] = v;
                 }
-                if let Some(v) = settings_value(ui, "c_p:", "Fluid specific heat", cp, 1.0, MIN_PANEL_FLUID..=MAX_PANEL_FLUID[3], " J/(kg·K)") {
+                if let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "cfd:cp",
+                    ui,
+                    "c_p:",
+                    "Fluid specific heat",
+                    cp,
+                    1.0,
+                    MIN_PANEL_FLUID..=MAX_PANEL_FLUID[3],
+                    " J/(kg·K)",
+                ) {
                     next.fluid[3] = v;
                 }
             }
@@ -3584,12 +3994,23 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
         ui.horizontal_wrapped(|ui| {
             let top = fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S;
             let tip = "Uniform speed of the air entering the domain";
-            if let Some(v) = settings_value(ui, "Inlet:", tip, now.inlet_velocity_m_s, 0.05, MIN_PANEL_INLET_VELOCITY_M_S..=top, " m/s") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "cfd:inlet_vel",
+                ui,
+                "Inlet:",
+                tip,
+                now.inlet_velocity_m_s,
+                0.05,
+                MIN_PANEL_INLET_VELOCITY_M_S..=top,
+                " m/s",
+            ) {
                 next.inlet_velocity_m_s = v;
             }
             let p = fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA;
             let tip = "Gauge pressure held at the outlet (0 is ambient)";
-            if let Some(v) = settings_value(ui, "Outlet:", tip, now.outlet_pressure_pa, 1.0, -p..=p, " Pa") {
+            if let Some(v) = settings_value(drafts, &study.id, "cfd:outlet_p", ui, "Outlet:", tip, now.outlet_pressure_pa, 1.0, -p..=p, " Pa") {
                 next.outlet_pressure_pa = v;
             }
         });
@@ -3601,17 +4022,25 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
                 next.cell_size_m = if auto { 0.0 } else { DEFAULT_PANEL_CFD_CELL_MM * 1e-3 };
             }
             if !auto
-                && let Some(v) =
-                    settings_value(ui, "", "Grid cell size", now.cell_size_m * 1e3, 0.1, MIN_PANEL_CFD_CELL_MM..=MAX_PANEL_CFD_CELL_MM, " mm")
+                && let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "cfd:cell_mm",
+                    ui,
+                    "",
+                    "Grid cell size",
+                    now.cell_size_m * 1e3,
+                    0.1,
+                    MIN_PANEL_CFD_CELL_MM..=MAX_PANEL_CFD_CELL_MM,
+                    " mm",
+                )
             {
                 next.cell_size_m = v * 1e-3;
             }
             ui.label(RichText::new("Max Steps:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("Most pseudo-time steps toward the steady flow");
             let (lo, hi) = fx_engine_fea::CFD_STEPS_RANGE;
-            let mut n = now.max_steps;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(10.0).range(lo..=hi));
-            if edit_done(&resp) && n != now.max_steps {
+            if let Some(n) = deferred_u32_edit(drafts, &study.id, "cfd:max_steps", now.max_steps, lo..=hi, 10.0, ui) {
                 next.max_steps = n;
             }
         });
@@ -3623,11 +4052,33 @@ fn show_cfd_settings(session: &Session, study: &FeaStudy, picks: &Picks, ui: &mu
             ui.horizontal_wrapped(|ui| {
                 let tip = "Temperature of the air entering the domain";
                 let top = fx_engine_fea::MAX_CFD_INLET_TEMP_C;
-                if let Some(v) = settings_value(ui, "Inlet T:", tip, now.inlet_temp_c, 0.5, fx_engine_fea::MIN_TEMPERATURE_C..=top, " °C") {
+                if let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "cfd:inlet_temp",
+                    ui,
+                    "Inlet T:",
+                    tip,
+                    now.inlet_temp_c,
+                    0.5,
+                    fx_engine_fea::MIN_TEMPERATURE_C..=top,
+                    " °C",
+                ) {
                     next.inlet_temp_c = v;
                 }
                 let tip = "Heat generated evenly through the part (electronics, a motor)";
-                if let Some(v) = settings_value(ui, "Heat Power:", tip, now.solid_heat_power_w, 0.1, 0.0..=MAX_PANEL_HEAT_POWER_W, " W") {
+                if let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "cfd:heat_power",
+                    ui,
+                    "Heat Power:",
+                    tip,
+                    now.solid_heat_power_w,
+                    0.1,
+                    0.0..=MAX_PANEL_HEAT_POWER_W,
+                    " W",
+                ) {
                     next.solid_heat_power_w = v;
                 }
             });
@@ -3732,7 +4183,7 @@ pub const MAX_PSD_DAMPING: f64 = 0.99;
 
 /// The random vibration settings: the base direction, ζ, the most modes, the interpolation and
 /// the editable input PSD table (presets, add and remove rows), then what the study lacks.
-fn show_psd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_psd_settings(drafts: &mut DragDrafts, session: &Session, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, log_log, max_modes } = &study.analysis else {
         return;
@@ -3754,14 +4205,14 @@ fn show_psd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, act
         });
         ui.horizontal_wrapped(|ui| {
             let tip = "Damping ratio ζ of every mode (0.02 = 2%, typical for metal parts)";
-            if let Some(v) = settings_value(ui, "Damping ζ:", tip, damping_ratio, 0.001, MIN_PSD_DAMPING..=MAX_PSD_DAMPING, "") {
+            if let Some(v) =
+                settings_value(drafts, &study.id, "psd:damping", ui, "Damping ζ:", tip, damping_ratio, 0.001, MIN_PSD_DAMPING..=MAX_PSD_DAMPING, "")
+            {
                 next.1 = v;
             }
             ui.label(RichText::new("Max Modes:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("Most modes combined (enough to cover the PSD's frequency range)");
-            let mut n = max_modes;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(1..=fx_engine_fea::MAX_PSD_MODES));
-            if edit_done(&resp) && n != max_modes {
+            if let Some(n) = deferred_u32_edit(drafts, &study.id, "psd:max_modes", max_modes, 1..=fx_engine_fea::MAX_PSD_MODES, 0.2, ui) {
                 next.4 = n;
             }
         });
@@ -3786,7 +4237,7 @@ fn show_psd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, act
                 }
             }
         });
-        show_psd_table(ui, psd_table, &mut next.2);
+        show_psd_table(drafts, &study.id, ui, psd_table, &mut next.2);
     });
     if next != (direction, damping_ratio, psd_table.clone(), log_log, max_modes) {
         let analysis = fit_psd(next.0, next.1, &next.2, next.3, next.4, psd_table);
@@ -3804,7 +4255,7 @@ fn show_psd_settings(session: &Session, study: &FeaStudy, ui: &mut egui::Ui, act
 
 /// The input PSD table: a Hz and a g²/Hz field per breakpoint, × to remove one (down to two),
 /// and Add Row. Edits land in `next`.
-fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]>) {
+fn show_psd_table(drafts: &mut DragDrafts, study_id: &str, ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]>) {
     let t = Tokens::get();
     let (lo, hi) = fx_engine_fea::PSD_POINTS_RANGE;
     let mut remove = None;
@@ -3814,19 +4265,21 @@ fn show_psd_table(ui: &mut egui::Ui, table: &[[f64; 2]], next: &mut Vec<[f64; 2]
         ui.label("");
         ui.end_row();
         for (i, [f, level]) in table.iter().enumerate() {
-            let mut fv = if f.is_finite() { *f } else { 0.0 };
-            let field = egui::DragValue::new(&mut fv).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2);
-            let resp = unit_drag_value(ui, field, Some(FeaUnit::FreqHz), None);
-            if edit_done(&resp)
-                && fv != *f
+            let saved_f = if f.is_finite() { *f } else { 0.0 };
+            let hz_ctrl = format!("psd:hz:{i}");
+            if let Some(fv) = deferred_number_edit(drafts, study_id, &hz_ctrl, saved_f, ui, |ui, v| {
+                let field = egui::DragValue::new(v).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2);
+                unit_drag_value(ui, field, Some(FeaUnit::FreqHz), None)
+            }) && fv != *f
                 && let Some(row) = next.get_mut(i)
             {
                 row[0] = fv;
             }
-            let mut lv = if level.is_finite() { *level } else { 0.0 };
-            let resp = ui.add(egui::DragValue::new(&mut lv).speed(0.0005).range(0.0..=MAX_PANEL_PSD_LEVEL).max_decimals(5));
-            if edit_done(&resp)
-                && lv != *level
+            let saved_l = if level.is_finite() { *level } else { 0.0 };
+            let lvl_ctrl = format!("psd:level:{i}");
+            if let Some(lv) = deferred_number_edit(drafts, study_id, &lvl_ctrl, saved_l, ui, |ui, v| {
+                ui.add(egui::DragValue::new(v).speed(0.0005).range(0.0..=MAX_PANEL_PSD_LEVEL).max_decimals(5))
+            }) && lv != *level
                 && let Some(row) = next.get_mut(i)
             {
                 row[1] = lv;
@@ -3924,7 +4377,7 @@ const SYMMETRY_CHOICES: [(&str, Option<WireSymmetryAxis>); 4] =
 
 /// The topology optimization settings: the kept volume, the penalty, the filter radius (Auto or
 /// millimetres) and the iteration limit, then what the study still lacks.
-fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let WireAnalysisType::TopologyOpt {
         volume_fraction,
@@ -3945,22 +4398,22 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
         ui.horizontal(|ui| {
             let tip = "Share of the part's volume the layout keeps";
             ui.label(RichText::new("Keep:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tip);
-            let mut pct = if volume_fraction.is_finite() { volume_fraction * 100.0 } else { 40.0 };
+            let saved_pct = if volume_fraction.is_finite() { volume_fraction * 100.0 } else { 40.0 };
             let range = (*TOPOLOGY_PANEL_VOLUME_RANGE.start() * 100.0)..=(*TOPOLOGY_PANEL_VOLUME_RANGE.end() * 100.0);
-            let resp = solidcraft_ui_kit::slider(ui, &mut pct, range, Slider { format: format_pct, ..Default::default() });
-            if edit_done(&resp) && pct.is_finite() && (pct / 100.0 - volume_fraction).abs() > 1e-9 {
+            if let Some(pct) = deferred_number_edit(drafts, &study.id, "topo:keep_pct", saved_pct, ui, |ui, v| {
+                solidcraft_ui_kit::slider(ui, v, range, Slider { format: format_pct, ..Default::default() })
+            }) && (pct / 100.0 - volume_fraction).abs() > 1e-9
+            {
                 next.0 = pct.round() / 100.0;
             }
         });
         ui.horizontal_wrapped(|ui| {
             let tip = "SIMP penalty p: higher pushes the layout to solid or void (3 is usual)";
-            if let Some(v) = settings_value(ui, "Penalty p:", tip, penalty, 0.05, TOPOLOGY_PANEL_PENALTY, "") {
+            if let Some(v) = settings_value(drafts, &study.id, "topo:penalty", ui, "Penalty p:", tip, penalty, 0.05, TOPOLOGY_PANEL_PENALTY, "") {
                 next.1 = v;
             }
             ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Most optimization iterations");
-            let mut n = max_iterations;
-            let resp = ui.add(egui::DragValue::new(&mut n).speed(0.2).range(TOPOLOGY_PANEL_ITERATIONS));
-            if edit_done(&resp) && n != max_iterations {
+            if let Some(n) = deferred_u32_edit(drafts, &study.id, "topo:iterations", max_iterations, TOPOLOGY_PANEL_ITERATIONS, 0.2, ui) {
                 next.3 = n;
             }
         });
@@ -3972,7 +4425,18 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
             }
             if !auto {
                 let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
-                if let Some(v) = settings_value(ui, "Radius:", "Sensitivity filter radius", filter_radius_m * 1e3, 0.05, 0.01..=top, " mm") {
+                if let Some(v) = settings_value(
+                    drafts,
+                    &study.id,
+                    "topo:radius_mm",
+                    ui,
+                    "Radius:",
+                    "Sensitivity filter radius",
+                    filter_radius_m * 1e3,
+                    0.05,
+                    0.01..=top,
+                    " mm",
+                ) {
                     next.2 = v * 1e-3;
                 }
             }
@@ -3999,7 +4463,18 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
             }
             let tip = "Thinnest member the layout may keep (0 = no limit); widens the filter to match";
             let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
-            if let Some(v) = settings_value(ui, "Min thickness:", tip, positive_or_zero(min_member_thickness_m) * 1e3, 0.05, 0.0..=top, " mm") {
+            if let Some(v) = settings_value(
+                drafts,
+                &study.id,
+                "topo:min_thickness_mm",
+                ui,
+                "Min thickness:",
+                tip,
+                positive_or_zero(min_member_thickness_m) * 1e3,
+                0.05,
+                0.0..=top,
+                " mm",
+            ) {
                 next.7 = v * 1e-3;
             }
         });
@@ -4019,7 +4494,7 @@ fn show_topology_settings(study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec
 }
 
 /// A mode-count stepper (`−`, the count, `+`) over `1..=MAX_PANEL_MODES`; returns a new count.
-fn modes_stepper(ui: &mut egui::Ui, modes: u32) -> Option<u32> {
+fn modes_stepper(drafts: &mut DragDrafts, study_id: &str, ui: &mut egui::Ui, modes: u32) -> Option<u32> {
     let t = Tokens::get();
     let mut out = None;
     ui.horizontal(|ui| {
@@ -4028,9 +4503,7 @@ fn modes_stepper(ui: &mut egui::Ui, modes: u32) -> Option<u32> {
         if ui.add_enabled(modes > 1, egui::Button::new("−").small()).backing_on_hover_text("One mode fewer").clicked() {
             out = Some(modes.saturating_sub(1).max(1));
         }
-        let mut n = modes;
-        let resp = ui.add(egui::DragValue::new(&mut n).speed(0.1).range(1..=top));
-        if edit_done(&resp) && n != modes {
+        if let Some(n) = deferred_u32_edit(drafts, study_id, "modes:count", modes, 1..=top, 0.1, ui) {
             out = Some(n.clamp(1, top));
         }
         if ui.add_enabled(modes < MAX_PANEL_MODES, egui::Button::new("+").small()).backing_on_hover_text("One mode more").clicked() {
@@ -4041,12 +4514,19 @@ fn modes_stepper(ui: &mut egui::Ui, modes: u32) -> Option<u32> {
 }
 
 /// The buckling settings: the mode count and an optional load-factor shift.
-fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_buckle_settings(
+    drafts: &mut DragDrafts,
+    study: &FeaStudy,
+    modes: u32,
+    shift: Option<f64>,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
     let push = |actions: &mut Vec<(String, Value)>, modes: u32, shift: Option<f64>| {
         let analysis = WireAnalysisType::Buckle { modes, shift: shift.filter(|v| v.is_finite()) };
         actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "analysis": analysis})));
     };
-    if let Some(n) = modes_stepper(ui, modes) {
+    if let Some(n) = modes_stepper(drafts, &study.id, ui, modes) {
         push(actions, n, shift);
     }
     ui.horizontal(|ui| {
@@ -4057,10 +4537,14 @@ fn show_buckle_settings(study: &FeaStudy, modes: u32, shift: Option<f64>, ui: &m
             slot = on.then_some(1.0);
             changed = true;
         }
-        if let Some(v) = slot.as_mut() {
-            let field = egui::DragValue::new(v).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ ");
-            let resp = unit_drag_value(ui, field, Some(FeaUnit::Scalar), None);
-            changed |= edit_done(&resp);
+        if let Some(v) = slot.as_mut()
+            && let Some(next_v) = deferred_number_edit(drafts, &study.id, "buckle:shift", *v, ui, |ui, val| {
+                let field = egui::DragValue::new(val).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ ");
+                unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+            })
+        {
+            *v = next_v;
+            changed = true;
         }
         if changed && slot != shift {
             push(actions, modes, slot);
@@ -4716,7 +5200,8 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         if let Some(buckling) = &sum.buckling {
             show_buckling_results(st, ui, buckling, value_color);
         } else if let Some(modal) = &sum.modal {
-            show_modal_results(st, ui, modal, value_color);
+            let is_shell = study.is_some_and(|s| s.shell.is_some() || s.bodies.iter().any(|b| b.shell.is_some()));
+            show_modal_results(st, ui, modal, is_shell, value_color);
         }
         ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
         if is_up_to_date && let Some(sf) = &res.surface_field {
@@ -4848,19 +5333,43 @@ pub fn is_stress_jump_warning(warning: &str) -> bool {
 /// Heat balance error above which the thermal results warn (5%).
 pub const HEAT_BALANCE_WARN_REL: f64 = 0.05;
 
+/// Format the thermal heat-balance readout `(text, warn, optional hover tip)`.
+///
+/// When `thermal.heat_flow_negligible` is `true` (e.g. a uniform-temperature part with no heat
+/// sources), reports the absolute heat residual (`0.0 W (negligible flow)`) instead of a spurious
+/// relative percentage or mesh-refinement alert (B13).
+#[must_use]
+pub fn thermal_heat_balance_line(thermal: &WireThermalSummary) -> (String, bool, Option<&'static str>) {
+    if thermal.heat_flow_negligible {
+        let abs_w = thermal.heat_balance_abs_w.unwrap_or_else(|| (thermal.total_heat_in_w - thermal.total_heat_out_w).abs());
+        if !abs_w.is_finite() {
+            return ("Heat Balance: — (negligible flow)".to_owned(), true, None);
+        }
+        let residual = if abs_w < 1e-9 { "0.0 W".to_owned() } else { format!("{} W", fmt_num(abs_w)) };
+        return (
+            format!("Heat Balance: {residual} (negligible flow)"),
+            false,
+            Some("Net heat flow is effectively zero (for example a uniform-temperature body with no heat sources); relative % error is undefined."),
+        );
+    }
+    let balance = thermal.heat_balance_error_rel;
+    let off = !balance.is_finite() || balance > HEAT_BALANCE_WARN_REL;
+    let pct = if balance.is_finite() { format!("{:.2}%", balance * 100.0) } else { "—".to_owned() };
+    let tip = off.then_some("Heat in and heat out differ by more than 5%: refine the mesh near the boundary conditions");
+    (format!("Heat Balance: {pct}"), off, tip)
+}
+
 /// The thermal results: temperature range, peak heat flux, heat in and out, and the balance.
 fn show_thermal_results(ui: &mut egui::Ui, thermal: &WireThermalSummary, labels: &[String], value_color: Color32) {
     let t = Tokens::get();
     for line in thermal_result_lines(thermal).into_iter().chain(reference_result_lines(thermal, labels)) {
         ui.label(RichText::new(line).size(t.font_small).color(value_color));
     }
-    let balance = thermal.heat_balance_error_rel;
-    let off = !balance.is_finite() || balance > HEAT_BALANCE_WARN_REL;
+    let (text, off, tip) = thermal_heat_balance_line(thermal);
     let colour = if off { t.warning } else { t.text_dim };
-    let pct = if balance.is_finite() { format!("{:.2}%", balance * 100.0) } else { "—".to_owned() };
-    let resp = ui.label(RichText::new(format!("Heat Balance: {pct}")).size(t.font_small).color(colour));
-    if off {
-        resp.backing_on_hover_text("Heat in and heat out differ by more than 5%: refine the mesh near the boundary conditions");
+    let resp = ui.label(RichText::new(text).size(t.font_small).color(colour));
+    if let Some(tip) = tip {
+        resp.backing_on_hover_text(tip);
     }
 }
 
@@ -5008,7 +5517,8 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
         .collect()
 }
 
-/// The field selector chips (see [`offered_quantities`]).
+/// The field selector chips (see [`offered_quantities`]) plus a subtle fallback notice when the
+/// active frame temporarily renders another quantity (C1).
 fn show_quantity_chips(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::WireSurfaceField, rebuild_overlay_needed: &mut bool) {
     let t = Tokens::get();
     let frame = st.active_frame();
@@ -5020,21 +5530,29 @@ fn show_quantity_chips(st: &mut State, ui: &mut egui::Ui, sf: &fx_fea_types::Wir
             let chip =
                 if available { chip.backing_on_hover_text(q.label_for(frame.is_mode)) } else { chip.backing_on_hover_text("Not in these results") };
             if chip.clicked() && st.quantity != q {
-                st.quantity = q;
-                if matches!(st.scale_mode, ScaleMode::Custom { .. }) {
-                    st.scale_mode = ScaleMode::Auto;
-                }
-                *rebuild_overlay_needed = true;
+                st.set_quantity(q);
+                *rebuild_overlay_needed = false;
             }
         }
     });
+    if let Some(note) = st.quantity_fallback_note() {
+        ui.add(egui::Label::new(RichText::new(note).size(t.font_small).color(t.text_dim)).wrap());
+    }
 }
 
-/// Modal results: total mass, rigid-body modes, the clickable mode table and the animation bar.
-fn show_modal_results(st: &mut State, ui: &mut egui::Ui, modal: &WireModalSummary, value_color: Color32) {
+/// Modal results: total or modeled shell mass, rigid-body modes, the clickable mode table and
+/// the animation bar.
+fn show_modal_results(st: &mut State, ui: &mut egui::Ui, modal: &WireModalSummary, is_shell: bool, value_color: Color32) {
     let t = Tokens::get();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Total Mass: {:.3} kg", modal.total_mass_kg)).size(t.font_small).color(value_color));
+        if is_shell {
+            ui.label(RichText::new(format!("Modeled Shell Mass: {:.3} kg", modal.total_mass_kg)).size(t.font_small).color(value_color))
+                .backing_on_hover_text(
+                    "Mass of the modeled thin-wall shell mesh (surface area × shell thickness × density), distinct from CAD solid mass",
+                );
+        } else {
+            ui.label(RichText::new(format!("Total Mass: {:.3} kg", modal.total_mass_kg)).size(t.font_small).color(value_color));
+        }
         if modal.rigid_body_mode_count > 0 {
             let n = modal.rigid_body_mode_count;
             draw_pill(ui, &format!("{n} rigid-body mode{}", if n == 1 { "" } else { "s" }), t.warning, t.warning.gamma_multiply(0.18))
@@ -5667,8 +6185,9 @@ fn show_harmonic_results(st: &mut State, ui: &mut egui::Ui, h: &WireHarmonicSumm
 pub const DROP_ENERGY_WARN_REL: f64 = 0.05;
 
 /// The drop test card's lines and whether each is a warning: the peak stress (and when), the
-/// peak deceleration, contact force and displacement, the energy balance, the impact speed and
-/// the explicit steps taken.
+/// peak deceleration, contact force and displacement, the energy balance, the launch speed, the
+/// observed impact speed (or `"No floor contact"` when no floor contact occurred), and the
+/// explicit steps taken.
 #[must_use]
 pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
@@ -5686,7 +6205,19 @@ pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool
     if off {
         lines.push(("Energy drifted by more than 5%: refine the mesh or lower the time-step fraction".to_owned(), true));
     }
-    lines.push((format!("Impact: {} m/s, {} ms simulated in {} steps", num(d.impact_velocity_m_s), num(d.duration_s * 1e3), d.increments), false));
+    let launch = d.launch_speed_m_s.unwrap_or(d.impact_velocity_m_s);
+    lines.push((format!("Launch speed: {} m/s", num(launch)), false));
+    let contact_line = if d.floor_contact_detected {
+        let obs = d.observed_impact_speed_m_s.unwrap_or(d.impact_velocity_m_s);
+        (format!("Observed impact speed: {} m/s", num(obs)), false)
+    } else if d.launch_speed_m_s.is_some() || !d.peak_contact_force_n.is_finite() || d.peak_contact_force_n <= 0.0 {
+        ("Observed impact speed: No floor contact".to_owned(), true)
+    } else {
+        // Legacy protocol v3 summary without `floor_contact_detected` but with measured floor contact force.
+        (format!("Observed impact speed: {} m/s", num(d.impact_velocity_m_s)), false)
+    };
+    lines.push(contact_line);
+    lines.push((format!("Simulated: {} ms in {} steps", num(d.duration_s * 1e3), d.increments), false));
     lines
 }
 
@@ -6464,17 +6995,82 @@ pub fn sweep_apply_action(report: &SweepReport, point: &SweepPoint) -> (String, 
     ("parameters.change".to_owned(), json!({"name": report.parameter, "expression": point.expression}))
 }
 
-/// The sweep's results: one row per point (value, mass, headline metric, safety factor and an
-/// Apply button), then the chart.
-fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, actions: &mut Vec<(String, Value)>) {
+/// Notice shown on shell studies where CAD solid mass and modeled shell mass differ (C3).
+pub const SHELL_MASS_MISMATCH_NOTICE: &str = "Shell study: CAD mass uses the solid body volume while Modeled shell mass uses the fixed shell thickness. Varying solid thickness changes CAD mass without changing the fixed shell thickness.";
+
+/// Banner text shown when a sweep or optimization report predates a study or non-varied model edit (C2).
+pub const REPORT_STALE_NOTICE: &str = "Historical / Stale (study or model changed since run)";
+
+/// Deduplicated warnings across a report header and its evaluated points (B6).
+fn collect_unique_warnings<'a>(top: &'a [String], point_lists: impl Iterator<Item = &'a [String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in top.iter().chain(point_lists.flatten()) {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Show a deduplicated warning list for sweep/optimization reports (expanded when <= 3 warnings).
+fn show_report_warnings(ui: &mut egui::Ui, id: &str, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
     let t = Tokens::get();
+    let heading = format!("Warnings ({})", warnings.len());
+    egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.warning)).id_salt(id).default_open(warnings.len() <= 3).show(
+        ui,
+        |ui| {
+            for warn in warnings {
+                ui.add(egui::Label::new(RichText::new(format!("• {warn}")).size(t.font_small).color(t.warning)).wrap());
+            }
+        },
+    );
+}
+
+/// The sweep's results: staleness and provisional/shell notices, one row per point (value, CAD
+/// mass, optional Modeled shell mass, headline metric, safety factor and an Apply button), then
+/// the chart.
+fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_shell: bool, actions: &mut Vec<(String, Value)>) {
+    let t = Tokens::get();
+    let has_modeled_mass = report.points.iter().any(|p| p.modeled_mass_kg.is_some_and(f64::is_finite));
+    let provisional = report.provisional_feasibility || report.points.iter().any(|p| p.provisional_feasibility);
+    if stale || provisional {
+        ui.horizontal_wrapped(|ui| {
+            if stale {
+                draw_pill(ui, "Historical / Stale", t.warning, t.warning.gamma_multiply(0.18))
+                    .backing_on_hover_text("Study inputs or non-varied model geometry changed after this sweep started");
+            }
+            if provisional {
+                draw_pill(ui, "Provisional", t.warning, t.warning.gamma_multiply(0.18))
+                    .backing_on_hover_text("Results rest on provisional assumptions (such as assumed steel, inferred faces, or unsettled airflow)");
+            }
+        });
+    }
+    if stale {
+        ui.add(egui::Label::new(RichText::new(REPORT_STALE_NOTICE).size(t.font_small).color(t.warning)).wrap());
+    }
+    if is_shell || has_modeled_mass {
+        ui.add(egui::Label::new(RichText::new(SHELL_MASS_MISMATCH_NOTICE).size(t.font_small).color(t.warning)).wrap());
+    }
+    let warnings = collect_unique_warnings(&report.warnings, report.points.iter().map(|p| p.warnings.as_slice()));
+    show_report_warnings(ui, "fx_fea_sweep_warnings", &warnings);
+
     let metric = SweepMetric::for_report(report);
     let dash = || RichText::new("—").size(t.font_small).color(t.text_dim);
     let cell = |text: String| RichText::new(text).size(t.font_small);
-    egui::Grid::new("fx_fea_sweep_table").num_columns(5).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+    let num_cols = if has_modeled_mass { 6 } else { 5 };
+    egui::Grid::new("fx_fea_sweep_table").num_columns(num_cols).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
         let head = |text: &str| RichText::new(text).size(t.font_small).strong().color(t.text_dim);
         ui.label(head("Value"));
-        ui.label(head("Mass (g)"));
+        if has_modeled_mass {
+            ui.label(head("CAD Mass (g)")).backing_on_hover_text("Solid CAD body mass (CAD volume × density)");
+            ui.label(head("Modeled Shell Mass (g)")).backing_on_hover_text("Thin-wall shell solver mass (shell area × shell thickness × density)");
+        } else {
+            ui.label(head("Mass (g)"));
+        }
         ui.label(head(metric.map_or("Result", SweepMetric::header)));
         ui.label(head("SF"));
         ui.label("");
@@ -6483,6 +7079,9 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, actions: &mut Vec<
             ui.label(cell(point.expression.clone()));
             if let Some(why) = point.error.as_deref() {
                 ui.label(dash());
+                if has_modeled_mass {
+                    ui.label(dash());
+                }
                 ui.label(RichText::new("failed").size(t.font_small).color(t.form_error)).backing_on_hover_text(why);
                 ui.label(dash());
                 ui.label("");
@@ -6493,16 +7092,38 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, actions: &mut Vec<
                 Some(kg) => ui.label(cell(fmt_num(kg * 1e3))),
                 None => ui.label(dash()),
             };
+            if has_modeled_mass {
+                match point.modeled_mass_kg.filter(|m| m.is_finite()) {
+                    Some(kg) => ui.label(cell(fmt_num(kg * 1e3))),
+                    None => ui.label(dash()),
+                };
+            }
             match metric.and_then(|m| m.value(point)) {
                 Some(v) => ui.label(cell(fmt_num(v))),
                 None => ui.label(dash()),
             };
             match point.min_safety_factor.filter(|v| v.is_finite()) {
-                Some(sf) => ui.label(cell(format!("{sf:.2}"))),
-                None => ui.label(dash()),
+                Some(sf) if point.provisional_feasibility || !point.warnings.is_empty() => {
+                    let tip = if point.warnings.is_empty() {
+                        "Provisional: relies on unverified assumptions".to_owned()
+                    } else {
+                        point.warnings.join("\n")
+                    };
+                    ui.label(RichText::new(format!("{sf:.2} *")).size(t.font_small).color(t.warning)).backing_on_hover_text(tip);
+                }
+                Some(sf) => {
+                    ui.label(cell(format!("{sf:.2}")));
+                }
+                None => {
+                    ui.label(dash());
+                }
+            }
+            let tip = if stale {
+                "Study or model changed since this sweep ran — run Sweep again before applying".to_owned()
+            } else {
+                format!("Set `{}` to {}", report.parameter, point.expression)
             };
-            let tip = format!("Set `{}` to {}", report.parameter, point.expression);
-            if ui.small_button("Apply").backing_on_hover_text(tip).clicked() {
+            if ui.add_enabled(!stale, egui::Button::new("Apply").small()).backing_on_hover_text(tip).clicked() {
                 actions.push(sweep_apply_action(report, point));
             }
             ui.end_row();
@@ -6590,9 +7211,11 @@ fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui
     if let Some(why) = st.sweep_error.as_ref() {
         ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
     }
+    let stale = st.is_sweep_report_stale(session);
+    let is_shell = study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some());
     if let Some(report) = st.sweep_report.as_ref().filter(|r| r.study_id == study.id) {
         ui.add_space(t.space_2);
-        show_sweep_report(ui, report, actions);
+        show_sweep_report(ui, report, stale, is_shell, actions);
     }
 }
 
@@ -6675,6 +7298,9 @@ pub fn optimize_summary_lines(report: &OptimizeReport) -> Vec<(String, bool)> {
         false,
     ));
     match report.best() {
+        Some(best) if best.feasible && (report.provisional_feasibility || best.provisional_feasibility) => {
+            lines.push(("Provisional feasibility: winner relies on unverified assumptions (check warnings)".to_owned(), true));
+        }
         Some(best) if best.feasible => {}
         Some(_) => lines.push(("No design met every limit: the best is the closest one".to_owned(), true)),
         None => lines.push(("No design was solved".to_owned(), true)),
@@ -6743,18 +7369,56 @@ fn draw_optimize_chart(ui: &mut egui::Ui, report: &OptimizeReport) {
     resp.backing_on_hover_text("Each design's objective (dots) and the best so far (line), better upwards");
 }
 
-/// The optimization's results: the summary, the best design with Apply Optimal, the chart and
-/// the history table.
-fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, actions: &mut Vec<(String, Value)>) {
+/// The optimization's results: staleness and provisional/shell notices, the summary, the best
+/// design with Apply Optimal (disabled when stale), the chart and the history table.
+fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool, is_shell: bool, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
+    let has_modeled_mass = report.evaluations.iter().any(|p| p.modeled_mass_kg.is_some_and(f64::is_finite));
+    let provisional = report.provisional_feasibility || report.best().is_some_and(|b| b.provisional_feasibility);
+    if stale || provisional {
+        ui.horizontal_wrapped(|ui| {
+            if stale {
+                draw_pill(ui, "Historical / Stale", t.warning, t.warning.gamma_multiply(0.18))
+                    .backing_on_hover_text("Study inputs or non-varied model geometry changed after this optimization started");
+            }
+            if provisional {
+                draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18)).backing_on_hover_text(
+                    "The winning design passed limits under provisional assumptions (e.g. assumed steel, inferred faces, or unsettled airflow)",
+                );
+            }
+        });
+    }
+    if stale {
+        ui.add(egui::Label::new(RichText::new(REPORT_STALE_NOTICE).size(t.font_small).color(t.warning)).wrap());
+    }
+    if is_shell || has_modeled_mass {
+        ui.add(egui::Label::new(RichText::new(SHELL_MASS_MISMATCH_NOTICE).size(t.font_small).color(t.warning)).wrap());
+    }
+    let warnings = collect_unique_warnings(&report.warnings, report.evaluations.iter().map(|p| p.warnings.as_slice()));
+    show_report_warnings(ui, "fx_fea_optimize_warnings", &warnings);
+
     for (text, warn) in optimize_summary_lines(report) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { t.text })).wrap());
     }
     if let Some(best) = report.best().filter(|b| b.error.is_none()) {
         let design: Vec<String> = report.variables.iter().zip(&best.expressions).map(|(v, e)| format!("{} = {e}", v.name)).collect();
         ui.add(egui::Label::new(RichText::new(design.join(", ")).size(t.font_small).color(t.text)).wrap());
-        let tip = "Set the parameters to the best design (one undoable change each)";
-        if ui.button("Apply Optimal").backing_on_hover_text(tip).clicked() {
+        if let Some(shell_kg) = best.modeled_mass_kg.filter(|v| v.is_finite()) {
+            let cad_text = best.mass_kg.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |kg| format!("{} g", fmt_num(kg * 1e3)));
+            let shell_text = format!("{} g", fmt_num(shell_kg * 1e3));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("CAD mass: {cad_text} · Modeled shell mass: {shell_text}")).size(t.font_small).color(t.text_dim),
+                )
+                .wrap(),
+            );
+        }
+        let tip = if stale {
+            "Study or model changed since this optimization ran — run Optimize again before applying"
+        } else {
+            "Set the parameters to the best design (one undoable change each)"
+        };
+        if ui.add_enabled(!stale, egui::Button::new("Apply Optimal")).backing_on_hover_text(tip).clicked() {
             actions.extend(optimize_apply_actions(report, best));
         }
     }
@@ -6765,12 +7429,21 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, actions: &mu
         .default_open(false)
         .show(ui, |ui| {
             let (name, unit) = objective_metric(report.objective);
+            let obj_head = if has_modeled_mass && report.objective == OptimizeObjective::MinimizeMass {
+                "CAD mass (g)".to_owned()
+            } else {
+                format!("{name} ({unit})")
+            };
             let head = |text: &str| RichText::new(text).size(t.font_small).strong().color(t.text_dim);
             let cell = |text: String| RichText::new(text).size(t.font_small);
-            egui::Grid::new("fx_fea_optimize_table").num_columns(4).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
+            let num_cols = if has_modeled_mass { 5 } else { 4 };
+            egui::Grid::new("fx_fea_optimize_table").num_columns(num_cols).spacing(Vec2::new(t.space_6, t.space_2)).striped(true).show(ui, |ui| {
                 ui.label(head("#"));
                 ui.label(head("Design"));
-                ui.label(head(&format!("{name} ({unit})")));
+                ui.label(head(&obj_head));
+                if has_modeled_mass {
+                    ui.label(head("Modeled shell mass (g)"));
+                }
                 ui.label(head("Limits"));
                 ui.end_row();
                 for (i, point) in report.evaluations.iter().enumerate() {
@@ -6779,12 +7452,28 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, actions: &mu
                     ui.label(cell(point.expressions.join(", ")));
                     if let Some(why) = point.error.as_deref() {
                         ui.label(RichText::new("failed").size(t.font_small).color(t.form_error)).backing_on_hover_text(why);
+                        if has_modeled_mass {
+                            ui.label("");
+                        }
                         ui.label("");
                     } else {
                         let v = point.objective_value.filter(|v| v.is_finite()).map(|v| fmt_num(objective_display(report.objective, v)));
                         ui.label(cell(v.unwrap_or_else(|| "—".to_owned())));
-                        let (text, colour) = if point.feasible { ("met", t.text_dim) } else { ("broken", t.warning) };
-                        ui.label(RichText::new(text).size(t.font_small).color(colour));
+                        if has_modeled_mass {
+                            let sm = point.modeled_mass_kg.filter(|v| v.is_finite()).map(|kg| fmt_num(kg * 1e3));
+                            ui.label(cell(sm.unwrap_or_else(|| "—".to_owned())));
+                        }
+                        let (text, colour) = if !point.feasible {
+                            ("broken", t.warning)
+                        } else if point.provisional_feasibility {
+                            ("provisional", t.warning)
+                        } else {
+                            ("met", t.text_dim)
+                        };
+                        let resp = ui.label(RichText::new(text).size(t.font_small).color(colour));
+                        if point.provisional_feasibility && !point.warnings.is_empty() {
+                            resp.backing_on_hover_text(point.warnings.join("\n"));
+                        }
                     }
                     ui.end_row();
                 }
@@ -6944,9 +7633,11 @@ fn optimizer_body(
     if let Some(why) = st.optimize_error.as_ref() {
         ui.add(egui::Label::new(RichText::new(why).size(t.font_small).color(t.form_error)).wrap());
     }
+    let stale = st.is_optimize_report_stale(session);
+    let is_shell = study.shell.is_some() || study.bodies.iter().any(|b| b.shell.is_some());
     if let Some(report) = st.optimize_report.as_ref().filter(|r| r.study_id == study.id) {
         ui.add_space(t.space_2);
-        show_optimize_report(ui, report, actions);
+        show_optimize_report(ui, report, stale, is_shell, actions);
     }
 }
 
@@ -7166,6 +7857,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     let is_sf = overlay.quantity == ResultQuantity::SafetyFactor;
     let can_p98 = !is_sf && overlay.field_p98.is_some();
     let can_yield = !is_sf && overlay.quantity.supports_yield_cap() && st.body_yields.min_mpa().is_some();
+    let active_mode = st.effective_scale_mode(overlay.quantity);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Scale").size(t.font_small).color(t.text_dim));
         let choices = [
@@ -7175,10 +7867,10 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
             (ScaleMode::Custom { low: lo, high: hi }, true, "Type your own range"),
         ];
         for (mode, enabled, tip) in choices {
-            let on = std::mem::discriminant(&st.scale_mode) == std::mem::discriminant(&mode);
+            let on = std::mem::discriminant(&active_mode) == std::mem::discriminant(&mode);
             let chip = ui.add_enabled(enabled, egui::Button::selectable(on, RichText::new(mode.label()).size(t.font_small)));
             if chip.backing_on_hover_text(tip).clicked() && !on {
-                st.scale_mode = mode;
+                st.set_scale_mode_for(overlay.quantity, mode);
                 changed = true;
             }
         }
@@ -7192,7 +7884,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     if overlay.quantity == ResultQuantity::Density {
         changed |= show_solid_threshold(st, ui);
     }
-    if let ScaleMode::Custom { mut low, mut high } = st.scale_mode {
+    if let ScaleMode::Custom { mut low, mut high } = st.effective_scale_mode(overlay.quantity) {
         ui.horizontal_wrapped(|ui| {
             let speed = f64::from(((high - low).abs() * 0.01).max(1e-6));
             ui.label(RichText::new("Min").size(t.font_small).color(t.text_dim));
@@ -7201,7 +7893,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
             ui.label(RichText::new("Max").size(t.font_small).color(t.text_dim));
             let rb = unit_drag_value(ui, egui::DragValue::new(&mut high).speed(speed), unit, None);
             if (ra.changed() || rb.changed()) && low.is_finite() && high.is_finite() {
-                st.scale_mode = ScaleMode::Custom { low, high };
+                st.set_custom_scale_for(overlay.quantity, low, high);
                 changed = true;
             }
             changed |= ui
@@ -7530,7 +8222,7 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
             line(ui, "Fatigue damage", fmt_value(d));
         }
         if let Some(f) = r.fatigue_sf {
-            line(ui, "Fatigue SF", fmt_value(f));
+            line(ui, "Fatigue SF (design life)", fmt_value(f));
         }
         if thermal {
             thermal_line(ui);
@@ -8364,7 +9056,8 @@ mod tests {
         assert_eq!(refs(&stored), (vec![r(0, "F3:-x")], vec![r(1, "F3:-x")]), "each opening on its own copy");
         // The panel shows each opening with its body.
         let picks = study_picks(&stored, &stored.body, &[]);
-        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &stored, &picks, ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &stored, &picks, ui, actions));
         let outlet = format!("{} :: F3:-x", live[1].world_name);
         assert!(texts.contains(&outlet), "`{outlet}` shows: {texts:?}");
 
@@ -8765,6 +9458,9 @@ mod tests {
             heat_balance_error_rel: 0.008,
             reference_temp_c: None,
             body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(0.1),
+            heat_flow_negligible: false,
+            boundary_heat_flows: Vec::new(),
         };
         assert_eq!(thermal_result_lines(&th), ["Temperature: 20.0 °C … 42.0 °C", "Max Heat Flux: 40.0 kW/m²", "Heat In / Out: 12.5 W / 12.4 W"]);
         let bad = WireThermalSummary { total_heat_in_w: f64::NAN, max_heat_flux_w_m2: f64::INFINITY, ..th.clone() };
@@ -8784,6 +9480,9 @@ mod tests {
             heat_balance_error_rel: 0.008,
             reference_temp_c: Some(20.0),
             body_reference_temps_c: vec![25.0, 20.0],
+            heat_balance_abs_w: Some(0.1),
+            heat_flow_negligible: false,
+            boundary_heat_flows: Vec::new(),
         };
         let labels = ["Block".to_owned(), "Block (Part:2)".to_owned()];
         assert_eq!(
@@ -9319,6 +10018,8 @@ mod tests {
             unit: "mm".into(),
             original_expression: "100 mm".into(),
             points: vec![point(10.0, 40.0), SweepPoint::failed(15.0, "15 mm", "rebuild failed"), point(20.0, 25.0)],
+            warnings: Vec::new(),
+            provisional_feasibility: false,
         };
         assert_eq!(SweepMetric::for_report(&report), Some(SweepMetric::Stress));
         // A transient sweep heads with the hottest over all saved times; an older worker's
@@ -9431,9 +10132,10 @@ mod tests {
 
         // Drawing the sections asks for nothing and shows every control.
         let picks = Picks::default();
+        let mut drafts = DragDrafts::new();
         let (actions, texts) = body_frame(|ui, actions| {
-            show_shell_section(&study, &picks, ui, actions);
-            show_fatigue_section(&study, ui, actions);
+            show_shell_section(&mut drafts, &study, &picks, ui, actions);
+            show_fatigue_section(&mut drafts, &study, ui, actions);
         });
         assert!(actions.is_empty(), "{actions:?}");
         for needle in [
@@ -9464,7 +10166,7 @@ mod tests {
         assert!(crate::shell_needs_faces(&unpicked));
         let err = crate::study_readiness(&unpicked, Some(7850.0)).unwrap_err();
         assert!(err.contains("needs its faces") && err.contains("Pick Faces"), "{err}");
-        let (_, texts) = body_frame(|ui, actions| show_shell_section(&unpicked, &picks, ui, actions));
+        let (_, texts) = body_frame(|ui, actions| show_shell_section(&mut drafts, &unpicked, &picks, ui, actions));
         assert!(texts.iter().any(|t| t.starts_with("Faces: none yet")), "{texts:?}");
 
         // Leaving a stress study drops the fatigue evaluation, and the shell outside static and
@@ -9497,20 +10199,50 @@ mod tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            endurance_safety_factor: Some(0.65),
+            body_results: Vec::new(),
         };
         let lines = fatigue_result_lines(&f);
         assert_eq!(
             lines,
-            [("Min Life: 2.50e5 cycles".to_owned(), true), ("Max Damage: 4.00".to_owned(), true), ("Min Fatigue SF: 0.800".to_owned(), true)]
+            [
+                ("Min Life: 2.50e5 cycles".to_owned(), true),
+                ("Max Damage: 4.00".to_owned(), true),
+                ("Min Design-Life SF (at 1.00e6 cycles): 0.800".to_owned(), true),
+                ("Endurance Limit SF (∞ life): 0.650".to_owned(), false),
+            ]
         );
         let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, Color32::WHITE));
         assert!(actions.is_empty());
-        for needle in ["Fatigue (S–N)", "Min Life: 2.50e5 cycles", "Max Damage: 4.00", "Min Fatigue SF: 0.800"] {
+        for needle in [
+            "Fatigue (S–N)",
+            "Min Life: 2.50e5 cycles",
+            "Max Damage: 4.00",
+            "Min Design-Life SF (at 1.00e6 cycles): 0.800",
+            "Endurance Limit SF (∞ life): 0.650",
+        ] {
             assert!(texts.iter().any(|t| t == needle), "lacks `{needle}`: {texts:?}");
         }
-        (f.min_life_cycles, f.max_damage, f.min_fatigue_sf, f.infinite_life) = (1e12, 0.0, 2.5, true);
+        // Finite life that passes design life (149k cycles vs 10k target) shows passing design-life
+        // SF and separate endurance limit SF without falsely warning on design life.
+        let finite_pass = WireFatigueSummary {
+            min_life_cycles: 1.49e5,
+            max_damage: 0.067,
+            min_fatigue_sf: 1.25,
+            design_cycles: 1e4,
+            infinite_life: false,
+            endurance_safety_factor: Some(0.8),
+            ..f.clone()
+        };
+        let pass_lines = fatigue_result_lines(&finite_pass);
+        assert!(pass_lines.iter().all(|(_, warn)| !warn), "passing finite design life must not warn: {pass_lines:?}");
+        assert_eq!(pass_lines[2].0, "Min Design-Life SF (at 1.00e4 cycles): 1.25");
+        assert_eq!(pass_lines[3].0, "Endurance Limit SF (∞ life): 0.800");
+
+        (f.min_life_cycles, f.max_damage, f.min_fatigue_sf, f.infinite_life, f.endurance_safety_factor) = (1e12, 0.0, 2.5, true, None);
         let lines = fatigue_result_lines(&f);
         assert_eq!(lines[0], ("Min Life: Infinite (≥10⁹)".to_owned(), false));
+        assert_eq!(lines.len(), 3, "no endurance line when endurance_safety_factor is None");
         assert!(lines.iter().all(|(_, warn)| !warn), "{lines:?}");
         // A finite life at the 10⁹ display cap is not infinite: only the flag says so.
         (f.min_life_cycles, f.infinite_life) = (1e9, false);
@@ -9632,7 +10364,8 @@ mod tests {
         .unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
         assert_eq!(StudyKind::of(&study.analysis), StudyKind::Topology);
-        let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&study, ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "Min thickness:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
@@ -9696,6 +10429,10 @@ mod tests {
             converged: true,
             initial_objective: Some(0.08),
             best_objective: Some(0.06),
+            warnings: Vec::new(),
+            provisional_feasibility: false,
+            valid_evaluations: 3,
+            termination_reason: None,
         }
     }
 
@@ -9826,6 +10563,8 @@ mod tests {
         let edit = |f: &dyn Fn(&mut DropEdit)| {
             let WireAnalysisType::DropTest {
                 drop_height_m,
+                initial_velocity_m_s,
+                velocity_mode,
                 floor_normal,
                 floor_offset_m,
                 floor_friction,
@@ -9837,7 +10576,17 @@ mod tests {
             else {
                 panic!("drop default")
             };
-            let mut e = DropEdit { drop_height_m, floor_normal, floor_offset_m, floor_friction, duration_s, frames, nonlinear_geometry };
+            let mut e = DropEdit {
+                drop_height_m,
+                initial_velocity_m_s,
+                velocity_mode: WireDropVelocityMode::resolve(velocity_mode, initial_velocity_m_s),
+                floor_normal,
+                floor_offset_m,
+                floor_friction,
+                duration_s,
+                frames,
+                nonlinear_geometry,
+            };
             f(&mut e);
             fit_drop(&d, e)
         };
@@ -9924,7 +10673,8 @@ mod tests {
         )
         .unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
-        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in ["Arc-Length (Riks)", "Bolt Preload:", "load0"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
@@ -9935,7 +10685,7 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "arc_length": {"max_load_factor": 3.0}}}))
             .unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
-        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty());
         for want in ["Cylindrical", "Spherical", "Max λ:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
@@ -9943,7 +10693,7 @@ mod tests {
         // A preload sequence round-trips through the panel's update unchanged.
         s.execute("sim.study.update", &json!({"id": "nl", "analysis": {"kind": "nonlinear_static", "preload_loads": ["load0"]}})).unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
-        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&study, ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_nonlinear_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty() && texts.iter().any(|t| t.starts_with("Preload loads ramp in")), "{texts:?}");
         let WireAnalysisType::NonlinearStatic { preload_loads, arc_length, .. } = &study.analysis else { panic!("nonlinear") };
         assert_eq!((preload_loads.as_slice(), arc_length), (["load0".to_owned()].as_slice(), &None));
@@ -9962,10 +10712,23 @@ mod tests {
                 "Peak Contact Force: 5400 N",
                 "Peak Displacement: 0.4 mm",
                 "Energy Balance: 1.2%",
-                "Impact: 4.43 m/s, 2 ms simulated in 812 steps",
+                "Launch speed: 4.43 m/s",
+                "Observed impact speed: 4.43 m/s",
+                "Simulated: 2 ms in 812 steps",
             ]
         );
         assert!(lines.iter().all(|(_, warn)| !warn));
+        // When no floor contact occurs, Launch speed and No floor contact are kept separate.
+        let no_contact = fx_fea_types::WireDropSummary {
+            launch_speed_m_s: Some(1.0),
+            observed_impact_speed_m_s: None,
+            floor_contact_detected: false,
+            peak_contact_force_n: 0.0,
+            ..d.clone()
+        };
+        let nc_lines = drop_result_lines(&no_contact);
+        assert!(nc_lines.iter().any(|(t, w)| t == "Launch speed: 1 m/s" && !*w));
+        assert!(nc_lines.iter().any(|(t, w)| t == "Observed impact speed: No floor contact" && *w));
         let drift = fx_fea_types::WireDropSummary { energy_balance_rel: 0.08, ..d.clone() };
         assert!(drop_result_lines(&drift).iter().filter(|(_, warn)| *warn).count() == 2, "the balance and its advice warn");
         let nan = fx_fea_types::WireDropSummary { energy_balance_rel: f64::NAN, peak_deceleration_g: f64::NAN, ..d.clone() };
@@ -10024,10 +10787,15 @@ mod tests {
         let studies = fx_engine_fea::load_studies(&s.doc).studies;
         let drop = studies.iter().find(|x| x.id == "d").cloned().unwrap();
         let psd = studies.iter().find(|x| x.id == "p").cloned().unwrap();
-        let (actions, texts) = body_frame(|ui, actions| show_drop_settings(&s, &drop, ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (actions, texts) = body_frame(|ui, actions| show_drop_settings(&mut drafts, &s, &drop, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in [
+            "Velocity Mode:",
+            "Add to drop height",
+            "Replace drop height",
             "Drop Height:",
+            "Extra Velocity (m/s):",
             "Floor Normal:",
             "+Z",
             "+Y",
@@ -10042,7 +10810,7 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "X:"), "the custom normal's fields show only for a custom normal");
-        let (actions, texts) = body_frame(|ui, actions| show_psd_settings(&s, &psd, ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_psd_settings(&mut drafts, &s, &psd, ui, actions));
         assert!(actions.is_empty());
         for want in
             ["Base Direction:", "Damping ζ:", "Max Modes:", "Log-Log", "Linear", "Flat 0.01", "NAVMAT P-9492", "MIL-STD-810", "Hz", "g²/Hz", "+ Row"]
@@ -10216,12 +10984,13 @@ mod tests {
         let duct = studies.iter().find(|x| x.id == "d").cloned().unwrap();
         let wind = studies.iter().find(|x| x.id == "w").cloned().unwrap();
         let picks = Picks { names: vec!["F1:+x".into()], ..Picks::default() };
-        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &duct, &picks, ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &duct, &picks, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in ["Inlet Faces:", "Outlet Faces:", "F1:-x", "Auto", "Use picked faces (1)", "Clear"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
-        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &wind, &picks, ui, actions));
+        let (_, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &wind, &picks, ui, actions));
         assert!(!texts.iter().any(|t| t == "Inlet Faces:" || t == "Outlet Faces:"), "a wind tunnel takes its ends from the axis");
 
         // The picked faces as the outlet, fitted, pass the engine; switching to External drops them.
@@ -10322,7 +11091,8 @@ mod tests {
         let studies = fx_engine_fea::load_studies(&s.doc).studies;
         let cfd = studies.iter().find(|x| x.id == "c").cloned().unwrap();
         let heated = studies.iter().find(|x| x.id == "h").cloned().unwrap();
-        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &cfd, &Picks::default(), ui, actions));
+        let mut drafts = DragDrafts::new();
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &cfd, &Picks::default(), ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
         for want in [
             "Flow:",
@@ -10348,7 +11118,7 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "Inlet T:" || t == "Heat Power:" || t == "k:"), "heat settings only with coupling: {texts:?}");
-        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&s, &heated, &Picks::default(), ui, actions));
+        let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &heated, &Picks::default(), ui, actions));
         assert!(actions.is_empty());
         for want in ["Inlet T:", "Heat Power:", "k:", "c_p:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
@@ -10949,5 +11719,462 @@ mod tests {
         crate::set_open(&mut st, Some(true));
         host_frame(&mut st);
         assert!(st.is_checking_solver() || st.solver_status.is_some());
+    }
+
+    // ----- Regrade fixes: C1, C2, C3, C4, B1, B2, B6, B13 -----
+
+    /// Run one headless frame of `body` on a persistent `egui::Context` with `events`, returning
+    /// emitted actions and painted `(text, rect)` pairs.
+    fn run_panel_widget(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut body: impl FnMut(&mut egui::Ui, &mut Vec<(String, Value)>),
+    ) -> (Vec<(String, Value)>, Vec<(String, Rect)>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.set_width(PANEL_WIDTH - 40.0);
+            body(ui, &mut actions);
+        });
+        out.textures_delta.clear();
+        (actions, painted_texts(&out))
+    }
+
+    /// Simulate pointer down -> drag across 3 frames -> pointer release on the widget whose
+    /// initial painted text matches `predicate`. Returns `(actions_during_drag, actions_on_release, actions_after)`.
+    fn simulate_drag(
+        ctx: &egui::Context,
+        mut draw: impl FnMut(&egui::Context, Vec<egui::Event>) -> (Vec<(String, Value)>, Vec<(String, Rect)>),
+        predicate: impl Fn(&str) -> bool,
+        dx_per_step: f32,
+    ) -> (Vec<(String, Value)>, Vec<(String, Value)>, Vec<(String, Value)>) {
+        let (_, texts) = draw(ctx, Vec::new());
+        let rect = texts.iter().find(|(t, _)| predicate(t)).map(|(_, r)| *r).unwrap_or_else(|| panic!("no matching widget in {texts:?}"));
+        let start = rect.center();
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut during = Vec::new();
+        // Hover & press
+        let (a, _) = draw(ctx, vec![egui::Event::PointerMoved(start)]);
+        during.extend(a);
+        let (a, _) = draw(ctx, vec![btn(start, true)]);
+        during.extend(a);
+        // Drag across three frames (well past egui's drag threshold)
+        for step in 1..=3 {
+            let pos = pos2(start.x + dx_per_step * step as f32, start.y);
+            let (a, _) = draw(ctx, vec![egui::Event::PointerMoved(pos)]);
+            during.extend(a);
+        }
+        // Release at final dragged position
+        let end = pos2(start.x + dx_per_step * 3.0, start.y);
+        let (on_release, _) = draw(ctx, vec![btn(end, false)]);
+        // One idle frame after release (must emit no duplicate update)
+        let (after, _) = draw(ctx, Vec::new());
+        (during, on_release, after)
+    }
+
+    #[test]
+    fn c4_dragging_shell_thickness_and_settings_commits_once_on_release_without_reverting() {
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "sh",
+                "name": "Shell",
+                "body": "Bar",
+                "constraints": [named_bc(0, "F1:-x")],
+                "loads": [named_load(0, "F1:+x")],
+                "shell": {"face_names": ["F1:+z"], "thickness_m": 0.002, "offset": 0.0}
+            }),
+        )
+        .unwrap();
+        let shell_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "sh").unwrap();
+        let picks = Picks::default();
+
+        // 1. Shell thickness DragValue: pointer down -> 3 drag frames -> release emits EXACTLY ONE
+        //    update with the final increased thickness (never reverting to 2 mm).
+        let ctx = egui::Context::default();
+        let mut drafts = DragDrafts::new();
+        let (during, on_release, after) = simulate_drag(
+            &ctx,
+            |ctx, ev| run_panel_widget(ctx, ev, |ui, actions| show_shell_section(&mut drafts, &shell_study, &picks, ui, actions)),
+            |t| t == "2.00" || t == "2",
+            20.0,
+        );
+        assert!(during.is_empty(), "must not spam updates mid-drag: {during:?}");
+        assert_eq!(on_release.len(), 1, "expected exactly one update on release, got {on_release:?}");
+        assert_eq!(on_release[0].0, "sim.study.update");
+        let new_t = on_release[0].1["shell"]["thickness_m"].as_f64().unwrap();
+        assert!(new_t > 0.0025, "dragged thickness must preserve dragged delta, got {new_t} m");
+        assert!(after.is_empty(), "no duplicate update after release: {after:?}");
+        assert!(drafts.is_empty(), "draft cleared after commit: {drafts:?}");
+
+        // 2. settings_value (Drop Height) DragValue: pointer down -> 3 drag frames -> release
+        //    commits ONCE with the final dragged height (never reverting to 1 m).
+        s.execute("sim.study.create", &json!({"id": "dr", "name": "Drop", "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()}))
+            .unwrap();
+        let drop_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "dr").unwrap();
+        let ctx_drop = egui::Context::default();
+        let mut drafts_drop = DragDrafts::new();
+        let (during, on_release, after) = simulate_drag(
+            &ctx_drop,
+            |ctx, ev| run_panel_widget(ctx, ev, |ui, actions| show_drop_settings(&mut drafts_drop, &s, &drop_study, ui, actions)),
+            |t| t == "1.00" || t == "1.0" || t == "1",
+            25.0,
+        );
+        assert!(during.is_empty(), "no updates during drop height drag: {during:?}");
+        assert_eq!(on_release.len(), 1, "expected exactly one update on drop height release: {on_release:?}");
+        let new_h = on_release[0].1["analysis"]["drop_height_m"].as_f64().unwrap();
+        assert!(new_h > 1.1, "dragged drop height must not revert to 1.0 m, got {new_h} m");
+        assert!(after.is_empty(), "no extra update after release: {after:?}");
+        assert!(drafts_drop.is_empty());
+
+        // 3. Nonlinear Step (%) DragValue: drag right -> release commits ONCE with increased step.
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "nl",
+                "name": "NL",
+                "body": "Bar",
+                "analysis": StudyKind::Nonlinear.default_analysis(),
+                "constraints": [named_bc(0, "F1:-x")],
+                "loads": [named_load(0, "F1:+x")],
+            }),
+        )
+        .unwrap();
+        let nl_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "nl").unwrap();
+        let ctx_nl = egui::Context::default();
+        let mut drafts_nl = DragDrafts::new();
+        let (during, on_release, after) = simulate_drag(
+            &ctx_nl,
+            |ctx, ev| run_panel_widget(ctx, ev, |ui, actions| show_nonlinear_settings(&mut drafts_nl, &nl_study, ui, actions)),
+            |t| t == "25.0" || t == "25",
+            20.0,
+        );
+        assert!(during.is_empty(), "no updates mid-drag: {during:?}");
+        assert_eq!(on_release.len(), 1, "exactly one update on release: {on_release:?}");
+        let new_inc = on_release[0].1["analysis"]["initial_increment"].as_f64().unwrap();
+        assert!(new_inc > 0.25, "dragged initial increment must exceed 0.25, got {new_inc}");
+        assert!(after.is_empty());
+
+        // 4. Escape mid-drag cancels the draft and emits zero study updates.
+        let ctx_esc = egui::Context::default();
+        let mut drafts_esc = DragDrafts::new();
+        let (_, texts) = run_panel_widget(&ctx_esc, Vec::new(), |ui, actions| show_shell_section(&mut drafts_esc, &shell_study, &picks, ui, actions));
+        let start = texts.iter().find(|(t, _)| t == "2.00" || t == "2").unwrap().1.center();
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let _ = run_panel_widget(&ctx_esc, vec![egui::Event::PointerMoved(start)], |ui, a| {
+            show_shell_section(&mut drafts_esc, &shell_study, &picks, ui, a)
+        });
+        let _ = run_panel_widget(&ctx_esc, vec![btn(start, true)], |ui, a| show_shell_section(&mut drafts_esc, &shell_study, &picks, ui, a));
+        let drag_pos = pos2(start.x + 30.0, start.y);
+        let (a_mid, _) = run_panel_widget(&ctx_esc, vec![egui::Event::PointerMoved(drag_pos)], |ui, a| {
+            show_shell_section(&mut drafts_esc, &shell_study, &picks, ui, a)
+        });
+        assert!(a_mid.is_empty() && !drafts_esc.is_empty(), "draft must be active mid-drag");
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let (a_esc, _) =
+            run_panel_widget(&ctx_esc, vec![esc, btn(drag_pos, false)], |ui, a| show_shell_section(&mut drafts_esc, &shell_study, &picks, ui, a));
+        assert!(a_esc.is_empty(), "Escape must cancel drag without committing: {a_esc:?}");
+        assert!(drafts_esc.is_empty(), "Escape must clear draft map");
+    }
+
+    #[test]
+    fn c1_panel_displays_fallback_note_and_isolates_custom_limits_per_rendered_quantity() {
+        let s = bar_session();
+        let mut st = crate::tests_support::armed_transient_state(&s, "th-ui", "Bar");
+        st.open = true;
+        st.set_quantity(ResultQuantity::HeatFluxWm2);
+        st.set_custom_scale(0.0, 50_000.0);
+        // Step to earlier frame (no Heat Flux -> Temperature fallback).
+        st.set_active_increment(1);
+        let sf = st.last_result.as_ref().unwrap().surface_field.clone().unwrap();
+        let ov = st.cached_overlay.clone().unwrap();
+        let (_, texts) = body_frame(|ui, _| {
+            let mut rebuild = false;
+            show_quantity_chips(&mut st, ui, &sf, &mut rebuild);
+            show_legend(&mut st, ui, &ov);
+        });
+        assert!(texts.iter().any(|t| t == "Showing Temperature — Heat Flux unavailable on this frame"), "fallback note must be visible: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Min 20")), "Temperature legend auto-scales to 20..60: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("50000")), "Heat Flux custom limit must not bleed into Temperature legend: {texts:?}");
+
+        // Step back to final frame -> Heat Flux custom range returns and fallback note clears.
+        st.set_active_increment(2);
+        let ov2 = st.cached_overlay.clone().unwrap();
+        let (_, texts2) = body_frame(|ui, _| {
+            let mut rebuild = false;
+            show_quantity_chips(&mut st, ui, &sf, &mut rebuild);
+            show_legend(&mut st, ui, &ov2);
+        });
+        assert!(!texts2.iter().any(|t| t.contains("unavailable on this frame")), "fallback note clears on Heat Flux frame: {texts2:?}");
+        assert!(texts2.iter().any(|t| t.contains("Max 50000")), "Heat Flux custom range restored: {texts2:?}");
+    }
+
+    #[test]
+    fn c2_study_edit_marks_sweep_and_optimize_reports_stale_and_disables_apply_optimal() {
+        let (mut s, study) = sweep_session(true);
+        let mut sp = SweepPoint::new(80.0, "80 mm");
+        sp.mass_kg = Some(0.06);
+        sp.max_von_mises_pa = Some(30e6);
+        sp.min_safety_factor = Some(4.0);
+        let sweep_rep = SweepReport {
+            study_id: study.id.clone(),
+            parameter: "len".into(),
+            unit: "mm".into(),
+            original_expression: "100 mm".into(),
+            points: vec![sp],
+            warnings: Vec::new(),
+            provisional_feasibility: false,
+        };
+        let opt_rep = optimize_report();
+
+        let mut st = State { open: true, ..Default::default() };
+        st.record_sweep_report(&s, sweep_rep);
+        st.record_optimize_report(&s, opt_rep);
+
+        // Before study edit: NOT stale, Apply Optimal clicks and emits parameters.change.
+        let ctx = egui::Context::default();
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == REPORT_STALE_NOTICE));
+        let (actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert_eq!(actions.len(), 1, "fresh report enables Apply Optimal");
+
+        // Applying only the varied parameter keeps reports current!
+        s.execute("parameters.change", &json!({"name": "len", "expression": "75 mm"})).unwrap();
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == REPORT_STALE_NOTICE));
+
+        // Now edit a load on the study -> both reports become Historical / Stale and Apply / Apply Optimal are disabled!
+        s.execute(
+            "sim.study.update",
+            &json!({"id": study.id, "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [500.0, 0.0, 0.0]}]}),
+        )
+        .unwrap();
+        let updated_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|x| x.id == study.id).unwrap();
+
+        let (_, _, opt_texts) = optimizer_frame(&ctx, &mut st, &s, &updated_study, Vec::new());
+        assert!(opt_texts.iter().any(|(t, _)| t == "Historical / Stale"), "stale badge shows: {opt_texts:?}");
+        assert!(opt_texts.iter().any(|(t, _)| t == REPORT_STALE_NOTICE), "stale notice shows: {opt_texts:?}");
+        let (stale_opt_actions, _) = click_text(&ctx, &mut st, &s, &updated_study, "Apply Optimal");
+        assert!(stale_opt_actions.is_empty(), "Apply Optimal must be disabled when stale: {stale_opt_actions:?}");
+
+        let (_, _, sweep_texts) = sweep_frame(&ctx, &mut st, &s, &updated_study, Vec::new());
+        assert!(sweep_texts.iter().any(|(t, _)| t == "Historical / Stale"));
+        assert!(sweep_texts.iter().any(|(t, _)| t == REPORT_STALE_NOTICE));
+        let apply_rect = sweep_texts.iter().find(|(t, _)| t == "Apply").unwrap().1;
+        let at = apply_rect.center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let _ = sweep_frame(&ctx, &mut st, &s, &updated_study, vec![egui::Event::PointerMoved(at)]);
+        let _ = sweep_frame(&ctx, &mut st, &s, &updated_study, vec![press(true)]);
+        let (stale_sweep_actions, _, _) = sweep_frame(&ctx, &mut st, &s, &updated_study, vec![press(false)]);
+        assert!(stale_sweep_actions.is_empty(), "Sweep Apply must be disabled when stale: {stale_sweep_actions:?}");
+    }
+
+    #[test]
+    fn c3_and_b6_shell_mass_distinction_and_provisional_warnings_show_in_sweep_and_optimize() {
+        let (s, mut study) = sweep_session(true);
+        study.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.0 });
+
+        let mut sp = SweepPoint::new(10.0, "10 mm");
+        sp.mass_kg = Some(0.0785);
+        sp.modeled_mass_kg = Some(0.0157);
+        sp.first_freq_hz = Some(164.0);
+        sp.min_safety_factor = Some(7.92);
+        sp.provisional_feasibility = true;
+        sp.warnings = vec!["Assumed fallback structural steel (no CAD material assigned)".into()];
+        let sweep_rep = SweepReport {
+            study_id: study.id.clone(),
+            parameter: "len".into(),
+            unit: "mm".into(),
+            original_expression: "10 mm".into(),
+            points: vec![sp],
+            warnings: vec!["Assumed fallback structural steel (no CAD material assigned)".into()],
+            provisional_feasibility: true,
+        };
+
+        let mut opt_rep = optimize_report();
+        opt_rep.evaluations[1].modeled_mass_kg = Some(0.0157);
+        opt_rep.evaluations[1].provisional_feasibility = true;
+        opt_rep.evaluations[1].warnings = vec!["Inferred faces used in boundary bindings".into()];
+        opt_rep.provisional_feasibility = true;
+        opt_rep.warnings = vec!["Assumed fallback structural steel".into(), "Unsettled airflow (steady_converged = false)".into()];
+
+        let (_, sweep_texts) = body_frame(|ui, actions| show_sweep_report(ui, &sweep_rep, false, true, actions));
+        for want in [
+            "Provisional",
+            "CAD Mass (g)",
+            "Modeled Shell Mass (g)",
+            "78.5",
+            "15.7",
+            "7.92 *",
+            SHELL_MASS_MISMATCH_NOTICE,
+            "• Assumed fallback structural steel (no CAD material assigned)",
+        ] {
+            assert!(sweep_texts.iter().any(|t| t == want), "sweep lacks `{want}`: {sweep_texts:?}");
+        }
+
+        let (_, opt_texts) = body_frame(|ui, actions| show_optimize_report(ui, &opt_rep, false, true, actions));
+        for want in [
+            "Provisional Feasibility",
+            SHELL_MASS_MISMATCH_NOTICE,
+            "CAD mass: 60 g · Modeled shell mass: 15.7 g",
+            "• Assumed fallback structural steel",
+            "• Unsettled airflow (steady_converged = false)",
+            "• Inferred faces used in boundary bindings",
+        ] {
+            assert!(opt_texts.iter().any(|t| t == want), "optimize lacks `{want}`: {opt_texts:?}");
+        }
+
+        // Shell modal results distinguish Modeled Shell Mass from solid Total Mass.
+        let mut st = crate::tests_support::armed_modal_state(&s, "m", "Bar");
+        let modal = st.last_result.as_ref().unwrap().summary.modal.clone().unwrap();
+        let (_, shell_modal_texts) = body_frame(|ui, _| show_modal_results(&mut st, ui, &modal, true, Color32::WHITE));
+        assert!(shell_modal_texts.iter().any(|t| t.starts_with("Modeled Shell Mass:")), "{shell_modal_texts:?}");
+        let (_, solid_modal_texts) = body_frame(|ui, _| show_modal_results(&mut st, ui, &modal, false, Color32::WHITE));
+        assert!(solid_modal_texts.iter().any(|t| t.starts_with("Total Mass:")), "{solid_modal_texts:?}");
+    }
+
+    #[test]
+    fn b1_drop_velocity_mode_shows_only_active_inputs_and_seeds_launch_velocity() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute("sim.study.create", &json!({"id": "dr", "name": "Drop", "body": "Bar", "analysis": StudyKind::DropTest.default_analysis()}))
+            .unwrap();
+        let study_add = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        // A new drop study from the panel stores an explicit velocity mode.
+        assert!(matches!(study_add.analysis, WireAnalysisType::DropTest { velocity_mode: Some(WireDropVelocityMode::AddToDropHeight), .. }));
+
+        // AddToDropHeight shows Drop Height + Extra Velocity, NOT Launch Velocity.
+        let mut drafts = DragDrafts::new();
+        let (_, texts_add) = body_frame(|ui, a| show_drop_settings(&mut drafts, &s, &study_add, ui, a));
+        assert!(texts_add.iter().any(|t| t == "Drop Height:"));
+        assert!(texts_add.iter().any(|t| t == "Extra Velocity (m/s):"));
+        assert!(!texts_add.iter().any(|t| t == "Launch Velocity (m/s):"));
+
+        // Switching to ReplaceDropHeight with zero initial_velocity seeds non-zero downward speed.
+        let fitted = fit_drop(
+            &study_add.analysis,
+            DropEdit {
+                drop_height_m: 1.0,
+                initial_velocity_m_s: [0.0; 3],
+                velocity_mode: WireDropVelocityMode::ReplaceDropHeight,
+                floor_normal: [0.0, 0.0, 1.0],
+                floor_offset_m: fx_fea_types::default_floor_offset_m(),
+                floor_friction: fx_fea_types::default_floor_friction(),
+                duration_s: fx_fea_types::default_drop_duration_s(),
+                frames: fx_fea_types::default_drop_frames(),
+                nonlinear_geometry: true,
+            },
+        );
+        let WireAnalysisType::DropTest { velocity_mode, initial_velocity_m_s, .. } = fitted else { panic!("drop") };
+        assert_eq!(velocity_mode, Some(WireDropVelocityMode::ReplaceDropHeight));
+        assert!(initial_velocity_m_s[2] < -4.0, "expected ~-4.43 m/s downward launch velocity, got {initial_velocity_m_s:?}");
+
+        // ReplaceDropHeight shows ONLY Launch Velocity + ignored-height note, hiding Drop Height.
+        let mut study_rep = study_add.clone();
+        study_rep.analysis = fitted;
+        let (_, texts_rep) = body_frame(|ui, a| show_drop_settings(&mut drafts, &s, &study_rep, ui, a));
+        assert!(!texts_rep.iter().any(|t| t == "Drop Height:"), "Drop Height must be hidden in Replace mode: {texts_rep:?}");
+        assert!(texts_rep.iter().any(|t| t == "Launch Velocity (m/s):"));
+        assert!(texts_rep.iter().any(|t| t.contains("Drop height is ignored")));
+
+        // A study saved before the mode existed, with a start velocity, runs and shows as
+        // Replace (the older meaning); any edit from the panel then stores that mode.
+        let mut study_old = study_add.clone();
+        if let WireAnalysisType::DropTest { velocity_mode, initial_velocity_m_s, .. } = &mut study_old.analysis {
+            *velocity_mode = None;
+            *initial_velocity_m_s = [0.0, 0.0, -2.0];
+        }
+        let (_, texts_old) = body_frame(|ui, a| show_drop_settings(&mut drafts, &s, &study_old, ui, a));
+        assert!(!texts_old.iter().any(|t| t == "Drop Height:"), "an old study with a velocity reads as Replace: {texts_old:?}");
+        assert!(texts_old.iter().any(|t| t == "Launch Velocity (m/s):"));
+    }
+
+    #[test]
+    fn b2_duplicate_preload_names_are_detected_flagged_and_disabled() {
+        let mut s = bar_session();
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "nl",
+                "name": "NL",
+                "body": "Bar",
+                "analysis": StudyKind::Nonlinear.default_analysis(),
+                "constraints": [named_bc(0, "F1:-x")],
+                "loads": [
+                    {"kind": "force_on_faces", "name": "Bolt", "face_names": ["F1:+x"], "force_n": [100.0, 0.0, 0.0]},
+                    {"kind": "force_on_faces", "name": "Bolt", "face_names": ["F1:+y"], "force_n": [0.0, 50.0, 0.0]},
+                    {"kind": "force_on_faces", "name": "Shared", "face_names": ["F1:+z"], "force_n": [0.0, 0.0, 20.0]},
+                    {"kind": "heat_flux", "name": "Shared", "face_names": ["F1:-y"], "flux_w_m2": 500.0},
+                    {"kind": "force_on_faces", "name": "Unique", "face_names": ["F1:-z"], "force_n": [10.0, 0.0, 0.0]},
+                ]
+            }),
+        )
+        .unwrap();
+        let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+
+        // Detects BOTH mechanical-mechanical (`Bolt`) and mechanical-thermal (`Shared`) duplicates.
+        let dupes = duplicate_load_names(&study.loads);
+        assert!(dupes.contains("Bolt") && dupes.contains("Shared") && !dupes.contains("Unique"), "{dupes:?}");
+
+        let ctx = egui::Context::default();
+        let mut drafts = DragDrafts::new();
+        let (_, texts) = run_panel_widget(&ctx, Vec::new(), |ui, a| show_nonlinear_settings(&mut drafts, &study, ui, a));
+        assert!(texts.iter().any(|(t, _)| t == "Bolt (duplicate)"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "Shared (duplicate)"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "Unique"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == DUPLICATE_PRELOAD_HINT), "{texts:?}");
+
+        // Clicking a disabled duplicate chip emits zero actions; clicking `Unique` selects it!
+        let mut click_chip = |label: &str| {
+            let pos = texts.iter().find(|(t, _)| t == label).unwrap().1.center();
+            let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let _ = run_panel_widget(&ctx, vec![egui::Event::PointerMoved(pos)], |ui, a| show_nonlinear_settings(&mut drafts, &study, ui, a));
+            let _ = run_panel_widget(&ctx, vec![btn(true)], |ui, a| show_nonlinear_settings(&mut drafts, &study, ui, a));
+            run_panel_widget(&ctx, vec![btn(false)], |ui, a| show_nonlinear_settings(&mut drafts, &study, ui, a)).0
+        };
+        assert!(click_chip("Bolt (duplicate)").is_empty(), "duplicate mechanical load must be disabled");
+        assert!(click_chip("Shared (duplicate)").is_empty(), "duplicate mechanical-thermal load must be disabled");
+        let unique_actions = click_chip("Unique");
+        assert_eq!(unique_actions.len(), 1);
+        assert_eq!(unique_actions[0].1["analysis"]["preload_loads"], json!(["Unique"]));
+    }
+
+    #[test]
+    fn b13_negligible_heat_flow_displays_absolute_residual_without_spurious_percent_warning() {
+        let uniform = WireThermalSummary {
+            min_temperature_c: 35.0,
+            max_temperature_c: 35.0,
+            max_heat_flux_w_m2: 1e-12,
+            total_heat_in_w: 2.6e-12,
+            total_heat_out_w: 1.4e-12,
+            heat_balance_error_rel: 0.462,
+            reference_temp_c: None,
+            body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: Some(1.2e-12),
+            heat_flow_negligible: true,
+            boundary_heat_flows: Vec::new(),
+        };
+        let (text, warn, tip) = thermal_heat_balance_line(&uniform);
+        assert_eq!(text, "Heat Balance: 0.0 W (negligible flow)");
+        assert!(!warn, "uniform-temperature bar must not trigger mesh-refinement alert");
+        assert!(tip.is_some_and(|s| s.contains("effectively zero")));
+        let (_, painted) = body_frame(|ui, _| show_thermal_results(ui, &uniform, &[], Color32::WHITE));
+        assert!(painted.iter().any(|t| t == "Heat Balance: 0.0 W (negligible flow)"), "{painted:?}");
+        assert!(!painted.iter().any(|t| t.contains("46.2")), "must not show spurious % error: {painted:?}");
+
+        // Genuine heat imbalance still warns with relative %.
+        let imbalanced = WireThermalSummary {
+            total_heat_in_w: 10.0,
+            total_heat_out_w: 8.8,
+            heat_balance_error_rel: 0.12,
+            heat_balance_abs_w: Some(1.2),
+            heat_flow_negligible: false,
+            ..uniform
+        };
+        let (text2, warn2, tip2) = thermal_heat_balance_line(&imbalanced);
+        assert_eq!(text2, "Heat Balance: 12.00%");
+        assert!(warn2);
+        assert!(tip2.is_some_and(|s| s.contains("refine the mesh")));
     }
 }

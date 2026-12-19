@@ -214,17 +214,181 @@ impl BodyRemoval {
     }
 }
 
+/// A multi-face load that lost one or more faces when bodies left the study while still keeping
+/// at least one surviving face on another body (its remaining load value now acts solely on the
+/// surviving faces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimmedLoad {
+    /// The load's name.
+    pub name: String,
+    /// Removed faces formatted with their former body label (e.g. `"BarB :: F2:+x"`).
+    pub removed_faces: Vec<String>,
+    /// Surviving faces formatted with their body label (e.g. `"BarA :: F1:+x"`), also when the
+    /// study collapses to a single body.
+    pub surviving_faces: Vec<String>,
+    /// Whether the load specifies a total force/moment distributed across all its faces (so
+    /// removing faces concentrates the full total onto the surviving faces), versus a per-area
+    /// intensity (pressure, heat flux, convection).
+    pub total_load: bool,
+    /// Human-readable description of the load value remaining on the surviving faces.
+    pub remaining_load: String,
+}
+
+impl TrimmedLoad {
+    /// A warning naming the load, the removed faces, and the load value now acting solely on the
+    /// surviving faces.
+    #[must_use]
+    pub fn warning(&self) -> String {
+        let removed = self.removed_faces.join(", ");
+        let surviving = self.surviving_faces.join(", ");
+        if self.total_load {
+            format!(
+                "load `{}` lost face(s) {removed} when bodies left the study; its full {} now acts solely on surviving face(s) {surviving}",
+                self.name, self.remaining_load
+            )
+        } else {
+            format!(
+                "load `{}` lost face(s) {removed} when bodies left the study; its {} now acts only on surviving face(s) {surviving}",
+                self.name, self.remaining_load
+            )
+        }
+    }
+}
+
+/// What kind of face-bound item a [`TrimmedItem`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimmedItemKind {
+    /// A structural support (fixed, displacement, frictionless, symmetry, cylindrical).
+    Support,
+    /// A prescribed temperature.
+    Temperature,
+    /// A local mesh refinement.
+    Refinement,
+}
+
+/// A support, prescribed temperature or local mesh refinement that lost one or more faces when
+/// bodies left the study while still keeping at least one face on another body (A4). One that
+/// lost every face is not trimmed but dropped (see [`BodyRemovalReport::dropped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimmedItem {
+    pub kind: TrimmedItemKind,
+    /// The item's name.
+    pub name: String,
+    /// Removed faces formatted with their former body label (e.g. `"BarB :: F1:-x"`).
+    pub removed_faces: Vec<String>,
+    /// Surviving faces formatted with their body label (e.g. `"BarA :: F1:-x"`), also when the
+    /// study collapses to a single body.
+    pub surviving_faces: Vec<String>,
+}
+
+impl TrimmedItem {
+    /// A warning naming the item, the removed faces and the faces it now applies to. It starts
+    /// with the item's kind (`support`, `temperature`, `refinement`), like the `dropped` entries.
+    #[must_use]
+    pub fn warning(&self) -> String {
+        let removed = self.removed_faces.join(", ");
+        let surviving = self.surviving_faces.join(", ");
+        let (what, now) = match self.kind {
+            TrimmedItemKind::Support => ("support", "it now holds only"),
+            TrimmedItemKind::Temperature => ("temperature", "it now sets the temperature only on"),
+            TrimmedItemKind::Refinement => ("refinement", "it now refines only"),
+        };
+        format!("{what} `{}` lost face(s) {removed} when bodies left the study; {now} {surviving}", self.name)
+    }
+}
+
+/// Full result of removing or replacing a multi-body study's bodies ([`without_body_report`],
+/// [`with_bodies_report`]), including shared loads, supports, temperatures and refinements that
+/// lost some of their faces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyRemovalReport {
+    /// The study with its new bodies.
+    pub study: FeaStudy,
+    /// What went with a removed body because it was bound only there, in study order.
+    pub dropped: Vec<String>,
+    /// Multi-face loads that survived with fewer faces after bodies left the study.
+    pub trimmed_loads: Vec<TrimmedLoad>,
+    /// Supports, temperatures and local mesh refinements that survived with fewer faces after
+    /// bodies left the study, in study order (constraints first, then refinements).
+    pub trimmed_items: Vec<TrimmedItem>,
+}
+
+impl BodyRemovalReport {
+    /// The notice of what went with or changed when body `label` was removed, if anything did.
+    #[must_use]
+    pub fn notice(&self, label: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.dropped.is_empty() {
+            parts.push(format!("Removing `{label}` also removed what was only on it: {}.", self.dropped.join(", ")));
+        }
+        for trimmed in &self.trimmed_loads {
+            parts.push(format!("{}.", trimmed.warning()));
+        }
+        for trimmed in &self.trimmed_items {
+            parts.push(format!("{}.", trimmed.warning()));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    format!("{v}")
+}
+
+fn fmt_vec3(v: &[f64; 3]) -> String {
+    format!("({}, {}, {})", fmt_num(v[0]), fmt_num(v[1]), fmt_num(v[2]))
+}
+
+fn vec3_mag(v: &[f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn format_remaining_load(load: &WireLoad) -> (bool, String) {
+    match load {
+        WireLoad::ForceOnFaces { force_n, .. } => (true, format!("total force {} N ({} N)", fmt_vec3(force_n), fmt_num(vec3_mag(force_n)))),
+        WireLoad::RemoteLoad { force_n, moment_n_m, .. } => {
+            let has_force = force_n.iter().any(|c| *c != 0.0);
+            let has_moment = moment_n_m.iter().any(|c| *c != 0.0);
+            let desc = match (has_force, has_moment) {
+                (true, true) => format!("total remote load force {} N, moment {} N·m", fmt_vec3(force_n), fmt_vec3(moment_n_m)),
+                (true, false) => format!("total remote force {} N ({} N)", fmt_vec3(force_n), fmt_num(vec3_mag(force_n))),
+                (false, _) => format!("total remote moment {} N·m ({} N·m)", fmt_vec3(moment_n_m), fmt_num(vec3_mag(moment_n_m))),
+            };
+            (true, desc)
+        }
+        WireLoad::BearingLoad { force_n, .. } => (true, format!("total bearing force {} N ({} N)", fmt_vec3(force_n), fmt_num(vec3_mag(force_n)))),
+        WireLoad::Pressure { pressure_pa, .. } => (false, format!("pressure {} Pa", fmt_num(*pressure_pa))),
+        WireLoad::HeatFlux { flux_w_m2, .. } => (false, format!("heat flux {} W/m²", fmt_num(*flux_w_m2))),
+        WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => {
+            (false, format!("convection {} W/(m²·K) at {} °C", fmt_num(*film_w_m2_k), fmt_num(*ambient_temp_c)))
+        }
+        WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => (false, String::new()),
+    }
+}
+
 /// `study` without its body `index`: references to it go, later bodies' references shift down
 /// (face references and body-only heat generation alike), and what was bound only to the removed
 /// body is dropped and listed (see [`with_bodies`]). An `index` past the bodies changes nothing.
 #[must_use]
 pub fn without_body(study: &FeaStudy, index: usize) -> BodyRemoval {
+    let report = without_body_report(study, index);
+    BodyRemoval { study: report.study, dropped: report.dropped }
+}
+
+/// [`without_body`], also reporting any shared multi-face loads, supports, temperatures and
+/// refinements that lost faces when body `index` left the study.
+#[must_use]
+pub fn without_body_report(study: &FeaStudy, index: usize) -> BodyRemovalReport {
     if index >= study.bodies.len() {
-        return BodyRemoval { study: study.clone(), dropped: Vec::new() };
+        return BodyRemovalReport { study: study.clone(), dropped: Vec::new(), trimmed_loads: Vec::new(), trimmed_items: Vec::new() };
     }
     let mut bodies = study.bodies.clone();
     bodies.remove(index);
-    with_bodies(study, bodies)
+    with_bodies_report(study, bodies)
 }
 
 /// `study` with `bodies` in place of its own, everything bound to a body following it by stable
@@ -233,9 +397,22 @@ pub fn without_body(study: &FeaStudy, index: usize) -> BodyRemoval {
 /// (supports, loads, heat sources, refinements, ties, contact pairs, airflow openings). Plain face
 /// names are on the first body: when it moves they become references to it, and when it goes they
 /// go too. Heat generation in every body stays. A single-body study (no bodies yet) keeps its
-/// items as they are, and an empty `bodies` keeps only the first body's.
+/// items as they are, and an empty `bodies` collapses onto the first body, carrying over its
+/// material, shell and mesh overrides and normalizing its face references to plain face names.
 #[must_use]
 pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
+    let report = with_bodies_report(study, bodies);
+    BodyRemoval { study: report.study, dropped: report.dropped }
+}
+
+/// [`with_bodies`], also reporting any shared multi-face loads, supports, temperatures and
+/// refinements that lost faces when bodies left the study.
+#[must_use]
+pub fn with_bodies_report(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemovalReport {
+    let collapsing = !study.bodies.is_empty() && bodies.is_empty();
+    // The body a collapse keeps, named before `bodies` is cleared below, so surviving faces read
+    // `BarA :: F1:+x` like they do when bodies stay.
+    let collapsed_to = collapsing.then(|| study_body_label(study, 0));
     // An empty list makes the study single-body again, on its first body.
     let map: Vec<Option<u32>> = study
         .bodies
@@ -248,11 +425,30 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
         )
         .collect();
     let mut next = study.clone();
-    next.bodies = bodies;
-    if study.bodies.is_empty() || map.iter().enumerate().all(|(i, m)| u32::try_from(i).ok() == *m) {
-        return BodyRemoval { study: next, dropped: Vec::new() };
+    // Transfer the retained body's effective material, shell and mesh overrides onto study-level
+    // fields BEFORE clearing `bodies` so collapsing a 2-body assembly or a 1-element `bodies` list
+    // to single-body preserves the exact physical model.
+    if let Some(first) = collapsing.then(|| study.bodies.first()).flatten() {
+        next.use_cad_material = first.use_cad_material;
+        if let Some(material) = &first.material {
+            next.material = material.clone();
+        }
+        if let Some(body_mesh) = &first.mesh {
+            let local_sizes = std::mem::take(&mut next.mesh.local_sizes);
+            next.mesh = body_mesh.clone();
+            next.mesh.local_sizes = local_sizes;
+        }
+        next.shell = first.shell.clone().or_else(|| next.shell.clone());
+        next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
     }
+    next.bodies = bodies;
+    if study.bodies.is_empty() || (!collapsing && map.iter().enumerate().all(|(i, m)| u32::try_from(i).ok() == *m)) {
+        return BodyRemovalReport { study: next, dropped: Vec::new(), trimmed_loads: Vec::new(), trimmed_items: Vec::new() };
+    }
+    let next_labels: Vec<String> = (0..next.bodies.len()).map(|i| study_body_label(&next, i)).collect();
     let mut dropped = Vec::new();
+    let mut trimmed_loads = Vec::new();
+    let mut trimmed_items = Vec::new();
     let to = |body: u32| usize::try_from(body).ok().and_then(|i| map.get(i).copied().flatten());
     let remap = |refs: &mut Vec<WireFaceRef>| {
         refs.retain_mut(|r| match to(r.body) {
@@ -271,7 +467,9 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
                 _ if names.is_empty() => true,
                 Some(0) => true,
                 Some(b) => {
-                    refs.extend(names.iter().map(|face| WireFaceRef { body: b, face: face.clone() }));
+                    if !collapsing {
+                        refs.extend(names.iter().map(|face| WireFaceRef { body: b, face: face.clone() }));
+                    }
                     true
                 }
                 None => false,
@@ -280,31 +478,80 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
         remap(refs);
         names.clear();
         names.extend(refs.iter().map(|r| r.face.clone()));
-        !refs.is_empty()
+        let kept = !refs.is_empty();
+        if collapsing {
+            refs.clear();
+        }
+        kept
+    };
+    // The faces an item kept (`names`/`refs` after `keep`) lost of `before`: the removed faces
+    // with their former body label and the surviving ones with their new label (the retained
+    // body's on a collapse), or `None` when no face went.
+    let trim = |before: &[WireFaceRef], names: &[String], refs: &[WireFaceRef]| -> Option<(Vec<String>, Vec<String>)> {
+        let removed_faces: Vec<String> = before
+            .iter()
+            .filter(|r| to(r.body).is_none())
+            .map(|r| {
+                let label = usize::try_from(r.body).ok().map_or_else(|| format!("body #{}", r.body), |i| study_body_label(study, i));
+                format!("{label} :: {}", r.face)
+            })
+            .collect();
+        if removed_faces.is_empty() {
+            return None;
+        }
+        let surviving_faces: Vec<String> = if let Some(label) = &collapsed_to {
+            names.iter().map(|face| format!("{label} :: {face}")).collect()
+        } else {
+            refs.iter()
+                .map(|r| {
+                    let label = usize::try_from(r.body).ok().and_then(|i| next_labels.get(i)).cloned().unwrap_or_else(|| format!("body #{}", r.body));
+                    format!("{label} :: {}", r.face)
+                })
+                .collect()
+        };
+        Some((removed_faces, surviving_faces))
     };
     next.constraints.retain_mut(|c| {
+        let before = c.resolved_face_refs();
+        let (kind, what) = if c.is_thermal() { (TrimmedItemKind::Temperature, "temperature") } else { (TrimmedItemKind::Support, "support") };
+        let name = c.name().to_owned();
         let (names, refs) = c.faces_mut();
         let kept = keep(names, refs);
         if !kept {
-            let what = if c.is_thermal() { "temperature" } else { "support" };
-            dropped.push(format!("{what} `{}`", c.name()));
+            dropped.push(format!("{what} `{name}`"));
+        } else if let Some((removed_faces, surviving_faces)) = trim(&before, names, refs) {
+            trimmed_items.push(TrimmedItem { kind, name, removed_faces, surviving_faces });
         }
         kept
     });
     next.loads.retain_mut(|l| {
         let kept = match &mut *l {
             // Heat in one body follows that body's index; heat in every body (`None`) stays.
-            WireLoad::HeatGeneration { body: Some(b), .. } => match to(*b) {
-                Some(n) => {
-                    *b = n;
-                    true
-                }
-                None => false,
-            },
-            other => match other.faces_mut() {
-                Some((names, refs)) => keep(names, refs),
+            WireLoad::HeatGeneration { body, .. } => match *body {
+                Some(b) => match to(b) {
+                    Some(n) => {
+                        *body = (!collapsing).then_some(n);
+                        true
+                    }
+                    None => false,
+                },
                 None => true,
             },
+            other => {
+                let before_refs = if other.faces_mut().is_some() { other.resolved_face_refs() } else { Vec::new() };
+                let (total_load, remaining_load) = format_remaining_load(other);
+                let load_name = other.name().to_owned();
+                match other.faces_mut() {
+                    Some((names, refs)) => {
+                        let kept = keep(names, refs);
+                        if kept && let Some((removed_faces, surviving_faces)) = trim(&before_refs, names, refs) {
+                            trimmed_loads.push(TrimmedLoad { name: load_name, removed_faces, surviving_faces, total_load, remaining_load });
+                        }
+                        kept
+                    }
+                    None => true,
+                }
+            }
         };
         if !kept {
             let what = if matches!(l, WireLoad::HeatGeneration { .. }) { "heat generation" } else { "load" };
@@ -313,22 +560,28 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
         kept
     });
     next.mesh.local_sizes.retain_mut(|l| {
+        let before = l.resolved_face_refs();
         let kept = keep(&mut l.face_names, &mut l.face_refs);
         if !kept {
             dropped.push(format!("refinement `{}`", l.name));
+        } else if let Some((removed_faces, surviving_faces)) = trim(&before, &l.face_names, &l.face_refs) {
+            trimmed_items.push(TrimmedItem { kind: TrimmedItemKind::Refinement, name: l.name.clone(), removed_faces, surviving_faces });
         }
         kept
     });
+    let two_bodies = next.bodies.len() >= 2;
     next.ties.retain_mut(|tie| {
         remap(&mut tie.main);
         remap(&mut tie.secondary);
-        let kept = !tie.main.is_empty() && !tie.secondary.is_empty() && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body));
+        let kept = two_bodies
+            && !tie.main.is_empty()
+            && !tie.secondary.is_empty()
+            && tie.main.iter().all(|m| tie.secondary.iter().all(|s| s.body != m.body));
         if !kept {
             dropped.push(format!("tie `{}`", tie.name));
         }
         kept
     });
-    let two_bodies = next.bodies.len() >= 2;
     next.contacts.retain_mut(|c| {
         remap(&mut c.main);
         remap(&mut c.secondary);
@@ -352,5 +605,5 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
     if let Some(first) = next.bodies.first() {
         next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
     }
-    BodyRemoval { study: next, dropped }
+    BodyRemovalReport { study: next, dropped, trimmed_loads, trimmed_items }
 }

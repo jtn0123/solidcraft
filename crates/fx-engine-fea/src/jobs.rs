@@ -29,6 +29,7 @@ pub const CANCEL_CMD: &str = "sim.cancel";
 /// Most jobs running at once: each runs its own worker processes.
 pub const MAX_RUNNING: usize = 4;
 /// Most jobs remembered; the oldest finished ones are forgotten first.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_KEPT: usize = 16;
 
 /// Set while a window draws the app (the desktop app's Simulation panel ticks it).
@@ -82,6 +83,20 @@ pub struct JobSnapshot {
     pub error: Option<String>,
 }
 
+/// Drop guard keeping a background job's active concurrency slot occupied until its thread
+/// actually exits (including on cancellation cleanup or unwind).
+#[cfg(not(target_arch = "wasm32"))]
+struct ActiveThreadGuard {
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ActiveThreadGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
 struct Entry {
     id: String,
     command: String,
@@ -89,6 +104,7 @@ struct Entry {
     cancel: CancelHandle,
     progress: ProgressSlot,
     rx: Option<std::sync::mpsc::Receiver<Outcome>>,
+    thread_alive: Option<Arc<AtomicBool>>,
     started: Option<std::time::Instant>,
     elapsed_ms: Option<u64>,
     outcome: Option<Outcome>,
@@ -105,7 +121,9 @@ impl Entry {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the simulation job's thread ended unexpectedly".to_owned()),
         };
         self.rx = None;
-        self.elapsed_ms = Some(self.elapsed_now());
+        if self.elapsed_ms.is_none() {
+            self.elapsed_ms = Some(self.elapsed_now());
+        }
         self.outcome = Some(outcome);
     }
 
@@ -125,6 +143,16 @@ impl Entry {
 
     fn finished(&self) -> bool {
         self.state() != SimJobState::Running
+    }
+
+    /// Whether this job still holds one of the [`MAX_RUNNING`] active slots: a real background
+    /// thread keeps its slot until the thread actually exits (even after cancellation has been
+    /// requested), so cancellation never frees a slot prematurely while work or cleanup runs.
+    fn occupies_slot(&self) -> bool {
+        match &self.thread_alive {
+            Some(alive) => alive.load(Ordering::SeqCst) || self.outcome.is_none(),
+            None => !self.finished(),
+        }
     }
 
     fn snapshot(&self) -> JobSnapshot {
@@ -150,13 +178,18 @@ impl Entry {
 
 /// The jobs started in this process, oldest first.
 struct Registry {
+    #[cfg(not(target_arch = "wasm32"))]
     next: u64,
     entries: Vec<Entry>,
 }
 
 impl Registry {
     const fn new() -> Self {
-        Self { next: 1, entries: Vec::new() }
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            next: 1,
+            entries: Vec::new(),
+        }
     }
 
     fn find(&mut self, job_id: Option<&str>) -> Option<&mut Entry> {
@@ -170,21 +203,23 @@ impl Registry {
         for e in &mut self.entries {
             e.poll();
         }
-        self.entries.iter().filter(|e| !e.finished()).count()
+        self.entries.iter().filter(|e| e.occupies_slot()).count()
     }
 
     /// Room for one more job, or why there is none.
+    #[cfg(not(target_arch = "wasm32"))]
     fn make_room(&mut self) -> Result<(), String> {
         if self.running() >= MAX_RUNNING {
             return Err(format!("{MAX_RUNNING} simulation jobs are already running: wait for one (`{STATUS_CMD}`) or stop one (`{CANCEL_CMD}`)"));
         }
         while self.entries.len() >= MAX_KEPT {
-            let Some(oldest) = self.entries.iter().position(Entry::finished) else { break };
+            let Some(oldest) = self.entries.iter().position(|e| !e.occupies_slot() && e.finished()) else { break };
             self.entries.remove(oldest);
         }
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn add(
         &mut self,
         command: &str,
@@ -192,6 +227,7 @@ impl Registry {
         cancel: CancelHandle,
         progress: ProgressSlot,
         rx: Option<std::sync::mpsc::Receiver<Outcome>>,
+        thread_alive: Option<Arc<AtomicBool>>,
     ) -> String {
         let id = format!("job-{}", self.next);
         self.next += 1;
@@ -203,6 +239,7 @@ impl Registry {
             cancel,
             progress,
             rx,
+            thread_alive,
             started,
             elapsed_ms: None,
             outcome: None,
@@ -216,6 +253,13 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Number of background jobs currently occupying an active execution slot (including jobs that
+/// were cancelled whose background thread has not yet finished exiting).
+#[must_use]
+pub fn active_slots() -> usize {
+    registry().running()
+}
+
 /// Start `run` on a thread of its own as a job of `command` on `study_id`, returning its id at once.
 ///
 /// # Errors
@@ -226,22 +270,34 @@ pub(crate) fn start(
     study_id: &str,
     run: impl FnOnce(&CancelHandle, &ProgressSlot) -> Outcome + Send + 'static,
 ) -> Result<String, String> {
-    if cfg!(target_arch = "wasm32") {
-        return Err(format!("{command} requires the native fea-worker process and is not available in the browser build yet"));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (study_id, run);
+        Err(format!("{command} requires the native fea-worker process and is not available in the browser build yet"))
     }
-    let mut jobs = registry();
-    jobs.make_room()?;
-    let cancel = CancelHandle::new();
-    let progress = ProgressSlot::new();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (cancel_bg, progress_bg) = (cancel.clone(), progress.clone());
-    std::thread::Builder::new()
-        .name("fx-fea-command-job".into())
-        .spawn(move || {
-            let _ = tx.send(run(&cancel_bg, &progress_bg));
-        })
-        .map_err(|e| format!("{command}: the background job could not start: {e}"))?;
-    Ok(jobs.add(command, study_id, cancel, progress, Some(rx)))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut jobs = registry();
+        jobs.make_room()?;
+        let cancel = CancelHandle::new();
+        let progress = ProgressSlot::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_alive = Arc::new(AtomicBool::new(true));
+        let (cancel_bg, progress_bg, alive_bg) = (cancel.clone(), progress.clone(), Arc::clone(&thread_alive));
+        std::thread::Builder::new()
+            .name("fx-fea-command-job".into())
+            .spawn(move || {
+                // Declared first so `_guard` drops LAST — after `run` finishes (or unwinds) and
+                // `tx` has sent its outcome or disconnected.
+                let _guard = ActiveThreadGuard { alive: alive_bg };
+                let tx = tx;
+                let outcome = run(&cancel_bg, &progress_bg);
+                let _ = tx.send(outcome);
+                drop(tx);
+            })
+            .map_err(|e| format!("{command}: the background job could not start: {e}"))?;
+        Ok(jobs.add(command, study_id, cancel, progress, Some(rx), Some(thread_alive)))
+    }
 }
 
 /// Job `job_id` (the latest when `None`) as it is now; `None` when there is no such job.
@@ -254,20 +310,25 @@ pub fn snapshot(job_id: Option<&str>) -> Option<JobSnapshot> {
 }
 
 /// Stop job `job_id` (the latest when `None`): its worker is stopped and its result dropped.
-/// Returns the job's state afterwards and whether this call stopped it; `None` when there is no
-/// such job.
+///
+/// Synchronizes with [`CancelHandle::try_begin_commit`]: once a job has entered its final atomic
+/// file-publication critical section, this returns `cancelled == false` rather than falsely
+/// claiming cancellation succeeded while publication proceeds. Active concurrency slots stay
+/// occupied until the job's background thread actually exits.
 #[must_use]
 pub fn cancel(job_id: Option<&str>) -> Option<(String, SimJobState, bool)> {
     let mut jobs = registry();
     let entry = jobs.find(job_id)?;
     entry.poll();
-    let stopping = !entry.finished();
-    if stopping {
-        entry.cancel.cancel();
+    if entry.finished() {
+        return Some((entry.id.clone(), entry.state(), false));
+    }
+    let stopped = entry.cancel.try_cancel();
+    if stopped {
         entry.cancelled = true;
         entry.elapsed_ms = Some(entry.elapsed_now());
     }
-    Some((entry.id.clone(), entry.state(), stopping))
+    Some((entry.id.clone(), entry.state(), stopped))
 }
 
 /// A sweep's or optimization's progress after design `index` of `count`.
@@ -373,14 +434,14 @@ mod tests {
     fn the_registry_finds_the_latest_job_and_keeps_a_bounded_history() {
         let mut jobs = Registry::new();
         assert!(jobs.find(None).is_none());
-        let a = jobs.add("sim.solve", "a", CancelHandle::new(), ProgressSlot::new(), None);
-        let b = jobs.add("sim.solve", "b", CancelHandle::new(), ProgressSlot::new(), None);
+        let a = jobs.add("sim.solve", "a", CancelHandle::new(), ProgressSlot::new(), None, None);
+        let b = jobs.add("sim.solve", "b", CancelHandle::new(), ProgressSlot::new(), None, None);
         assert_ne!(a, b);
         assert_eq!(jobs.find(None).map(|e| e.id.clone()), Some(b.clone()));
         assert_eq!(jobs.find(Some(&format!(" {a} "))).map(|e| e.study_id.clone()), Some("a".into()));
         // Entries without a thread never finish: they count as running.
         for _ in 2..MAX_RUNNING {
-            jobs.add("sim.solve", "c", CancelHandle::new(), ProgressSlot::new(), None);
+            jobs.add("sim.solve", "c", CancelHandle::new(), ProgressSlot::new(), None, None);
         }
         assert!(jobs.make_room().is_err_and(|e| e.contains("already running")));
         for e in &mut jobs.entries {
@@ -388,7 +449,7 @@ mod tests {
         }
         for _ in 0..MAX_KEPT {
             assert!(jobs.make_room().is_ok());
-            let id = jobs.add("sim.solve", "d", CancelHandle::new(), ProgressSlot::new(), None);
+            let id = jobs.add("sim.solve", "d", CancelHandle::new(), ProgressSlot::new(), None, None);
             if let Some(e) = jobs.find(Some(&id)) {
                 e.outcome = Some(Err("done".into()));
             }
@@ -405,5 +466,144 @@ mod tests {
         assert_eq!((p.message.as_str(), p.fraction), ("design 3 of 4", Some(0.75)));
         design_progress(&slot, 9, 0);
         assert_eq!(slot.get().map(|p| p.fraction), Some(Some(1.0)));
+    }
+
+    /// E2: cancelling a job does NOT free its active slot until its background thread actually
+    /// exits, preventing a cancelling worker/cleanup thread from escaping the `MAX_RUNNING` cap.
+    #[test]
+    fn cancelling_a_job_holds_its_active_slot_until_the_thread_exits() {
+        let mut local = Registry::new();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let allow_exit = Arc::new(std::sync::Barrier::new(2));
+
+        let cancel_handle = CancelHandle::new();
+        let progress = ProgressSlot::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let handle = {
+            let entered = Arc::clone(&entered);
+            let allow_exit = Arc::clone(&allow_exit);
+            let alive_bg = Arc::clone(&alive);
+            let cancel_bg = cancel_handle.clone();
+            std::thread::spawn(move || {
+                let _guard = ActiveThreadGuard { alive: alive_bg };
+                let tx = tx;
+                entered.wait();
+                // Wait until test has asserted the slot is still held after cancel.
+                allow_exit.wait();
+                assert!(cancel_bg.is_cancelled());
+                let _ = tx.send(Err("simulation cancelled".into()));
+                drop(tx);
+            })
+        };
+
+        let id = local.add("sim.export.vtu", "bar", cancel_handle, progress, Some(rx), Some(alive));
+        // Fill remaining slots with synthetic active entries so we are right at MAX_RUNNING.
+        for _ in 1..MAX_RUNNING {
+            local.add("sim.solve", "other", CancelHandle::new(), ProgressSlot::new(), None, None);
+        }
+        entered.wait();
+        assert_eq!(local.running(), MAX_RUNNING);
+        assert!(local.make_room().is_err());
+
+        // Cancel the first job while its thread is still running cleanup.
+        let entry = local.find(Some(&id)).expect("known");
+        assert!(entry.cancel.try_cancel());
+        entry.cancelled = true;
+        assert_eq!(entry.state(), SimJobState::Cancelled);
+        assert!(entry.occupies_slot(), "slot must stay held while background thread is still alive");
+        assert_eq!(local.running(), MAX_RUNNING, "cancelled job still occupies its slot before thread exit");
+        assert!(local.make_room().is_err(), "cannot start a new job until the cancelling thread exits");
+
+        // Now let the thread exit and join it; the drop guard releases the slot.
+        allow_exit.wait();
+        handle.join().expect("clean thread exit");
+        assert_eq!(local.running(), MAX_RUNNING - 1, "slot is freed once the thread has exited");
+        assert!(local.make_room().is_ok());
+    }
+
+    /// E2: deterministic barrier test for cancellation BEFORE commit (existing file untouched,
+    /// `cancelled == true`) AND cancellation ONCE commit begins (`cancelled == false`, file
+    /// published cleanly).
+    #[test]
+    fn cancel_before_and_during_commit_matches_file_publication() {
+        let dir = std::env::temp_dir().join(format!("fx-jobs-e2-commit-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Cancel BEFORE commit: existing file stays intact, cancel returns true, no temp files.
+        let path_before = dir.join("before.vtu");
+        std::fs::write(&path_before, b"<keep-original/>").unwrap();
+        let at_pre_commit = Arc::new(std::sync::Barrier::new(2));
+        let release_pre_commit = Arc::new(std::sync::Barrier::new(2));
+        let id_before = {
+            let p = path_before.clone();
+            let at = Arc::clone(&at_pre_commit);
+            let rel = Arc::clone(&release_pre_commit);
+            start("sim.export.vtu", "bar", move |cancel, _| {
+                // Pause before entering commit so `jobs::cancel` wins deterministically.
+                at.wait();
+                rel.wait();
+                crate::exports::publish_with_cancel(None, Some(&p), "bar", "h1", "vtu", b"<must-not-replace/>", Some(cancel))?;
+                Ok(JobDone { reply: serde_json::json!({"published": true}), completed: None })
+            })
+            .expect("starts")
+        };
+        at_pre_commit.wait();
+        let (cid, state, cancelled) = cancel(Some(&id_before)).expect("known");
+        assert_eq!((cid, state, cancelled), (id_before.clone(), SimJobState::Cancelled, true));
+        release_pre_commit.wait();
+        // Wait for the thread to actually exit so cleanup has finished.
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let held = registry().find(Some(&id_before)).is_some_and(|e| {
+                e.poll();
+                e.occupies_slot()
+            });
+            if !held {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(&path_before).unwrap(), b"<keep-original/>", "existing file must stay untouched");
+        assert_eq!(snapshot(Some(&id_before)).map(|s| s.state), Some(SimJobState::Cancelled));
+
+        // 2. Cancel ONCE commit has begun: cancel returns false, file IS published, job ends Done.
+        let path_during = dir.join("during.vtu");
+        std::fs::write(&path_during, b"<old-version/>").unwrap();
+        let entered_commit = Arc::new(std::sync::Barrier::new(2));
+        let finish_commit = Arc::new(std::sync::Barrier::new(2));
+        let id_during = {
+            let p = path_during.clone();
+            let entered = Arc::clone(&entered_commit);
+            let finish = Arc::clone(&finish_commit);
+            start("sim.export.vtu", "bar", move |cancel, _| {
+                let _guard = cancel.try_begin_commit().ok_or_else(|| crate::exports::EXPORT_CANCELLED.to_owned())?;
+                entered.wait();
+                finish.wait();
+                crate::exports::publish_with_cancel(None, Some(&p), "bar", "h2", "vtu", b"<new-version/>", Some(cancel))?;
+                Ok(JobDone { reply: serde_json::json!({"published": true}), completed: None })
+            })
+            .expect("starts")
+        };
+        entered_commit.wait();
+        let (cid2, state2, cancelled2) = cancel(Some(&id_during)).expect("known");
+        assert_eq!(cid2, id_during);
+        assert!(!cancelled2, "cancel must return false once commit has started (state={state2:?})");
+        assert_eq!(state2, SimJobState::Running);
+        finish_commit.wait();
+        let done = settle(&id_during);
+        assert_eq!(done.state, SimJobState::Done);
+        assert_eq!(std::fs::read(&path_during).unwrap(), b"<new-version/>", "committed export must publish cleanly");
+
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') || n.ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "zero leftover staging files: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

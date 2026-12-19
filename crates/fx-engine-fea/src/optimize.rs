@@ -32,7 +32,10 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 
 use crate::schema::{SimOptimizeParams, SimOptimizeResult};
-use crate::sweep::{SweepParameter, rebuild_errors, record_metrics, solve_for_metrics, sweep_expression, tidy, user_parameter_values};
+use crate::sweep::{
+    SHELL_MASS_WARNING_PREFIX, SweepParameter, push_unique_warning, rebuild_errors, record_metrics, shell_mass_mismatch_rel, solve_for_metrics,
+    sweep_expression, tidy, user_parameter_values,
+};
 use crate::worker::{CancelHandle, SolveFailure};
 use crate::{solve_error, try_load_studies, validate_path_text, validate_study};
 
@@ -74,6 +77,13 @@ impl Merit {
     #[must_use]
     pub fn of(point: &OptimizePoint) -> Self {
         Self { feasible: point.feasible, violation: point.penalty, objective: point.objective_value }
+    }
+
+    /// Whether this evaluation rebuilt and solved with a usable objective metric (not a failed
+    /// rebuild/solve or missing objective).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.objective.is_some() && self.violation < FAILED_PENALTY
     }
 }
 
@@ -171,12 +181,43 @@ pub fn best_index(points: &[OptimizePoint], maximize: bool) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 
-/// Why a search step stopped.
+/// Why a search step stopped mid-run.
 enum Halt {
     /// The evaluation budget is spent.
     Budget,
     /// The evaluation failed for good (cancelled).
     Abort(SolveFailure),
+}
+
+/// Why a derivative-free optimization search terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchOutcome {
+    /// The search bracketed and narrowed around valid evaluations below [`MIN_STEP`].
+    Converged,
+    /// The evaluation budget ran out before the step or bracket fell below [`MIN_STEP`].
+    BudgetExhausted,
+    /// No evaluation (including the starting design) produced usable metrics.
+    NoValidDesigns,
+    /// Only the starting design was valid; every trial design beyond the start failed.
+    NoValidTrials,
+    /// The search interval collapsed without bracketing the best known valid design.
+    CollapsedWithoutBracket,
+}
+
+impl SearchOutcome {
+    fn converged(self) -> bool {
+        self == Self::Converged
+    }
+
+    fn termination_reason(self) -> String {
+        match self {
+            Self::Converged => "converged: search interval narrowed within step tolerance".to_owned(),
+            Self::BudgetExhausted => "evaluation budget exhausted before convergence".to_owned(),
+            Self::NoValidDesigns => "no valid designs could be evaluated within the variable bounds".to_owned(),
+            Self::NoValidTrials => "no valid trial designs beyond the starting design could be evaluated".to_owned(),
+            Self::CollapsedWithoutBracket => "search interval collapsed without bracketing the best valid design".to_owned(),
+        }
+    }
 }
 
 /// The search's view of the designs: memoised, budgeted evaluation in normalised coordinates.
@@ -185,6 +226,10 @@ struct Probe<'a> {
     memo: Vec<(Vec<i64>, Merit)>,
     budget: usize,
     used: usize,
+    /// Total distinct evaluations that produced usable metrics (including the start).
+    valid_total: usize,
+    /// Distinct non-start evaluations that produced usable metrics.
+    valid_trials: usize,
     maximize: bool,
 }
 
@@ -200,8 +245,15 @@ impl Probe<'_> {
         if self.used >= self.budget {
             return Err(Halt::Budget);
         }
+        let is_trial = self.used > 0;
         self.used += 1;
         let m = (self.evaluate)(&u).map_err(Halt::Abort)?;
+        if m.is_valid() {
+            self.valid_total += 1;
+            if is_trial {
+                self.valid_trials += 1;
+            }
+        }
         self.memo.push((key, m));
         Ok(m)
     }
@@ -212,8 +264,8 @@ impl Probe<'_> {
 }
 
 /// Run the search over `dims` normalised variables from `start`, evaluating at most `budget`
-/// designs. `Ok(true)` when it converged (its step fell below [`MIN_STEP`]) before the budget ran
-/// out; `Err` only when an evaluation aborted (cancelled).
+/// designs. `Ok(true)` when it converged (its step fell below [`MIN_STEP`] with valid trial
+/// evaluations) before the budget ran out; `Err` only when an evaluation aborted (cancelled).
 ///
 /// # Errors
 /// The first aborting evaluation's failure.
@@ -223,33 +275,143 @@ pub fn search(
     maximize: bool,
     evaluate: &mut dyn FnMut(&[f64]) -> std::result::Result<Merit, SolveFailure>,
 ) -> std::result::Result<bool, SolveFailure> {
-    let mut probe = Probe { evaluate, memo: Vec::new(), budget, used: 0, maximize };
+    search_with_outcome(start, budget, maximize, evaluate).map(SearchOutcome::converged)
+}
+
+fn search_with_outcome(
+    start: &[f64],
+    budget: usize,
+    maximize: bool,
+    evaluate: &mut dyn FnMut(&[f64]) -> std::result::Result<Merit, SolveFailure>,
+) -> std::result::Result<SearchOutcome, SolveFailure> {
+    let mut probe = Probe { evaluate, memo: Vec::new(), budget, used: 0, valid_total: 0, valid_trials: 0, maximize };
     let outcome = if start.len() == 1 { golden_section(&mut probe, start) } else { pattern_search(&mut probe, start) };
     match outcome {
-        Ok(converged) => Ok(converged),
-        Err(Halt::Budget) => Ok(false),
+        Ok(stop) => Ok(stop),
+        Err(Halt::Budget) => {
+            if probe.valid_total == 0 {
+                Ok(SearchOutcome::NoValidDesigns)
+            } else if probe.valid_trials == 0 {
+                Ok(SearchOutcome::NoValidTrials)
+            } else {
+                Ok(SearchOutcome::BudgetExhausted)
+            }
+        }
         Err(Halt::Abort(fail)) => Err(fail),
     }
 }
 
+/// Recovery scan coordinates probed in breadth-first order when the starting point and both
+/// initial golden-section probes all fail.
+const RECOVERY_SCAN_POINTS: &[f64] = &[0.5, 0.25, 0.75, 0.125, 0.875, 0.0, 1.0, 0.0625, 0.9375, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125];
+
 /// One variable: evaluate the start, then golden-section search `[0, 1]` down to [`MIN_STEP`],
-/// then try the range end the bracket never left (the optimum may sit on a bound).
-fn golden_section(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool, Halt> {
-    p.at(start)?;
+/// keeping the best known valid design inside the bracket whenever interior probes tie on
+/// failure, then try any range end the bracket never left (the optimum may sit on a bound).
+fn golden_section(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<SearchOutcome, Halt> {
+    let maximize = p.maximize;
+    let observe = |x: f64, f: Merit, best_valid: &mut Option<(f64, Merit)>| {
+        if f.is_valid() && best_valid.as_ref().is_none_or(|(_, fb)| ranks_better(&f, fb, maximize)) {
+            *best_valid = Some((x, f));
+        }
+    };
+
+    let x0 = start.first().copied().filter(|v| v.is_finite()).map_or(0.5, |v| v.clamp(0.0, 1.0));
+    let f0 = p.at(&[x0])?;
+    let mut best_valid: Option<(f64, Merit)> = None;
+    observe(x0, f0, &mut best_valid);
+
     let (mut a, mut b) = (0.0_f64, 1.0_f64);
     let (mut left_moved, mut right_moved) = (false, false);
     let mut c = b - INV_PHI * (b - a);
     let mut d = a + INV_PHI * (b - a);
     let mut fc = p.at(&[c])?;
+    observe(c, fc, &mut best_valid);
     let mut fd = p.at(&[d])?;
+    observe(d, fd, &mut best_valid);
+
+    // If start and both initial probes all failed, run a bounded breadth-first scan across [0, 1]
+    // to locate any valid region before deciding the box has no usable designs.
+    if best_valid.is_none() {
+        let mut failed_xs = vec![x0, c, d];
+        for &cand in RECOVERY_SCAN_POINTS {
+            let f_cand = p.at(&[cand])?;
+            if f_cand.is_valid() {
+                observe(cand, f_cand, &mut best_valid);
+                a = failed_xs.iter().copied().filter(|&fx| fx < cand).fold(0.0_f64, f64::max);
+                b = failed_xs.iter().copied().filter(|&fx| fx > cand).fold(1.0_f64, f64::min);
+                left_moved = a > 0.0;
+                right_moved = b < 1.0;
+                if b - a > MIN_STEP {
+                    c = b - INV_PHI * (b - a);
+                    d = a + INV_PHI * (b - a);
+                    fc = p.at(&[c])?;
+                    observe(c, fc, &mut best_valid);
+                    fd = p.at(&[d])?;
+                    observe(d, fd, &mut best_valid);
+                }
+                break;
+            }
+            failed_xs.push(cand);
+        }
+        if best_valid.is_none() {
+            return Ok(SearchOutcome::NoValidDesigns);
+        }
+    }
+
     while b - a > MIN_STEP {
-        if p.better(&fd, &fc) {
+        if !fc.is_valid() && !fd.is_valid() {
+            // Tie of failures: use the best known valid sample to pick the sub-interval containing
+            // it instead of blindly discarding the valid half.
+            let Some((xb, _)) = best_valid.filter(|(xb, _)| *xb >= a - 1e-12 && *xb <= b + 1e-12) else {
+                return Ok(if p.valid_total == 0 { SearchOutcome::NoValidDesigns } else { SearchOutcome::CollapsedWithoutBracket });
+            };
+            if xb > d {
+                a = d;
+                left_moved = true;
+            } else if xb < c {
+                b = c;
+                right_moved = true;
+            } else {
+                a = c;
+                b = d;
+                left_moved = true;
+                right_moved = true;
+            }
+            if b - a <= MIN_STEP {
+                break;
+            }
+            c = b - INV_PHI * (b - a);
+            d = a + INV_PHI * (b - a);
+            fc = p.at(&[c])?;
+            observe(c, fc, &mut best_valid);
+            fd = p.at(&[d])?;
+            observe(d, fd, &mut best_valid);
+            continue;
+        }
+
+        let mut go_right = p.better(&fd, &fc);
+        // Never discard a strictly superior valid sample already inside [a, b].
+        if let Some((xb, fb)) = best_valid
+            && xb >= a - 1e-12
+            && xb <= b + 1e-12
+            && p.better(&fb, &fc)
+            && p.better(&fb, &fd)
+        {
+            if xb > d {
+                go_right = true;
+            } else if xb < c {
+                go_right = false;
+            }
+        }
+        if go_right {
             a = c;
             left_moved = true;
             c = d;
             fc = fd;
             d = a + INV_PHI * (b - a);
             fd = p.at(&[d])?;
+            observe(d, fd, &mut best_valid);
         } else {
             b = d;
             right_moved = true;
@@ -257,21 +419,32 @@ fn golden_section(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool,
             fd = fc;
             c = b - INV_PHI * (b - a);
             fc = p.at(&[c])?;
+            observe(c, fc, &mut best_valid);
         }
     }
     for (moved, end) in [(left_moved, 0.0), (right_moved, 1.0)] {
         if !moved {
             match p.at(&[end]) {
-                Ok(_) | Err(Halt::Budget) => {}
+                Ok(f_end) => observe(end, f_end, &mut best_valid),
+                Err(Halt::Budget) => {}
                 Err(abort) => return Err(abort),
             }
         }
     }
-    Ok(true)
+    if p.valid_total == 0 {
+        return Ok(SearchOutcome::NoValidDesigns);
+    }
+    if p.valid_trials == 0 {
+        return Ok(SearchOutcome::NoValidTrials);
+    }
+    if best_valid.is_none_or(|(xb, _)| xb < a - 1e-9 || xb > b + 1e-9) {
+        return Ok(SearchOutcome::CollapsedWithoutBracket);
+    }
+    Ok(SearchOutcome::Converged)
 }
 
 /// Two to four variables: Hooke–Jeeves pattern search with step halving.
-fn pattern_search(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool, Halt> {
+fn pattern_search(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<SearchOutcome, Halt> {
     let mut base: Vec<f64> = start.iter().map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }).collect();
     let mut f_base = p.at(&base)?;
     let mut step = INITIAL_STEP;
@@ -298,7 +471,13 @@ fn pattern_search(p: &mut Probe<'_>, start: &[f64]) -> std::result::Result<bool,
         base = cur;
         f_base = f_cur;
     }
-    Ok(true)
+    if p.valid_total == 0 {
+        return Ok(SearchOutcome::NoValidDesigns);
+    }
+    if p.valid_trials == 0 {
+        return Ok(SearchOutcome::NoValidTrials);
+    }
+    Ok(SearchOutcome::Converged)
 }
 
 /// Exploratory moves around `start`: along each axis try `+step`, then `-step`, keeping the
@@ -462,7 +641,11 @@ fn evaluate_design(
 ) -> std::result::Result<OptimizePoint, SolveFailure> {
     let expressions: Vec<String> = plan.parameters.iter().zip(&values).map(|(p, v)| sweep_expression(*v, &p.unit)).collect();
     let mut point = solve_design(base, plan, iteration, values, expressions, worker_bin, cache_dir, cancel)?;
+    let solve_provisional = point.provisional_feasibility;
     score_point(&mut point, plan.objective, &plan.constraints);
+    // Provisional feasibility flags a candidate that passed all constraints while relying on
+    // fallback material, inferred faces, or unsettled airflow (distinguishing it from a verified pass).
+    point.provisional_feasibility = point.feasible && solve_provisional;
     Ok(point)
 }
 
@@ -498,6 +681,7 @@ fn solve_design(
             record_metrics(&mut metrics, &solve_study, &prepared, &completed);
             let mut point = OptimizePoint::new(iteration, values, expressions);
             point.mass_kg = metrics.mass_kg;
+            point.modeled_mass_kg = metrics.modeled_mass_kg;
             point.max_displacement_m = metrics.max_displacement_m;
             point.max_von_mises_pa = metrics.max_von_mises_pa;
             point.min_safety_factor = metrics.min_safety_factor;
@@ -505,6 +689,8 @@ fn solve_design(
             // A nonlinear design solved short of (or past) the requested load is infeasible.
             point.error = metrics.error;
             point.cached = completed.cached;
+            point.warnings = metrics.warnings;
+            point.provisional_feasibility = metrics.provisional_feasibility;
             Ok(point)
         }
         Err(fail) if fail.is_cancelled() => Err(fail),
@@ -514,6 +700,50 @@ fn solve_design(
 
 /// Hears each finished design: its index, the design and the best design so far.
 pub type OnDesign<'a> = &'a mut dyn FnMut(usize, &OptimizePoint, Option<&OptimizePoint>);
+
+/// Aggregate warnings onto the optimization report, prioritizing the winning candidate's warnings
+/// first and retaining any distinct study-level warnings from other evaluated candidates.
+fn aggregate_optimize_warnings(study: &FeaStudy, evaluations: &[OptimizePoint], best_index: Option<usize>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut has_shell_warning = false;
+    if let Some(winner) = best_index.and_then(|i| evaluations.get(i)) {
+        for w in &winner.warnings {
+            if w.starts_with(SHELL_MASS_WARNING_PREFIX) {
+                has_shell_warning = true;
+            }
+            push_unique_warning(&mut warnings, w.clone());
+        }
+    }
+    let mut max_shell_rel = 0.0_f64;
+    let mut other_shell_warning = false;
+    for pt in evaluations {
+        if let Some(rel) = shell_mass_mismatch_rel(study, pt.mass_kg, pt.modeled_mass_kg) {
+            max_shell_rel = max_shell_rel.max(rel);
+        }
+        for w in &pt.warnings {
+            if w.starts_with(SHELL_MASS_WARNING_PREFIX) {
+                other_shell_warning = true;
+            } else {
+                push_unique_warning(&mut warnings, w.clone());
+            }
+        }
+    }
+    if !has_shell_warning && other_shell_warning {
+        push_unique_warning(
+            &mut warnings,
+            format!(
+                "Shell study: CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% across evaluated candidates; optimizing a wall-thickness parameter changes CAD solid mass without changing the shell section's fixed thickness",
+                max_shell_rel * 100.0
+            ),
+        );
+    }
+    warnings
+}
+
+/// Count evaluations that rebuilt and solved with usable objective metrics (excluding failed trials).
+fn count_valid_evaluations(evaluations: &[OptimizePoint]) -> usize {
+    evaluations.iter().filter(|p| p.error.is_none() && p.objective_value.is_some()).count()
+}
 
 /// Optimize `plan` on copies of `base`. A missing worker stops before the first design; a design
 /// that fails to rebuild, mesh or solve is recorded (infeasible) and the search goes on.
@@ -529,7 +759,7 @@ fn run_plan(
     crate::worker::require_worker_info(worker_bin)?;
     let maximize = plan.objective.maximizes();
     let mut evaluations: Vec<OptimizePoint> = Vec::with_capacity(plan.budget);
-    let converged = {
+    let outcome = {
         let mut evaluate = |u: &[f64]| -> std::result::Result<Merit, SolveFailure> {
             if cancel.is_some_and(CancelHandle::is_cancelled) {
                 return Err(SolveFailure::cancelled());
@@ -547,9 +777,14 @@ fn run_plan(
             }
             Ok(merit)
         };
-        search(&plan.start, plan.budget, maximize, &mut evaluate)?
+        search_with_outcome(&plan.start, plan.budget, maximize, &mut evaluate)?
     };
     let best = best_index(&evaluations, maximize);
+    let warnings = aggregate_optimize_warnings(&plan.study, &evaluations, best);
+    let provisional_feasibility = best.and_then(|i| evaluations.get(i)).is_some_and(|p| p.provisional_feasibility);
+    let valid_evaluations = count_valid_evaluations(&evaluations);
+    let converged = outcome.converged();
+    let termination_reason = Some(outcome.termination_reason());
     Ok(OptimizeReport {
         study_id: plan.study.id,
         study_name: plan.study.name,
@@ -562,6 +797,10 @@ fn run_plan(
         best_index: best,
         converged,
         evaluations,
+        warnings,
+        provisional_feasibility,
+        valid_evaluations,
+        termination_reason,
     })
 }
 
@@ -991,5 +1230,205 @@ mod tests {
             t.doc.to_json()
         };
         assert!(optimize_from_json(&topo, &request, None, None).unwrap_err().contains("topology"));
+    }
+
+    /// Run `search_with_outcome` on an analytic function and return `(evaluations, outcome)`.
+    fn run_analytic_outcome(
+        start: &[f64],
+        budget: usize,
+        objective: OptimizeObjective,
+        constraints: &OptimizeConstraints,
+        fill: impl Fn(&[f64], &mut OptimizePoint),
+    ) -> (Vec<(Vec<f64>, OptimizePoint)>, SearchOutcome) {
+        let mut seen: Vec<(Vec<f64>, OptimizePoint)> = Vec::new();
+        let outcome = {
+            let mut evaluate = |u: &[f64]| {
+                let (point, merit) = analytic(objective, constraints, |p| fill(u, p));
+                seen.push((u.to_vec(), point));
+                Ok(merit)
+            };
+            search_with_outcome(start, budget, objective.maximizes(), &mut evaluate).unwrap()
+        };
+        (seen, outcome)
+    }
+
+    #[test]
+    fn b7_golden_section_keeps_valid_start_with_invalid_left_or_right_regions() {
+        // Reproduce metrics/exp6_opt_golden:
+        // w in [1, 20] mm, start at 18 mm, radius r = w - 13 mm (invalid for w <= 13 mm).
+        // Mass ∝ r^2, safety factor ∝ r^3 with SF(r = 5 mm) = 12.38 -> SF = 2 at w ≈ 15.724 mm.
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        let start_left_invalid = [(18.0 - 1.0) / (20.0 - 1.0)];
+        let (seen, outcome) = run_analytic_outcome(&start_left_invalid, 24, OptimizeObjective::MinimizeMass, &constraints, |u, p| {
+            let w = 1.0 + 19.0 * u[0];
+            let r = w - 13.0;
+            if r <= 0.0 {
+                p.error = Some("rebuild failed: Cylinder1: invalid input: radius must be positive".into());
+                return;
+            }
+            let s = r / 5.0;
+            p.mass_kg = Some(0.024_661_5 * s * s);
+            p.min_safety_factor = Some(12.381_283 * s * s * s);
+        });
+        assert_eq!(outcome, SearchOutcome::Converged, "left-invalid must genuinely converge: {outcome:?}");
+        let points: Vec<OptimizePoint> = seen.iter().map(|(_, p)| p.clone()).collect();
+        let valid_count = count_valid_evaluations(&points);
+        assert!(valid_count >= 4, "must evaluate valid candidates beyond start, got {valid_count}");
+        let (best_u, best_p) = best_of(&seen, false);
+        let best_w = 1.0 + 19.0 * best_u[0];
+        assert!(best_p.feasible, "winner must be feasible");
+        assert!((best_w - 15.724).abs() < 0.4, "expected winner near 15.7–16.0 mm, got {best_w} mm");
+        assert!(best_p.mass_kg.unwrap() < 0.010, "expected much lighter than 24.66 g start, got {:?}", best_p.mass_kg);
+
+        // Mirrored case: invalid region on the right (w >= 7 mm), start at w = 2 mm, r = 7 - w mm.
+        // Optimum sits at r ≈ 2.724 mm -> w ≈ 4.276 mm.
+        let start_right_invalid = [(2.0 - 1.0) / (20.0 - 1.0)];
+        let (seen_r, outcome_r) = run_analytic_outcome(&start_right_invalid, 24, OptimizeObjective::MinimizeMass, &constraints, |u, p| {
+            let w = 1.0 + 19.0 * u[0];
+            let r = 7.0 - w;
+            if r <= 0.0 {
+                p.error = Some("rebuild failed: Cylinder1: invalid input: radius must be positive".into());
+                return;
+            }
+            let s = r / 5.0;
+            p.mass_kg = Some(0.024_661_5 * s * s);
+            p.min_safety_factor = Some(12.381_283 * s * s * s);
+        });
+        assert_eq!(outcome_r, SearchOutcome::Converged, "right-invalid mirror must genuinely converge: {outcome_r:?}");
+        let (best_ur, best_pr) = best_of(&seen_r, false);
+        let best_wr = 1.0 + 19.0 * best_ur[0];
+        assert!(best_pr.feasible, "mirrored winner must be feasible");
+        assert!((best_wr - 4.276).abs() < 0.4, "expected mirrored winner near 4.0–4.3 mm, got {best_wr} mm");
+
+        // Valid narrow island in the middle (both initial golden probes 0.382 and 0.618 fail).
+        let (seen_mid, outcome_mid) = run_analytic_outcome(&[0.50], 24, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), |u, p| {
+            if !(0.46..=0.54).contains(&u[0]) {
+                p.error = Some("rebuild failed".into());
+                return;
+            }
+            let d = u[0] - 0.52;
+            p.mass_kg = Some(1.0 + d * d);
+        });
+        assert_eq!(outcome_mid, SearchOutcome::Converged);
+        let (best_um, best_pm) = best_of(&seen_mid, false);
+        assert!(best_pm.feasible && (best_um[0] - 0.52).abs() < 0.02, "mid island optimum at {best_um:?}");
+    }
+
+    #[test]
+    fn b7_all_failed_and_no_valid_trials_never_report_false_convergence() {
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+
+        // 1. All-failed 1D box: converged == false, valid_evaluations == 0, explicit termination_reason.
+        let (seen, outcome) = run_analytic_outcome(&[0.5], 24, OptimizeObjective::MinimizeMass, &constraints, |_, p| {
+            p.error = Some("rebuild failed: invalid geometry everywhere".into());
+        });
+        assert!(!outcome.converged(), "all-failed box must never claim converged");
+        assert_eq!(outcome, SearchOutcome::NoValidDesigns);
+        let reason = outcome.termination_reason();
+        assert!(reason.contains("no valid"), "{reason}");
+        let points: Vec<OptimizePoint> = seen.iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(count_valid_evaluations(&points), 0);
+
+        // 2. Only the starting point is valid; every single non-start trial fails.
+        let (seen_only_start, outcome_only_start) = run_analytic_outcome(&[0.8947], 24, OptimizeObjective::MinimizeMass, &constraints, |u, p| {
+            if (u[0] - 0.8947).abs() > 1e-4 {
+                p.error = Some("rebuild failed".into());
+                return;
+            }
+            p.mass_kg = Some(0.025);
+            p.min_safety_factor = Some(12.0);
+        });
+        assert!(!outcome_only_start.converged(), "zero valid non-start trials must not report converged");
+        assert_eq!(outcome_only_start, SearchOutcome::NoValidTrials);
+        assert!(outcome_only_start.termination_reason().contains("beyond the starting design"));
+        let pts_only: Vec<OptimizePoint> = seen_only_start.iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(count_valid_evaluations(&pts_only), 1);
+
+        // 3. Multi-variable all-failed box also refuses false convergence.
+        let (_, outcome_2d) = run_analytic_outcome(&[0.5, 0.5], 24, OptimizeObjective::MinimizeMass, &constraints, |_, p| {
+            p.error = Some("rebuild failed".into());
+        });
+        assert!(!outcome_2d.converged());
+        assert_eq!(outcome_2d, SearchOutcome::NoValidDesigns);
+    }
+
+    #[test]
+    fn b6_and_c3_optimizer_propagates_fallback_warnings_provisional_feasibility_and_shell_mass() {
+        let s = bar_session();
+        let vars = [OptimizeVariable { name: "width".into(), min: 4.0, max: 20.0, initial: None }];
+        let mut plan = plan(&s.doc, "bar", &vars, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), Some(6)).unwrap();
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &plan.study, crate::default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let mut primary = bodies.remove(0);
+        primary.material.density_kg_m3 = Some(7850.0);
+        primary.material_fallback = true;
+        let prepared = crate::PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+        let mut sum: fx_fea_types::WireResultSummary = serde_json::from_value(json!({
+            "protocol_version": 4, "job_id": "j", "study_id": "bar", "node_count": 4, "element_count": 1,
+            "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 2.0e-6,
+            "cad_volume_error_rel": null, "min_scaled_jacobian": 0.5, "straightened_edges": 0,
+            "unsnapped_vertices": 0, "max_displacement_m": 1e-4, "max_von_mises_pa": 3e7,
+            "min_safety_factor": 7.9, "applied_force_n": [0.0, -50.0, 0.0], "reaction_force_n": [0.0, 50.0, 0.0],
+            "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1,
+            "warnings": []
+        }))
+        .unwrap();
+        plan.study.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.5 });
+        let completed = crate::worker::CompletedSolve {
+            volume_field: None,
+            study_id: "bar".into(),
+            body: "Bar".into(),
+            bodies: vec!["Bar".into()],
+            cached: false,
+            staleness: prepared.staleness(&plan.study),
+            inferred_face_warnings: Vec::new(),
+            summary: sum.clone(),
+            surface_field: None,
+        };
+
+        let constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        let mut metrics = SweepPoint::new(10.0, "10 mm");
+        record_metrics(&mut metrics, &plan.study, &prepared, &completed);
+        let mut winner = OptimizePoint::new(0, vec![10.0], vec!["10 mm".into()]);
+        winner.mass_kg = metrics.mass_kg;
+        winner.modeled_mass_kg = metrics.modeled_mass_kg;
+        winner.min_safety_factor = metrics.min_safety_factor;
+        winner.warnings = metrics.warnings;
+        let solve_provisional = metrics.provisional_feasibility;
+        score_point(&mut winner, OptimizeObjective::MinimizeMass, &constraints);
+        winner.provisional_feasibility = winner.feasible && solve_provisional;
+
+        assert!(winner.feasible, "SF 7.9 meets min SF 2.0");
+        assert!(winner.provisional_feasibility, "fallback-steel pass must be marked provisional_feasibility = true");
+        assert!((winner.mass_kg.unwrap() - 0.0785).abs() < 1e-6);
+        assert!((winner.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
+        assert!(winner.warnings.iter().any(|w| w.contains("Body `Bar`") && w.contains("fallback")));
+        assert!(winner.warnings.iter().any(|w| w.contains("fixed-thickness shell")));
+
+        // An infeasible fallback candidate still carries warnings but is NOT provisionally feasible.
+        sum.min_safety_factor = Some(0.5);
+        let mut infeasible = OptimizePoint::new(1, vec![5.0], vec!["5 mm".into()]);
+        infeasible.mass_kg = Some(0.03925);
+        infeasible.modeled_mass_kg = Some(0.0157);
+        infeasible.min_safety_factor = Some(0.5);
+        infeasible.warnings = winner.warnings.clone();
+        score_point(&mut infeasible, OptimizeObjective::MinimizeMass, &constraints);
+        infeasible.provisional_feasibility = infeasible.feasible && solve_provisional;
+        assert!(!infeasible.feasible && !infeasible.provisional_feasibility);
+
+        let evals = vec![infeasible, winner];
+        let best = best_index(&evals, false);
+        assert_eq!(best, Some(1));
+        let report_warnings = aggregate_optimize_warnings(&plan.study, &evals, best);
+        assert!(report_warnings.iter().any(|w| w.contains("Body `Bar`") && w.contains("fallback")));
+        assert!(report_warnings.iter().any(|w| w.contains("fixed-thickness shell")));
     }
 }

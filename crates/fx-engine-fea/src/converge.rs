@@ -610,6 +610,60 @@ pub fn nearest_vertex(field: &WireSurfaceField, point_m: [f64; 3]) -> Option<usi
     best.map(|(i, _)| i)
 }
 
+/// Whether a stored surface face name matches a requested target name, accepting both canonical
+/// `"Body::Face"` and display-spaced `"Body :: Face"` multi-body notation.
+fn face_names_match(stored: &str, requested: &str) -> bool {
+    if stored == requested {
+        return true;
+    }
+    if let (Some((sb, sf)), Some((rb, rf))) = (stored.split_once("::"), requested.split_once("::")) {
+        return sb.trim() == rb.trim() && sf.trim() == rf.trim();
+    }
+    false
+}
+
+/// Refresh body-qualified face names on a cached multi-body solve (`surface_field.face_names` and
+/// `stress_jump.max_jump_faces`) from the current prepared body names so component renames never
+/// leave stale cached prefixes that cause named-face convergence tracking to drop to global peak.
+fn refresh_cached_face_names(done: &mut CompletedSolve, prepared: &crate::PreparedStudy) {
+    if prepared.rest.is_empty() {
+        return;
+    }
+    let expected: Vec<(String, &str)> = prepared
+        .bodies()
+        .flat_map(|b| {
+            b.adapted.geometry.faces.iter().map(move |f| (format!("{}::{}", b.adapted.body_name, f.persistent_name), f.persistent_name.as_str()))
+        })
+        .collect();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    if let Some(sf) = done.surface_field.as_mut()
+        && sf.face_names.len() == expected.len()
+    {
+        let suffixes_match = sf
+            .face_names
+            .iter()
+            .zip(&expected)
+            .all(|(stored, (_, persist))| stored == *persist || stored.split_once("::").is_some_and(|(_, tail)| tail == *persist));
+        if suffixes_match {
+            for (stored, (refreshed, _)) in sf.face_names.iter_mut().zip(&expected) {
+                if stored != refreshed {
+                    let old = std::mem::replace(stored, refreshed.clone());
+                    renames.push((old, refreshed.clone()));
+                }
+            }
+        }
+    }
+    if !renames.is_empty()
+        && let Some(jump) = done.summary.stress_jump.as_mut()
+    {
+        for face in &mut jump.max_jump_faces {
+            if let Some((_, new_name)) = renames.iter().find(|(old, _)| face_names_match(old, face)) {
+                *face = new_name.clone();
+            }
+        }
+    }
+}
+
 /// The stress a study tracks on one level's results, and whether the target was found there
 /// (`false`: the global peak stands in).
 #[must_use]
@@ -633,7 +687,7 @@ pub fn tracked_stress(
             _ => (global, false),
         };
     }
-    let Some(face_idx) = face_name.and_then(|name| field.face_names.iter().position(|f| f == name)) else {
+    let Some(face_idx) = face_name.and_then(|name| field.face_names.iter().position(|f| face_names_match(f, name))) else {
         return (global, false);
     };
     let mut peak: Option<f32> = None;
@@ -783,8 +837,9 @@ pub(crate) fn converge_prepared(
         let h = h_med * factor;
         let level = level_study_for_prepared(study, prepared, h, *factor);
         let reported_h = level_reported_target_size_m(&level, h);
-        let done =
+        let mut done =
             crate::solve_prepared(prepared, &level, worker_bin, cache_dir, false, false, cancel, progress).map_err(|f| level_failure(name, f))?;
+        refresh_cached_face_names(&mut done, prepared);
         if let Some(prev) = prev_solve.as_ref() {
             let unchanged = same_solve_mesh(prev, &done);
             if i == 1 {
@@ -1470,5 +1525,77 @@ mod tests {
         mixed_missing[2].tracked_von_mises_pa = mixed_missing[2].global_max_von_mises_pa;
         fallback_tracked_to_global(&mut mixed_missing);
         assert!(mixed_missing.iter().all(|l| (l.tracked_von_mises_pa - l.global_max_von_mises_pa).abs() < 1e-12));
+    }
+
+    #[test]
+    fn e1_refreshes_cached_assembly_face_names_after_component_rename_without_global_fallback() {
+        let mat = study().material;
+        let face = |name: &str| fx_fea_types::WireFace { persistent_name: name.into(), inferred: false, cad_area_m2: None, analytic: None };
+        let mut body0 = prepared_body("Block", 0.02, mat.clone(), None);
+        body0.adapted.geometry.faces = vec![face("F3:-x"), face("F3:+y")];
+        let mut body1 = prepared_body("Block (Widget:2)", 0.02, mat, None);
+        body1.adapted.geometry.faces = vec![face("F3:+x"), face("F3:+y")];
+        let prepared = crate::PreparedStudy {
+            primary: body0,
+            rest: vec![body1],
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "p4:test".into(),
+            worker_info: None,
+            body_size_m: 0.02,
+        };
+
+        // Cached solve written before `Part` was renamed to `Widget`: surface face names and
+        // stress-jump faces still carry the stale `Block (Part:2)::...` prefix.
+        let vm = NamedScalarField {
+            name: FIELD_VON_MISES_AVG.into(),
+            unit: "Pa".into(),
+            location: FieldLocation::Node,
+            min_val: 1e6,
+            max_val: 12e6,
+            values: vec![2e6, 5e6, 6.6e6, 12e6],
+        };
+        let mut done = completed_solve("cached-hash", 12e6, 1e-6);
+        done.cached = true;
+        done.bodies = vec!["Block".into(), "Block (Widget:2)".into()];
+        done.surface_field = Some(WireSurfaceField {
+            positions_m: vec![[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.04, 0.0, 0.0], [0.04, 0.01, 0.0]],
+            tri_indices: vec![[0, 1, 2], [0, 1, 2], [1, 2, 3], [0, 1, 2]],
+            tri_face: vec![0, 1, 2, 3],
+            face_names: vec!["Block::F3:-x".into(), "Block::F3:+y".into(), "Block (Part:2)::F3:+x".into(), "Block (Part:2)::F3:+y".into()],
+            element_edges: Vec::new(),
+            frames: vec![SurfaceFrame {
+                label: "Static".into(),
+                displacements_m: vec![[0.0; 3]; 4],
+                max_displacement_m: 1e-6,
+                fields: vec![vm],
+                value: None,
+                sample_index: None,
+            }],
+        });
+        done.summary.stress_jump = Some(fx_fea_types::WireStressJumpStats {
+            max_jump_pa: 2e6,
+            max_jump_rel: 0.3,
+            rms_jump_rel: 0.05,
+            max_jump_pos_m: [0.036, 0.01, 0.0],
+            max_jump_faces: vec!["Block (Part:2)::F3:+y".into()],
+            max_unaveraged_von_mises_pa: 13e6,
+        });
+
+        // Refreshing updates both surface_field.face_names and stress_jump.max_jump_faces.
+        refresh_cached_face_names(&mut done, &prepared);
+        let sf = done.surface_field.as_ref().unwrap();
+        assert_eq!(sf.face_names[3], "Block (Widget:2)::F3:+y");
+        assert_eq!(done.summary.stress_jump.as_ref().unwrap().max_jump_faces, vec!["Block (Widget:2)::F3:+y".to_owned()]);
+
+        // Tracking the renamed face finds face index 3 (peak 6.6 MPa, NOT global 12 MPa) using
+        // either canonical `::` or display-spaced ` :: ` notation.
+        let (tracked, found) = tracked_stress(&done.summary, done.surface_field.as_ref(), Some("Block (Widget:2)::F3:+y"), None);
+        assert!(found && (tracked - 6.6e6).abs() < 1.0, "expected face peak 6.6 MPa, got {tracked} (found={found})");
+        let (tracked_spaced, found_spaced) = tracked_stress(&done.summary, done.surface_field.as_ref(), Some("Block (Widget:2) :: F3:+y"), None);
+        assert!(found_spaced && (tracked_spaced - 6.6e6).abs() < 1.0);
+
+        // A genuinely missing face still falls back to global peak with found == false.
+        let (missing_val, missing_found) = tracked_stress(&done.summary, done.surface_field.as_ref(), Some("Block (Widget:2)::F99:missing"), None);
+        assert!(!missing_found && (missing_val - 12e6).abs() < 1.0);
     }
 }

@@ -51,7 +51,7 @@ pub const GHOST_RGBA: [u8; 4] = [175, 185, 200, 42];
 pub const GHOST_EDGE_RGBA: [u8; 4] = [165, 175, 195, 90];
 
 /// Which scalar result field to plot on the 3D contour overlay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResultQuantity {
     #[default]
     VonMisesAvgMpa,
@@ -460,6 +460,10 @@ impl ScaleMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScaleSettings {
     pub mode: ScaleMode,
+    /// When `mode` is [`ScaleMode::Custom`], the rendered quantity those limits belong to (`None`
+    /// applies regardless). If `Some(q)` differs from `overlay.quantity`, [`resolve_scale`] falls
+    /// back to Auto so wrong-unit limits never colour a fallback frame.
+    pub custom_quantity: Option<ResultQuantity>,
     /// Dim the safe region to slate so only the critical one stays coloured.
     pub iso_clip: bool,
     /// [`ScaleMode::Custom`]: highlight values past the scale.
@@ -1256,7 +1260,7 @@ pub fn resolve_scale(overlay: &OverlayMesh, palette: ScalarPalette, settings: Sc
         }
     };
     let (mut low, mut high, over_highlight, mode) = match settings.mode {
-        ScaleMode::Custom { low, high } if low.is_finite() && high.is_finite() => {
+        ScaleMode::Custom { low, high } if low.is_finite() && high.is_finite() && settings.custom_quantity.is_none_or(|q| q == overlay.quantity) => {
             (low.min(high), low.max(high), settings.custom_highlight, settings.mode)
         }
         // Only when there is something above the percentile to clip.
@@ -2267,11 +2271,20 @@ mod tests {
         }
 
         // Custom: typed range (ordered) and its own highlight; Iso-Clip keeps the typed range.
-        let custom =
-            ScaleSettings { mode: ScaleMode::Custom { low: 500.0, high: 100.0 }, iso_clip: true, custom_highlight: true, solid_threshold: None };
+        let custom = ScaleSettings {
+            mode: ScaleMode::Custom { low: 500.0, high: 100.0 },
+            custom_quantity: Some(ResultQuantity::VonMisesAvgMpa),
+            iso_clip: true,
+            custom_highlight: true,
+            solid_threshold: None,
+        };
         let s = resolve_scale(&ov, ScalarPalette::Turbo, custom, None);
         assert_eq!((s.low, s.high, s.over_highlight, s.iso_clip), (100.0, 500.0, true, true));
         assert_eq!(s.tags(), vec!["Custom", "Iso-Clip"]);
+        // Custom limits belonging to a different quantity never colour this overlay (falls back to Auto).
+        let wrong_unit = ScaleSettings { custom_quantity: Some(ResultQuantity::HeatFluxWm2), iso_clip: false, ..custom };
+        let s = resolve_scale(&ov, ScalarPalette::Turbo, wrong_unit, None);
+        assert_eq!((s.low, s.high, s.mode), (40.0, 800.0, ScaleMode::Auto));
 
         // A signed Coolwarm field centres 0.
         let field = strip(4, |i| if i == 0 { -2e6 } else { 5e6 }, vec!["F1".into()]);

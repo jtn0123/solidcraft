@@ -25,14 +25,16 @@
 //! every exported surface `.vtu` carries the exported frame's label and index explicitly.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
 use fx_fea_types::{
-    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X,
-    FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN, FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FIELD_VELOCITY_X,
-    FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, PSD_FRAME_3SIGMA, SurfaceFrame,
-    WireDropSummary, WireResultSummary, WireSurfaceField, WireVolumeField,
+    FIELD_CONTACT_PRESSURE, FIELD_DENSITY, FIELD_DISP_MAG, FIELD_DISP_X, FIELD_DISP_Y, FIELD_DISP_Z, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE,
+    FIELD_FATIGUE_SF, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_PLASTIC_STRAIN, FIELD_PRESSURE,
+    FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z,
+    FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, PSD_FRAME_3SIGMA, SurfaceFrame, WireDropSummary, WireResultSummary,
+    WireSurfaceField, WireVolumeField,
 };
 use solidcraft_engine::kernel::form_maths;
 use solidcraft_exchange::Tolerance;
@@ -71,26 +73,93 @@ fn array_name(raw: &str) -> String {
     if name.is_empty() { "field".to_owned() } else { name }
 }
 
-/// Point-data name of the temperature field (°C).
-pub const VTU_TEMPERATURE: &str = "Temperature_C";
-/// Point-data name of the heat-flux magnitude (W/m²).
-pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
-/// Point-data name of the heat-flux vector (W/m²).
-pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
-/// Point-data name of the equivalent plastic strain (dimensionless).
-pub const VTU_PLASTIC_STRAIN: &str = "PlasticStrain_PEEQ";
-/// Point-data name of the contact pressure (Pa).
-pub const VTU_CONTACT_PRESSURE: &str = "ContactPressure_Pa";
+/// Canonical VTU `DataArray` specification shared across surface and volume `.vtu` exports (E3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalVtuField {
+    /// Wire scalar field key (`fx_fea_types::FIELD_*`).
+    pub wire_name: &'static str,
+    /// Canonical VTU `DataArray` `Name` attribute.
+    pub vtu_name: &'static str,
+    /// SI unit string (`""` for dimensionless quantities).
+    pub unit: &'static str,
+    /// Component count (`1` for scalar, `3` for 3D vector).
+    pub components: usize,
+}
 
-/// The point-data name of a field: `von_mises_avg` in `Pa` is `von_mises_avg_pa`; the thermal
-/// fields have fixed names ([`VTU_TEMPERATURE`], [`VTU_HEAT_FLUX`]).
+/// Point-data vector name of nodal displacement (m, 3 components).
+pub const VTU_DISPLACEMENT: &str = "Displacement";
+/// Point-data scalar name of nodal-averaged von Mises stress (Pa, 1 component).
+pub const VTU_VON_MISES_AVG: &str = "von_mises_avg_pa";
+/// Cell-data scalar name of per-triangle peak unaveraged von Mises stress (Pa, 1 component).
+pub const VTU_VON_MISES_UNAVG_CELL: &str = "von_mises_unavg_cell_pa";
+/// Point-data scalar name of maximum principal stress (Pa, 1 component).
+pub const VTU_PRINCIPAL_MAX: &str = "principal_max_pa";
+/// Point-data scalar name of minimum principal stress (Pa, 1 component).
+pub const VTU_PRINCIPAL_MIN: &str = "principal_min_pa";
+/// Point-data scalar name of displacement magnitude (m, 1 component).
+pub const VTU_DISP_MAG: &str = "disp_mag_m";
+/// Point-data name of the temperature field (°C, 1 component).
+pub const VTU_TEMPERATURE: &str = "Temperature_C";
+/// Point-data name of the heat-flux magnitude (W/m², 1-component scalar).
+pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
+/// Point-data name of the heat-flux vector (W/m², 3-component vector).
+pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
+/// Point-data name of the equivalent plastic strain (dimensionless, 1 component).
+pub const VTU_PLASTIC_STRAIN: &str = "PlasticStrain_PEEQ";
+/// Point-data name of the contact pressure (Pa, 1 component).
+pub const VTU_CONTACT_PRESSURE: &str = "ContactPressure_Pa";
+/// Point-data scalar name of `log10(N)` fatigue life (1 component).
+pub const VTU_FATIGUE_LOG_LIFE: &str = "fatigue_log_life_log10_n_";
+/// Point-data scalar name of Miner fatigue damage (dimensionless, 1 component).
+pub const VTU_FATIGUE_DAMAGE: &str = "fatigue_damage";
+/// Point-data scalar name of design-life fatigue safety factor (dimensionless, 1 component).
+pub const VTU_FATIGUE_SF: &str = "fatigue_sf";
+/// Point-data scalar name of SIMP topology density (dimensionless, 1 component).
+pub const VTU_DENSITY: &str = "density";
+
+/// Shared canonical mapping from wire scalar field keys to VTU array names, units, and component
+/// counts (E3). Both surface `.vtu` and volume `.vtu` (`volume_field_vtu_string` and worker
+/// `mesh.vtu`) align on these exact names and component counts:
+/// - Fatigue: `fatigue_log_life_log10_n_` (1-comp), `fatigue_damage` (1-comp), `fatigue_sf` (1-comp)
+/// - Thermal: `Temperature_C` (1-comp), `HeatFlux_W_m2` (1-comp scalar), `HeatFlux_Vector_W_m2` (3-comp vector)
+/// - Drop test / structural: `Displacement` (3-comp vector), `von_mises_avg_pa` (1-comp), `disp_mag_m` (1-comp)
+pub const CANONICAL_VTU_FIELDS: &[CanonicalVtuField] = &[
+    CanonicalVtuField { wire_name: FIELD_VON_MISES_AVG, vtu_name: VTU_VON_MISES_AVG, unit: "Pa", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_PRINCIPAL_MAX, vtu_name: VTU_PRINCIPAL_MAX, unit: "Pa", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_PRINCIPAL_MIN, vtu_name: VTU_PRINCIPAL_MIN, unit: "Pa", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_DISP_MAG, vtu_name: VTU_DISP_MAG, unit: "m", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_DISP_X, vtu_name: "disp_x_m", unit: "m", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_DISP_Y, vtu_name: "disp_y_m", unit: "m", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_DISP_Z, vtu_name: "disp_z_m", unit: "m", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_TEMPERATURE, vtu_name: VTU_TEMPERATURE, unit: "C", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_HEAT_FLUX_MAG, vtu_name: VTU_HEAT_FLUX, unit: "W/m^2", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_HEAT_FLUX_X, vtu_name: "heat_flux_x_w_m_2", unit: "W/m^2", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_HEAT_FLUX_Y, vtu_name: "heat_flux_y_w_m_2", unit: "W/m^2", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_HEAT_FLUX_Z, vtu_name: "heat_flux_z_w_m_2", unit: "W/m^2", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_PLASTIC_STRAIN, vtu_name: VTU_PLASTIC_STRAIN, unit: "", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_CONTACT_PRESSURE, vtu_name: VTU_CONTACT_PRESSURE, unit: "Pa", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_FATIGUE_LOG_LIFE, vtu_name: VTU_FATIGUE_LOG_LIFE, unit: "log10(N)", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_FATIGUE_DAMAGE, vtu_name: VTU_FATIGUE_DAMAGE, unit: "", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_FATIGUE_SF, vtu_name: VTU_FATIGUE_SF, unit: "", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_DENSITY, vtu_name: VTU_DENSITY, unit: "", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_VELOCITY_MAG, vtu_name: "velocity_mag_m_s", unit: "m/s", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_VELOCITY_X, vtu_name: "velocity_x_m_s", unit: "m/s", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_VELOCITY_Y, vtu_name: "velocity_y_m_s", unit: "m/s", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_VELOCITY_Z, vtu_name: "velocity_z_m_s", unit: "m/s", components: 1 },
+    CanonicalVtuField { wire_name: FIELD_PRESSURE, vtu_name: "pressure_pa", unit: "Pa", components: 1 },
+];
+
+/// Look up the canonical VTU metadata for a wire scalar field key.
+#[must_use]
+pub fn canonical_vtu_field(wire_name: &str) -> Option<CanonicalVtuField> {
+    CANONICAL_VTU_FIELDS.iter().copied().find(|entry| entry.wire_name == wire_name)
+}
+
+/// The point-data name of a field: canonical fields use [`CANONICAL_VTU_FIELDS`] so surface and
+/// volume exports always agree; any custom field falls back to `<name>_<unit>`.
 fn field_array_name(name: &str, unit: &str) -> String {
-    match name {
-        FIELD_TEMPERATURE => return VTU_TEMPERATURE.to_owned(),
-        FIELD_HEAT_FLUX_MAG => return VTU_HEAT_FLUX.to_owned(),
-        FIELD_PLASTIC_STRAIN => return VTU_PLASTIC_STRAIN.to_owned(),
-        FIELD_CONTACT_PRESSURE => return VTU_CONTACT_PRESSURE.to_owned(),
-        _ => {}
+    if let Some(canonical) = canonical_vtu_field(name) {
+        return canonical.vtu_name.to_owned();
     }
     let unit = array_name(unit).to_ascii_lowercase();
     if unit.is_empty() || unit == "field" || unit == "1" { array_name(name) } else { array_name(&format!("{name}_{unit}")) }
@@ -99,6 +168,92 @@ fn field_array_name(name: &str, unit: &str) -> String {
 /// Text safe inside an XML comment (no `--`, no control characters).
 fn comment_text(raw: &str) -> String {
     raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().replace("--", "- -")
+}
+
+/// Byte-counting wrapper over any `std::io::Write` with periodic cancellation checks, used to
+/// stream surface `.vtu` XML directly to disk without buffering expanded ASCII text in RAM (G1).
+struct VtuStreamWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+    bytes: usize,
+    cancel: Option<&'a CancelHandle>,
+    ticks: usize,
+}
+
+impl<'a, W: std::io::Write + ?Sized> VtuStreamWriter<'a, W> {
+    fn new(inner: &'a mut W, cancel: Option<&'a CancelHandle>) -> Self {
+        Self { inner, bytes: 0, cancel, ticks: 0 }
+    }
+
+    fn check_cancel(&self) -> Result<(), String> {
+        if self.cancel.is_some_and(CancelHandle::is_cancelled) { Err(crate::exports::EXPORT_CANCELLED.to_owned()) } else { Ok(()) }
+    }
+
+    fn maybe_check_cancel(&mut self) -> Result<(), String> {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks & 0xfff == 0 {
+            self.check_cancel()?;
+        }
+        Ok(())
+    }
+
+    fn map_io_err(&self, err: std::io::Error) -> String {
+        if self.cancel.is_some_and(CancelHandle::is_cancelled) { crate::exports::EXPORT_CANCELLED.to_owned() } else { err.to_string() }
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<(), String> {
+        self.inner.write_all(s.as_bytes()).map_err(|e| self.map_io_err(e))?;
+        self.bytes = self.bytes.saturating_add(s.len());
+        Ok(())
+    }
+
+    fn write_fmt_args(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), String> {
+        struct Count<'b, W: std::io::Write + ?Sized> {
+            inner: &'b mut W,
+            written: usize,
+        }
+        impl<W: std::io::Write + ?Sized> std::io::Write for Count<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.written = self.written.saturating_add(n);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let mut count = Count { inner: self.inner, written: 0 };
+        let res = count.write_fmt(args);
+        self.bytes = self.bytes.saturating_add(count.written);
+        res.map_err(|e| self.map_io_err(e))
+    }
+
+    fn push_f32(&mut self, v: f32) -> Result<(), String> {
+        self.maybe_check_cancel()?;
+        let v = if v.is_finite() { v } else { 0.0 };
+        self.write_fmt_args(format_args!("{v} "))
+    }
+
+    fn open_array(&mut self, ty: &str, name: &str, components: usize) -> Result<(), String> {
+        self.check_cancel()?;
+        self.write_fmt_args(format_args!("        <DataArray type=\"{ty}\" Name=\"{name}\""))?;
+        if components > 1 {
+            self.write_fmt_args(format_args!(" NumberOfComponents=\"{components}\""))?;
+        }
+        self.push_str(" format=\"ascii\">\n          ")
+    }
+
+    fn close_array(&mut self) -> Result<(), String> {
+        self.push_str("\n        </DataArray>\n")
+    }
+
+    fn open_field_array(&mut self, ty: &str, name: &str, tuples: usize) -> Result<(), String> {
+        self.check_cancel()?;
+        self.write_fmt_args(format_args!("      <DataArray type=\"{ty}\" Name=\"{name}\" NumberOfTuples=\"{tuples}\" format=\"ascii\">\n        "))
+    }
+
+    fn close_field_array(&mut self) -> Result<(), String> {
+        self.push_str("\n      </DataArray>\n")
+    }
 }
 
 fn push_f32(out: &mut String, v: f32) {
@@ -146,8 +301,14 @@ fn displacement_length(u: [f32; 3]) -> f32 {
     form_maths::selection_unit(v).map_or(0.0, |dir| form_maths::component_along(v, dir) as f32)
 }
 
-/// One mode's shape vector and magnitude as point data.
-fn write_mode_arrays(out: &mut String, frame: &SurfaceFrame, mode: usize, nv: usize, used: &mut Vec<String>) {
+/// Stream one mode's shape vector and magnitude as point data.
+fn write_mode_arrays_to<W: std::io::Write + ?Sized>(
+    out: &mut VtuStreamWriter<'_, W>,
+    frame: &SurfaceFrame,
+    mode: usize,
+    nv: usize,
+    used: &mut Vec<String>,
+) -> Result<(), String> {
     let mut shape = format!("Mode_{mode}_Shape");
     let mut mag = format!("Mode_{mode}_Mag");
     if used.contains(&shape) {
@@ -156,18 +317,28 @@ fn write_mode_arrays(out: &mut String, frame: &SurfaceFrame, mode: usize, nv: us
         mag = format!("Mode_{mode}_{}_Mag", used.len());
     }
     used.push(shape.clone());
-    open_array(out, "Float32", &shape, 3);
+    out.open_array("Float32", &shape, 3)?;
     for i in 0..nv {
         let u = frame.displacements_m.get(i).copied().unwrap_or([0.0; 3]);
-        u.iter().for_each(|c| push_f32(out, *c));
+        for c in u {
+            out.push_f32(c)?;
+        }
     }
-    close_array(out);
-    open_array(out, "Float32", &mag, 1);
+    out.close_array()?;
+    out.open_array("Float32", &mag, 1)?;
     match frame.fields.iter().find(|f| f.name == FIELD_DISP_MAG && f.location == FieldLocation::Node && f.values.len() == nv) {
-        Some(f) => f.values.iter().for_each(|v| push_f32(out, *v)),
-        None => (0..nv).for_each(|i| push_f32(out, displacement_length(frame.displacements_m.get(i).copied().unwrap_or([0.0; 3])))),
+        Some(f) => {
+            for &v in &f.values {
+                out.push_f32(v)?;
+            }
+        }
+        None => {
+            for i in 0..nv {
+                out.push_f32(displacement_length(frame.displacements_m.get(i).copied().unwrap_or([0.0; 3])))?;
+            }
+        }
     }
-    close_array(out);
+    out.close_array()
 }
 
 /// The surface field as VTK XML `UnstructuredGrid` text.
@@ -186,14 +357,6 @@ pub fn surface_vtu_string(field: &WireSurfaceField) -> Result<String, String> {
 pub fn surface_vtu_string_with(field: &WireSurfaceField, nonlinear: bool) -> Result<String, String> {
     let frame = if nonlinear { VtuFrame::Single(field.frames.len().saturating_sub(1)) } else { VtuFrame::Modes };
     surface_vtu_string_frame(field, frame)
-}
-
-fn open_field_array(out: &mut String, ty: &str, name: &str, tuples: usize) {
-    let _ = write!(out, "      <DataArray type=\"{ty}\" Name=\"{name}\" NumberOfTuples=\"{tuples}\" format=\"ascii\">\n        ");
-}
-
-fn close_field_array(out: &mut String) {
-    out.push_str("\n      </DataArray>\n");
 }
 
 /// Which frame(s) of a surface field a `.vtu` export writes.
@@ -605,11 +768,18 @@ pub fn harmonic_peak_frame(summary: &fx_fea_types::WireHarmonicSummary, field: &
     })
 }
 
-/// [`surface_vtu_string`] writing the frame(s) `which` names.
+/// Stream the frame(s) `which` names of `field` as VTK XML `UnstructuredGrid` directly into
+/// `writer`, returning the exact byte count written without buffering the full ASCII VTU in memory.
 ///
 /// # Errors
-/// The field's arrays disagree in length.
-pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Result<String, String> {
+/// The field's arrays disagree in length, `cancel` stopped the write, or writing to `writer`
+/// failed.
+pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
+    field: &WireSurfaceField,
+    which: VtuFrame,
+    writer: &mut W,
+    cancel: Option<&CancelHandle>,
+) -> Result<usize, String> {
     let (shown, write_modes) = match which {
         VtuFrame::Modes => (0, true),
         VtuFrame::Mode(idx) => (idx.min(field.frames.len().saturating_sub(1)), true),
@@ -639,112 +809,137 @@ pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Re
         .collect();
     let unavg = field.field(shown, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
 
-    let mut out = String::with_capacity(64 + nv * 80 + nt * 40);
-    out.push_str("<?xml version=\"1.0\"?>\n");
-    out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2.");
+    let mut out = VtuStreamWriter::new(writer, cancel);
+    out.check_cancel()?;
+    out.push_str("<?xml version=\"1.0\"?>\n")?;
+    out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2.")?;
     if let Some(label) = &frame_label {
-        let _ = write!(out, " Frame: {} (index {} of {}).", comment_text(label), shown, field.frames.len());
+        out.write_fmt_args(format_args!(" Frame: {} (index {} of {}).", comment_text(label), shown, field.frames.len()))?;
     }
-    out.push_str(" cad_face_id indexes these CAD faces:\n");
+    out.push_str(" cad_face_id indexes these CAD faces:\n")?;
     for (i, name) in field.face_names.iter().enumerate() {
-        let _ = writeln!(out, "     {i}: {}", comment_text(name));
+        out.write_fmt_args(format_args!("     {i}: {}\n", comment_text(name)))?;
     }
-    out.push_str("-->\n");
-    out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n");
+    out.push_str("-->\n")?;
+    out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n")?;
     if frame.is_some() {
-        out.push_str("    <FieldData>\n");
-        open_field_array(&mut out, "Int32", "frame_index", 1);
-        let _ = write!(out, "{}", i32::try_from(shown).unwrap_or(-1));
-        close_field_array(&mut out);
-        open_field_array(&mut out, "Int32", "frame_count", 1);
-        let _ = write!(out, "{}", i32::try_from(field.frames.len()).unwrap_or(-1));
-        close_field_array(&mut out);
-        out.push_str("    </FieldData>\n");
+        out.push_str("    <FieldData>\n")?;
+        out.open_field_array("Int32", "frame_index", 1)?;
+        out.write_fmt_args(format_args!("{}", i32::try_from(shown).unwrap_or(-1)))?;
+        out.close_field_array()?;
+        out.open_field_array("Int32", "frame_count", 1)?;
+        out.write_fmt_args(format_args!("{}", i32::try_from(field.frames.len()).unwrap_or(-1)))?;
+        out.close_field_array()?;
+        out.push_str("    </FieldData>\n")?;
     }
-    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{nv}\" NumberOfCells=\"{nt}\">");
+    out.write_fmt_args(format_args!("    <Piece NumberOfPoints=\"{nv}\" NumberOfCells=\"{nt}\">\n"))?;
 
     // Point data: displacement vector and every nodal scalar.
-    out.push_str("      <PointData Vectors=\"Displacement\"");
+    out.write_fmt_args(format_args!("      <PointData Vectors=\"{VTU_DISPLACEMENT}\""))?;
     if has_vm {
-        out.push_str(" Scalars=\"von_mises_avg_pa\"");
+        out.write_fmt_args(format_args!(" Scalars=\"{VTU_VON_MISES_AVG}\""))?;
     } else if has_temperature {
-        let _ = write!(out, " Scalars=\"{VTU_TEMPERATURE}\"");
+        out.write_fmt_args(format_args!(" Scalars=\"{VTU_TEMPERATURE}\""))?;
     } else if has_density {
-        out.push_str(" Scalars=\"density\"");
+        out.write_fmt_args(format_args!(" Scalars=\"{VTU_DENSITY}\""))?;
     }
-    out.push_str(">\n");
-    open_array(&mut out, "Float32", "Displacement", 3);
+    out.push_str(">\n")?;
+    out.open_array("Float32", VTU_DISPLACEMENT, 3)?;
     let disp = frame.map_or(&[][..], |f| f.displacements_m.as_slice());
     for i in 0..nv {
         let u = disp.get(i).copied().unwrap_or([0.0; 3]);
-        u.iter().for_each(|c| push_f32(&mut out, *c));
+        for c in u {
+            out.push_f32(c)?;
+        }
     }
-    close_array(&mut out);
+    out.close_array()?;
     for f in &node_fields {
-        open_array(&mut out, "Float32", &field_array_name(&f.name, &f.unit), 1);
-        f.values.iter().for_each(|v| push_f32(&mut out, *v));
-        close_array(&mut out);
+        let arr_name = field_array_name(&f.name, &f.unit);
+        out.open_array("Float32", &arr_name, 1)?;
+        for &v in &f.values {
+            out.push_f32(v)?;
+        }
+        out.close_array()?;
     }
     if let [qx, qy, qz] = flux_components.as_slice() {
-        open_array(&mut out, "Float32", VTU_HEAT_FLUX_VECTOR, 3);
+        out.open_array("Float32", VTU_HEAT_FLUX_VECTOR, 3)?;
         for i in 0..nv {
             for c in [qx, qy, qz] {
-                push_f32(&mut out, c.values.get(i).copied().unwrap_or(0.0));
+                out.push_f32(c.values.get(i).copied().unwrap_or(0.0))?;
             }
         }
-        close_array(&mut out);
+        out.close_array()?;
     }
     let mut used = Vec::new();
     for (idx, frame) in field.frames.iter().enumerate().filter(|_| write_modes) {
         if let Some(mode) = frame_mode_number(field, idx) {
-            write_mode_arrays(&mut out, frame, mode, nv, &mut used);
+            write_mode_arrays_to(&mut out, frame, mode, nv, &mut used)?;
         }
     }
-    out.push_str("      </PointData>\n");
+    out.push_str("      </PointData>\n")?;
 
     // Cell data: unaveraged von Mises (each triangle's largest corner) and CAD face index.
-    out.push_str("      <CellData Scalars=\"cad_face_id\">\n");
+    out.push_str("      <CellData Scalars=\"cad_face_id\">\n")?;
     if let Some(un) = unavg {
-        open_array(&mut out, "Float32", "von_mises_unavg_cell_pa", 1);
+        out.open_array("Float32", VTU_VON_MISES_UNAVG_CELL, 1)?;
         for (tri, corners) in field.tri_indices.iter().enumerate() {
             let peak = un.corner_values(tri, *corners).map_or(0.0, |c| c.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-            push_f32(&mut out, peak);
+            out.push_f32(peak)?;
         }
-        close_array(&mut out);
+        out.close_array()?;
     }
-    open_array(&mut out, "Int32", "cad_face_id", 1);
+    out.open_array("Int32", "cad_face_id", 1)?;
     for f in &field.tri_face {
-        let _ = write!(out, "{} ", i32::try_from(*f).unwrap_or(-1));
+        out.maybe_check_cancel()?;
+        out.write_fmt_args(format_args!("{} ", i32::try_from(*f).unwrap_or(-1)))?;
     }
-    close_array(&mut out);
-    out.push_str("      </CellData>\n");
+    out.close_array()?;
+    out.push_str("      </CellData>\n")?;
 
-    out.push_str("      <Points>\n");
-    open_array(&mut out, "Float32", "Points", 3);
+    out.push_str("      <Points>\n")?;
+    out.open_array("Float32", "Points", 3)?;
     for p in &field.positions_m {
-        p.iter().for_each(|c| push_f32(&mut out, *c));
+        for &c in p {
+            out.push_f32(c)?;
+        }
     }
-    close_array(&mut out);
-    out.push_str("      </Points>\n      <Cells>\n");
-    open_array(&mut out, "Int64", "connectivity", 1);
+    out.close_array()?;
+    out.push_str("      </Points>\n      <Cells>\n")?;
+    out.open_array("Int64", "connectivity", 1)?;
     for t in &field.tri_indices {
-        let _ = write!(out, "{} {} {} ", t[0], t[1], t[2]);
+        out.maybe_check_cancel()?;
+        out.write_fmt_args(format_args!("{} {} {} ", t[0], t[1], t[2]))?;
     }
-    close_array(&mut out);
-    open_array(&mut out, "Int64", "offsets", 1);
+    out.close_array()?;
+    out.open_array("Int64", "offsets", 1)?;
     for i in 1..=nt {
-        let _ = write!(out, "{} ", i.saturating_mul(3));
+        out.maybe_check_cancel()?;
+        out.write_fmt_args(format_args!("{} ", i.saturating_mul(3)))?;
     }
-    close_array(&mut out);
-    open_array(&mut out, "UInt8", "types", 1);
+    out.close_array()?;
+    out.open_array("UInt8", "types", 1)?;
     for _ in 0..nt {
-        let _ = write!(out, "{VTK_TRIANGLE} ");
+        out.maybe_check_cancel()?;
+        out.write_fmt_args(format_args!("{VTK_TRIANGLE} "))?;
     }
-    close_array(&mut out);
-    out.push_str("      </Cells>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n");
-    Ok(out)
+    out.close_array()?;
+    out.push_str("      </Cells>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n")?;
+    Ok(out.bytes)
 }
 
+/// [`surface_vtu_string`] writing the frame(s) `which` names.
+///
+/// # Errors
+/// The field's arrays disagree in length.
+pub fn surface_vtu_string_frame(field: &WireSurfaceField, which: VtuFrame) -> Result<String, String> {
+    let nv = field.positions_m.len();
+    let nt = field.tri_indices.len();
+    let mut buf = Vec::with_capacity(64 + nv.saturating_mul(80) + nt.saturating_mul(40));
+    write_surface_vtu_frame_to(field, which, &mut buf, None)?;
+    String::from_utf8(buf).map_err(|e| format!("surface VTU output is not valid UTF-8: {e}"))
+}
+
+#[cfg(test)]
 fn write_file(path: &Path, bytes: &[u8]) -> Result<usize, String> {
     crate::exports::publish(None, Some(path), "", "", "", bytes)?;
     Ok(bytes.len())
@@ -764,17 +959,40 @@ pub fn write_surface_vtu(field: &WireSurfaceField, path: &Path) -> Result<usize,
 /// # Errors
 /// The field is inconsistent or the file could not be written.
 pub fn write_surface_vtu_with(field: &WireSurfaceField, nonlinear: bool, path: &Path) -> Result<usize, String> {
-    let text = surface_vtu_string_with(field, nonlinear)?;
-    write_file(path, text.as_bytes())
+    let frame = if nonlinear { VtuFrame::Single(field.frames.len().saturating_sub(1)) } else { VtuFrame::Modes };
+    write_surface_vtu_frame(field, frame, path)
 }
 
-/// Write the frame(s) `which` names of `field` to `path` (see [`surface_vtu_string_frame`]).
+/// Write the frame(s) `which` names of `field` directly to `path` by streaming to a staged file
+/// (see [`write_surface_vtu_frame_to`]).
 ///
 /// # Errors
 /// The field's arrays disagree in length, or the file could not be written.
 pub fn write_surface_vtu_frame(field: &WireSurfaceField, which: VtuFrame, path: &Path) -> Result<usize, String> {
-    let text = surface_vtu_string_frame(field, which)?;
-    write_file(path, text.as_bytes())
+    let (_, bytes) = crate::exports::publish_streamed_with_cancel(None, Some(path), "", "", "vtu", None, |w| {
+        write_surface_vtu_frame_to(field, which, w, None).map(|_| ())
+    })?;
+    Ok(bytes)
+}
+
+/// Stream-publish every frame of `field` (one `.vtu` per frame plus its `.pvd` collection)
+/// directly to disk one frame at a time without holding all expanded frame strings in RAM (G1),
+/// checking `cancel` on every frame and synchronizing commit (E2).
+///
+/// # Errors
+/// The field's arrays disagree in length, cancelled before commit, or a file could not be written.
+pub fn publish_surface_vtu_series(
+    field: &WireSurfaceField,
+    cache_dir: Option<&str>,
+    explicit: Option<&Path>,
+    study_id: &str,
+    solve_hash: &str,
+    cancel: Option<&CancelHandle>,
+) -> Result<crate::exports::PublishedSeries, String> {
+    let timesteps = series_timesteps(field);
+    crate::exports::publish_series_streamed(cache_dir, explicit, study_id, solve_hash, field.frames.len(), &timesteps, cancel, |k, w| {
+        write_surface_vtu_frame_to(field, VtuFrame::Single(k), w, cancel).map(|_| ())
+    })
 }
 
 /// Whether `study` idealizes thin walls as shells. The worker then runs its shell backend, which
@@ -785,17 +1003,10 @@ pub fn is_shell_study(study: &FeaStudy) -> bool {
     (!study.is_multibody() && study.shell.is_some()) || study.bodies.iter().any(|b| b.shell.is_some())
 }
 
-/// Point-data unit of a volume field, as the surface writer's unit of the same field (`""` for
-/// none, so the array name carries no unit suffix).
+/// Point-data unit of a volume field, matching [`CANONICAL_VTU_FIELDS`] so volume `.vtu` arrays
+/// keep the exact same names and units as surface `.vtu` exports (E3).
 fn volume_unit(name: &str) -> &'static str {
-    match name {
-        FIELD_VELOCITY_MAG | FIELD_VELOCITY_X | FIELD_VELOCITY_Y | FIELD_VELOCITY_Z => "m/s",
-        FIELD_PRESSURE => "Pa",
-        FIELD_TEMPERATURE => "C",
-        FIELD_HEAT_FLUX_MAG | FIELD_HEAT_FLUX_X | FIELD_HEAT_FLUX_Y | FIELD_HEAT_FLUX_Z => "W/m^2",
-        FIELD_DISP_MAG | FIELD_DISP_X | FIELD_DISP_Y | FIELD_DISP_Z => "m",
-        _ => "",
-    }
+    canonical_vtu_field(name).map_or("", |entry| entry.unit)
 }
 
 /// Text safe inside a double-quoted XML attribute.
@@ -919,15 +1130,6 @@ pub fn volume_field_vtu_string(field: &WireVolumeField) -> Result<String, String
     Ok(out)
 }
 
-/// Every frame of `field` as its own surface `.vtu` text, in frame order. Each frame is written
-/// as [`VtuFrame::Single`]: a mode shape is one frame of its own, never a `Mode_*` array set.
-///
-/// # Errors
-/// The field's arrays disagree in length.
-pub fn surface_series_texts(field: &WireSurfaceField) -> Result<Vec<String>, String> {
-    (0..field.frames.len()).map(|k| surface_vtu_string_frame(field, VtuFrame::Single(k))).collect()
-}
-
 /// The ParaView timestep of each frame of `field`: its physical value ([`frame_series_value`]:
 /// the frame's exact value, else what an older result's label names; seconds for a time, a load
 /// factor, a frequency in Hz) when every frame has one and they strictly increase, else the frame
@@ -979,6 +1181,9 @@ fn export_volume_vtu(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuExport, SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
     let solve_hash = prepared.staleness(study).solve_hash;
     let (bytes, note) = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
         Ok(Some(bytes)) => (bytes, None),
@@ -986,7 +1191,8 @@ fn export_volume_vtu(
         loaded if study.analysis.is_cfd() => cfd_volume_vtu(prepared, study, worker_bin, cache_dir, loaded.is_err(), cancel, progress)?,
         _ => (solid_volume_vtu(prepared, study, worker_bin, cache_dir, cancel, progress)?, None),
     };
-    let path = crate::exports::publish(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes).map_err(SolveFailure::plain)?;
+    let path =
+        crate::exports::publish_with_cancel(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes, cancel).map_err(SolveFailure::plain)?;
     Ok(VtuExport { path, bytes: bytes.len(), volumetric: true, solve_hash, note: note.map(str::to_owned) })
 }
 
@@ -1087,12 +1293,13 @@ pub(crate) fn export_prepared_vtu_series(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuSeriesExport, SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
     let done = crate::solve_prepared(prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
-    let frames = surface_series_texts(field).map_err(SolveFailure::plain)?;
-    let timesteps = series_timesteps(field);
     let solve_hash = done.staleness.solve_hash.clone();
-    let published = crate::exports::publish_series(cache_dir, out_path, &study.id, &solve_hash, &frames, &timesteps).map_err(SolveFailure::plain)?;
+    let published = publish_surface_vtu_series(field, cache_dir, out_path, &study.id, &solve_hash, cancel).map_err(SolveFailure::plain)?;
     Ok(VtuSeriesExport { path: published.pvd, frames: published.frames, bytes: published.bytes, solve_hash })
 }
 
@@ -1145,15 +1352,20 @@ pub(crate) fn export_prepared_vtu(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<VtuExport, SolveFailure> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(SolveFailure::cancelled());
+    }
     if volumetric {
         return export_volume_vtu(prepared, study, worker_bin, cache_dir, out_path, cancel, progress);
     }
     let done = crate::solve_prepared(prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
-    let text = surface_vtu_string_frame(field, export_frame(&done.summary, field)).map_err(SolveFailure::plain)?;
-    let path =
-        crate::exports::publish(cache_dir, out_path, &study.id, &done.staleness.solve_hash, "vtu", text.as_bytes()).map_err(SolveFailure::plain)?;
-    let bytes = text.len();
+    let which = export_frame(&done.summary, field);
+    let (path, bytes) =
+        crate::exports::publish_streamed_with_cancel(cache_dir, out_path, &study.id, &done.staleness.solve_hash, "vtu", cancel, |w| {
+            write_surface_vtu_frame_to(field, which, w, cancel).map(|_| ())
+        })
+        .map_err(SolveFailure::plain)?;
     Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash, note: None })
 }
 
@@ -1485,11 +1697,10 @@ mod tests {
         assert_eq!(series_timesteps(&sf), [0.0]);
         sf.frames = vec![frame("Mode 1"), frame("Mode 2")];
         assert_eq!(series_timesteps(&sf), [0.0, 1.0]);
-        // One surface text per frame; each names its own frame and carries no mode arrays.
-        let texts = surface_series_texts(&sf).unwrap();
-        assert_eq!(texts.len(), 2);
-        assert!(texts[1].contains("Frame: Mode 2 (index 1 of 2).") && !texts[1].contains("Mode_"), "{}", texts[1]);
-        assert_eq!(array(&texts[1], "frame_index"), ["1"]);
+        // A series frame is written as its own single frame: it names itself and carries no mode arrays.
+        let text = surface_vtu_string_frame(&sf, VtuFrame::Single(1)).unwrap();
+        assert!(text.contains("Frame: Mode 2 (index 1 of 2).") && !text.contains("Mode_"), "{text}");
+        assert_eq!(array(&text, "frame_index"), ["1"]);
     }
 
     #[test]
@@ -1969,6 +2180,9 @@ mod tests {
             peak_deceleration_g: 800.0,
             energy_balance_rel: 0.01,
             history: vec![pt(0.0, 0.0, 0.0), pt(2.5e-4, 120.0, 2e-4), pt(7.5e-4, 55.0, 1e-4), pt(1.5e-3, 15.0, 3e-4)],
+            launch_speed_m_s: Some(4.43),
+            observed_impact_speed_m_s: Some(4.43),
+            floor_contact_detected: true,
         });
         assert_eq!(default_frame_index(&drop_sum, &drop_sf), 1);
         assert_eq!(export_frame(&drop_sum, &drop_sf), VtuFrame::Single(1));
@@ -2055,6 +2269,9 @@ mod tests {
             peak_deceleration_g: 800.0,
             energy_balance_rel: 0.01,
             history: vec![pt(0.0, 0.0, 0.0), pt(1.0e-4, 40.0, 1e-4), pt(2.5e-4, 120.0, 2e-4), pt(7.5e-4, 55.0, 1.5e-4), pt(1.5e-3, 15.0, 3e-4)],
+            launch_speed_m_s: Some(4.43),
+            observed_impact_speed_m_s: Some(4.43),
+            floor_contact_detected: true,
         };
         // Thinned surface field that retained the real peak at index 1.
         let mut thinned_with_peak = field();
@@ -2211,5 +2428,153 @@ mod tests {
         assert_eq!(array(&xml, "frame_count"), ["2"]);
         assert!(xml.contains("Frame: Mode 2 - - bend (index 1 of 2)."), "sanitized comment: {xml}");
         assert_eq!(xml.matches("--").count(), 2, "comment delimiters remain balanced");
+    }
+
+    /// E3: canonical field names, units, and component counts stay aligned across surface VTU and
+    /// volume VTU for fatigue, thermal, and drop-test exports, backed by [`CANONICAL_VTU_FIELDS`].
+    #[test]
+    fn canonical_vtu_fields_align_surface_and_volume_exports_for_fatigue_thermal_and_drop() {
+        // The shared canonical table has unique wire keys and unique VTU names.
+        let mut wire_keys = std::collections::BTreeSet::new();
+        let mut vtu_names = std::collections::BTreeSet::new();
+        for entry in CANONICAL_VTU_FIELDS {
+            assert!(wire_keys.insert(entry.wire_name), "duplicate wire_name {}", entry.wire_name);
+            assert!(vtu_names.insert(entry.vtu_name), "duplicate vtu_name {}", entry.vtu_name);
+            assert_eq!(entry.components, 1, "scalar canonical entry {}", entry.vtu_name);
+        }
+
+        // 1. Fatigue: surface and volume VTU both expose `fatigue_log_life_log10_n_`,
+        // `fatigue_damage`, and `fatigue_sf` as 1-component scalars alongside `von_mises_avg_pa`.
+        let mut fat_sf = field();
+        fat_sf.frames[0].fields.extend([
+            node_scalar(FIELD_FATIGUE_LOG_LIFE, "log10(N)", vec![5.0, 4.96, 6.0, 9.0]),
+            node_scalar(FIELD_FATIGUE_DAMAGE, "", vec![1.0, 10.86, 0.1, 0.0]),
+            node_scalar(FIELD_FATIGUE_SF, "", vec![1.2, 0.76, 2.0, 5.0]),
+        ]);
+        let fat_vf = WireVolumeField {
+            positions_m: vec![[0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+            displacements_m: vec![[0.0; 3], [1e-4, 0.0, 0.0], [0.0; 3], [1e-4, 0.0, 0.0]],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![
+                fx_fea_types::WireVolumeScalar { name: FIELD_VON_MISES_AVG.into(), values: vec![8e6, 260e6, 9e6, 10e6] },
+                fx_fea_types::WireVolumeScalar { name: FIELD_FATIGUE_LOG_LIFE.into(), values: vec![5.0, 4.96, 6.0, 9.0] },
+                fx_fea_types::WireVolumeScalar { name: FIELD_FATIGUE_DAMAGE.into(), values: vec![1.0, 10.86, 0.1, 0.0] },
+                fx_fea_types::WireVolumeScalar { name: FIELD_FATIGUE_SF.into(), values: vec![1.2, 0.76, 2.0, 5.0] },
+            ],
+        };
+        let fat_surface_xml = surface_vtu_string(&fat_sf).unwrap();
+        let fat_volume_xml = volume_field_vtu_string(&fat_vf).unwrap();
+        for name in [VTU_VON_MISES_AVG, VTU_FATIGUE_LOG_LIFE, VTU_FATIGUE_DAMAGE, VTU_FATIGUE_SF] {
+            let tag = format!("Name=\"{name}\" format=\"ascii\">");
+            assert!(fat_surface_xml.contains(&tag), "surface missing 1-comp scalar {name}: {fat_surface_xml}");
+            assert!(fat_volume_xml.contains(&tag), "volume missing 1-comp scalar {name}: {fat_volume_xml}");
+        }
+        assert_eq!(VTU_FATIGUE_LOG_LIFE, "fatigue_log_life_log10_n_");
+        assert_eq!(VTU_FATIGUE_DAMAGE, "fatigue_damage");
+        assert_eq!(VTU_FATIGUE_SF, "fatigue_sf");
+
+        // 2. Thermal: `Temperature_C` and `HeatFlux_W_m2` are 1-component scalars;
+        // `HeatFlux_Vector_W_m2` is the 3-component vector on both surface and volume.
+        let therm_surface_xml = surface_vtu_string(&thermal_field(true, false)).unwrap();
+        let therm_volume_xml = volume_field_vtu_string(&volume_field(false)).unwrap();
+        for xml in [&therm_surface_xml, &therm_volume_xml] {
+            assert!(xml.contains("Name=\"Temperature_C\" format=\"ascii\">"), "{xml}");
+            assert!(xml.contains("Name=\"HeatFlux_W_m2\" format=\"ascii\">"), "HeatFlux_W_m2 must be 1-comp scalar: {xml}");
+            assert!(xml.contains("Name=\"HeatFlux_Vector_W_m2\" NumberOfComponents=\"3\" format=\"ascii\">"), "{xml}");
+        }
+
+        // 3. Drop test: `Displacement` (3-comp vector), `von_mises_avg_pa` (1-comp), `disp_mag_m` (1-comp).
+        let drop_vf = WireVolumeField {
+            positions_m: vec![[0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+            displacements_m: vec![[0.0, 0.0, -1e-4]; 4],
+            tet_corners: vec![[0, 1, 2, 3]],
+            fields: vec![
+                fx_fea_types::WireVolumeScalar { name: FIELD_VON_MISES_AVG.into(), values: vec![1e7, 2e7, 3e7, 4e7] },
+                fx_fea_types::WireVolumeScalar { name: FIELD_DISP_MAG.into(), values: vec![1e-4; 4] },
+            ],
+        };
+        let drop_surface_xml = surface_vtu_string(&field()).unwrap();
+        let drop_volume_xml = volume_field_vtu_string(&drop_vf).unwrap();
+        for xml in [&drop_surface_xml, &drop_volume_xml] {
+            assert!(xml.contains("Name=\"Displacement\" NumberOfComponents=\"3\" format=\"ascii\">"), "{xml}");
+            assert!(xml.contains("Name=\"von_mises_avg_pa\" format=\"ascii\">"), "{xml}");
+            assert!(xml.contains("Name=\"disp_mag_m\" format=\"ascii\">"), "{xml}");
+        }
+    }
+
+    /// G1 + E2: streaming 1-frame and 32-frame animation exports via `publish_surface_vtu_series`
+    /// write byte-for-byte identical `.vtu` and `.pvd` files to the reference frame builder, roll
+    /// back cleanly on cancellation with zero leftover temp files, and stream directly to disk.
+    #[test]
+    fn streaming_1_and_32_frame_animation_exports_match_reference_and_cancel_cleanly() {
+        let make_series = |count: usize| -> WireSurfaceField {
+            let mut sf = field();
+            sf.frames = (0..count)
+                .map(|k| {
+                    let t = k as f64 * 0.001;
+                    let s = (k + 1) as f32;
+                    SurfaceFrame {
+                        label: format!("t = {t:.3} s"),
+                        displacements_m: vec![[0.0; 3], [1e-5 * s, 0.0, 0.0], [0.0; 3], [8e-6 * s, 0.0, 0.0]],
+                        max_displacement_m: 1e-5 * s,
+                        fields: vec![
+                            node_scalar(FIELD_VON_MISES_AVG, "Pa", vec![1e6 * s, 2e6 * s, 1.5e6 * s, 1.2e6 * s]),
+                            node_scalar(FIELD_DISP_MAG, "m", vec![0.0, 1e-5 * s, 0.0, 8e-6 * s]),
+                        ],
+                        value: Some(t),
+                        sample_index: Some(k as u32),
+                    }
+                })
+                .collect();
+            sf
+        };
+
+        let dir = std::env::temp_dir().join(format!("fx-vtu-g1-series-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for count in [1usize, 32usize] {
+            let sf = make_series(count);
+            let pvd = dir.join(format!("anim_{count}.pvd"));
+            let published = publish_surface_vtu_series(&sf, None, Some(&pvd), "anim", "deadbeef", None).unwrap();
+            assert_eq!(published.pvd, pvd);
+            assert_eq!(published.frames, count);
+
+            let names: Vec<String> = (0..count).map(|k| format!("anim_{count}_{k:04}.vtu")).collect();
+            let expected_pvd = pvd_collection_string(&names, &series_timesteps(&sf)).unwrap();
+            assert_eq!(std::fs::read_to_string(&pvd).unwrap(), expected_pvd);
+
+            let mut total_bytes = expected_pvd.len();
+            for (k, name) in names.iter().enumerate() {
+                let on_disk = std::fs::read_to_string(dir.join(name)).unwrap();
+                let reference = surface_vtu_string_frame(&sf, VtuFrame::Single(k)).unwrap();
+                assert_eq!(on_disk, reference, "streamed frame {k} of {count} must match reference byte-for-byte");
+                total_bytes += on_disk.len();
+            }
+            assert_eq!(published.bytes, total_bytes);
+        }
+
+        // Pre-cancelled 32-frame export writes nothing, keeps existing 32-frame series untouched,
+        // and leaves zero staging/temp files behind.
+        let existing_pvd = dir.join("anim_32.pvd");
+        let existing_pvd_bytes = std::fs::read(&existing_pvd).unwrap();
+        let existing_frame0_bytes = std::fs::read(dir.join("anim_32_0000.vtu")).unwrap();
+        let cancelled = CancelHandle::new();
+        assert!(cancelled.try_cancel());
+        let sf32 = make_series(32);
+        let err = publish_surface_vtu_series(&sf32, None, Some(&existing_pvd), "anim", "cafebabe", Some(&cancelled))
+            .expect_err("cancelled animation export must abort");
+        assert_eq!(err, crate::exports::EXPORT_CANCELLED);
+        assert_eq!(std::fs::read(&existing_pvd).unwrap(), existing_pvd_bytes);
+        assert_eq!(std::fs::read(dir.join("anim_32_0000.vtu")).unwrap(), existing_frame0_bytes);
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') || n.ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "zero leftover temp files after cancel: {leftover:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

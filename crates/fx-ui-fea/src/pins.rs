@@ -49,7 +49,9 @@ pub struct ProbeReadout {
     pub fatigue_log_life: Option<f32>,
     /// Miner damage `design cycles / N` of a fatigue (S–N) evaluation.
     pub fatigue_damage: Option<f32>,
-    /// Fatigue safety factor at the design life of a fatigue (S–N) evaluation.
+    /// Fatigue safety factor evaluated at the requested design life (`design_cycles`) under
+    /// proportional load-cycle scaling, matching [`fx_fea_types::WireFatigueSummary::min_fatigue_sf`]
+    /// (distinct from the infinite-life endurance safety factor).
     pub fatigue_sf: Option<f32>,
     /// Airflow speed (m/s) next to the wall, of a CFD result.
     pub velocity_m_s: Option<f32>,
@@ -418,10 +420,11 @@ pub const fn critical_at_min(quantity: ResultQuantity) -> bool {
     matches!(quantity, ResultQuantity::SafetyFactor | ResultQuantity::FatigueSf | ResultQuantity::FatigueLogLife)
 }
 
-/// The min/max pins for `overlay`. A safety factor (static or fatigue) pins only its minimum
-/// (`MIN SF 1.75`), a fatigue life only its shortest; every other quantity pins its maximum
-/// (`MAX 142.5 MPa`) and, as a subtle tag, its minimum when that is a different place with a
-/// meaningfully different value. Nothing without a plotted field.
+/// The min/max pins for `overlay`. A static safety factor pins its minimum (`MIN SF 1.75`), a
+/// design-life fatigue safety factor pins its minimum (`MIN DESIGN SF 1.75`), and a fatigue life
+/// pins only its shortest; every other quantity pins its maximum (`MAX 142.5 MPa`) and, as a
+/// subtle tag, its minimum when that is a different place with a meaningfully different value.
+/// Nothing without a plotted field.
 #[must_use]
 pub fn extreme_pin_plan(overlay: &OverlayMesh) -> Vec<PinSpec> {
     if !overlay.field_available {
@@ -435,7 +438,11 @@ pub fn extreme_pin_plan(overlay: &OverlayMesh) -> Vec<PinSpec> {
     let mut out = Vec::new();
     if critical_at_min(q) {
         if let Some(s) = min {
-            let label = if matches!(q, ResultQuantity::SafetyFactor | ResultQuantity::FatigueSf) { "MIN SF" } else { "MIN" };
+            let label = match q {
+                ResultQuantity::SafetyFactor => "MIN SF",
+                ResultQuantity::FatigueSf => "MIN DESIGN SF",
+                _ => "MIN",
+            };
             out.push(PinSpec { sample: *s, text: format!("{label} {}", text_of(s.value)), low_end: true, primary: true });
         }
         return out;
@@ -1091,5 +1098,30 @@ mod tests {
         st.body_yields = BodyYields::default();
         st.set_quantity(ResultQuantity::VonMisesAvgMpa);
         assert_eq!(probe_vertex(&st, 0, None).unwrap().readout.safety_factor, None);
+    }
+
+    #[test]
+    fn fatigue_safety_factor_pin_labels_design_life_distinct_from_static_sf() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        if let Some(res) = st.last_result.as_mut().map(std::sync::Arc::make_mut)
+            && let Some(sf) = res.surface_field.as_mut()
+            && let Some(frame) = sf.frames.first_mut()
+        {
+            frame.fields.push(fx_fea_types::NamedScalarField {
+                name: fx_fea_types::FIELD_FATIGUE_SF.to_owned(),
+                unit: String::new(),
+                location: fx_fea_types::FieldLocation::Node,
+                min_val: 1.25,
+                max_val: 4.0,
+                values: vec![1.25, 2.5, 3.0, 4.0],
+            });
+        }
+        st.set_quantity(ResultQuantity::FatigueSf);
+        let ov = st.cached_overlay.as_ref().unwrap();
+        let plan = extreme_pin_plan(ov);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].text, "MIN DESIGN SF 1.25");
+        assert!(plan[0].low_end && plan[0].primary);
     }
 }

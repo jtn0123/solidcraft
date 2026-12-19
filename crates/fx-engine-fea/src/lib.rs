@@ -29,9 +29,9 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
-    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact, WireError, WireErrorCode, WireFaceRef,
-    WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie,
-    WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact, WireDropVelocityMode, WireError,
+    WireErrorCode, WireFaceRef, WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection,
+    WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -42,11 +42,11 @@ use solidcraft_engine::{EngineError, Result, Session};
 use solidcraft_exchange::{BodyName, Options, Tolerance};
 
 use crate::schema::{
-    SimCancelParams, SimCancelResult, SimConvergeParams, SimConvergeResult, SimExportStlParams, SimExportStlResult, SimExportVtuParams,
-    SimExportVtuResult, SimJobStarted, SimJobState, SimOptimizeParams, SimOptimizeResult, SimOrJob, SimPanelParams, SimPanelResult, SimPingParams,
-    SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStatusParams, SimStatusResult, SimStudyCreateParams,
-    SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult, SimStudyUpdateParams,
-    SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
+    EffectiveGeometryTolerance, SimCancelParams, SimCancelResult, SimConvergeParams, SimConvergeResult, SimExportStlParams, SimExportStlResult,
+    SimExportVtuParams, SimExportVtuResult, SimJobStarted, SimJobState, SimOptimizeParams, SimOptimizeResult, SimOrJob, SimPanelParams,
+    SimPanelResult, SimPingParams, SimPingResult, SimReportHtmlParams, SimReportHtmlResult, SimSolveParams, SimSolveResult, SimStatusParams,
+    SimStatusResult, SimStudyCreateParams, SimStudyCreateResult, SimStudyDeleteParams, SimStudyDeleteResult, SimStudyListParams, SimStudyListResult,
+    SimStudyUpdateParams, SimStudyUpdateResult, SimSweepParams, SimSweepResult, SimTiesSuggestParams, SimTiesSuggestResult,
 };
 use crate::worker::{CancelHandle, CheckOutcome, CompletedSolve, ProgressSlot, SolveFailure};
 
@@ -281,7 +281,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .contract(&PING_CONTRACT)
         .output(output_schema_for::<SimPingResult>)
-        .params("worker_bin? -> status, protocol_version, worker_available, worker_path?, worker_info?, cache_dir?"),
+        .params("worker_bin? -> status, protocol_version, worker_available, worker_path?, worker_info?, worker_unavailable_reason?, cache_dir?"),
     CommandSpec::new(LIST_CMD, "List Simulation Studies", solidcraft_engine::checked!("sim.study.list", run_study_list))
         .icon("list")
         .read_only()
@@ -329,21 +329,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_VTU_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimExportVtuResult>>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.vtu; with all_frames a .pvd name, default <study>.pvd), volumetric? (volume mesh; not for a shell study), all_frames? (one .vtu per frame plus a .pvd; surface only), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm? (default: the study's last solve's), solve_hash? (refused unless the study still keys it), wait? (as sim.solve) -> path, bytes, volumetric, solve_hash, frames?, note? (a coarse CFD volume)"),
+        .params("study_id, out_path? (default <cache>/exports/<study>.vtu; with all_frames a .pvd name, default <study>.pvd), volumetric? (volume mesh; not for a shell study), all_frames? (one .vtu per frame plus a .pvd; surface only), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm? (default: the study's last solve's), solve_hash? (refused unless the study still keys it), wait? (as sim.solve) -> path, bytes, volumetric, solve_hash, frames?, note? (a coarse CFD volume), fresh_solve?"),
     CommandSpec::new(EXPORT_STL_CMD, "Export Topology STL", solidcraft_engine::checked!("sim.export.stl", run_export_stl))
         .icon("mesh_body")
         .read_only()
         .noundo()
         .contract(&EXPORT_STL_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimExportStlResult>>)
-        .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, triangle_count, threshold, bytes, solve_hash (a closed binary STL in mm of the solid where density >= threshold)"),
+        .params("study_id (a topology_opt study), out_path? (default <cache>/exports/<study>.stl), threshold? (density kept, default 0.5, 0.05..=0.95), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, triangle_count, threshold, bytes, solve_hash, fresh_solve? (a closed binary STL in mm of the solid where density >= threshold)"),
     CommandSpec::new(REPORT_HTML_CMD, "Simulation HTML Report", solidcraft_engine::checked!("sim.report.html", run_report_html))
         .icon("drawing_parts_list")
         .read_only()
         .noundo()
         .contract(&REPORT_HTML_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimReportHtmlResult>>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence?, screenshot_path? (PNG), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, bytes, solve_hash, safety_factor_withheld"),
+        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence? (not with solve_hash), screenshot_path? (PNG), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, bytes, solve_hash, base_solve_hash?, fine_solve_hash?, safety_factor_withheld, fresh_solve?, geometry_tolerance?"),
     CommandSpec::new(SUGGEST_TIES_CMD, "Suggest Bonded Ties", solidcraft_engine::checked!("sim.ties.suggest", run_suggest_ties))
         .icon("contact_sets")
         .read_only()
@@ -806,6 +806,7 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
         WireAnalysisType::DropTest {
             drop_height_m,
             initial_velocity_m_s,
+            velocity_mode,
             floor_normal,
             floor_offset_m,
             floor_friction,
@@ -817,6 +818,7 @@ fn validate_analysis(cmd: &str, analysis: &WireAnalysisType) -> Result<()> {
             let drop = DropSettings {
                 drop_height_m: *drop_height_m,
                 initial_velocity_m_s: *initial_velocity_m_s,
+                velocity_mode: WireDropVelocityMode::resolve(*velocity_mode, *initial_velocity_m_s),
                 floor_normal: *floor_normal,
                 floor_offset_m: *floor_offset_m,
                 floor_friction: *floor_friction,
@@ -936,6 +938,8 @@ fn validate_arc_length(cmd: &str, arc_length: Option<&WireArcLength>, preload_lo
 struct DropSettings {
     drop_height_m: f64,
     initial_velocity_m_s: [f64; 3],
+    /// Resolved ([`WireDropVelocityMode::resolve`]): no mode and a non-zero velocity replaces.
+    velocity_mode: WireDropVelocityMode,
     floor_normal: [f64; 3],
     floor_offset_m: f64,
     floor_friction: f64,
@@ -944,11 +948,12 @@ struct DropSettings {
     dt_scale: f64,
 }
 
-/// Drop test settings: a finite height `>= 0` (or a non-zero initial velocity when it is 0), a
-/// finite non-zero floor normal, a clearance `>= 0`, friction in `[0, 2]`, a duration in
-/// `(0, 10]` s, `2..=60` frames and a time-step fraction in `(0.1, 1]`. The density is checked
-/// against the solved material in [`check_analysis_ready`]; a drop test needs no supports or
-/// loads (the part falls freely onto the floor).
+/// Drop test settings: a finite height `>= 0` (or a non-zero initial velocity when it is 0; and
+/// always a non-zero initial velocity when `velocity_mode == ReplaceDropHeight`), a finite
+/// non-zero floor normal, a clearance `>= 0`, friction in `[0, 2]`, a duration in `(0, 10]` s,
+/// `2..=60` frames and a time-step fraction in `(0.1, 1]`. The density is checked against the
+/// solved material in [`check_analysis_ready`]; a drop test needs no supports or loads (the part
+/// falls freely onto the floor).
 fn validate_drop_test(cmd: &str, d: &DropSettings) -> Result<()> {
     if !d.drop_height_m.is_finite() || d.drop_height_m < 0.0 {
         return Err(bad(cmd, "`analysis.drop_height_m` must be finite and >= 0 m"));
@@ -956,8 +961,17 @@ fn validate_drop_test(cmd: &str, d: &DropSettings) -> Result<()> {
     if d.initial_velocity_m_s.iter().any(|v| !v.is_finite()) {
         return Err(bad(cmd, "`analysis.initial_velocity_m_s` must be finite (m/s)"));
     }
-    if d.drop_height_m == 0.0 && d.initial_velocity_m_s.iter().all(|v| *v == 0.0) {
-        return Err(bad(cmd, "a drop test needs a drop height above 0 m or a non-zero `analysis.initial_velocity_m_s`"));
+    match d.velocity_mode {
+        WireDropVelocityMode::AddToDropHeight => {
+            if d.drop_height_m == 0.0 && d.initial_velocity_m_s.iter().all(|v| *v == 0.0) {
+                return Err(bad(cmd, "a drop test needs a drop height above 0 m or a non-zero `analysis.initial_velocity_m_s`"));
+            }
+        }
+        WireDropVelocityMode::ReplaceDropHeight => {
+            if d.initial_velocity_m_s.iter().all(|v| *v == 0.0) {
+                return Err(bad(cmd, "a drop test with `velocity_mode = replace_drop_height` needs a non-zero `analysis.initial_velocity_m_s`"));
+            }
+        }
     }
     validate_direction(cmd, "analysis.floor_normal", &d.floor_normal)?;
     if !d.floor_offset_m.is_finite() || d.floor_offset_m < 0.0 {
@@ -1139,24 +1153,56 @@ pub(crate) fn prune_preload_loads(study: &mut FeaStudy) {
     }
 }
 
-/// Every bolt preload name of a nonlinear static study must name one of its loads, once.
-fn validate_preload_loads(cmd: &str, study: &FeaStudy) -> Result<()> {
+/// Validate the bolt preload selection of a nonlinear static study: every selected preload name
+/// must uniquely match **exactly one** load in `study.loads`, and that load must be mechanical.
+/// Rejects missing names, duplicate names in `preload_loads`, duplicate load names in
+/// `study.loads` (including mechanical + thermal sharing one name in either row order), and
+/// thermal loads.
+///
+/// # Errors
+/// Returns a message naming the invalid, thermal, or ambiguous preload selection.
+pub fn validate_preload_load_names(study: &FeaStudy) -> std::result::Result<(), String> {
     let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &study.analysis else {
         return Ok(());
     };
     if preload_loads.len() > MAX_BC_OR_LOADS {
-        return Err(bad(cmd, format!("`analysis.preload_loads` may list at most {MAX_BC_OR_LOADS} loads")));
+        return Err(format!("`analysis.preload_loads` may list at most {MAX_BC_OR_LOADS} loads"));
     }
     for (i, name) in preload_loads.iter().enumerate() {
-        validate_non_empty_text(cmd, "analysis.preload_loads", name)?;
-        if !study.loads.iter().any(|l| l.name() == name) {
-            return Err(bad(cmd, format!("`analysis.preload_loads` names `{name}`, which is not a load of the study")));
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_NAME_LEN || trimmed.chars().any(char::is_control) {
+            return Err(format!("`analysis.preload_loads` must be 1..={MAX_NAME_LEN} non-control characters"));
         }
         if preload_loads.iter().take(i).any(|other| other == name) {
-            return Err(bad(cmd, format!("`analysis.preload_loads` lists `{name}` twice")));
+            return Err(format!("`analysis.preload_loads` lists `{name}` twice"));
+        }
+        let exact_matches: Vec<&WireLoad> = study.loads.iter().filter(|l| l.name() == name).collect();
+        if exact_matches.is_empty() {
+            return Err(format!("`analysis.preload_loads` names `{name}`, which is not a load of the study"));
+        }
+        let trimmed_matches: Vec<&WireLoad> = study.loads.iter().filter(|l| l.name().trim() == trimmed).collect();
+        if trimmed_matches.len() > 1 {
+            return Err(format!(
+                "`analysis.preload_loads` names `{name}`, which matches {} loads in the study: \
+                 each preloaded load must uniquely identify one mechanical load (rename duplicate loads first)",
+                trimmed_matches.len()
+            ));
+        }
+        if let Some(load) = exact_matches.first()
+            && load.is_thermal()
+        {
+            return Err(format!(
+                "`analysis.preload_loads` names `{name}`, which is a thermal load: \
+                 only mechanical loads can be selected as bolt preloads in a nonlinear static study"
+            ));
         }
     }
     Ok(())
+}
+
+/// Every bolt preload name of a nonlinear static study must uniquely identify one mechanical load.
+fn validate_preload_loads(cmd: &str, study: &FeaStudy) -> Result<()> {
+    validate_preload_load_names(study).map_err(|msg| bad(cmd, msg))
 }
 
 /// Transient thermal settings: an end time in `(0, 1e9]` s, a time step in `(0, end_time]` with
@@ -1465,6 +1511,7 @@ fn run_panel(_s: &mut Session, p: &Value) -> Result<Value> {
 fn run_ping(_s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimPingParams = parse_params(PING_CMD, p)?;
     let probe = worker::probe_runtime(params.worker_bin.as_deref());
+    let worker_unavailable_reason = probe.unavailable_reason();
     reply(
         PING_CMD,
         SimPingResult {
@@ -1473,6 +1520,7 @@ fn run_ping(_s: &mut Session, p: &Value) -> Result<Value> {
             worker_available: probe.worker_available,
             worker_path: probe.worker_path,
             worker_info: probe.worker_info,
+            worker_unavailable_reason,
             cache_dir: probe.cache_dir,
             param_warnings: Vec::new(),
         },
@@ -1481,8 +1529,11 @@ fn run_ping(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_study_list(s: &mut Session, p: &Value) -> Result<Value> {
     let _params: SimStudyListParams = parse_params(LIST_CMD, p)?;
-    let (data, metadata_bytes) = read_workspace_data(LIST_CMD, s)?;
-    reply(LIST_CMD, SimStudyListResult { version: data.version, studies: data.studies, metadata_bytes, param_warnings: Vec::new() })
+    let (mut data, metadata_bytes) = read_workspace_data(LIST_CMD, s)?;
+    // Show what each study runs with; the stored studies keep their form until they are next
+    // edited (listing never changes the document).
+    let param_warnings = data.studies.iter_mut().filter_map(|st| st.analysis.resolve_drop_velocity_mode(&st.id)).collect();
+    reply(LIST_CMD, SimStudyListResult { version: data.version, studies: data.studies, metadata_bytes, param_warnings })
 }
 
 fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1530,7 +1581,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
     if body.is_empty() {
         return Err(bad(CREATE_CMD, "`body` is required (or `bodies` for a multi-body study)"));
     }
-    let study = FeaStudy {
+    let mut study = FeaStudy {
         fatigue: params.fatigue,
         shell: params.shell,
         id,
@@ -1547,12 +1598,14 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         ties: params.ties.unwrap_or_default(),
         contacts: params.contacts.unwrap_or_default(),
     };
+    // The stored study says how its drop velocity runs (none given: the older rule, reported).
+    let param_warnings = study.analysis.resolve_drop_velocity_mode(&study.id).into_iter().collect();
     validate_study(CREATE_CMD, &study)?;
 
     data.studies.push(study.clone());
     let metadata_bytes = write_workspace_data(CREATE_CMD, s, &data)?;
     sync_single_body_bindings(CREATE_CMD, s, &data, Some((&study, true)), None)?;
-    reply(CREATE_CMD, SimStudyCreateResult { study, study_count: data.studies.len(), metadata_bytes, param_warnings: Vec::new() })
+    reply(CREATE_CMD, SimStudyCreateResult { study, study_count: data.studies.len(), metadata_bytes, param_warnings })
 }
 
 fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1563,6 +1616,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut updated =
         data.studies.get(idx).cloned().ok_or_else(|| EngineError::Internal(UPDATE_CMD.to_owned(), "study index out of range".into()))?;
+    let was_multibody = updated.is_multibody();
     // New bodies first: what is bound to a body follows it by key, and what was only on a body
     // that is gone goes too (as the panel's body removal does). Items the update gives itself
     // replace the remapped ones below, so only the others are reported.
@@ -1572,10 +1626,10 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     // copy of the part also answers to.
     let mut collapse_key = None;
     if let Some(bodies) = &params.bodies {
-        if bodies.is_empty() && params.body.is_none() {
+        if was_multibody && bodies.is_empty() && params.body.is_none() {
             collapse_key = updated.bodies.first().map(|b| b.key.clone());
         }
-        let removal = assembly::with_bodies(&updated, bodies.clone());
+        let removal = assembly::with_bodies_report(&updated, bodies.clone());
         let given = |what: &str| match what.split(' ').next().unwrap_or_default() {
             "support" | "temperature" => params.constraints.is_some(),
             "load" | "heat" => params.loads.is_some(),
@@ -1588,6 +1642,17 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         if !dropped.is_empty() {
             let list: Vec<&str> = dropped.iter().map(|d| d.as_str()).collect();
             param_warnings.push(format!("the bodies that left the study took what was only on them: {}", list.join(", ")));
+        }
+        if params.loads.is_none() {
+            for trimmed in &removal.trimmed_loads {
+                param_warnings.push(trimmed.warning());
+            }
+        }
+        for trimmed in &removal.trimmed_items {
+            let warning = trimmed.warning();
+            if !given(&warning) {
+                param_warnings.push(warning);
+            }
         }
         updated = removal.study;
         if let Some(key) = &collapse_key
@@ -1602,9 +1667,11 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     let params_body_missing = params.body.is_none();
     // A single-body study moves to the placement its `body` names only when the update picks a
     // body: a different name, or its own name again once its placement is gone (the refusal's
-    // hint). Sending the stored name back unchanged (a client writing the whole study) keeps the
-    // placement it is bound to, even after copies are renamed or reordered.
-    let rebind = params.bodies.is_some()
+    // hint). Sending `bodies: []` on a study that is already single-body preserves its placement
+    // binding (never silently rebinding a deleted placement by name), while collapsing a
+    // multi-body study to single-body binds to `collapse_key` (or explicit `body`).
+    let collapsed_from_multibody = was_multibody && params.bodies.as_ref().is_some_and(Vec::is_empty);
+    let rebind = collapsed_from_multibody
         || params
             .body
             .as_deref()
@@ -1663,6 +1730,9 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         (None, true) => updated.shell = None,
         (None, false) => {}
     }
+    // An edited study stores how its drop velocity runs (none given, here or in a study saved
+    // before the setting existed: the older rule, reported).
+    param_warnings.extend(updated.analysis.resolve_drop_velocity_mode(&updated.id));
     validate_study(UPDATE_CMD, &updated)?;
 
     if let Some(slot) = data.studies.get_mut(idx) {
@@ -2124,14 +2194,15 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     let fingerprint = worker::probe_worker_fingerprint(worker_bin);
     let staleness = bodies_staleness(&bodies, study, fingerprint.as_deref().unwrap_or_default());
     if fingerprint.is_some()
-        && let Some((mut summary, surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir)
+        && let Some((mut summary, mut surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir)
     {
         let names: Vec<String> = bodies.iter().map(|b| b.adapted.body_name.clone()).collect();
         // Per-body summaries exist only for multi-body jobs, whose wire body ids are these names.
         let body_ids: &[String] = if study.is_multibody() { &names } else { &[] };
-        worker::relabel_cached_summary(&mut summary, &study.id, body_ids);
+        worker::relabel_cached_result(&mut summary, surface_field.as_mut(), &study.id, body_ids);
         require_complete_strength(&mut summary, study, bodies.iter());
         add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
+        add_warnings(&mut summary.warnings, study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect());
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
             volume_field,
@@ -2161,6 +2232,23 @@ pub(crate) struct PreparedStudy {
     pub(crate) worker_info: Option<WireWorkerInfo>,
     /// The largest body's size (its bounding-box diagonal) in metres.
     pub(crate) body_size_m: f64,
+}
+
+/// Convert an exchange [`Tolerance`] into a structured [`EffectiveGeometryTolerance`] for reports
+/// and command results (H5).
+#[must_use]
+pub fn effective_geometry_tolerance(tolerance: Tolerance) -> Option<EffectiveGeometryTolerance> {
+    match tolerance {
+        Tolerance::Relative(value) if value.is_finite() && value > 0.0 => Some(EffectiveGeometryTolerance::Relative { value }),
+        Tolerance::Absolute(value_mm) if value_mm.is_finite() && value_mm > 0.0 => Some(EffectiveGeometryTolerance::AbsoluteMm { value_mm }),
+        _ => None,
+    }
+}
+
+/// Human-readable label for the effective curve tolerance selected during [`prepare_study`] (H5).
+#[must_use]
+pub fn format_geometry_tolerance(tolerance: Tolerance) -> String {
+    effective_geometry_tolerance(tolerance).map_or_else(|| describe_tolerance(tolerance), |t| t.display_label())
 }
 
 pub(crate) fn prepare_study(
@@ -2307,6 +2395,11 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 /// but no heat sink (an insulated part heating up is a valid transient); a harmonic study needs a
 /// density and at least one mechanical load; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if study.analysis.is_nonlinear()
+        && let Err(msg) = validate_preload_load_names(study)
+    {
+        return Err(invalid_input(msg, Some(&study.name), "Rename duplicate loads and select only uniquely named mechanical loads as bolt preloads"));
+    }
     if study.analysis.is_transient_thermal() {
         return check_transient_ready(study, material);
     }
@@ -2524,7 +2617,8 @@ fn solve_prepared_inner(
         loads: study.loads.clone(),
         limits: study.limits.clone(),
         export_volume_vtu,
-        analysis: study.analysis.clone(),
+        // The worker gets the resolved velocity mode of a drop test saved without one.
+        analysis: study.analysis.with_resolved_drop_velocity_mode(),
         bodies: prepared.wire_bodies(study),
         ties: study.ties.clone(),
     };
@@ -2544,6 +2638,7 @@ fn solve_prepared_inner(
     let mut summary = executed.summary;
     require_complete_strength(&mut summary, study, prepared.bodies());
     add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
+    add_warnings(&mut summary.warnings, study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect());
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
     Ok((
@@ -2748,13 +2843,14 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CONVERGE_CMD, refusal));
     }
     let doc_json = s.doc.to_json();
+    let tol = default_exchange_tolerance();
     if !jobs::resolve_wait(params.wait) {
         let study_id = study.id.clone();
         return start_job(CONVERGE_CMD, &study_id, move |cancel, progress| {
             let (report, fine) = converge::run_convergence_study(
                 &doc_json,
                 &study,
-                default_exchange_tolerance(),
+                tol,
                 params.worker_bin.as_deref(),
                 params.cache_dir.as_deref(),
                 params.face_name.as_deref().map(str::trim),
@@ -2763,6 +2859,7 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(progress),
             )
             .map_err(|fail| fail.to_string())?;
+            record_convergence_tolerances(params.cache_dir.as_deref(), &study.id, &report, &fine, tol);
             let reply = serde_json::to_value(converge_result(report, &fine)).map_err(|e| e.to_string())?;
             Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(fine)) })
         });
@@ -2770,7 +2867,7 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     let (report, fine) = converge::run_convergence_study(
         &doc_json,
         &study,
-        default_exchange_tolerance(),
+        tol,
         params.worker_bin.as_deref(),
         params.cache_dir.as_deref(),
         params.face_name.as_deref().map(str::trim),
@@ -2779,7 +2876,23 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
         None,
     )
     .map_err(|fail| solve_error(CONVERGE_CMD, &fail))?;
+    record_convergence_tolerances(params.cache_dir.as_deref(), &study.id, &report, &fine, tol);
     reply(CONVERGE_CMD, converge_result(report, &fine))
+}
+
+/// Record the convergence levels' solve hashes (Medium and Fine) alongside their effective chord
+/// tolerance so passing back either returned hash round-trips cleanly.
+fn record_convergence_tolerances(
+    cache_dir: Option<&str>,
+    study_id: &str,
+    report: &fx_fea_types::ConvergenceReport,
+    fine: &CompletedSolve,
+    tolerance: Tolerance,
+) {
+    if let Some(med) = report.levels.iter().find(|l| l.label == "Medium") {
+        solve_tolerances::record(cache_dir, study_id, &med.solve_hash, tolerance);
+    }
+    solve_tolerances::record(cache_dir, study_id, &fine.staleness.solve_hash, tolerance);
 }
 
 /// The reply of `sim.converge`: the report and its Fine level.
@@ -2902,6 +3015,163 @@ struct ResultRead {
     solve_hash: Option<String>,
 }
 
+fn tolerance_key(tolerance: Tolerance) -> (u8, u64) {
+    match tolerance {
+        Tolerance::Relative(rel) => (0, rel.to_bits()),
+        Tolerance::Absolute(mm) => (1, mm.to_bits()),
+        _ => (2, 0),
+    }
+}
+
+type PreparedMemo<P> = Vec<((u8, u64), Tolerance, P, String)>;
+
+fn memo_prepare_at<P, E>(
+    memo: &mut PreparedMemo<P>,
+    prepare_at: &mut impl FnMut(Tolerance) -> std::result::Result<(P, String), E>,
+    tol: Tolerance,
+) -> std::result::Result<usize, E> {
+    let key = tolerance_key(tol);
+    if let Some(idx) = memo.iter().position(|(k, _, _, _)| *k == key) {
+        return Ok(idx);
+    }
+    let (prepared, hash) = prepare_at(tol)?;
+    memo.push((key, tol, prepared, hash));
+    Ok(memo.len().saturating_sub(1))
+}
+
+/// Try candidate tolerances recorded in [`solve_tolerances`] (this study's own remembered solves
+/// most recent first, then this study's distinct tolerances, then `default_tolerance`, then up to
+/// 8 other distinct tolerances recorded in the cache) until `prepare_at` produces a `solve_hash`
+/// with a cached result on disk. Memoizes `prepare_at` per distinct tolerance so each tolerance
+/// is prepared at most once; falls back to `default_tolerance` when nothing is cached.
+fn select_recorded_tolerance<P, E>(
+    study_id: &str,
+    default_tolerance: Tolerance,
+    cache_dir: Option<&str>,
+    mut prepare_at: impl FnMut(Tolerance) -> std::result::Result<(P, String), E>,
+    is_cached: impl Fn(&str) -> bool,
+) -> std::result::Result<(P, Tolerance), E> {
+    const MAX_FALLBACK_TOLERANCES: usize = 8;
+    let mut memo: PreparedMemo<P> = Vec::new();
+
+    // 1. Exact (study_id, solve_hash) matches for this study, most recent first, verified in cache.
+    let study_entries = solve_tolerances::for_study(cache_dir, study_id);
+    let mut study_tol_indices: Vec<usize> = Vec::new();
+    for (recorded_tol, recorded_hash) in &study_entries {
+        let idx = memo_prepare_at(&mut memo, &mut prepare_at, *recorded_tol)?;
+        if !study_tol_indices.contains(&idx) {
+            study_tol_indices.push(idx);
+        }
+        if memo.get(idx).is_some_and(|(_, _, _, actual_hash)| actual_hash == recorded_hash && is_cached(actual_hash)) && idx < memo.len() {
+            let (_, tol, prepared, _) = memo.swap_remove(idx);
+            return Ok((prepared, tol));
+        }
+    }
+
+    // 2. Any cached hit at one of this study's remembered tolerances (most recent first).
+    for &idx in &study_tol_indices {
+        if memo.get(idx).is_some_and(|(_, _, _, actual_hash)| is_cached(actual_hash)) && idx < memo.len() {
+            let (_, tol, prepared, _) = memo.swap_remove(idx);
+            return Ok((prepared, tol));
+        }
+    }
+
+    // 3. The default tolerance: reuse if already cached.
+    let default_idx = memo_prepare_at(&mut memo, &mut prepare_at, default_tolerance)?;
+    if memo.get(default_idx).is_some_and(|(_, _, _, actual_hash)| is_cached(actual_hash)) && default_idx < memo.len() {
+        let (_, tol, prepared, _) = memo.swap_remove(default_idx);
+        return Ok((prepared, tol));
+    }
+
+    // 4. Other distinct tolerances recorded in the cache (covers legacy records or shared cached
+    //    solves across study ids), accepting only a verified cache hit.
+    for tol in solve_tolerances::distinct_tolerances(cache_dir, MAX_FALLBACK_TOLERANCES) {
+        let idx = memo_prepare_at(&mut memo, &mut prepare_at, tol)?;
+        if memo.get(idx).is_some_and(|(_, _, _, actual_hash)| is_cached(actual_hash)) && idx < memo.len() {
+            let (_, tol, prepared, _) = memo.swap_remove(idx);
+            return Ok((prepared, tol));
+        }
+    }
+
+    // 5. Nothing cached anywhere: fall back to the default tolerance (caller discloses fresh solve).
+    if default_idx < memo.len() {
+        let (_, tol, prepared, _) = memo.swap_remove(default_idx);
+        return Ok((prepared, tol));
+    }
+    let (prepared, _) = prepare_at(default_tolerance)?;
+    Ok((prepared, default_tolerance))
+}
+
+fn max_axis_extent_m(positions_m: &[[f64; 3]]) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in positions_m {
+        for k in 0..3 {
+            if let (Some(c), Some(l), Some(h)) = (p.get(k), lo.get_mut(k), hi.get_mut(k)) {
+                *l = l.min(*c);
+                *h = h.max(*c);
+            }
+        }
+    }
+    (0..3).filter_map(|k| Some(hi.get(k)? - lo.get(k)?)).filter(|e| e.is_finite()).fold(0.0, f64::max)
+}
+
+fn auto_mesh_size_for_prepared_body(body: &PreparedBody) -> Option<f64> {
+    let diag = if body.size_m.is_finite() && body.size_m > 0.0 { body.size_m } else { max_axis_extent_m(&body.adapted.geometry.positions_m) };
+    let h = converge::AUTO_SIZE_FRACTION * diag;
+    (h.is_finite() && h > 0.0).then_some(h)
+}
+
+/// Base (Medium) study-level element size matching `converge::prepared_base_mesh_size`.
+fn prepared_convergence_base_mesh_size(study: &FeaStudy, prepared: &PreparedStudy) -> Option<f64> {
+    if let Some(h) = study.mesh.target_size_m.filter(|h| h.is_finite() && *h > 0.0) {
+        return Some(h);
+    }
+    if study.is_multibody() {
+        let mut inherited_max = 0.0_f64;
+        for (i, body) in prepared.bodies().enumerate() {
+            if study.bodies.get(i).is_some_and(|b| b.mesh.is_none())
+                && let Some(h) = auto_mesh_size_for_prepared_body(body)
+            {
+                inherited_max = inherited_max.max(h);
+            }
+        }
+        if inherited_max > 0.0 && inherited_max.is_finite() {
+            return Some(inherited_max);
+        }
+        let min_override =
+            study.bodies.iter().filter_map(|b| b.mesh.as_ref()?.target_size_m).filter(|h| h.is_finite() && *h > 0.0).fold(f64::INFINITY, f64::min);
+        if min_override.is_finite() {
+            return Some(min_override);
+        }
+        let any_body_max = prepared.bodies().filter_map(auto_mesh_size_for_prepared_body).fold(0.0_f64, f64::max);
+        if any_body_max > 0.0 && any_body_max.is_finite() {
+            return Some(any_body_max);
+        }
+    }
+    converge::base_mesh_size(study, prepared.body_size_m, &prepared.primary.adapted.geometry.positions_m)
+}
+
+/// Match a pinned `expected` `solve_hash` against `study` itself or any 3-level convergence mesh
+/// level (Coarse / Medium / Fine) of `study` on `prepared`, returning the exact `FeaStudy` whose
+/// mesh settings key `expected`.
+fn resolve_pinned_study(study: &FeaStudy, prepared: &PreparedStudy, expected: &str) -> Option<FeaStudy> {
+    if prepared.staleness(study).solve_hash == expected {
+        return Some(study.clone());
+    }
+    if converge_refusal(&study.analysis).is_none()
+        && let Some(h_med) = prepared_convergence_base_mesh_size(study, prepared)
+    {
+        for &(_label, factor) in &converge::LEVELS {
+            let level = converge::level_study_for_prepared(study, prepared, h_med * factor, factor);
+            if prepared.staleness(&level).solve_hash == expected {
+                return Some(level);
+            }
+        }
+    }
+    None
+}
+
 impl ResultRead {
     fn new(cmd: &str, s: &Session, study_id: &str, relative: Option<f64>, absolute_mm: Option<f64>, solve_hash: Option<String>) -> Result<Self> {
         let (tolerance, standard) = command_tolerance(cmd, s.uid, study_id, relative, absolute_mm)?;
@@ -2913,13 +3183,15 @@ impl ResultRead {
         Ok(Self { tolerance, standard, named: relative.is_some() || absolute_mm.is_some(), solve_hash })
     }
 
-    /// Read `study` from the design with this tolerance. When the caller named a solve, a study
-    /// that now keys another result is refused before anything is solved or written.
+    /// Read `study` from the design with this tolerance and return
+    /// `(prepared, effective_study, effective_tolerance)`. When the caller named a `solve_hash`, a
+    /// study that now keys another result (at base mesh or any 3-level convergence level) is
+    /// refused before anything is solved or written.
     ///
     /// A named solve is read with the tolerance recorded for it beside cache `cache_dir` (unless
     /// the command names one). Otherwise, with the standard tolerance only by default (a restart
-    /// forgot the solve's), the study's newest recorded solve's is used when the study, read with
-    /// it, still keys that solve.
+    /// forgot the solve's), candidate recorded tolerances are tried in order until one matches a
+    /// cached result on disk.
     fn prepare(
         &self,
         doc_json: &str,
@@ -2927,40 +3199,40 @@ impl ResultRead {
         worker_bin: Option<&str>,
         cache_dir: Option<&str>,
         cancel: Option<&CancelHandle>,
-    ) -> std::result::Result<PreparedStudy, SolveFailure> {
-        let mut tolerance = self.tolerance;
-        match self.solve_hash.as_deref() {
-            // A named solve is read with the tolerance recorded for it, unless the command names
-            // one: the study may have been solved since with another.
-            Some(expected) if !self.named => tolerance = solve_tolerances::for_solve(cache_dir, expected).unwrap_or(tolerance),
-            Some(_) => {}
-            None if self.standard => {
-                if let Some((recorded, hash)) = solve_tolerances::latest_for_study(cache_dir, &study.id)
-                    && recorded != tolerance
-                    && let Ok(prepared) = prepare_study(doc_json, study, recorded, worker_bin, cancel)
-                    && prepared.staleness(study).solve_hash == hash
-                {
-                    return Ok(prepared);
-                }
-            }
-            None => {}
-        }
-        let prepared = prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
+    ) -> std::result::Result<(PreparedStudy, FeaStudy, Tolerance), SolveFailure> {
         if let Some(expected) = self.solve_hash.as_deref() {
-            let actual = prepared.staleness(study).solve_hash;
-            if actual != expected {
-                return Err(invalid_input(
-                    format!(
-                        "study `{}` no longer keys the solve `{expected}`: read with {} it keys `{actual}`, so the study, the design, the tolerance or the worker changed since that solve",
-                        study.id,
-                        describe_tolerance(tolerance)
-                    ),
-                    Some(&study.name),
-                    "Pass the tolerance it was solved with (`tolerance_relative` or `tolerance_absolute_mm`), or solve again and export that solve",
-                ));
+            let tolerance = if self.named { self.tolerance } else { solve_tolerances::for_solve(cache_dir, expected).unwrap_or(self.tolerance) };
+            let prepared = prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
+            if let Some(effective_study) = resolve_pinned_study(study, &prepared, expected) {
+                return Ok((prepared, effective_study, tolerance));
             }
+            let actual = prepared.staleness(study).solve_hash;
+            return Err(invalid_input(
+                format!(
+                    "study `{}` no longer keys the solve `{expected}`: read with {} it keys `{actual}`, so the study, the design, the tolerance or the worker changed since that solve",
+                    study.id,
+                    describe_tolerance(tolerance)
+                ),
+                Some(&study.name),
+                "Pass the tolerance it was solved with (`tolerance_relative` or `tolerance_absolute_mm`), or solve again and export that solve",
+            ));
         }
-        Ok(prepared)
+        if self.standard {
+            let (prepared, selected_tol) = select_recorded_tolerance(
+                &study.id,
+                self.tolerance,
+                cache_dir,
+                |tol| -> std::result::Result<(PreparedStudy, String), SolveFailure> {
+                    let prepared = prepare_study(doc_json, study, tol, worker_bin, cancel)?;
+                    let hash = prepared.staleness(study).solve_hash;
+                    Ok((prepared, hash))
+                },
+                |hash| worker::load_cached_result(hash, cache_dir).is_some(),
+            )?;
+            return Ok((prepared, study.clone(), selected_tol));
+        }
+        let prepared = prepare_study(doc_json, study, self.tolerance, worker_bin, cancel)?;
+        Ok((prepared, study.clone(), self.tolerance))
     }
 }
 
@@ -3023,6 +3295,22 @@ fn run_or_start<R: serde::Serialize>(
     })
 }
 
+/// What a `sim.export.vtu` run needs from the solver, given what the cache holds for its solve hash:
+/// `(fresh_solve, volume_rerun)`. A volume export of a solid whose solve is cached but whose volume
+/// mesh is not solves again only to write that mesh; that is the same solve, not a cache miss.
+fn vtu_export_solver_work(solve_cached: bool, volume_cached: bool, cfd: bool, volume_export: bool) -> (bool, bool) {
+    let was_cached = if volume_export { volume_cached || (cfd && solve_cached) } else { solve_cached };
+    (!was_cached && !solve_cached, !was_cached && solve_cached)
+}
+
+/// The notice for a volume export that re-ran the solver only to write the volume fields of a
+/// solve already in the cache.
+fn volume_rerun_warning(study_id: &str, solve_hash: &str) -> String {
+    format!(
+        "study `{study_id}` already has a cached solve (`{solve_hash}`) but no cached volume mesh: the solver was re-run to produce the volume fields for that same solve"
+    )
+}
+
 fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     let params: SimExportVtuParams = parse_params(EXPORT_VTU_CMD, p)?;
     if let Some(out) = &params.out_path {
@@ -3041,9 +3329,24 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     run_or_start(EXPORT_VTU_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
         let out_path = params.out_path.as_deref().map(std::path::Path::new);
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
+        let (prepared, effective_study, effective_tolerance) = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
+        let expected_hash = prepared.staleness(&effective_study).solve_hash;
+        let solve_cached = worker::load_cached_result(&expected_hash, cache_dir).is_some();
+        let volume_export = params.volumetric && !params.all_frames;
+        let volume_cached = volume_export && worker::load_cached_volume_vtu(&expected_hash, cache_dir).ok().flatten().is_some();
+        let (fresh_solve, volume_rerun) = vtu_export_solver_work(solve_cached, volume_cached, effective_study.analysis.is_cfd(), volume_export);
         if params.all_frames {
-            let series = export_vtu::export_prepared_vtu_series(&prepared, &study, worker_bin, cache_dir, out_path, cancel, progress)?;
+            let series = export_vtu::export_prepared_vtu_series(&prepared, &effective_study, worker_bin, cache_dir, out_path, cancel, progress)?;
+            let mut param_warnings = Vec::new();
+            if fresh_solve {
+                solve_tolerances::record(cache_dir, &study.id, &series.solve_hash, effective_tolerance);
+                param_warnings.push(format!(
+                    "no cached result matched study `{}` with {}: ran a fresh solve (`{}`)",
+                    study.id,
+                    describe_tolerance(effective_tolerance),
+                    series.solve_hash
+                ));
+            }
             return Ok(SimExportVtuResult {
                 path: series.path.to_string_lossy().into_owned(),
                 bytes: series.bytes,
@@ -3051,10 +3354,24 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
                 solve_hash: series.solve_hash,
                 frames: Some(series.frames),
                 note: None,
-                param_warnings: Vec::new(),
+                fresh_solve,
+                param_warnings,
             });
         }
-        let export = export_vtu::export_prepared_vtu(&prepared, &study, worker_bin, cache_dir, out_path, params.volumetric, cancel, progress)?;
+        let export =
+            export_vtu::export_prepared_vtu(&prepared, &effective_study, worker_bin, cache_dir, out_path, params.volumetric, cancel, progress)?;
+        let mut param_warnings = Vec::new();
+        if fresh_solve {
+            solve_tolerances::record(cache_dir, &study.id, &export.solve_hash, effective_tolerance);
+            param_warnings.push(format!(
+                "no cached result matched study `{}` with {}: ran a fresh solve (`{}`)",
+                study.id,
+                describe_tolerance(effective_tolerance),
+                export.solve_hash
+            ));
+        } else if volume_rerun {
+            param_warnings.push(volume_rerun_warning(&study.id, &export.solve_hash));
+        }
         Ok(SimExportVtuResult {
             path: export.path.to_string_lossy().into_owned(),
             bytes: export.bytes,
@@ -3062,7 +3379,8 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
             solve_hash: export.solve_hash,
             frames: None,
             note: export.note,
-            param_warnings: Vec::new(),
+            fresh_solve,
+            param_warnings,
         })
     })
 }
@@ -3095,22 +3413,43 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let study_id = study.id.clone();
     run_or_start(EXPORT_STL_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
-        let done = solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, cancel, progress)?;
+        let (prepared, effective_study, effective_tolerance) = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
+        let done = solve_prepared(&prepared, &effective_study, worker_bin, cache_dir, false, false, cancel, progress)?;
+        let fresh_solve = !done.cached;
+        let mut param_warnings = Vec::new();
+        if fresh_solve {
+            solve_tolerances::record(cache_dir, &study.id, &done.staleness.solve_hash, effective_tolerance);
+            param_warnings.push(format!(
+                "no cached result matched study `{}` with {}: ran a fresh solve (`{}`)",
+                study.id,
+                describe_tolerance(effective_tolerance),
+                done.staleness.solve_hash
+            ));
+        }
         let volume = done.volume_field.as_ref().ok_or_else(|| {
             ExportError::Refused("these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker".into())
         })?;
-        let (data, triangle_count) = export_iso::topology_stl_bytes(volume, threshold, &study.name).map_err(ExportError::Refused)?;
-        let path =
-            exports::publish(cache_dir, params.out_path.as_deref().map(std::path::Path::new), &study.id, &done.staleness.solve_hash, "stl", &data)
-                .map_err(ExportError::Refused)?;
+        let projection_beta = done.summary.topology.as_ref().and_then(|t| t.projection_beta);
+        let (data, triangle_count) =
+            export_iso::topology_stl_bytes_with_beta(volume, threshold, &study.name, projection_beta).map_err(ExportError::Refused)?;
+        let path = exports::publish_with_cancel(
+            cache_dir,
+            params.out_path.as_deref().map(std::path::Path::new),
+            &study.id,
+            &done.staleness.solve_hash,
+            "stl",
+            &data,
+            cancel,
+        )
+        .map_err(ExportError::Refused)?;
         Ok(SimExportStlResult {
             path: path.to_string_lossy().into_owned(),
             triangle_count,
             threshold,
             bytes: data.len(),
             solve_hash: done.staleness.solve_hash,
-            param_warnings: Vec::new(),
+            fresh_solve,
+            param_warnings,
         })
     })
 }
@@ -3136,6 +3475,14 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(shot) = &params.screenshot_path {
         validate_path_text(REPORT_HTML_CMD, "screenshot_path", shot)?;
     }
+    if params.include_convergence && params.solve_hash.is_some() {
+        return Err(bad(
+            REPORT_HTML_CMD,
+            "`solve_hash` cannot be combined with `include_convergence: true`: `solve_hash` pins a single solve, \
+             whereas `include_convergence: true` runs a 3-level mesh convergence study and reports the Fine mesh — \
+             omit `solve_hash` for a convergence report, or set `include_convergence: false` to report a pinned solve",
+        ));
+    }
     let study = stored_study(REPORT_HTML_CMD, s, &params.study_id)?;
     if params.include_convergence
         && let Some(refusal) = converge_refusal(&study.analysis)
@@ -3148,18 +3495,43 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     let study_id = study.id.clone();
     run_or_start(REPORT_HTML_CMD, &study_id, jobs::resolve_wait(params.wait), move |cancel, progress| {
         let (worker_bin, cache_dir) = (params.worker_bin.as_deref(), params.cache_dir.as_deref());
-        let prepared = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
-        let (completed, convergence) = if params.include_convergence {
+        let (prepared, effective_study, effective_tolerance) = read.prepare(&doc_json, &study, worker_bin, cache_dir, cancel)?;
+        let geometry_tolerance = effective_geometry_tolerance(effective_tolerance);
+        let mut param_warnings = Vec::new();
+        let (completed, convergence, base_solve_hash, fine_solve_hash) = if params.include_convergence {
             let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, cancel, progress)?;
-            (fine, Some(report))
+            let base_hash =
+                report.levels.iter().find(|l| l.label == "Medium").map_or_else(|| prepared.staleness(&study).solve_hash, |l| l.solve_hash.clone());
+            let fine_hash = fine.staleness.solve_hash.clone();
+            record_convergence_tolerances(cache_dir, &study.id, &report, &fine, effective_tolerance);
+            if !fine.cached {
+                param_warnings.push(format!(
+                    "convergence study ran a fresh Fine-mesh solve (`{fine_hash}`) for study `{}` with {}",
+                    study.id,
+                    describe_tolerance(effective_tolerance)
+                ));
+            }
+            (fine, Some(report), Some(base_hash), Some(fine_hash))
         } else {
-            (solve_prepared(&prepared, &study, worker_bin, cache_dir, false, false, cancel, progress)?, None)
+            let done = solve_prepared(&prepared, &effective_study, worker_bin, cache_dir, false, false, cancel, progress)?;
+            if !done.cached {
+                solve_tolerances::record(cache_dir, &study.id, &done.staleness.solve_hash, effective_tolerance);
+                param_warnings.push(format!(
+                    "no cached result matched study `{}` with {}: ran a fresh solve (`{}`)",
+                    study.id,
+                    describe_tolerance(effective_tolerance),
+                    done.staleness.solve_hash
+                ));
+            }
+            (done, None, None, None)
         };
+        let fresh_solve = !completed.cached;
         let body_materials = if study.is_multibody() { prepared.body_materials() } else { Vec::new() };
+        let report_study = if params.include_convergence { &study } else { &effective_study };
         let input = report_html::HtmlReportInput {
             solidcraft_version: SOLIDCRAFT_VERSION,
             worker_info: prepared.worker_info.as_ref(),
-            study: &study,
+            study: report_study,
             material: &prepared.primary.material,
             material_from_cad: prepared.primary.material_from_cad,
             completed: &completed,
@@ -3167,24 +3539,33 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
             convergence: convergence.as_ref(),
             screenshot_png: screenshot.as_deref(),
         };
+        let mut report_meta = report_html::ReportMeta::with_curve_tolerance(effective_tolerance);
+        if let Some(base_hash) = &base_solve_hash {
+            report_meta = report_meta.with_base_solve_hash(base_hash.clone());
+        }
         let safety_factor_withheld = report_html::safety_factor_withheld(&input);
-        let html = report_html::render_html_report(&input);
+        let html = report_html::render_html_report_with_meta(&input, &report_meta);
         let bytes = html.len();
-        let path = exports::publish(
+        let path = exports::publish_with_cancel(
             cache_dir,
             params.out_path.as_deref().map(std::path::Path::new),
             &study.id,
             &completed.staleness.solve_hash,
             "html",
             html.as_bytes(),
+            cancel,
         )
         .map_err(|e| ExportError::Failed(format!("{REPORT_HTML_CMD}: {e}")))?;
         Ok(SimReportHtmlResult {
             path: path.to_string_lossy().into_owned(),
             bytes,
             solve_hash: completed.staleness.solve_hash,
+            base_solve_hash,
+            fine_solve_hash,
             safety_factor_withheld,
-            param_warnings: Vec::new(),
+            fresh_solve,
+            geometry_tolerance,
+            param_warnings,
         })
     })
 }
@@ -5774,5 +6155,876 @@ mod tests {
 
             assert_eq!(s.doc.metadata.get(FEA_METADATA_KEY), Some(&raw), "refused commands must never alter stored v{bad_version} metadata");
         }
+    }
+
+    #[test]
+    fn a1_collapse_to_single_body_preserves_retained_material_shell_mesh_and_faces() {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 100, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "PlateA"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "PlateB"})).unwrap();
+
+        let al6061 = json!({
+            "name": "Aluminum 6061",
+            "young_pa": 70e9,
+            "poisson": 0.33,
+            "density_kg_m3": 2700.0,
+            "yield_pa": 95e6
+        });
+        let shell_a = json!({"thickness_m": 0.001, "offset": 0.5, "face_names": ["F1:+z"]});
+        let mesh_a = json!({"target_size_m": 0.005, "quadratic": true, "max_tets": 15000});
+
+        // Reference hand-built single-body 1 mm Al 6061 shell study.
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "ref_single",
+                "name": "Ref",
+                "body": "PlateA",
+                "material": al6061,
+                "use_cad_material": false,
+                "shell": shell_a,
+                "mesh": {
+                    "target_size_m": 0.005,
+                    "quadratic": true,
+                    "max_tets": 15000,
+                    "local_sizes": [{"name": "RootRef", "face_names": ["F1:-x"], "target_size_m": 0.002}]
+                },
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -1.0]}]
+            }),
+        )
+        .unwrap();
+
+        let body_a = json!({
+            "key": {"definition": "PlateA"},
+            "label": "PlateA",
+            "use_cad_material": false,
+            "material": al6061,
+            "shell": shell_a,
+            "mesh": mesh_a
+        });
+        let body_b = json!({"key": {"definition": "PlateB"}, "label": "PlateB", "use_cad_material": true});
+
+        // Case 3A: 2-body assembly collapsed to single-body via `bodies: []`.
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "asm2",
+                "name": "Ref",
+                "bodies": [body_a, body_b],
+                "mesh": {
+                    "local_sizes": [
+                        {"name": "RootRef", "face_refs": [{"body": 0, "face": "F1:-x"}], "target_size_m": 0.002},
+                        {"name": "OtherRef", "face_refs": [{"body": 1, "face": "F2:+x"}], "target_size_m": 0.003}
+                    ]
+                },
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_refs": [{"body": 0, "face": "F1:+x"}], "force_n": [0.0, 0.0, -1.0]}],
+                "ties": [{"name": "Join", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}]
+            }),
+        )
+        .unwrap();
+
+        // Case 3B: 1-element `bodies` array collapsed to single-body via `bodies: []`.
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "asm1",
+                "name": "Ref",
+                "bodies": [body_a],
+                "mesh": {
+                    "local_sizes": [{"name": "RootRef", "face_refs": [{"body": 0, "face": "F1:-x"}], "target_size_m": 0.002}]
+                },
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_refs": [{"body": 0, "face": "F1:+x"}], "force_n": [0.0, 0.0, -1.0]}]
+            }),
+        )
+        .unwrap();
+
+        let upd2 = s.execute("sim.study.update", &json!({"id": "asm2", "bodies": []})).unwrap();
+        let w2 = upd2["param_warnings"][0].as_str().unwrap_or_default();
+        assert!(w2.contains("tie `Join`") && w2.contains("refinement `OtherRef`"), "{upd2}");
+        s.execute("sim.study.update", &json!({"id": "asm1", "bodies": []})).unwrap();
+
+        let all = studies(&s);
+        let ref_st = all.iter().find(|st| st.id == "ref_single").unwrap();
+        let st2 = all.iter().find(|st| st.id == "asm2").unwrap();
+        let st1 = all.iter().find(|st| st.id == "asm1").unwrap();
+
+        let doc_json = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        let keys_of = |st: &FeaStudy| match check_study_status(&doc_json, st, tol, Some(NO_WORKER), None) {
+            CheckOutcome::Stale { keys } => keys,
+            other => panic!("expected stale for `{}`: {}", st.id, check_label(&other)),
+        };
+        let ref_keys = keys_of(ref_st);
+
+        for collapsed in [st2, st1] {
+            assert!(!collapsed.is_multibody());
+            assert_eq!(collapsed.body, ref_st.body);
+            assert_eq!(collapsed.material, ref_st.material);
+            assert_eq!(collapsed.use_cad_material, ref_st.use_cad_material);
+            assert_eq!(collapsed.shell, ref_st.shell);
+            assert_eq!(collapsed.mesh, ref_st.mesh);
+            assert_eq!(collapsed.constraints, ref_st.constraints);
+            assert_eq!(collapsed.loads, ref_st.loads);
+            assert!(collapsed.constraints[0].face_refs().is_empty());
+            assert!(collapsed.loads[0].face_refs().is_empty());
+            assert!(collapsed.mesh.local_sizes[0].face_refs.is_empty());
+            assert_eq!(keys_of(collapsed), ref_keys, "`{}` must hash identically to hand-built single-body", collapsed.id);
+        }
+
+        // Explicit replacement parameters in the same collapse update apply LAST.
+        s.execute("edit.undo", &json!({})).unwrap(); // restore asm1 before collapse
+        let brass = json!({"name": "Brass", "young_pa": 100e9, "poisson": 0.34, "density_kg_m3": 8500.0});
+        s.execute(
+            "sim.study.update",
+            &json!({"id": "asm1", "bodies": [], "material": brass, "clear_shell": true, "mesh": {"target_size_m": 0.008, "max_tets": 9000}}),
+        )
+        .unwrap();
+        let replaced = studies(&s).into_iter().find(|st| st.id == "asm1").unwrap();
+        assert_eq!(replaced.material.name, "Brass");
+        assert!(replaced.shell.is_none());
+        assert_eq!((replaced.mesh.target_size_m, replaced.mesh.max_tets), (Some(0.008), 9000));
+    }
+
+    #[test]
+    fn a2_empty_bodies_update_on_single_body_preserves_missing_placement_binding() {
+        let (mut s, first, second) = two_instance_session();
+        let (k1, k2) = (key("Block", &[first]), key("Block", &[second]));
+        // Create a single-body study bound to occurrence 1 ("Block").
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "one",
+                "name": "One",
+                "body": "Block",
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F3:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Force", "face_names": ["F3:+x"], "force_n": [0.0, 0.0, 1.0]}]
+            }),
+        )
+        .unwrap();
+        let study = |s: &Session| studies(s).into_iter().find(|st| st.id == "one").unwrap();
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&study(&s)), Some(&k1));
+
+        // Delete occurrence 1: occurrence 2 inherits world name "Block".
+        s.execute("selection.delete", &json!({"occurrences": [first]})).unwrap();
+        assert_eq!(live(&s).iter().map(|e| e.world_name.as_str()).collect::<Vec<_>>(), vec!["Block"]);
+
+        // 1a control: missing placement is refused.
+        assert!(matches!(study_world_names(&s.doc.to_json(), &study(&s)), Err(BodyLoadFailure::PlacementGone(_))));
+        let err = s.execute("sim.solve", &json!({"study_id": "one", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("no longer exists") && err.contains(&format!("instance path {first}")), "{err}");
+
+        // 1b control: name-only update preserves the missing placement and stays refused.
+        s.execute("sim.study.update", &json!({"id": "one", "name": "One renamed"})).unwrap();
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&study(&s)), Some(&k1));
+        assert!(matches!(study_world_names(&s.doc.to_json(), &study(&s)), Err(BodyLoadFailure::PlacementGone(_))));
+
+        // 1c control (A2 regression): empty `bodies: []` update on an already single-body study
+        // MUST preserve the existing placement binding and MUST STILL refuse solving the survivor.
+        s.execute("sim.study.update", &json!({"id": "one", "bodies": []})).unwrap();
+        assert_eq!(
+            assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&study(&s)),
+            Some(&k1),
+            "empty `bodies: []` on an already single-body study must keep its placement key"
+        );
+        assert!(matches!(study_world_names(&s.doc.to_json(), &study(&s)), Err(BodyLoadFailure::PlacementGone(_))));
+        let err = s.execute("sim.solve", &json!({"study_id": "one", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("no longer exists") && err.contains(&format!("instance path {first}")), "{err}");
+
+        // 1d control: explicit body selection rebinds to the surviving placement and resolves cleanly.
+        s.execute("sim.study.update", &json!({"id": "one", "body": "Block"})).unwrap();
+        assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&study(&s)), Some(&k2));
+        assert!(matches!(study_world_names(&s.doc.to_json(), &study(&s)), Ok(names) if names == ["Block"]));
+    }
+
+    #[test]
+    fn a3_curved_mesh_tolerance_recovers_across_restarts_and_shared_study_ids() {
+        let make_shaft = |radius_mm: f64, study_ids: &[&str]| -> (String, Vec<FeaStudy>) {
+            let mut s = solidcraft_engine_app::session();
+            s.param_check = ParamCheck::Strict;
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+            s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": radius_mm})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"distance": 30, "body_name": "Shaft"})).unwrap();
+            for id in study_ids {
+                s.execute(
+                    "sim.study.create",
+                    &json!({
+                        "id": id,
+                        "name": id,
+                        "body": "Shaft",
+                        "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                        "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 15000}
+                    }),
+                )
+                .unwrap();
+            }
+            (s.doc.to_json(), studies(&s))
+        };
+
+        let hash_at = |doc_json: &str, study: &FeaStudy, tol: Tolerance| -> String {
+            let Ok(bodies) = load_study_bodies(doc_json, study, tol) else { panic!("curved shaft loads") };
+            bodies_staleness(&bodies, study, "p4:test").solve_hash
+        };
+
+        let (d1_json, d1_studies) = make_shaft(10.0, &["shaft_a", "shaft_b", "shaft"]);
+        let (d2_json, d2_studies) = make_shaft(14.0, &["shaft"]);
+        let shaft_a = &d1_studies[0];
+        let shaft_b = &d1_studies[1];
+        let d1_shaft = &d1_studies[2];
+        let d2_shaft = &d2_studies[0];
+
+        let h_d1_01 = hash_at(&d1_json, shaft_a, Tolerance::Relative(0.01));
+        let h_d1_002 = hash_at(&d1_json, shaft_a, Tolerance::Relative(0.002));
+        let h_d2_002 = hash_at(&d2_json, d2_shaft, Tolerance::Relative(0.002));
+        let h_d2_02 = hash_at(&d2_json, d2_shaft, Tolerance::Relative(0.02));
+        assert_ne!(h_d1_01, h_d1_002, "curved shaft hash must depend on chord tolerance");
+        assert_eq!(h_d1_01, hash_at(&d1_json, shaft_b, Tolerance::Relative(0.01)), "shaft_a and shaft_b share one solve hash");
+        assert_ne!(h_d1_01, h_d2_002);
+        assert_ne!(h_d1_01, h_d2_02);
+
+        // exp1_cross_study: shaft_a solved at 0.01 -> shaft_b cache-hits same hash -> after restart
+        // exporting shaft_a unqualified recovers 0.01 (never re-solving at 0.002).
+        let cache1 = temp_cache("a3-exp1");
+        solve_tolerances::record(Some(&cache1), "shaft_a", &h_d1_01, Tolerance::Relative(0.01));
+        solve_tolerances::record(Some(&cache1), "shaft_b", &h_d1_01, Tolerance::Relative(0.01));
+        let (picked_hash, picked_tol) = select_recorded_tolerance(
+            "shaft_a",
+            default_exchange_tolerance(),
+            Some(&cache1),
+            |tol| {
+                let h = hash_at(&d1_json, shaft_a, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |h| h == h_d1_01,
+        )
+        .unwrap();
+        assert_eq!((picked_hash, picked_tol), (h_d1_01.clone(), Tolerance::Relative(0.01)));
+        let _ = std::fs::remove_dir_all(&cache1);
+
+        // exp2a_same_id_default_tol: D1 "shaft" solved at 0.01, then D2 "shaft" solved at default
+        // 0.002 -> after restart D1 recovers 0.01 and D2 recovers 0.002.
+        let cache2a = temp_cache("a3-exp2a");
+        solve_tolerances::record(Some(&cache2a), "shaft", &h_d1_01, Tolerance::Relative(0.01));
+        solve_tolerances::record(Some(&cache2a), "shaft", &h_d2_002, Tolerance::Relative(0.002));
+        let cached_2a = [h_d1_01.as_str(), h_d2_002.as_str()];
+        let (d1_pick, d1_tol) = select_recorded_tolerance(
+            "shaft",
+            default_exchange_tolerance(),
+            Some(&cache2a),
+            |tol| {
+                let h = hash_at(&d1_json, d1_shaft, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |h| cached_2a.contains(&h),
+        )
+        .unwrap();
+        assert_eq!((d1_pick, d1_tol), (h_d1_01.clone(), Tolerance::Relative(0.01)));
+        let (d2_pick, d2_tol) = select_recorded_tolerance(
+            "shaft",
+            default_exchange_tolerance(),
+            Some(&cache2a),
+            |tol| {
+                let h = hash_at(&d2_json, d2_shaft, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |h| cached_2a.contains(&h),
+        )
+        .unwrap();
+        assert_eq!((d2_pick, d2_tol), (h_d2_002.clone(), Tolerance::Relative(0.002)));
+        let _ = std::fs::remove_dir_all(&cache2a);
+
+        // exp2b_same_id_nondefault_002: D1 "shaft" solved at 0.01, then D2 "shaft" solved at 0.02
+        // -> after restart D1 recovers 0.01 and D2 recovers 0.02.
+        let cache2b = temp_cache("a3-exp2b");
+        solve_tolerances::record(Some(&cache2b), "shaft", &h_d1_01, Tolerance::Relative(0.01));
+        solve_tolerances::record(Some(&cache2b), "shaft", &h_d2_02, Tolerance::Relative(0.02));
+        let cached_2b = [h_d1_01.as_str(), h_d2_02.as_str()];
+        let (d1_pick, d1_tol) = select_recorded_tolerance(
+            "shaft",
+            default_exchange_tolerance(),
+            Some(&cache2b),
+            |tol| {
+                let h = hash_at(&d1_json, d1_shaft, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |h| cached_2b.contains(&h),
+        )
+        .unwrap();
+        assert_eq!((d1_pick, d1_tol), (h_d1_01.clone(), Tolerance::Relative(0.01)));
+        let (d2_pick, d2_tol) = select_recorded_tolerance(
+            "shaft",
+            default_exchange_tolerance(),
+            Some(&cache2b),
+            |tol| {
+                let h = hash_at(&d2_json, d2_shaft, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |h| cached_2b.contains(&h),
+        )
+        .unwrap();
+        assert_eq!((d2_pick, d2_tol), (h_d2_02.clone(), Tolerance::Relative(0.02)));
+
+        // When no cached result exists anywhere, falls back cleanly to default tolerance 0.002.
+        let (miss_pick, miss_tol) = select_recorded_tolerance(
+            "shaft",
+            default_exchange_tolerance(),
+            Some(&cache2b),
+            |tol| {
+                let h = hash_at(&d1_json, d1_shaft, tol);
+                Ok::<_, String>((h.clone(), h))
+            },
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!((miss_pick, miss_tol), (h_d1_002, default_exchange_tolerance()));
+        let _ = std::fs::remove_dir_all(&cache2b);
+    }
+
+    #[test]
+    fn a4_removing_part_of_shared_load_warns_with_removed_faces_and_remaining_force() {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BarA"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "BarB"})).unwrap();
+
+        let body_a = json!({"key": {"definition": "BarA"}, "label": "BarA", "use_cad_material": false});
+        let body_b = json!({"key": {"definition": "BarB"}, "label": "BarB", "use_cad_material": false});
+        let shared_loads = json!([{
+            "kind": "force_on_faces",
+            "name": "SharedForce",
+            "face_refs": [{"body": 0, "face": "F1:+x"}, {"body": 1, "face": "F2:+x"}],
+            "force_n": [0.0, 0.0, 100.0]
+        }]);
+        let clamps = json!([
+            {"kind": "fixed", "name": "ClampA", "face_refs": [{"body": 0, "face": "F1:-x"}]},
+            {"kind": "fixed", "name": "ClampB", "face_refs": [{"body": 1, "face": "F2:-x"}]}
+        ]);
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "shared", "name": "Shared", "bodies": [body_a, body_b], "constraints": clamps, "loads": shared_loads}),
+        )
+        .unwrap();
+        let initial = studies(&s).into_iter().find(|st| st.id == "shared").unwrap();
+
+        // Check `without_body_report` notice carries both dropped support and trimmed load details.
+        let report_b = assembly::without_body_report(&initial, 1);
+        assert_eq!(report_b.trimmed_loads.len(), 1);
+        let notice = report_b.notice("BarB").unwrap();
+        assert!(
+            notice.contains("support `ClampB`") && notice.contains("SharedForce") && notice.contains("BarB :: F2:+x") && notice.contains("100 N"),
+            "{notice}"
+        );
+
+        // 2a: remove BarB -> SharedForce keeps 100 N on BarA and emits explicit warning.
+        let res_2a = s.execute("sim.study.update", &json!({"id": "shared", "bodies": [body_a]})).unwrap();
+        let warnings_2a: Vec<&str> = res_2a["param_warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings_2a.iter().any(|w| w.contains("support `ClampB`")), "{warnings_2a:?}");
+        assert!(
+            warnings_2a
+                .iter()
+                .any(|w| w.contains("SharedForce") && w.contains("BarB :: F2:+x") && w.contains("(0, 0, 100) N") && w.contains("BarA :: F1:+x")),
+            "{warnings_2a:?}"
+        );
+        let after_2a = studies(&s).into_iter().find(|st| st.id == "shared").unwrap();
+        assert_eq!(after_2a.loads.len(), 1);
+        assert_eq!(after_2a.loads[0].resolved_face_refs(), vec![WireFaceRef { body: 0, face: "F1:+x".into() }]);
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        // 2b: remove BarA -> SharedForce keeps 100 N on BarB and emits explicit warning.
+        let res_2b = s.execute("sim.study.update", &json!({"id": "shared", "bodies": [body_b]})).unwrap();
+        let warnings_2b: Vec<&str> = res_2b["param_warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings_2b.iter().any(|w| w.contains("support `ClampA`")), "{warnings_2b:?}");
+        assert!(
+            warnings_2b
+                .iter()
+                .any(|w| w.contains("SharedForce") && w.contains("BarA :: F1:+x") && w.contains("(0, 0, 100) N") && w.contains("BarB :: F2:+x")),
+            "{warnings_2b:?}"
+        );
+        let after_2b = studies(&s).into_iter().find(|st| st.id == "shared").unwrap();
+        assert_eq!(after_2b.body, "BarB");
+        assert_eq!(after_2b.loads[0].resolved_face_refs(), vec![WireFaceRef { body: 0, face: "F2:+x".into() }]);
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        // 2c: collapse via `bodies: []` -> SharedForce keeps 100 N on normalized F1:+x and warns.
+        // The surviving face is body-qualified with the retained body's name, as in 2a.
+        let collapse_report = assembly::with_bodies_report(&initial, Vec::new());
+        assert_eq!(collapse_report.trimmed_loads.len(), 1);
+        assert_eq!(collapse_report.trimmed_loads[0].surviving_faces, ["BarA :: F1:+x".to_owned()]);
+        let res_2c = s.execute("sim.study.update", &json!({"id": "shared", "bodies": []})).unwrap();
+        let warnings_2c: Vec<&str> = res_2c["param_warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings_2c.iter().any(|w| w.contains("support `ClampB`")), "{warnings_2c:?}");
+        assert!(
+            warnings_2c
+                .iter()
+                .any(|w| w.contains("SharedForce") && w.contains("BarB :: F2:+x") && w.contains("(0, 0, 100) N") && w.contains("BarA :: F1:+x")),
+            "{warnings_2c:?}"
+        );
+        assert!(warnings_2c.iter().all(|w| !w.contains("acts solely on surviving face(s) F1:+x")), "{warnings_2c:?}");
+        let after_2c = studies(&s).into_iter().find(|st| st.id == "shared").unwrap();
+        assert!(!after_2c.is_multibody());
+        assert_eq!(after_2c.loads[0].face_names(), &["F1:+x".to_owned()]);
+        assert!(after_2c.loads[0].face_refs().is_empty());
+
+        // 2d control: separate 50 N forces on BarA and BarB -> removing BarB drops ForceB with
+        // no trimmed-load warning and leaves ForceA at 50 N.
+        let sep_loads = json!([
+            {"kind": "force_on_faces", "name": "ForceA", "face_refs": [{"body": 0, "face": "F1:+x"}], "force_n": [0.0, 0.0, 50.0]},
+            {"kind": "force_on_faces", "name": "ForceB", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0.0, 0.0, 50.0]}
+        ]);
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "sep", "name": "Separate", "bodies": [body_a, body_b], "constraints": clamps, "loads": sep_loads}),
+        )
+        .unwrap();
+        let res_2d = s.execute("sim.study.update", &json!({"id": "sep", "bodies": [body_a]})).unwrap();
+        let warnings_2d: Vec<&str> = res_2d["param_warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(warnings_2d.len(), 1, "no trimmed-load warning when loads are separate: {warnings_2d:?}");
+        assert!(warnings_2d[0].contains("support `ClampB`") && warnings_2d[0].contains("load `ForceB`"), "{warnings_2d:?}");
+    }
+
+    /// A4: a support, temperature or local mesh refinement spanning faces of two bodies keeps the
+    /// surviving faces when either body leaves (or the study collapses to one body) and is
+    /// reported with the faces it lost and the faces it now holds, body-qualified; one on the
+    /// removed body only is still reported as removed, and one on the kept body only is untouched.
+    #[test]
+    fn a4_removing_part_of_shared_support_or_refinement_warns_with_removed_and_surviving_faces() {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BarA"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "BarB"})).unwrap();
+        let body_a = json!({"key": {"definition": "BarA"}, "label": "BarA", "use_cad_material": false});
+        let body_b = json!({"key": {"definition": "BarB"}, "label": "BarB", "use_cad_material": false});
+        let constraints = json!([
+            {"kind": "fixed", "name": "Fixed", "face_refs": [{"body": 0, "face": "F1:-x"}, {"body": 1, "face": "F2:-x"}]},
+            {"kind": "fixed", "name": "ClampA", "face_refs": [{"body": 0, "face": "F1:-y"}]},
+            {"kind": "fixed", "name": "ClampB", "face_refs": [{"body": 1, "face": "F2:-y"}]}
+        ]);
+        let loads = json!([
+            {"kind": "force_on_faces", "name": "ForceA", "face_refs": [{"body": 0, "face": "F1:+x"}], "force_n": [0.0, 0.0, 50.0]},
+            {"kind": "force_on_faces", "name": "ForceB", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0.0, 0.0, 50.0]}
+        ]);
+        let mesh = json!({"local_sizes": [
+            {"name": "Fine", "face_refs": [{"body": 0, "face": "F1:+x"}, {"body": 1, "face": "F2:+x"}], "target_size_m": 0.002},
+            {"name": "FineB", "face_refs": [{"body": 1, "face": "F2:+z"}], "target_size_m": 0.002}
+        ]});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "shared", "name": "Shared", "bodies": [body_a, body_b], "constraints": constraints, "loads": loads, "mesh": mesh}),
+        )
+        .unwrap();
+        let mut initial = studies(&s).into_iter().find(|st| st.id == "shared").unwrap();
+        // A prescribed temperature on both bodies (checked on the study itself: a static study's
+        // commands would refuse it, the body removal does not care).
+        initial.constraints.push(
+            serde_json::from_value(json!({"kind": "temperature", "name": "Hot",
+                "face_refs": [{"body": 0, "face": "F1:+z"}, {"body": 1, "face": "F2:+z"}], "temperature_c": 80.0}))
+            .unwrap(),
+        );
+        let warnings = |report: &assembly::BodyRemovalReport| report.trimmed_items.iter().map(assembly::TrimmedItem::warning).collect::<Vec<_>>();
+        let faces_of = |study: &FeaStudy, name: &str| -> Vec<WireFaceRef> {
+            let c = study.constraints.iter().find(|c| c.name() == name).unwrap();
+            c.resolved_face_refs()
+        };
+
+        // Remove BarB: each shared item keeps BarA's face and says which face went.
+        let report = assembly::without_body_report(&initial, 1);
+        assert_eq!(
+            warnings(&report),
+            [
+                "support `Fixed` lost face(s) BarB :: F2:-x when bodies left the study; it now holds only BarA :: F1:-x",
+                "temperature `Hot` lost face(s) BarB :: F2:+z when bodies left the study; it now sets the temperature only on BarA :: F1:+z",
+                "refinement `Fine` lost face(s) BarB :: F2:+x when bodies left the study; it now refines only BarA :: F1:+x",
+            ]
+        );
+        assert!(
+            report.dropped.contains(&"support `ClampB`".to_owned()) && report.dropped.contains(&"refinement `FineB`".to_owned()),
+            "{:?}",
+            report.dropped
+        );
+        assert!(report.trimmed_items.iter().all(|t| t.name != "ClampA" && t.name != "ClampB" && t.name != "FineB"), "{:?}", report.trimmed_items);
+        assert_eq!(faces_of(&report.study, "Fixed"), [WireFaceRef { body: 0, face: "F1:-x".into() }]);
+        let fine = report.study.mesh.local_sizes.iter().find(|l| l.name == "Fine").unwrap();
+        assert_eq!(fine.resolved_face_refs(), [WireFaceRef { body: 0, face: "F1:+x".into() }]);
+        let notice = report.notice("BarB").unwrap();
+        assert!(notice.contains("support `Fixed` lost face(s) BarB :: F2:-x") && notice.contains("refinement `Fine` lost face(s)"), "{notice}");
+
+        // Remove BarA: the shared items keep BarB's face, BarB now being the first body.
+        let report = assembly::without_body_report(&initial, 0);
+        assert_eq!(
+            warnings(&report),
+            [
+                "support `Fixed` lost face(s) BarA :: F1:-x when bodies left the study; it now holds only BarB :: F2:-x",
+                "temperature `Hot` lost face(s) BarA :: F1:+z when bodies left the study; it now sets the temperature only on BarB :: F2:+z",
+                "refinement `Fine` lost face(s) BarA :: F1:+x when bodies left the study; it now refines only BarB :: F2:+x",
+            ]
+        );
+        assert!(report.dropped.contains(&"support `ClampA`".to_owned()), "{:?}", report.dropped);
+        assert!(!report.dropped.iter().any(|d| d.contains("FineB")), "{:?}", report.dropped);
+        assert_eq!(faces_of(&report.study, "Fixed"), [WireFaceRef { body: 0, face: "F2:-x".into() }]);
+
+        // Collapse to single body (`bodies: []`): the surviving faces are named with the kept body.
+        let report = assembly::with_bodies_report(&initial, Vec::new());
+        assert_eq!(
+            warnings(&report),
+            [
+                "support `Fixed` lost face(s) BarB :: F2:-x when bodies left the study; it now holds only BarA :: F1:-x",
+                "temperature `Hot` lost face(s) BarB :: F2:+z when bodies left the study; it now sets the temperature only on BarA :: F1:+z",
+                "refinement `Fine` lost face(s) BarB :: F2:+x when bodies left the study; it now refines only BarA :: F1:+x",
+            ]
+        );
+        let fixed = report.study.constraints.iter().find(|c| c.name() == "Fixed").unwrap();
+        assert_eq!((fixed.face_names(), fixed.face_refs()), (&["F1:-x".to_owned()][..], &[][..]));
+
+        // Keeping both bodies trims nothing.
+        assert!(assembly::with_bodies_report(&initial, initial.bodies.clone()).trimmed_items.is_empty());
+
+        // `sim.study.update` reports the trimmed support and refinement unless it replaces them.
+        let reply = s.execute("sim.study.update", &json!({"id": "shared", "bodies": [body_a]})).unwrap();
+        let said = reply["param_warnings"].as_array().cloned().unwrap_or_default();
+        let said: Vec<&str> = said.iter().filter_map(Value::as_str).collect();
+        assert!(said.iter().any(|w| w.starts_with("support `Fixed` lost face(s) BarB :: F2:-x")), "{said:?}");
+        assert!(said.iter().any(|w| w.starts_with("refinement `Fine` lost face(s) BarB :: F2:+x")), "{said:?}");
+        s.execute("sim.study.update", &json!({"id": "shared", "bodies": [body_a, body_b]})).unwrap();
+        let reply = s
+            .execute(
+                "sim.study.update",
+                &json!({"id": "shared", "bodies": [body_a], "constraints": [{"kind": "fixed", "name": "Fixed", "face_refs": [{"body": 0, "face": "F1:-x"}]}]}),
+            )
+            .unwrap();
+        let said = reply["param_warnings"].as_array().cloned().unwrap_or_default();
+        assert!(!said.iter().filter_map(Value::as_str).any(|w| w.starts_with("support")), "replaced supports are not reported: {said:?}");
+    }
+
+    #[test]
+    fn vtu_export_solver_work_tells_a_volume_rerun_from_a_cache_miss() {
+        // (solve_cached, volume_cached, cfd, volume_export) -> (fresh_solve, volume_rerun)
+        let cases = [
+            ((false, false, false, false), (true, false)),
+            ((true, false, false, false), (false, false)),
+            ((false, false, false, true), (true, false)),
+            // A solid whose solve is cached but whose volume mesh is not: solved again for the mesh only.
+            ((true, false, false, true), (false, true)),
+            ((true, true, false, true), (false, false)),
+            ((false, true, false, true), (false, false)),
+            ((true, false, true, true), (false, false)),
+            ((false, false, true, true), (true, false)),
+        ];
+        for ((solve, volume, cfd, export), expected) in cases {
+            assert_eq!(
+                vtu_export_solver_work(solve, volume, cfd, export),
+                expected,
+                "solve cached {solve}, volume cached {volume}, cfd {cfd}, volume export {export}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_rerun_notice_names_the_cached_solve_and_is_not_a_cache_miss() {
+        let text = volume_rerun_warning("beam", "abc123");
+        assert!(text.contains("re-run") && text.contains("`abc123`") && text.contains("cached solve"), "{text}");
+        assert!(!text.contains("no cached result matched") && !text.contains("fresh solve"), "{text}");
+    }
+
+    /// A stand-in `fea-worker` whose `version` output is `reply`, ready to run. Retries past the
+    /// brief ETXTBSY a concurrently forking test thread can cause while the script is written.
+    #[cfg(unix)]
+    fn fake_worker_reply(tag: &str, reply: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fx-engine-fea-ping-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fea-worker");
+        std::fs::write(&path, format!("#!/bin/sh\necho '{reply}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("version").status() {
+                Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ping_gives_the_same_reason_solve_refuses_an_incompatible_worker() {
+        let mut s = bar_session();
+        let info = |caps: &[&str]| {
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "worker_version": "0.1.0",
+                "worker_git_rev": "47ed7b89",
+                "fieldcraft_rev": "cd61ee70",
+                "capabilities": caps,
+            })
+            .to_string()
+        };
+
+        // Protocol 3 fails the handshake: unavailable, with the handshake error as the reason.
+        let proto3 = r#"{"protocol_version":3,"worker_version":"0.1.0","worker_git_rev":"47ed7b89","fieldcraft_rev":"cd61ee70"}"#;
+        let ping = s.execute("sim.ping", &json!({"worker_bin": fake_worker_reply("proto3", proto3)})).unwrap();
+        assert_eq!(ping["worker_available"], false, "{ping}");
+        let reason = ping["worker_unavailable_reason"].as_str().unwrap();
+        assert!(reason.contains("protocol_version 3") && reason.contains(&format!("expected {PROTOCOL_VERSION}")), "{ping}");
+
+        // Protocol 4 without `cfd_body_ports`: still available, but the missing capability is named.
+        let without_ports: Vec<&str> = fx_fea_types::WORKER_CAPABILITIES.iter().copied().filter(|c| *c != "cfd_body_ports").collect();
+        let ping = s.execute("sim.ping", &json!({"worker_bin": fake_worker_reply("no-ports", &info(&without_ports))})).unwrap();
+        assert_eq!(ping["worker_available"], true, "{ping}");
+        let reason = ping["worker_unavailable_reason"].as_str().unwrap();
+        assert!(reason.contains("missing required solver capability: cfd_body_ports"), "{ping}");
+
+        // A compatible worker reports no reason at all.
+        let ping = s.execute("sim.ping", &json!({"worker_bin": fake_worker_reply("compatible", &info(fx_fea_types::WORKER_CAPABILITIES))})).unwrap();
+        assert_eq!(ping["worker_available"], true, "{ping}");
+        assert!(ping.get("worker_unavailable_reason").is_none(), "{ping}");
+    }
+
+    #[test]
+    fn b2_bolt_preload_rejects_ambiguous_and_thermal_names_regardless_of_order() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        let mech = |name: &str, f: [f64; 3]| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": f});
+        let heat = |name: &str| json!({"kind": "heat_flux", "name": name, "face_names": ["F1:+x"], "flux_w_m2": 1000.0});
+        let nl = |preloads: Value| json!({"kind": "nonlinear_static", "initial_increment": 0.5, "max_increments": 20, "preload_loads": preloads});
+
+        // 3a: distinct names, one mechanical preload -> accepted.
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "p3a", "name": "3A", "body": "Bar", "constraints": bc, "loads": [mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0])], "analysis": nl(json!(["Bolt"]))}),
+        )
+        .unwrap();
+        let st_3a = studies(&s).into_iter().find(|st| st.id == "p3a").unwrap();
+        assert!(check_analysis_ready(&st_3a, &st_3a.material).is_ok());
+
+        // 3b: distinct names, both explicitly preloaded -> accepted.
+        s.execute("sim.study.update", &json!({"id": "p3a", "analysis": nl(json!(["Bolt", "Service"]))})).unwrap();
+        let st_3b = studies(&s).into_iter().find(|st| st.id == "p3a").unwrap();
+        assert!(check_analysis_ready(&st_3b, &st_3b.material).is_ok());
+
+        // 3c: duplicate mechanical load names ("Bolt" + "Bolt") -> refused at create, update, and check_analysis_ready.
+        let dup_mech = json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Bolt", [0.0, 0.0, 50.0])]);
+        let err = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "p3c", "name": "3C", "body": "Bar", "constraints": bc, "loads": dup_mech, "analysis": nl(json!(["Bolt"]))}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2 loads") && err.contains("unique"), "{err}");
+
+        // 3d: mechanical "Bolt" THEN thermal "Bolt" -> refused regardless of row order.
+        let mech_then_heat = json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0]), heat("Bolt")]);
+        let err = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "p3d", "name": "3D", "body": "Bar", "constraints": bc, "loads": mech_then_heat, "analysis": nl(json!(["Bolt"]))}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2 loads"), "{err}");
+
+        // 3e: thermal "Bolt" THEN mechanical "Bolt" -> refused with the same ambiguity guard.
+        let heat_then_mech = json!([heat("Bolt"), mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0])]);
+        let err = s
+            .execute(
+                "sim.study.create",
+                &json!({"id": "p3e", "name": "3E", "body": "Bar", "constraints": bc, "loads": heat_then_mech, "analysis": nl(json!(["Bolt"]))}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2 loads"), "{err}");
+
+        // Unique thermal load selected as preload -> refused.
+        let err = s
+            .execute("sim.study.create", &json!({"id": "p_heat", "name": "Heat", "body": "Bar", "constraints": bc, "loads": [heat("Heater")], "analysis": nl(json!(["Heater"]))}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thermal load"), "{err}");
+
+        // Editing loads of a valid preloaded study to introduce a duplicate name is refused.
+        let err = s.execute("sim.study.update", &json!({"id": "p3a", "loads": dup_mech})).unwrap_err().to_string();
+        assert!(err.contains("matches 2 loads"), "{err}");
+
+        // Legacy saved study bypassing create/update is still refused by `check_analysis_ready` / `prepare_study`.
+        let mut legacy = st_3a;
+        legacy.loads.push(WireLoad::HeatFlux { name: "Bolt".into(), face_names: vec!["F1:+x".into()], face_refs: Vec::new(), flux_w_m2: 1000.0 });
+        let fail = check_analysis_ready(&legacy, &legacy.material).unwrap_err();
+        assert_eq!(fail.wire_error.as_deref().map(|e| e.code), Some(WireErrorCode::InvalidInput));
+        assert!(fail.message.contains("matches 2 loads"), "{}", fail.message);
+    }
+
+    #[test]
+    fn h2_h5_report_contract_and_drop_velocity_mode() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "bar1",
+                "name": "Bar 1",
+                "body": "Bar",
+                "mesh": {
+                    "target_size_m": 0.005,
+                    "quadratic": true,
+                    "max_tets": 15000,
+                    "local_sizes": [{"name": "ClampRef", "face_names": ["F1:-x"], "target_size_m": 0.003}]
+                },
+                "constraints": bc,
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+            }),
+        )
+        .unwrap();
+
+        // H2: `solve_hash` + `include_convergence: true` is refused before any worker runs.
+        let err = s
+            .execute(
+                "sim.report.html",
+                &json!({
+                    "study_id": "bar1",
+                    "solve_hash": "e221c5c8bafe4ece597e95c26f001f0cf1e95bb21e9d830f4c7ba1130472a817",
+                    "include_convergence": true,
+                    "worker_bin": NO_WORKER
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("solve_hash") && err.contains("include_convergence") && err.contains("Fine"), "{err}");
+
+        // H2 round-trip: `resolve_pinned_study` matches both the base study AND the Fine
+        // convergence level (with scaled 3.25 mm mesh and scaled 1.95 mm local refinement).
+        let study = studies(&s).into_iter().next().unwrap();
+        let Ok(mut bodies) = load_study_bodies(&s.doc.to_json(), &study, Tolerance::Relative(0.01)) else { panic!("bar loads") };
+        let primary = bodies.remove(0);
+        let body_size_m = primary.size_m;
+        let prepared = PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "p4:test".into(),
+            worker_info: None,
+            body_size_m,
+        };
+        let base_hash = prepared.staleness(&study).solve_hash;
+        let fine_expected = converge::level_study_for_prepared(&study, &prepared, 0.005 * 0.65, 0.65);
+        let fine_hash = prepared.staleness(&fine_expected).solve_hash;
+        assert_ne!(base_hash, fine_hash);
+
+        assert_eq!(resolve_pinned_study(&study, &prepared, &base_hash).as_ref(), Some(&study));
+        let pinned_fine = resolve_pinned_study(&study, &prepared, &fine_hash).expect("Fine convergence hash must round-trip");
+        assert!((pinned_fine.mesh.target_size_m.unwrap() - 0.00325).abs() < 1e-12);
+        assert!((pinned_fine.mesh.local_sizes[0].target_size_m - 0.00195).abs() < 1e-12);
+        assert_eq!(resolve_pinned_study(&study, &prepared, "deadbeef"), None);
+
+        // H5: effective geometry tolerance captures exact kind (relative vs absolute) and value.
+        assert_eq!(effective_geometry_tolerance(Tolerance::Relative(0.01)), Some(EffectiveGeometryTolerance::Relative { value: 0.01 }));
+        assert_eq!(effective_geometry_tolerance(Tolerance::Absolute(0.05)), Some(EffectiveGeometryTolerance::AbsoluteMm { value_mm: 0.05 }));
+        assert_eq!(format_geometry_tolerance(Tolerance::Relative(0.01)), "Relative 0.01");
+        assert_eq!(format_geometry_tolerance(Tolerance::Absolute(0.05)), "Absolute 0.05 mm");
+        let tol_json = serde_json::to_value(effective_geometry_tolerance(Tolerance::Relative(0.01)).unwrap()).unwrap();
+        assert_eq!(tol_json, json!({"kind": "relative", "value": 0.01}));
+
+        // Protocol v4 DropTest `velocity_mode`: `replace_drop_height` ignores `drop_height_m`, so
+        // zero `initial_velocity_m_s` must be rejected even when `drop_height_m > 0`.
+        let err = s
+            .execute(
+                "sim.study.create",
+                &json!({
+                    "id": "drop_replace_zero",
+                    "name": "Drop",
+                    "body": "Bar",
+                    "analysis": {"kind": "drop_test", "drop_height_m": 1.0, "velocity_mode": "replace_drop_height", "initial_velocity_m_s": [0.0, 0.0, 0.0]}
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("replace_drop_height") && err.contains("initial_velocity_m_s"), "{err}");
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "drop_replace_ok",
+                "name": "Drop",
+                "body": "Bar",
+                "analysis": {"kind": "drop_test", "drop_height_m": 0.0, "velocity_mode": "replace_drop_height", "initial_velocity_m_s": [0.0, 0.0, -3.5]}
+            }),
+        )
+        .unwrap();
+    }
+
+    /// B1 follow-up: a drop study that gives no `velocity_mode` keeps the meaning it had before
+    /// the setting existed (a non-zero initial velocity replaces the drop height), says so once,
+    /// and is stored with the explicit mode only when it is created or edited.
+    #[test]
+    fn b1_drop_study_without_velocity_mode_keeps_its_older_meaning() {
+        let mut s = bar_session();
+        let drop = |id: &str, analysis: Value| json!({"id": id, "name": id, "body": "Bar", "analysis": analysis});
+        let legacy_analysis = json!({"kind": "drop_test", "drop_height_m": 0.203943, "initial_velocity_m_s": [0.0, 0.0, -2.0]});
+        let legacy_warnings = |reply: &Value| -> Vec<String> {
+            reply["param_warnings"]
+                .as_array()
+                .map(|ws| ws.iter().filter_map(Value::as_str).filter(|w| w.contains("has no velocity_mode")).map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+
+        // Created without a mode: stored and reported as replace, with one warning.
+        let created = s.execute("sim.study.create", &drop("legacy", legacy_analysis.clone())).unwrap();
+        assert_eq!(created["study"]["analysis"]["velocity_mode"], "replace_drop_height");
+        let warnings = legacy_warnings(&created);
+        assert_eq!(warnings.len(), 1, "{created}");
+        assert!(warnings[0].contains("`legacy`") && warnings[0].contains("add_to_drop_height"), "{}", warnings[0]);
+        let stored = studies(&s).into_iter().find(|st| st.id == "legacy").unwrap();
+        assert!(matches!(stored.analysis, WireAnalysisType::DropTest { velocity_mode: Some(WireDropVelocityMode::ReplaceDropHeight), .. }));
+        // No velocity: the fall alone, stored as add, silently. A given mode is honoured.
+        let still = s.execute("sim.study.create", &drop("still", json!({"kind": "drop_test", "drop_height_m": 0.5}))).unwrap();
+        assert_eq!(still["study"]["analysis"]["velocity_mode"], "add_to_drop_height");
+        assert!(legacy_warnings(&still).is_empty(), "{still}");
+        let mut explicit_analysis = legacy_analysis.clone();
+        explicit_analysis["velocity_mode"] = json!("add_to_drop_height");
+        let explicit = s.execute("sim.study.create", &drop("explicit", explicit_analysis)).unwrap();
+        assert_eq!(explicit["study"]["analysis"]["velocity_mode"], "add_to_drop_height");
+        assert!(legacy_warnings(&explicit).is_empty(), "{explicit}");
+        // An update giving a drop analysis without a mode is resolved the same way.
+        let updated = s.execute("sim.study.update", &json!({"id": "still", "analysis": legacy_analysis})).unwrap();
+        assert_eq!(updated["study"]["analysis"]["velocity_mode"], "replace_drop_height");
+        assert_eq!(legacy_warnings(&updated).len(), 1, "{updated}");
+
+        // A design saved before the setting existed: the stored study has no mode.
+        let mut raw = s.doc.metadata.get(FEA_METADATA_KEY).cloned().unwrap();
+        for st in raw["studies"].as_array_mut().unwrap() {
+            if st["id"] == "legacy"
+                && let Some(analysis) = st["analysis"].as_object_mut()
+            {
+                analysis.remove("velocity_mode");
+            }
+        }
+        let mut old = s.doc.metadata.clone();
+        old.set(Owner::Design, FEA_METADATA_KEY, raw).unwrap();
+        s.doc_mut().metadata = old;
+        s.mark_saved();
+        let saved = s.doc.metadata.clone();
+        let loaded = studies(&s).into_iter().find(|st| st.id == "legacy").unwrap();
+        assert!(matches!(loaded.analysis, WireAnalysisType::DropTest { velocity_mode: None, .. }));
+        assert_eq!(loaded.analysis.drop_velocity_mode(), Some(WireDropVelocityMode::ReplaceDropHeight));
+        // It keys as the mode it runs with, so storing that mode later keeps its results.
+        assert_eq!(fx_fea_types::compute_staleness_keys("geo", &loaded, "fp"), fx_fea_types::compute_staleness_keys("geo", &stored, "fp"));
+        // Listing shows the mode it runs with and warns, without changing the design.
+        let listed = s.execute("sim.study.list", &json!({})).unwrap();
+        let listed_legacy = listed["studies"].as_array().unwrap().iter().find(|st| st["id"] == "legacy").unwrap();
+        assert_eq!(listed_legacy["analysis"]["velocity_mode"], "replace_drop_height");
+        assert_eq!(legacy_warnings(&listed).len(), 1, "{listed}");
+        assert_eq!(s.doc.metadata, saved, "listing must not rewrite the saved studies");
+        assert!(!s.is_dirty(), "opening and listing an old design must not dirty it");
+        // The next edit of the study stores the resolved mode (and says why once more).
+        let renamed = s.execute("sim.study.update", &json!({"id": "legacy", "name": "Legacy drop"})).unwrap();
+        assert_eq!(renamed["study"]["analysis"]["velocity_mode"], "replace_drop_height");
+        assert_eq!(legacy_warnings(&renamed).len(), 1, "{renamed}");
+        let edited = studies(&s).into_iter().find(|st| st.id == "legacy").unwrap();
+        assert_eq!(edited.analysis, stored.analysis);
+        let listed = s.execute("sim.study.list", &json!({})).unwrap();
+        assert!(legacy_warnings(&listed).is_empty(), "{listed}");
     }
 }

@@ -45,6 +45,10 @@ pub struct SimPingResult {
     pub worker_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_info: Option<WireWorkerInfo>,
+    /// Why the worker cannot run studies, in the words a solve refusal uses: a failed handshake
+    /// (`worker_available` is then false), or missing solver capabilities. Absent when compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,6 +370,9 @@ pub struct SimExportVtuResult {
     /// volume field (a section-cut resample), with how to get the full grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// `true` when no cached solve matched and this export triggered a fresh solve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_solve: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -417,8 +424,34 @@ pub struct SimExportStlResult {
     pub threshold: f32,
     pub bytes: usize,
     pub solve_hash: String,
+    /// `true` when no cached solve matched and this export triggered a fresh solve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_solve: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Effective chord tolerance selected when reading CAD geometry for a study (`relative` fraction
+/// of body size, or `absolute_mm` in millimetres).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EffectiveGeometryTolerance {
+    /// Relative chord tolerance (fraction of body size, e.g. `0.002` or `0.01`).
+    Relative { value: f64 },
+    /// Absolute chord tolerance in millimetres (e.g. `0.05`).
+    AbsoluteMm { value_mm: f64 },
+}
+
+impl EffectiveGeometryTolerance {
+    /// Human-readable label for reports and diagnostics (e.g. `"Relative 0.01"` or
+    /// `"Absolute 0.05 mm"`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Relative { value } => format!("Relative {value}"),
+            Self::AbsoluteMm { value_mm } => format!("Absolute {value_mm} mm"),
+        }
+    }
 }
 
 /// Parameters for `sim.report.html`.
@@ -431,6 +464,7 @@ pub struct SimReportHtmlParams {
     #[serde(default)]
     pub out_path: Option<String>,
     /// Run the 3-level mesh study first and include it (the report then shows the Fine mesh).
+    /// Cannot be combined with `solve_hash`, which pins a single solve.
     #[serde(default)]
     pub include_convergence: bool,
     /// A PNG screenshot to embed.
@@ -451,8 +485,10 @@ pub struct SimReportHtmlParams {
     /// Absolute chord tolerance in mm (as `sim.solve`); at most one of the two tolerances.
     #[serde(default)]
     pub tolerance_absolute_mm: Option<f64>,
-    /// The `solve_hash` of the result to export (from `sim.solve`): refused, before anything is
-    /// solved or written, when the study, the design or the tolerance now key another result.
+    /// The `solve_hash` of a single solve to report (from `sim.solve` or a convergence level's
+    /// `fine_solve_hash` / `base_solve_hash`): refused, before anything is solved or written, when
+    /// combined with `include_convergence: true` or when the study, the design or the tolerance now
+    /// key another result.
     #[serde(default)]
     pub solve_hash: Option<String>,
     /// Wait for the file (`true`) or start a background job and return its `job_id` at once
@@ -467,9 +503,26 @@ pub struct SimReportHtmlParams {
 pub struct SimReportHtmlResult {
     pub path: String,
     pub bytes: usize,
+    /// Solve hash of the headline result shown in the report (the Fine mesh when
+    /// `include_convergence: true`, otherwise the reported single solve).
     pub solve_hash: String,
+    /// Base (Medium-level) solve hash when `include_convergence: true` ran a 3-level convergence
+    /// study; absent for single-mesh reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_solve_hash: Option<String>,
+    /// Fine-level solve hash reported as the headline result when `include_convergence: true` ran
+    /// a 3-level convergence study; absent for single-mesh reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_solve_hash: Option<String>,
     /// The mesh study found a probable singularity, so the report withholds the safety factor.
     pub safety_factor_withheld: bool,
+    /// `true` when no cached solve matched and this report triggered a fresh solve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_solve: bool,
+    /// Effective curve/chord tolerance selected during study preparation (`relative` or
+    /// `absolute_mm` with its exact numeric value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_tolerance: Option<EffectiveGeometryTolerance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

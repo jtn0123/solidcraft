@@ -52,6 +52,9 @@ fn read_entries(path: &Path) -> Vec<Entry> {
 
 /// Remember that study `study_id` solved to `solve_hash` reading its geometry with `tolerance`.
 /// Best effort: a cache folder that cannot be written only loses the hint.
+///
+/// Keyed by `(study_id, solve_hash)` so two studies sharing one cached `solve_hash`, or two
+/// designs sharing one `study_id`, keep separate associations instead of evicting one another.
 pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance) {
     let (relative, absolute_mm) = match tolerance {
         Tolerance::Relative(rel) => (Some(rel), None),
@@ -64,7 +67,7 @@ pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, toleran
     let Some(path) = record_path(cache_dir) else { return };
     let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut entries = read_entries(&path);
-    entries.retain(|e| e.solve_hash != solve_hash);
+    entries.retain(|e| !(e.study_id == study_id && e.solve_hash == solve_hash));
     entries.push(Entry { solve_hash: solve_hash.to_owned(), study_id: study_id.to_owned(), relative, absolute_mm });
     let excess = entries.len().saturating_sub(MAX_ENTRIES);
     entries.drain(..excess);
@@ -93,6 +96,42 @@ pub fn for_solve(cache_dir: Option<&str>, solve_hash: &str) -> Option<Tolerance>
 pub fn latest_for_study(cache_dir: Option<&str>, study_id: &str) -> Option<(Tolerance, String)> {
     let path = record_path(cache_dir)?;
     read_entries(&path).iter().rev().find(|e| e.study_id == study_id).and_then(|e| Some((e.tolerance()?, e.solve_hash.clone())))
+}
+
+/// Every remembered `(tolerance, solve_hash)` recorded for `study_id`, most recent first. Study
+/// ids repeat across designs and tolerances, so callers try candidates in order until one matches
+/// a cached result.
+#[must_use]
+pub fn for_study(cache_dir: Option<&str>, study_id: &str) -> Vec<(Tolerance, String)> {
+    let Some(path) = record_path(cache_dir) else { return Vec::new() };
+    read_entries(&path).iter().rev().filter(|e| e.study_id == study_id).filter_map(|e| Some((e.tolerance()?, e.solve_hash.clone()))).collect()
+}
+
+/// Up to `limit` distinct valid tolerances recorded anywhere in this cache, most recent first.
+#[must_use]
+pub fn distinct_tolerances(cache_dir: Option<&str>, limit: usize) -> Vec<Tolerance> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(path) = record_path(cache_dir) else { return Vec::new() };
+    let mut seen: Vec<(u8, u64)> = Vec::new();
+    let mut out = Vec::new();
+    for entry in read_entries(&path).iter().rev() {
+        let Some(tol) = entry.tolerance() else { continue };
+        let key = match tol {
+            Tolerance::Relative(rel) => (0, rel.to_bits()),
+            Tolerance::Absolute(mm) => (1, mm.to_bits()),
+            _ => continue,
+        };
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(tol);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -143,6 +182,38 @@ mod tests {
         std::fs::write(&path, br#"[{"solve_hash":"ee","study_id":"s4","relative":-1.0},{"solve_hash":"ff","study_id":"s5"}]"#).unwrap();
         assert_eq!(for_solve(cd, "ee"), None);
         assert_eq!(latest_for_study(cd, "s5"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_hashes_and_shared_study_ids_keep_separate_associations() {
+        let root = temp_root("a3-shared");
+        let cd = root.to_string_lossy().into_owned();
+        let cd = Some(cd.as_str());
+
+        // exp1_cross_study: shaft_a and shaft_b share cached solve hash H1 at relative 0.01;
+        // recording shaft_b must NOT evict shaft_a's association.
+        record(cd, "shaft_a", "h1", Tolerance::Relative(0.01));
+        record(cd, "shaft_b", "h1", Tolerance::Relative(0.01));
+        assert_eq!(for_study(cd, "shaft_a"), vec![(Tolerance::Relative(0.01), "h1".to_owned())]);
+        assert_eq!(for_study(cd, "shaft_b"), vec![(Tolerance::Relative(0.01), "h1".to_owned())]);
+        assert_eq!(for_solve(cd, "h1"), Some(Tolerance::Relative(0.01)));
+
+        // exp2a + exp2b: two designs share study_id "shaft" with different hashes and tolerances;
+        // every association stays recoverable in most-recent-first order.
+        record(cd, "shaft", "d1_001", Tolerance::Relative(0.01));
+        record(cd, "shaft", "d2_default", Tolerance::Relative(0.002));
+        record(cd, "shaft", "d2_nondefault", Tolerance::Relative(0.02));
+        assert_eq!(
+            for_study(cd, "shaft"),
+            vec![
+                (Tolerance::Relative(0.02), "d2_nondefault".to_owned()),
+                (Tolerance::Relative(0.002), "d2_default".to_owned()),
+                (Tolerance::Relative(0.01), "d1_001".to_owned()),
+            ]
+        );
+        assert_eq!(distinct_tolerances(cd, 8), vec![Tolerance::Relative(0.02), Tolerance::Relative(0.002), Tolerance::Relative(0.01)]);
+        assert_eq!(distinct_tolerances(cd, 2), vec![Tolerance::Relative(0.02), Tolerance::Relative(0.002)]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

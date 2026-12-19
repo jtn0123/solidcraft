@@ -618,6 +618,12 @@ def run_assembly_checks(
 
         if html_al_sf_cell is None:
             b1_diag.append("Could not find AlBar Min SF cell in Bodies table of pair.html")
+        elif rep_withheld:
+            # H1: a withheld headline withholds every body's safety factor in the table too.
+            if "withheld" not in html_al_sf_cell.lower():
+                b1_diag.append(
+                    f"report.safety_factor_withheld is True but pair.html AlBar Min SF cell is {html_al_sf_cell!r}"
+                )
         else:
             al_html_val = parse_leading_float(html_al_sf_cell)
             if al_html_val is None or al_html_val >= 1.0:

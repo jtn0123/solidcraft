@@ -16,8 +16,38 @@ use sha2::{Digest, Sha256};
 /// Wire protocol version matching `fx-sim-wire` in `fea-worker`; bump both together on every
 /// wire change. v3 covers everything added after v2 (assemblies through CFD); from v3 the
 /// worker refuses a job field it does not know, so an older worker cannot silently drop a newer
-/// setting. These types stay lenient on read: the study types are saved in designs.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// setting. v4 adds capability advertisement on [`WireWorkerInfo`], explicit drop-test velocity
+/// mode and observed floor-contact speed, design-life and per-body fatigue reporting, net
+/// per-boundary thermal heat flows with negligible-flow balance indicators, and gross-scale /
+/// moment equilibrium diagnostics. These types stay lenient on read: the study types are saved
+/// in designs.
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Capability: CFD internal flow supports body-qualified inlet/outlet face references.
+pub const CAP_CFD_BODY_PORTS: &str = "cfd_body_ports";
+/// Capability: drop test honours explicit [`WireDropVelocityMode`] and reports observed floor contact.
+pub const CAP_DROP_VELOCITY_MODE: &str = "drop_velocity_mode";
+/// Capability: fatigue `min_fatigue_sf` is evaluated at `design_cycles` with proportional load scaling.
+pub const CAP_FATIGUE_DESIGN_LIFE_SF: &str = "fatigue_design_life_sf";
+/// Capability: fatigue evaluates per-body material limits and populates `body_results`.
+pub const CAP_FATIGUE_PER_BODY: &str = "fatigue_per_body";
+/// Capability: offset shell end loads preserve the physical line of action via balancing moments.
+pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
+/// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
+pub const CAP_THERMAL_BOUNDARY_HEAT: &str = "thermal_boundary_heat";
+/// Capability: volume VTU / FXVF exports align field names, units and component counts with surface exports.
+pub const CAP_VOLUME_ALIGNED_FIELDS: &str = "volume_aligned_fields";
+
+/// Capabilities advertised by the current protocol v4 worker/app pair.
+pub const WORKER_CAPABILITIES: &[&str] = &[
+    CAP_CFD_BODY_PORTS,
+    CAP_DROP_VELOCITY_MODE,
+    CAP_FATIGUE_DESIGN_LIFE_SF,
+    CAP_FATIGUE_PER_BODY,
+    CAP_SHELL_OFFSET_END_LOAD,
+    CAP_THERMAL_BOUNDARY_HEAT,
+    CAP_VOLUME_ALIGNED_FIELDS,
+];
 
 /// Worker binary & solver identity returned by `fea-worker version --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -26,12 +56,28 @@ pub struct WireWorkerInfo {
     pub worker_version: String,
     pub worker_git_rev: String,
     pub fieldcraft_rev: String,
+    /// Named solver/wire capabilities advertised by this worker build (protocol v4+; empty for
+    /// older worker declarations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl WireWorkerInfo {
     #[must_use]
     pub fn cache_fingerprint(&self) -> String {
         format!("p{}:{}:{}:{}", self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev)
+    }
+
+    /// Whether this worker advertises the named capability.
+    #[must_use]
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Capabilities from `required` that this worker does not advertise.
+    #[must_use]
+    pub fn missing_capabilities<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
+        required.iter().copied().filter(|cap| !self.has_capability(cap)).collect()
     }
 }
 
@@ -250,12 +296,25 @@ pub enum WireAnalysisType {
     /// and the impact is integrated with central differences. Surface frame `k` is the state at
     /// [`WireDropSummary::history`]`[k]` (labelled `t = …`).
     DropTest {
-        /// Free-fall height above the floor in metres (sets the impact velocity `sqrt(2 g h)`).
+        /// Free-fall height above the floor in metres (implies downward fall speed `sqrt(2 g h)`
+        /// along `-floor_normal` when the resolved velocity mode is `AddToDropHeight`; ignored
+        /// when it is `ReplaceDropHeight`; default `1.0`).
         #[serde(default = "default_drop_height_m")]
         drop_height_m: f64,
-        /// Extra initial velocity in metres per second, added to the free-fall impact velocity.
+        /// Explicit initial velocity vector `[vx, vy, vz]` in m/s (added to the drop-height fall
+        /// velocity when the resolved velocity mode is `AddToDropHeight`; replaces
+        /// `drop_height_m` directly when it is `ReplaceDropHeight`).
         #[serde(default)]
         initial_velocity_m_s: [f64; 3],
+        /// How `initial_velocity_m_s` combines with `drop_height_m`: `AddToDropHeight` adds it to
+        /// the drop-height fall velocity; `ReplaceDropHeight` replaces `drop_height_m` with it.
+        /// Absent (studies and jobs from before the field existed): the older rule of
+        /// [`WireDropVelocityMode::resolve`], so a non-zero initial velocity replaces the drop
+        /// height. Left out of the wire when absent; a study stored or edited through
+        /// `sim.study.create`/`sim.study.update` always carries it
+        /// ([`WireAnalysisType::resolve_drop_velocity_mode`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        velocity_mode: Option<WireDropVelocityMode>,
         /// Outward normal of the rigid floor plane (normalised by the worker).
         #[serde(default = "default_floor_normal")]
         floor_normal: [f64; 3],
@@ -368,6 +427,32 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outlet_face_refs: Vec<WireFaceRef>,
     },
+}
+
+/// How `initial_velocity_m_s` combines with `drop_height_m` in [`WireAnalysisType::DropTest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDropVelocityMode {
+    /// Add `initial_velocity_m_s` to the drop-height fall velocity `-sqrt(2 g h) * floor_normal`.
+    #[default]
+    AddToDropHeight,
+    /// Replace `drop_height_m` with `initial_velocity_m_s` directly (`drop_height_m` is ignored).
+    ReplaceDropHeight,
+}
+
+impl WireDropVelocityMode {
+    /// The mode a drop test runs with: `mode` when given. Without one (a study or job from before
+    /// `velocity_mode` existed) the older rule applies: a non-zero `initial_velocity_m_s`
+    /// replaces the drop height ([`Self::ReplaceDropHeight`]), and a zero one leaves the fall
+    /// from `drop_height_m` as it is ([`Self::AddToDropHeight`]).
+    #[must_use]
+    pub fn resolve(mode: Option<Self>, initial_velocity_m_s: [f64; 3]) -> Self {
+        match mode {
+            Some(mode) => mode,
+            None if initial_velocity_m_s.iter().any(|&v| v != 0.0) => Self::ReplaceDropHeight,
+            None => Self::AddToDropHeight,
+        }
+    }
 }
 
 /// The axis normal to a topology optimization's mirror-symmetry plane (Phase 6).
@@ -726,6 +811,53 @@ impl WireAnalysisType {
         matches!(self, Self::DropTest { .. })
     }
 
+    /// The velocity mode a drop test runs with ([`WireDropVelocityMode::resolve`]); `None` for
+    /// other analyses.
+    #[must_use]
+    pub fn drop_velocity_mode(&self) -> Option<WireDropVelocityMode> {
+        match self {
+            Self::DropTest { velocity_mode, initial_velocity_m_s, .. } => Some(WireDropVelocityMode::resolve(*velocity_mode, *initial_velocity_m_s)),
+            _ => None,
+        }
+    }
+
+    /// The warning for a drop test that gives no `velocity_mode` but a non-zero initial velocity,
+    /// which therefore replaces the drop height as older versions did (`None` otherwise).
+    /// `study` names the study in the message.
+    #[must_use]
+    pub fn legacy_drop_velocity_warning(&self, study: &str) -> Option<String> {
+        match self {
+            Self::DropTest { velocity_mode: None, initial_velocity_m_s, .. }
+                if WireDropVelocityMode::resolve(None, *initial_velocity_m_s) == WireDropVelocityMode::ReplaceDropHeight =>
+            {
+                Some(format!(
+                    "Drop study `{study}` has no velocity_mode: its initial velocity replaces the drop height, as older versions did. Set velocity_mode to add_to_drop_height to add it to the fall instead."
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Write the resolved velocity mode into a drop test that gives none
+    /// ([`WireDropVelocityMode::resolve`]), so what is stored says what runs. Returns the
+    /// [`Self::legacy_drop_velocity_warning`] when the older rule (the initial velocity replaces
+    /// the drop height) decided it; other analyses are unchanged.
+    pub fn resolve_drop_velocity_mode(&mut self, study: &str) -> Option<String> {
+        let warning = self.legacy_drop_velocity_warning(study);
+        if let Self::DropTest { velocity_mode, initial_velocity_m_s, .. } = self {
+            *velocity_mode = Some(WireDropVelocityMode::resolve(*velocity_mode, *initial_velocity_m_s));
+        }
+        warning
+    }
+
+    /// This analysis with any drop-test velocity mode resolved ([`Self::resolve_drop_velocity_mode`]).
+    #[must_use]
+    pub fn with_resolved_drop_velocity_mode(&self) -> Self {
+        let mut resolved = self.clone();
+        let _ = resolved.resolve_drop_velocity_mode("");
+        resolved
+    }
+
     /// `true` for [`WireAnalysisType::RandomVibration`] (Phase 5B).
     #[must_use]
     pub fn is_random_vibration(&self) -> bool {
@@ -738,6 +870,7 @@ impl WireAnalysisType {
         Self::DropTest {
             drop_height_m: default_drop_height_m(),
             initial_velocity_m_s: [0.0; 3],
+            velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
             floor_normal: default_floor_normal(),
             floor_offset_m: default_floor_offset_m(),
             floor_friction: default_floor_friction(),
@@ -1394,6 +1527,27 @@ pub struct WireFatigueConfig {
     pub mean_stress: WireMeanStressCorrection,
 }
 
+/// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
+/// own material properties before aggregating assembly minimums).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueBodySummary {
+    pub body_name: String,
+    pub max_von_mises_pa: f64,
+    pub max_stress_amplitude_pa: f64,
+    pub min_cycles: f64,
+    pub max_damage: f64,
+    /// Fatigue safety factor for this body evaluated at `design_cycles` under proportional
+    /// load-cycle scaling.
+    pub min_safety_factor: f64,
+    /// Separate infinite-life endurance safety factor for this body, when computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endurance_safety_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uts_pa: Option<f64>,
+}
+
 /// Fatigue (S–N) results of a solve with [`WireJob::fatigue`] (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireFatigueSummary {
@@ -1407,11 +1561,20 @@ pub struct WireFatigueSummary {
     /// Largest Miner damage `design_cycles / N` over the part (`0` for an infinite life,
     /// whatever the design life).
     pub max_damage: f64,
-    /// Lowest fatigue safety factor (at the design life) over the part.
+    /// Lowest fatigue safety factor evaluated at `design_cycles` under proportional load-cycle
+    /// scaling (`min_fatigue_sf >= 1.0` iff `min_life_cycles >= design_cycles` and
+    /// `max_damage <= 1.0`; kept separate from [`Self::endurance_safety_factor`]).
     pub min_fatigue_sf: f64,
     pub design_cycles: f64,
     /// Every point of the part reaches the endurance limit (infinite life).
     pub infinite_life: bool,
+    /// Separate infinite-life endurance margin (protocol v4+; kept distinct from design-life
+    /// [`Self::min_fatigue_sf`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endurance_safety_factor: Option<f64>,
+    /// Per-body fatigue results evaluated with each body's own material properties (protocol v4+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_results: Vec<WireFatigueBodySummary>,
 }
 
 /// Thin-wall shell idealization of a body (Phase 5C): the listed faces (one skin or the
@@ -1563,6 +1726,8 @@ pub struct WireResultSummary {
     pub min_safety_factor: Option<f64>,
     pub applied_force_n: [f64; 3],
     pub reaction_force_n: [f64; 3],
+    /// Relative force equilibrium error normalized by gross load scale
+    /// ([`Self::equilibrium_force_scale_n`]), or `0.0` when the load scale is zero.
     pub equilibrium_error_rel: f64,
     pub strain_energy_j: f64,
     pub mesh_elapsed_ms: u64,
@@ -1627,6 +1792,18 @@ pub struct WireResultSummary {
     /// analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfd: Option<WireCfdSummary>,
+    /// Absolute resultant force residual `|F_applied + F_reaction|` in N (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_force_residual_n: Option<f64>,
+    /// Gross force scale used to normalize [`Self::equilibrium_error_rel`] in N (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_force_scale_n: Option<f64>,
+    /// Relative moment equilibrium error `|M_applied + M_reaction| / M_scale` (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_equilibrium_error_rel: Option<f64>,
+    /// Absolute resultant moment residual `|M_applied + M_reaction|` in N·m (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_equilibrium_residual_n_m: Option<f64>,
 }
 
 /// One traced CFD streamline (Phase 5A): points in metres with the local fluid speed at each.
@@ -1762,7 +1939,9 @@ pub struct WireDropHistoryPoint {
 /// `k` is the state at `history[k]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireDropSummary {
-    /// Speed of the part when it first touches the floor, in metres per second.
+    /// Launch or impact speed magnitude in m/s (kept for backward compatibility; see
+    /// [`Self::launch_speed_m_s`], [`Self::observed_impact_speed_m_s`] and
+    /// [`Self::floor_contact_detected`] for unambiguous release vs contact speeds).
     pub impact_velocity_m_s: f64,
     /// Simulated time, in seconds.
     pub duration_s: f64,
@@ -1779,6 +1958,16 @@ pub struct WireDropSummary {
     pub energy_balance_rel: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<WireDropHistoryPoint>,
+    /// Initial velocity magnitude at release / impact-start in m/s (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_speed_m_s: Option<f64>,
+    /// Observed speed magnitude at first actual floor contact in m/s (`Some(v)` only when floor
+    /// contact occurred; `None` when no contact occurred during the simulated interval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_impact_speed_m_s: Option<f64>,
+    /// `true` when actual floor contact occurred during the simulated interval.
+    #[serde(default)]
+    pub floor_contact_detected: bool,
 }
 
 impl WireDropSummary {
@@ -1976,6 +2165,15 @@ pub struct WireNonlinearSummary {
     pub contacts: Vec<WireContactSummary>,
 }
 
+/// Net steady-state heat transfer across one named physical thermal boundary or source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBoundaryHeatFlow {
+    pub name: String,
+    /// Net heat transfer in watts (positive = heat into the solid, negative = heat out of the
+    /// solid).
+    pub net_heat_w: f64,
+}
+
 /// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThermalSummary {
@@ -1983,11 +2181,14 @@ pub struct WireThermalSummary {
     pub max_temperature_c: f64,
     /// Largest heat-flux magnitude in W/m².
     pub max_heat_flux_w_m2: f64,
-    /// Total heat entering the part (flux, convection gain, generation, fixed temperatures) in W.
+    /// Net heat entering the solid across physical boundaries and volumetric sources in W (sum of
+    /// positive net per-boundary heat transfers, not raw canceling nodal reaction sums).
     pub total_heat_in_w: f64,
-    /// Total heat leaving the part in W.
+    /// Net heat leaving the solid across physical boundaries and volumetric sinks in W (sum of
+    /// magnitudes of negative net per-boundary heat transfers, not raw canceling nodal sums).
     pub total_heat_out_w: f64,
-    /// `|in - out| / max(in, out)`.
+    /// Relative steady heat imbalance `|in - out| / max(in, out)` (`0.0` when
+    /// [`Self::heat_flow_negligible`] is `true`).
     pub heat_balance_error_rel: f64,
     /// The study's stress-free reference temperature of a thermal-stress solve (°C): the
     /// fallback for a body whose material sets no `reference_temp_c` of its own. The value each
@@ -2000,6 +2201,17 @@ pub struct WireThermalSummary {
     /// for every other study and from older workers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_reference_temps_c: Vec<f64>,
+    /// Absolute steady heat balance residual `|total_heat_in_w - total_heat_out_w|` in W
+    /// (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heat_balance_abs_w: Option<f64>,
+    /// `true` when net heat flow is indistinguishable from zero (e.g. uniform-temperature body
+    /// with no sources), so relative heat imbalance should not be treated as a mesh warning.
+    #[serde(default)]
+    pub heat_flow_negligible: bool,
+    /// Net heat transfer per named physical thermal boundary / source (protocol v4+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_heat_flows: Vec<WireBoundaryHeatFlow>,
 }
 
 impl WireHarmonicSummary {
@@ -3010,15 +3222,18 @@ pub fn compute_multibody_staleness_keys(
 /// contacts keep their Phase 3 keys; a fatigue evaluation joins it only when present too (it
 /// changes the solve, never the mesh or stiffness).
 fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: &str) -> String {
+    // What runs is hashed: a drop test without a velocity mode keys as the mode it resolves to,
+    // so storing the resolved mode later does not make its results stale.
+    let analysis = study.analysis.with_resolved_drop_velocity_mode();
     if let Some(fatigue) = &study.fatigue {
-        return hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis, &study.contacts, fatigue));
+        return hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &analysis, &study.contacts, fatigue));
     }
-    if study.analysis.is_static() && study.contacts.is_empty() {
+    if analysis.is_static() && study.contacts.is_empty() {
         hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads))
     } else if study.contacts.is_empty() {
-        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis))
+        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &analysis))
     } else {
-        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &study.analysis, &study.contacts))
+        hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &analysis, &study.contacts))
     }
 }
 
@@ -3065,6 +3280,10 @@ pub struct SweepPoint {
     /// Mass of every analysed body (CAD volume × density), when every density is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_kg: Option<f64>,
+    /// Modeled solver/shell mass in kg, distinct from CAD solid [`Self::mass_kg`] when the
+    /// structural model uses a different mass than the solid body (e.g. thin-wall shell thickness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modeled_mass_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_displacement_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3092,6 +3311,14 @@ pub struct SweepPoint {
     /// Why this point has no result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Material-assumption and solver reliability warnings for this point (e.g. fallback steel,
+    /// inferred face bindings, unsettled airflow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// `true` when this point's metrics rely on provisional assumptions (fallback material,
+    /// inferred faces, unsettled airflow) rather than a fully verified setup.
+    #[serde(default)]
+    pub provisional_feasibility: bool,
 }
 
 impl SweepPoint {
@@ -3102,6 +3329,7 @@ impl SweepPoint {
             value,
             expression: expression.into(),
             mass_kg: None,
+            modeled_mass_kg: None,
             max_displacement_m: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
@@ -3111,6 +3339,8 @@ impl SweepPoint {
             final_temperature_c: None,
             solve_hash: None,
             error: None,
+            warnings: Vec::new(),
+            provisional_feasibility: false,
         }
     }
 
@@ -3133,6 +3363,14 @@ pub struct SweepReport {
     pub original_expression: String,
     /// One point per swept value, in sweep order.
     pub points: Vec<SweepPoint>,
+    /// Study-level and aggregated point warnings (fallback steel, inferred faces, unsettled
+    /// airflow, or shell/solid mass mismatch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// `true` when any evaluated point rests on provisional assumptions rather than verified
+    /// material/solver inputs.
+    #[serde(default)]
+    pub provisional_feasibility: bool,
 }
 
 /// Most user parameters a design optimization (`sim.optimize`) may drive at once.
@@ -3232,6 +3470,10 @@ pub struct OptimizePoint {
     pub expressions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_kg: Option<f64>,
+    /// Modeled solver/shell mass in kg, distinct from CAD solid [`Self::mass_kg`] when the
+    /// structural model uses a different mass than the solid body (e.g. thin-wall shell thickness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modeled_mass_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_displacement_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3253,6 +3495,14 @@ pub struct OptimizePoint {
     /// The design repeated an earlier evaluation and reused its result.
     #[serde(default)]
     pub cached: bool,
+    /// Material-assumption and solver reliability warnings for this candidate (e.g. fallback
+    /// steel, inferred face bindings, unsettled airflow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// `true` when this candidate's feasibility rests on provisional assumptions (fallback
+    /// material, inferred faces, unsettled airflow) rather than a verified pass.
+    #[serde(default)]
+    pub provisional_feasibility: bool,
 }
 
 impl OptimizePoint {
@@ -3264,6 +3514,7 @@ impl OptimizePoint {
             values,
             expressions,
             mass_kg: None,
+            modeled_mass_kg: None,
             max_displacement_m: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
@@ -3273,6 +3524,8 @@ impl OptimizePoint {
             penalty: 0.0,
             error: None,
             cached: false,
+            warnings: Vec::new(),
+            provisional_feasibility: false,
         }
     }
 
@@ -3307,6 +3560,21 @@ pub struct OptimizeReport {
     /// Objective of the best design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_objective: Option<f64>,
+    /// Top-level and winning-candidate warnings carried into the report (fallback steel, inferred
+    /// faces, unsettled airflow, or shell/solid mass mismatch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// `true` when the winning candidate's feasibility rests on provisional assumptions rather
+    /// than verified material/solver inputs.
+    #[serde(default)]
+    pub provisional_feasibility: bool,
+    /// Number of evaluations that rebuilt and solved with usable metrics (excluding failed trials).
+    #[serde(default)]
+    pub valid_evaluations: usize,
+    /// Why the search stopped (distinguishing convergence from budget exhaustion or zero valid
+    /// trial points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
 }
 
 impl OptimizeReport {
@@ -3325,6 +3593,7 @@ mod sweep_type_tests {
     fn sweep_report_roundtrips_and_omits_empty_metrics() {
         let mut solved = SweepPoint::new(10.0, "10 mm");
         solved.mass_kg = Some(0.785);
+        solved.modeled_mass_kg = Some(0.157);
         solved.max_displacement_m = Some(1.5e-5);
         solved.max_von_mises_pa = Some(4.2e7);
         solved.min_safety_factor = Some(5.9);
@@ -3332,20 +3601,33 @@ mod sweep_type_tests {
         solved.critical_blf = Some(14.0);
         solved.max_temperature_c = Some(85.0);
         solved.solve_hash = Some("abc123".into());
+        solved.warnings = vec!["Assumed structural steel".into()];
+        solved.provisional_feasibility = true;
         let report = SweepReport {
             study_id: "bar".into(),
             parameter: "width".into(),
             unit: "mm".into(),
             original_expression: "10 mm".into(),
             points: vec![solved, SweepPoint::failed(0.5, "0.5 mm", "rebuild failed")],
+            warnings: vec!["Assumed structural steel".into()],
+            provisional_feasibility: true,
         };
         let text = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<SweepReport>(&text).unwrap(), report);
 
         let failed = serde_json::to_value(&report.points[1]).unwrap();
-        assert_eq!(failed, serde_json::json!({"value": 0.5, "expression": "0.5 mm", "error": "rebuild failed"}));
+        assert_eq!(failed, serde_json::json!({"value": 0.5, "expression": "0.5 mm", "error": "rebuild failed", "provisional_feasibility": false}));
         let bare: SweepPoint = serde_json::from_str(r#"{"value": 2.0, "expression": "2"}"#).unwrap();
         assert_eq!(bare, SweepPoint::new(2.0, "2"));
+
+        // Older SweepReport JSON without warnings/provisional_feasibility still parses cleanly.
+        let legacy_report: SweepReport = serde_json::from_str(
+            r#"{"study_id":"bar","parameter":"width","unit":"mm","original_expression":"10 mm","points":[{"value":2.0,"expression":"2"}]}"#,
+        )
+        .unwrap();
+        assert!(legacy_report.warnings.is_empty());
+        assert!(!legacy_report.provisional_feasibility);
+        assert_eq!(legacy_report.points[0].modeled_mass_kg, None);
     }
 }
 
@@ -3635,8 +3917,9 @@ mod tests {
             worker_version: "0.2.0".into(),
             worker_git_rev: "deadbeef".into(),
             fieldcraft_rev: "cafebabe".into(),
+            capabilities: WORKER_CAPABILITIES.iter().map(|s| (*s).into()).collect(),
         };
-        assert_eq!(info.cache_fingerprint(), "p3:0.2.0:deadbeef:cafebabe");
+        assert_eq!(info.cache_fingerprint(), "p4:0.2.0:deadbeef:cafebabe");
         let info_json = serde_json::to_string(&info).unwrap();
         assert_eq!(serde_json::from_str::<WireWorkerInfo>(&info_json).unwrap(), info);
 
@@ -3701,6 +3984,10 @@ mod tests {
             modal: None,
             buckling: None,
             thermal: None,
+            equilibrium_force_residual_n: None,
+            equilibrium_force_scale_n: None,
+            moment_equilibrium_error_rel: None,
+            moment_equilibrium_residual_n_m: None,
         };
         let sum_json = serde_json::to_string(&summary).unwrap();
         assert_eq!(serde_json::from_str::<WireResultSummary>(&sum_json).unwrap(), summary);
@@ -4426,6 +4713,9 @@ mod tests {
             heat_balance_error_rel: 0.008,
             reference_temp_c: None,
             body_reference_temps_c: Vec::new(),
+            heat_balance_abs_w: None,
+            heat_flow_negligible: false,
+            boundary_heat_flows: Vec::new(),
         };
         let text = serde_json::to_string(&thermal).unwrap();
         assert!(!text.contains("reference_temp_c"), "{text}");
@@ -5037,6 +5327,8 @@ mod phase5c_tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            endurance_safety_factor: Some(0.8),
+            body_results: Vec::new(),
         };
         let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(back, summary);
@@ -5563,9 +5855,12 @@ mod phase5d_tests {
 
         let mut good = OptimizePoint::new(1, vec![6.5], vec!["6.5 mm".into()]);
         good.mass_kg = Some(0.05);
+        good.modeled_mass_kg = Some(0.01);
         good.min_safety_factor = Some(2.1);
         good.objective_value = Some(0.05);
         good.feasible = true;
+        good.warnings = vec!["Assumed structural steel".into()];
+        good.provisional_feasibility = true;
         assert_eq!(OptimizeObjective::MinimizeMass.metric(&good), Some(0.05));
         assert_eq!(OptimizeObjective::MaximizeFirstFrequency.metric(&good), None);
         let failed = OptimizePoint::failed(0, vec![1.0], vec!["1 mm".into()], "rebuild failed");
@@ -5582,12 +5877,28 @@ mod phase5d_tests {
             converged: true,
             initial_objective: None,
             best_objective: Some(0.05),
+            warnings: vec!["Assumed structural steel".into()],
+            provisional_feasibility: true,
+            valid_evaluations: 1,
+            termination_reason: Some("converged".into()),
         };
         let text = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<OptimizeReport>(&text).unwrap(), report);
         assert_eq!(report.best().map(|p| p.iteration), Some(1));
         assert_eq!(OptimizeReport { best_index: Some(9), ..report.clone() }.best(), None);
-        assert_eq!(OptimizeReport { best_index: None, ..report }.best(), None);
+        assert_eq!(OptimizeReport { best_index: None, ..report.clone() }.best(), None);
+
+        // Older OptimizeReport JSON without B6/B7/C3 metadata still parses cleanly.
+        let mut legacy_val = serde_json::to_value(&report).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        for key in ["warnings", "provisional_feasibility", "valid_evaluations", "termination_reason"] {
+            obj.remove(key);
+        }
+        let legacy: OptimizeReport = serde_json::from_value(legacy_val).unwrap();
+        assert!(legacy.warnings.is_empty());
+        assert!(!legacy.provisional_feasibility);
+        assert_eq!(legacy.valid_evaluations, 0);
+        assert_eq!(legacy.termination_reason, None);
 
         let bare: OptimizePoint =
             serde_json::from_str(r#"{"iteration": 0, "values": [], "expressions": [], "feasible": false, "penalty": 0.0}"#).unwrap();
@@ -5641,6 +5952,9 @@ mod phase5b_tests {
             peak_deceleration_g: 410.0,
             energy_balance_rel: 0.012,
             history: vec![point(0.0, 0.0), point(0.001, 180e6), point(0.002, 40e6)],
+            launch_speed_m_s: Some(4.43),
+            observed_impact_speed_m_s: Some(4.43),
+            floor_contact_detected: true,
         }
     }
 
@@ -5661,10 +5975,12 @@ mod phase5b_tests {
     #[test]
     fn drop_test_defaults_and_roundtrips() {
         let bare: WireAnalysisType = serde_json::from_str(r#"{"kind": "drop_test"}"#).unwrap();
-        assert_eq!(bare, WireAnalysisType::drop_test_default());
+        // No `velocity_mode` parses as none given; it resolves to the default's explicit mode.
+        assert_eq!(bare.with_resolved_drop_velocity_mode(), WireAnalysisType::drop_test_default());
         let WireAnalysisType::DropTest {
             drop_height_m,
             initial_velocity_m_s,
+            velocity_mode,
             floor_normal,
             floor_offset_m,
             floor_friction,
@@ -5676,13 +5992,14 @@ mod phase5b_tests {
         else {
             panic!("parsed a drop test")
         };
-        assert_eq!((drop_height_m, initial_velocity_m_s, floor_normal), (1.0, [0.0; 3], [0.0, 0.0, 1.0]));
+        assert_eq!((drop_height_m, initial_velocity_m_s, velocity_mode, floor_normal), (1.0, [0.0; 3], None, [0.0, 0.0, 1.0]));
         assert_eq!((floor_offset_m, floor_friction, duration_s, frames, dt_scale, nonlinear_geometry), (0.0005, 0.2, 0.002, 20, 0.85, true));
         assert!(bare.is_drop_test() && bare.uses_structural() && !bare.uses_thermal() && !bare.is_static() && !bare.is_random_vibration());
 
         let custom = WireAnalysisType::DropTest {
             drop_height_m: 0.5,
             initial_velocity_m_s: [0.0, 1.0, 0.0],
+            velocity_mode: Some(WireDropVelocityMode::ReplaceDropHeight),
             floor_normal: [0.0, 1.0, 0.0],
             floor_offset_m: 0.001,
             floor_friction: 0.4,
@@ -5693,8 +6010,56 @@ mod phase5b_tests {
         };
         let value = serde_json::to_value(&custom).unwrap();
         assert_eq!(value["kind"], "drop_test");
+        assert_eq!(value["velocity_mode"], "replace_drop_height");
         assert_eq!(value["floor_normal"], serde_json::json!([0.0, 1.0, 0.0]));
         assert_eq!(serde_json::from_value::<WireAnalysisType>(value).unwrap(), custom);
+    }
+
+    #[test]
+    fn drop_velocity_mode_resolves_old_studies_by_the_older_rule() {
+        let (add, replace) = (WireDropVelocityMode::AddToDropHeight, WireDropVelocityMode::ReplaceDropHeight);
+        // No mode: a non-zero initial velocity replaces the drop height (as before the field
+        // existed); a zero one adds (the fall alone). A given mode is always honoured.
+        assert_eq!(WireDropVelocityMode::resolve(None, [0.0, 0.0, -2.0]), replace);
+        assert_eq!(WireDropVelocityMode::resolve(None, [0.5, 0.0, 0.0]), replace);
+        assert_eq!(WireDropVelocityMode::resolve(None, [0.0; 3]), add);
+        for v in [[0.0; 3], [0.0, 0.0, -2.0]] {
+            assert_eq!(WireDropVelocityMode::resolve(Some(add), v), add);
+            assert_eq!(WireDropVelocityMode::resolve(Some(replace), v), replace);
+        }
+        assert_eq!(WireAnalysisType::Static.drop_velocity_mode(), None);
+
+        // A drop study saved before `velocity_mode` existed still parses, keeps its meaning and
+        // writes back without the field until it is resolved.
+        let old_json = r#"{"kind": "drop_test", "drop_height_m": 0.203943, "initial_velocity_m_s": [0.0, 0.0, -2.0]}"#;
+        let mut old: WireAnalysisType = serde_json::from_str(old_json).unwrap();
+        assert!(matches!(old, WireAnalysisType::DropTest { velocity_mode: None, .. }));
+        assert_eq!(old.drop_velocity_mode(), Some(replace));
+        assert!(serde_json::to_value(&old).unwrap().get("velocity_mode").is_none());
+        assert_eq!(serde_json::from_value::<WireAnalysisType>(serde_json::to_value(&old).unwrap()).unwrap(), old);
+        let warning = old.legacy_drop_velocity_warning("cube-drop").unwrap();
+        assert!(warning.contains("`cube-drop`") && warning.contains("add_to_drop_height"), "{warning}");
+
+        // Resolving stores the explicit mode once and reports the older rule only that time.
+        assert_eq!(old.resolve_drop_velocity_mode("cube-drop"), Some(warning));
+        assert!(matches!(old, WireAnalysisType::DropTest { velocity_mode: Some(WireDropVelocityMode::ReplaceDropHeight), .. }));
+        assert_eq!(serde_json::to_value(&old).unwrap()["velocity_mode"], "replace_drop_height");
+        assert_eq!(old.resolve_drop_velocity_mode("cube-drop"), None);
+        assert_eq!(old.legacy_drop_velocity_warning("cube-drop"), None);
+
+        // A study without a velocity resolves to add, silently; explicit modes are kept.
+        let mut still: WireAnalysisType = serde_json::from_str(r#"{"kind": "drop_test"}"#).unwrap();
+        assert_eq!(still.resolve_drop_velocity_mode("still"), None);
+        assert_eq!(still, WireAnalysisType::drop_test_default());
+        let mut explicit: WireAnalysisType =
+            serde_json::from_str(r#"{"kind": "drop_test", "initial_velocity_m_s": [0.0, 0.0, -2.0], "velocity_mode": "add_to_drop_height"}"#)
+                .unwrap();
+        assert_eq!(explicit.legacy_drop_velocity_warning("explicit"), None);
+        assert_eq!(explicit.resolve_drop_velocity_mode("explicit"), None);
+        assert_eq!(explicit.drop_velocity_mode(), Some(add));
+        let mut modal = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        assert_eq!(modal.resolve_drop_velocity_mode("m"), None);
+        assert_eq!(modal, WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None });
     }
 
     #[test]
@@ -5809,6 +6174,19 @@ mod phase5b_tests {
             WireAnalysisType::DropTest {
                 drop_height_m: 0.5,
                 initial_velocity_m_s: [0.0; 3],
+                velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
+                floor_normal: [0.0, 0.0, 1.0],
+                floor_offset_m: 0.0005,
+                floor_friction: 0.2,
+                duration_s: 0.002,
+                frames: 20,
+                dt_scale: 0.85,
+                nonlinear_geometry: true,
+            },
+            WireAnalysisType::DropTest {
+                drop_height_m: 0.5,
+                initial_velocity_m_s: [0.0; 3],
+                velocity_mode: Some(WireDropVelocityMode::ReplaceDropHeight),
                 floor_normal: [0.0, 0.0, 1.0],
                 floor_offset_m: 0.0005,
                 floor_friction: 0.2,
@@ -5835,6 +6213,29 @@ mod phase5b_tests {
             assert!(!seen.contains(&k.solve_hash), "every drop / PSD setting must re-solve");
             seen.push(k.solve_hash);
         }
+
+        // A drop test without a velocity mode keys as the mode it resolves to, so storing that
+        // mode on its next edit keeps its results: with a velocity, replace; without, add.
+        let keyed = |velocity: [f64; 3], mode: Option<WireDropVelocityMode>| {
+            let mut st = study.clone();
+            st.analysis = WireAnalysisType::DropTest {
+                drop_height_m: 0.2,
+                initial_velocity_m_s: velocity,
+                velocity_mode: mode,
+                floor_normal: [0.0, 0.0, 1.0],
+                floor_offset_m: 0.0005,
+                floor_friction: 0.2,
+                duration_s: 0.002,
+                frames: 20,
+                dt_scale: 0.85,
+                nonlinear_geometry: true,
+            };
+            compute_staleness_keys("geo", &st, fp).solve_hash
+        };
+        let (add, replace, v) = (Some(WireDropVelocityMode::AddToDropHeight), Some(WireDropVelocityMode::ReplaceDropHeight), [0.0, 0.0, -2.0]);
+        assert_eq!(keyed(v, None), keyed(v, replace));
+        assert_ne!(keyed(v, None), keyed(v, add));
+        assert_eq!(keyed([0.0; 3], None), keyed([0.0; 3], add));
     }
 
     #[test]

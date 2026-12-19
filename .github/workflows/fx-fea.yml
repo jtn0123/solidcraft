@@ -106,7 +106,7 @@ jobs:
           # A file outside $1 changed.
           other() { grep -Evq "$1" "$RUNNER_TEMP/changed.txt" && echo true || echo false; }
           docs='\.md$|^docs/|^skills/|^\.agents/|^LICENSE'
-          fork='^crates/fx-|^\.github/workflows/fx-|^scripts/(check-seam-ledger|run-fea-dev|bundle-fea-macos|fx-[^/]+)\.sh$|^assets/locales/pending/fx-|^attribution/pending/fx-'
+          fork='^crates/fx-|^\.github/workflows/fx-|^scripts/(check-seam-ledger|run-fea-dev|bundle-fea-macos)\.sh$|^scripts/fx-|^assets/locales/pending/fx-|^attribution/pending/fx-'
           global='^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/fx-fea\.yml)$|^\.cargo/'
 
           code=$(other "$docs")
@@ -446,6 +446,22 @@ jobs:
         run: |
           cargo build --locked -p solidcraft-cli -p xtask
           target/debug/xtask i18n --check --cli target/debug/solidcraft-cli
+
+      - name: Tracked FEA replay harness
+        id: replay
+        run: |
+          python3 scripts/fx-fea-replay/verify_fea_fixes.py \
+            --cli target/debug/solidcraft-cli \
+            --solver "$FX_FEA_WORKER_BIN" \
+            --json-out "$RUNNER_TEMP/verify_fea_fixes.json"
+
+      - name: Upload replay failure report
+        if: failure() && steps.replay.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-fea-replay-report
+          path: ${{ runner.temp }}/verify_fea_fixes.json
+          if-no-files-found: ignore
 
       - name: Compiler cache statistics
         if: always()

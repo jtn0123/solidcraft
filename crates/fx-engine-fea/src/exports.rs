@@ -1,9 +1,42 @@
-//! One publication rule for window and command exports.
+//! One publication rule for window and command exports, with synchronized cancellation/commit
+//! gating (E2) and single-frame disk streaming for animation series (G1).
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use solidcraft_engine::io::{safe_write, vfs};
 
 use crate::export_vtu::{default_export_path, sanitize_file_stem};
+use crate::worker::{CancelHandle, CommitGuard};
+
+/// Error message returned when an export is stopped by a [`CancelHandle`] before commit begins
+/// (matches [`crate::worker::SolveFailure::cancelled`]).
+pub const EXPORT_CANCELLED: &str = "simulation cancelled";
+
+/// Chunk size for buffered cancellation checks while writing byte payloads or streaming frames.
+#[cfg(not(target_arch = "wasm32"))]
+const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+static STAGE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+static SERIES_REPLACE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn check_cancelled(cancel: Option<&CancelHandle>) -> Result<(), String> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) { Err(EXPORT_CANCELLED.to_owned()) } else { Ok(()) }
+}
+
+fn acquire_commit(cancel: Option<&CancelHandle>) -> Result<Option<CommitGuard>, String> {
+    match cancel {
+        Some(c) => match c.try_begin_commit() {
+            Some(guard) => Ok(Some(guard)),
+            None => Err(EXPORT_CANCELLED.to_owned()),
+        },
+        None => Ok(None),
+    }
+}
 
 /// Ensure `path`'s parent directory exists on native targets (browser VFS keys files directly).
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
@@ -19,8 +52,8 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Fast pre-check before [`safe_write::create_atomic`]: avoids writing a large temporary file when
-/// the candidate name is already taken. Exclusivity is still enforced atomically by `create_atomic`.
+/// Fast pre-check before exclusive creation: avoids unnecessary work when a candidate name is
+/// already taken. Exclusivity is still enforced atomically by the kernel (`hard_link` / `O_EXCL`).
 fn candidate_exists(path: &Path) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -45,6 +78,362 @@ fn is_folder(path: &Path) -> bool {
     }
 }
 
+/// Remove a file this export created, best effort (a failed or cancelled export leaves nothing behind).
+#[cfg(not(target_arch = "wasm32"))]
+fn discard(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// The folder a file sits in: `.` for a bare file name.
+fn folder_of(path: &Path) -> PathBuf {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Flush a staged file to disk, ignoring only filesystem-level `fsync` refusals (e.g., FUSE/SMB
+/// mounts that lack `fsync`), while still surfacing real I/O failures such as `ENOSPC` or `EIO`.
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported || (cfg!(unix) && matches!(e.raw_os_error(), Some(22 | 25 | 45 | 95))) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flush the parent directory entry after an atomic rename on Unix (best effort).
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// A hidden name beside `path` for a staged (`stage`) or set-aside (`prev`) copy, unique to this
+/// call so concurrent exports never share one.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_name(path: &Path, role: &str, call: u64) -> PathBuf {
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.{role}-{}-{call}", std::process::id()))
+}
+
+/// Streaming writer that tracks exact bytes written and polls `cancel` every
+/// [`CANCEL_CHECK_INTERVAL`] bytes so cancelling stops a large frame write promptly.
+///
+/// A cancelled write fails with [`std::io::ErrorKind::Other`], never `Interrupted`: `write_all`
+/// (and so `write!`) retries `Interrupted` forever, which would spin a cancelled export at full CPU.
+#[cfg(not(target_arch = "wasm32"))]
+struct CancelCountingWriter<'a, W: std::io::Write> {
+    inner: W,
+    cancel: Option<&'a CancelHandle>,
+    bytes: usize,
+    since_check: usize,
+    cancelled: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a, W: std::io::Write> CancelCountingWriter<'a, W> {
+    fn new(inner: W, cancel: Option<&'a CancelHandle>) -> Self {
+        Self { inner, cancel, bytes: 0, since_check: 0, cancelled: false }
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn into_parts(self) -> (W, usize) {
+        (self.inner, self.bytes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: std::io::Write> std::io::Write for CancelCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.since_check == 0 || self.since_check >= CANCEL_CHECK_INTERVAL {
+            self.since_check = 0;
+            if self.cancel.is_some_and(CancelHandle::is_cancelled) {
+                self.cancelled = true;
+                return Err(std::io::Error::other(EXPORT_CANCELLED));
+            }
+        }
+        let n = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n);
+        self.since_check = self.since_check.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.cancel.is_some_and(CancelHandle::is_cancelled) {
+            self.cancelled = true;
+            return Err(std::io::Error::other(EXPORT_CANCELLED));
+        }
+        self.inner.flush()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TempCleanup<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            discard(self.path);
+        }
+    }
+}
+
+/// One staged temporary file held by [`StagedFileBatch`]: only its paths and byte length live in
+/// memory (never the expanded file contents).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct StagedFile {
+    pub staged_path: PathBuf,
+    pub final_path: PathBuf,
+    pub byte_len: usize,
+}
+
+/// A batch of staged temporary files written one at a time directly to disk (`BufWriter<File>`),
+/// keeping only staged paths, target paths, and byte lengths in memory (G1) and rolling back all
+/// staged files automatically on drop if an error or cancellation aborts before commit (E2).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StagedFileBatch {
+    call: u64,
+    files: Vec<StagedFile>,
+    committed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for StagedFileBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedFileBatch {
+    #[must_use]
+    pub fn new() -> Self {
+        let call = STAGE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { call, files: Vec::new(), committed: false }
+    }
+
+    /// Files currently staged in this batch (metadata only: paths and byte lengths).
+    #[must_use]
+    pub fn files(&self) -> &[StagedFile] {
+        &self.files
+    }
+
+    /// Total bytes across all files staged so far.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.files.iter().map(|f| f.byte_len).sum()
+    }
+
+    /// Stream one file directly into a hidden staged file beside `final_path`, checking `cancel`
+    /// before, during, and after writing, and verifying the written byte length on disk.
+    ///
+    /// # Errors
+    /// Cancelled before completion, or writing / syncing / verifying the staged file failed.
+    pub fn stage_with(
+        &mut self,
+        final_path: PathBuf,
+        cancel: Option<&CancelHandle>,
+        write: impl FnOnce(&mut dyn std::io::Write) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        check_cancelled(cancel)?;
+        let staged_path = side_name(&final_path, "stage", self.call);
+        let mut guard = TempCleanup { path: &staged_path, active: true };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)
+            .map_err(|e| format!("write `{}`: {e}", final_path.display()))?;
+        let buffered = std::io::BufWriter::with_capacity(CANCEL_CHECK_INTERVAL, file);
+        let mut writer = CancelCountingWriter::new(buffered, cancel);
+        if let Err(err) = write(&mut writer) {
+            if writer.was_cancelled() || cancel.is_some_and(CancelHandle::is_cancelled) || err == EXPORT_CANCELLED {
+                return Err(EXPORT_CANCELLED.to_owned());
+            }
+            return Err(format!("write `{}`: {err}", final_path.display()));
+        }
+        if let Err(e) = writer.flush() {
+            if writer.was_cancelled() || cancel.is_some_and(CancelHandle::is_cancelled) {
+                return Err(EXPORT_CANCELLED.to_owned());
+            }
+            return Err(format!("write `{}`: {e}", final_path.display()));
+        }
+        let (buffered, byte_len) = writer.into_parts();
+        let file = buffered.into_inner().map_err(|e| format!("write `{}`: {}", final_path.display(), e.error()))?;
+        sync_file(&file).map_err(|e| format!("write `{}`: {e}", final_path.display()))?;
+        drop(file);
+        check_cancelled(cancel)?;
+        let on_disk = std::fs::metadata(&staged_path).map_err(|e| format!("write `{}`: {e}", final_path.display()))?.len();
+        if on_disk != byte_len as u64 {
+            return Err(format!("write `{}`: only {on_disk} of {byte_len} bytes were written", final_path.display()));
+        }
+        guard.active = false;
+        drop(guard);
+        self.files.push(StagedFile { staged_path, final_path, byte_len });
+        Ok(byte_len)
+    }
+
+    /// Stage an in-memory byte slice in chunks with cancellation checks.
+    ///
+    /// # Errors
+    /// Cancelled before completion, or writing the staged file failed.
+    pub fn stage_bytes(&mut self, final_path: PathBuf, bytes: &[u8], cancel: Option<&CancelHandle>) -> Result<usize, String> {
+        self.stage_with(final_path, cancel, |w| write_chunks_cancel(w, bytes, cancel))
+    }
+
+    /// Atomically replace a single staged explicit target after acquiring the commit gate.
+    fn commit_single_replace(mut self, cancel: Option<&CancelHandle>) -> Result<usize, String> {
+        let Some(entry) = self.files.first() else {
+            self.committed = true;
+            return Ok(0);
+        };
+        let _commit = acquire_commit(cancel)?;
+        std::fs::rename(&entry.staged_path, &entry.final_path).map_err(|e| format!("write `{}`: {e}", entry.final_path.display()))?;
+        sync_parent_dir(&entry.final_path);
+        let bytes = entry.byte_len;
+        self.committed = true;
+        Ok(bytes)
+    }
+
+    /// Atomically replace a staged series (frames first, collection last) with rollback on error
+    /// and synchronized commit gating against `cancel`.
+    fn commit_series_replace(mut self, cancel: Option<&CancelHandle>) -> Result<usize, String> {
+        self.commit_series_replace_with(cancel, &mut |from, to| std::fs::rename(from, to), None)
+    }
+
+    fn commit_series_replace_with(
+        &mut self,
+        cancel: Option<&CancelHandle>,
+        rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+        on_commit_entered: Option<&mut dyn FnMut()>,
+    ) -> Result<usize, String> {
+        let _turn = SERIES_REPLACE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _commit = acquire_commit(cancel)?;
+        if let Some(hook) = on_commit_entered {
+            hook();
+        }
+        let Some(last) = self.files.last() else {
+            self.committed = true;
+            return Ok(0);
+        };
+        let collection = last.final_path.as_path();
+
+        let mut placed: Vec<&Path> = Vec::with_capacity(self.files.len());
+        let mut set_aside: Vec<(PathBuf, &Path)> = Vec::new();
+        let collection_prev = side_name(collection, "prev", self.call);
+        let mut result = Ok(());
+        if candidate_exists(collection) {
+            match rename(collection, &collection_prev) {
+                Ok(()) => set_aside.push((collection_prev, collection)),
+                Err(e) => result = Err(format!("set the earlier `{}` aside: {e}", collection.display())),
+            }
+        }
+        if result.is_ok() {
+            for entry in &self.files {
+                let path = entry.final_path.as_path();
+                if path != collection && candidate_exists(path) {
+                    let prev = side_name(path, "prev", self.call);
+                    if let Err(e) = rename(path, &prev) {
+                        result = Err(format!("set the earlier `{}` aside: {e}", path.display()));
+                        break;
+                    }
+                    set_aside.push((prev, path));
+                }
+                if let Err(e) = rename(&entry.staged_path, path) {
+                    result = Err(format!("write `{}`: {e}", path.display()));
+                    break;
+                }
+                placed.push(path);
+            }
+        }
+        match result {
+            Ok(()) => {
+                for (prev, _) in &set_aside {
+                    discard(prev);
+                }
+                sync_parent_dir(collection);
+                self.committed = true;
+                Ok(self.total_bytes())
+            }
+            Err(why) => {
+                for path in placed.iter().rev() {
+                    discard(path);
+                }
+                let mut unrestored = Vec::new();
+                for (prev, path) in set_aside.iter().rev() {
+                    if let Err(e) = rename(prev, path) {
+                        unrestored.push(format!("the earlier `{}` is kept as `{}` ({e})", path.display(), prev.display()));
+                    }
+                }
+                // `Drop` removes any remaining staged files.
+                if unrestored.is_empty() { Err(why) } else { Err(format!("{why}; {}", unrestored.join("; "))) }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedFileBatch {
+    fn drop(&mut self) {
+        if !self.committed {
+            for entry in &self.files {
+                discard(&entry.staged_path);
+            }
+        }
+    }
+}
+
+/// Write `bytes` to `writer` in chunks while polling `cancel` between chunks.
+fn write_chunks_cancel(writer: &mut dyn std::io::Write, bytes: &[u8], cancel: Option<&CancelHandle>) -> Result<(), String> {
+    const CHUNK: usize = 256 * 1024;
+    if bytes.is_empty() {
+        return check_cancelled(cancel);
+    }
+    for chunk in bytes.chunks(CHUNK) {
+        check_cancelled(cancel)?;
+        writer.write_all(chunk).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Atomically link `staged` to `target` without overwriting an existing file (`AlreadyExists` if
+/// taken). Falls back to exclusive streaming copy (`create_new(true)`) on filesystems without hard
+/// links (e.g., FAT/exFAT or some network shares).
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_staged_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(staged, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e)
+            if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::CrossesDevices)
+                || (cfg!(unix) && matches!(e.raw_os_error(), Some(1 | 18 | 45 | 95))) =>
+        {
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+            let mut src = std::fs::File::open(staged)?;
+            let copy_res = std::io::copy(&mut src, &mut dst).and_then(|_| sync_file(&dst));
+            drop(dst);
+            if let Err(err) = copy_res {
+                discard(target);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Only an explicit destination opts in to replacement. The first default export keeps its
 /// familiar name. Competing writers and repeated exports get a solve-specific suffix.
 ///
@@ -58,45 +447,118 @@ pub fn publish(
     extension: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        ensure_parent_dir(path)?;
-        safe_write::write_atomic(path, bytes, false).map_err(|e| format!("write `{}`: {e}", path.display()))?;
-        return Ok(path.to_owned());
-    }
-    let path = default_export_path(cache_dir, study_id, extension)?;
-    ensure_parent_dir(&path)?;
-    let stem = sanitize_file_stem(study_id);
-    let key: String = sanitize_file_stem(solve_hash).chars().take(12).collect();
-    let ext = sanitize_file_stem(extension);
-    let mut candidate = path.clone();
-    for i in 1..=10_000 {
-        // Avoid a second large temporary write for every existing sibling. create_atomic
-        // also enforces exclusivity if another export wins the race after this check.
-        if !candidate_exists(&candidate) {
-            match safe_write::create_atomic(&candidate, bytes) {
-                Ok(()) => return Ok(candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("write `{}`: {e}", candidate.display())),
-            }
-        }
-        candidate = path.with_file_name(format!("{stem}-{key}-{i}.{ext}"));
-    }
-    Err(format!("No unused export name for `{}`", path.display()))
+    publish_with_cancel(cache_dir, explicit, study_id, solve_hash, extension, bytes, None)
 }
 
-/// Remove a file this export created, best effort (a failed series leaves nothing behind).
-fn discard(path: &Path) {
+/// [`publish`] with synchronized cancellation and commit gating (E2): cancellation during staging
+/// aborts without modifying or creating the destination file and removes staged temporary files;
+/// once atomic publication begins, cancellation returns `false` and publication completes cleanly.
+///
+/// # Errors
+/// Cancelled before commit, destination unavailable, or write failed.
+pub fn publish_with_cancel(
+    cache_dir: Option<&str>,
+    explicit: Option<&Path>,
+    study_id: &str,
+    solve_hash: &str,
+    extension: &str,
+    bytes: &[u8],
+    cancel: Option<&CancelHandle>,
+) -> Result<PathBuf, String> {
+    let (path, _) =
+        publish_streamed_with_cancel(cache_dir, explicit, study_id, solve_hash, extension, cancel, |w| write_chunks_cancel(w, bytes, cancel))?;
+    Ok(path)
+}
+
+/// Stream a single file directly into a staged temporary file on disk (native) or VFS (`wasm32`),
+/// checking `cancel` during generation and synchronizing publication through
+/// [`CancelHandle::try_begin_commit`]. Returns `(published_path, bytes_written)`.
+///
+/// # Errors
+/// Cancelled before commit, destination unavailable, payload callback failed, or write failed.
+pub fn publish_streamed_with_cancel(
+    cache_dir: Option<&str>,
+    explicit: Option<&Path>,
+    study_id: &str,
+    solve_hash: &str,
+    extension: &str,
+    cancel: Option<&CancelHandle>,
+    write_payload: impl FnOnce(&mut dyn std::io::Write) -> Result<(), String>,
+) -> Result<(PathBuf, usize), String> {
+    check_cancelled(cancel)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = std::fs::remove_file(path);
+        if let Some(path) = explicit {
+            vfs::check_not_read_only(&path.to_string_lossy()).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+            let target = safe_write::atomic_write_path(path).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+            if is_folder(&target) {
+                return Err(format!("`{}` is a folder, so the export cannot write a file there", path.display()));
+            }
+            ensure_parent_dir(&target)?;
+            let mut batch = StagedFileBatch::new();
+            batch.stage_with(target, cancel, write_payload)?;
+            let bytes = batch.commit_single_replace(cancel)?;
+            return Ok((path.to_owned(), bytes));
+        }
+
+        let path = default_export_path(cache_dir, study_id, extension)?;
+        ensure_parent_dir(&path)?;
+        let stem = sanitize_file_stem(study_id);
+        let key: String = sanitize_file_stem(solve_hash).chars().take(12).collect();
+        let ext = sanitize_file_stem(extension);
+
+        let mut batch = StagedFileBatch::new();
+        let bytes = batch.stage_with(path.clone(), cancel, write_payload)?;
+        let Some(staged_path) = batch.files().first().map(|f| f.staged_path.clone()) else {
+            return Err(format!("write `{}`: staged file missing", path.display()));
+        };
+        let _commit = acquire_commit(cancel)?;
+        let mut candidate = path.clone();
+        for i in 1..=10_000 {
+            if !candidate_exists(&candidate) {
+                match claim_staged_file(&staged_path, &candidate) {
+                    Ok(()) => {
+                        sync_parent_dir(&candidate);
+                        // Drop `batch` uncommitted so it unlinks the temporary `staged_path` while
+                        // leaving the hard-linked/copied `candidate` intact.
+                        return Ok((candidate, bytes));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("write `{}`: {e}", candidate.display())),
+                }
+            }
+            candidate = path.with_file_name(format!("{stem}-{key}-{i}.{ext}"));
+        }
+        Err(format!("No unused export name for `{}`", path.display()))
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = path;
-}
-
-/// The folder a file sits in: `.` for a bare file name.
-fn folder_of(path: &Path) -> PathBuf {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    {
+        let mut buf = Vec::new();
+        write_payload(&mut buf)?;
+        let _commit = acquire_commit(cancel)?;
+        if let Some(path) = explicit {
+            ensure_parent_dir(path)?;
+            safe_write::write_atomic(path, &buf, false).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+            return Ok((path.to_owned(), buf.len()));
+        }
+        let path = default_export_path(cache_dir, study_id, extension)?;
+        ensure_parent_dir(&path)?;
+        let stem = sanitize_file_stem(study_id);
+        let key: String = sanitize_file_stem(solve_hash).chars().take(12).collect();
+        let ext = sanitize_file_stem(extension);
+        let mut candidate = path.clone();
+        for i in 1..=10_000 {
+            if !candidate_exists(&candidate) {
+                match safe_write::create_atomic(&candidate, &buf) {
+                    Ok(()) => return Ok((candidate, buf.len())),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("write `{}`: {e}", candidate.display())),
+                }
+            }
+            candidate = path.with_file_name(format!("{stem}-{key}-{i}.{ext}"));
+        }
+        Err(format!("No unused export name for `{}`", path.display()))
+    }
 }
 
 /// A published frame series: the `.pvd` collection, how many frame files it lists, and the bytes
@@ -111,21 +573,8 @@ pub struct PublishedSeries {
 /// Publish a frame series: one `.vtu` per entry of `frames` beside a ParaView `.pvd` collection
 /// that names each at its `timesteps` entry.
 ///
-/// Without `explicit`, the series takes the first stem of the exports folder whose collection
-/// (`<stem>.pvd`) and frame names (`<stem>_0000.vtu`, …) are all free: a single export of a study
-/// named `<stem>_0000` takes `<stem>_0000.vtu`, so this series moves on to `<stem>-<solve>-1`. Every
-/// file is claimed exclusively, so a concurrent writer is never overwritten, and a failed series
-/// removes what it claimed.
-///
-/// With `explicit`, the path names the collection and must be a `.pvd` file name: a missing
-/// extension gets `.pvd`, any other extension, a folder or a missing file name is refused before
-/// anything is written. Its frames sit beside it and replace earlier files of the same names (as an
-/// explicit single file does). Every file is first written in full under a hidden temporary name
-/// and checked; only then are they moved into place, frames first and the collection last, with
-/// the earlier collection set aside meanwhile so no collection points at a half-replaced series. A
-/// failed explicit series removes only the files it wrote and puts the earlier series back, so an
-/// earlier collection and its frames stay readable. Frame files of an earlier, longer series
-/// beyond this one's count are not listed by the new collection and stay.
+/// Prefer [`publish_series_streamed`] for large animations so expanded ASCII frames are streamed
+/// one at a time directly to disk rather than held simultaneously in memory.
 ///
 /// # Errors
 /// The frame and timestep counts differ, the explicit path is not a `.pvd` file name, a name is
@@ -138,12 +587,57 @@ pub fn publish_series(
     frames: &[String],
     timesteps: &[f64],
 ) -> Result<PublishedSeries, String> {
-    if frames.len() != timesteps.len() {
-        return Err(format!("{} frames for {} timesteps", frames.len(), timesteps.len()));
+    publish_series_with_cancel(cache_dir, explicit, study_id, solve_hash, frames, timesteps, None)
+}
+
+/// [`publish_series`] with synchronized cancellation and commit gating (E2).
+///
+/// # Errors
+/// Cancelled before commit, count mismatch, invalid path, or write failure.
+pub fn publish_series_with_cancel(
+    cache_dir: Option<&str>,
+    explicit: Option<&Path>,
+    study_id: &str,
+    solve_hash: &str,
+    frames: &[String],
+    timesteps: &[f64],
+    cancel: Option<&CancelHandle>,
+) -> Result<PublishedSeries, String> {
+    publish_series_streamed(cache_dir, explicit, study_id, solve_hash, frames.len(), timesteps, cancel, |k, w| {
+        let text = frames.get(k).ok_or_else(|| format!("missing frame {k} of {}", frames.len()))?;
+        write_chunks_cancel(w, text.as_bytes(), cancel)
+    })
+}
+
+/// Stream-publish a frame series one frame at a time directly into staged temporary files on disk
+/// (`BufWriter<File>` on native targets; single reusable buffer to VFS on `wasm32`), keeping only
+/// staged paths, target paths, and byte lengths in memory (G1) and synchronizing cancellation with
+/// final atomic publication (E2).
+///
+/// `write_frame(frame_idx, writer)` is called once per frame in `0..frame_count`, writing that
+/// single frame's `.vtu` bytes directly into `writer`.
+///
+/// # Errors
+/// `frame_count != timesteps.len()`, cancelled before commit, invalid explicit `.pvd` path, a
+/// frame callback error, or a filesystem write/rename error (with rollback of staged/earlier files).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_series_streamed(
+    cache_dir: Option<&str>,
+    explicit: Option<&Path>,
+    study_id: &str,
+    solve_hash: &str,
+    frame_count: usize,
+    timesteps: &[f64],
+    cancel: Option<&CancelHandle>,
+    write_frame: impl FnMut(usize, &mut dyn std::io::Write) -> Result<(), String>,
+) -> Result<PublishedSeries, String> {
+    if frame_count != timesteps.len() {
+        return Err(format!("{frame_count} frames for {} timesteps", timesteps.len()));
     }
+    check_cancelled(cancel)?;
     match explicit {
-        Some(path) => publish_explicit_series(collection_path(path)?, frames, timesteps),
-        None => publish_default_series(cache_dir, study_id, solve_hash, frames, timesteps),
+        Some(path) => publish_explicit_series_streamed(collection_path(path)?, frame_count, timesteps, cancel, write_frame),
+        None => publish_default_series_streamed(cache_dir, study_id, solve_hash, frame_count, timesteps, cancel, write_frame),
     }
 }
 
@@ -169,213 +663,210 @@ fn collection_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// The explicit series: checks first, then [`replace_series`] stages every file and moves the
-/// whole series into place, collection last.
-fn publish_explicit_series(pvd: PathBuf, frames: &[String], timesteps: &[f64]) -> Result<PublishedSeries, String> {
+/// The explicit series: validate destination paths first, stream each frame directly into a staged
+/// temporary file (one frame in flight at a time), write the `.pvd` collection into a staged file
+/// last, then atomically commit the batch with rollback and cancellation gating.
+fn publish_explicit_series_streamed(
+    pvd: PathBuf,
+    frame_count: usize,
+    timesteps: &[f64],
+    cancel: Option<&CancelHandle>,
+    mut write_frame: impl FnMut(usize, &mut dyn std::io::Write) -> Result<(), String>,
+) -> Result<PublishedSeries, String> {
     let stem =
         pvd.file_stem().map(|s| s.to_string_lossy().into_owned()).ok_or_else(|| format!("export name `{}` has no file name", pvd.display()))?;
     let dir = folder_of(&pvd);
-    let names: Vec<String> = (0..frames.len()).map(|k| format!("{stem}_{k:04}.vtu")).collect();
+    let names: Vec<String> = (0..frame_count).map(|k| format!("{stem}_{k:04}.vtu")).collect();
     let paths: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
     if let Some(folder) = paths.iter().chain(std::iter::once(&pvd)).find(|p| is_folder(p)) {
         return Err(format!("`{}` is a folder, so the series cannot write a file there", folder.display()));
     }
     let collection = crate::export_vtu::pvd_collection_string(&names, timesteps)?;
     ensure_parent_dir(&pvd)?;
-    let mut files: Vec<(&Path, &[u8])> = paths.iter().map(PathBuf::as_path).zip(frames.iter().map(String::as_bytes)).collect();
-    files.push((pvd.as_path(), collection.as_bytes()));
+
     #[cfg(not(target_arch = "wasm32"))]
-    let bytes = replace_series(&files, &mut |path, bytes| safe_write::create_atomic(path, bytes), &mut |from, to| std::fs::rename(from, to))?;
-    // The browser keeps files in memory and hands every name written to the page: no staged
-    // names there, each file is written in place, the collection last.
+    let bytes = {
+        let mut batch = StagedFileBatch::new();
+        for (k, path) in paths.into_iter().enumerate() {
+            batch.stage_with(path, cancel, |w| write_frame(k, w))?;
+        }
+        batch.stage_bytes(pvd.clone(), collection.as_bytes(), cancel)?;
+        batch.commit_series_replace(cancel)?
+    };
+
+    // The browser keeps files in memory and hands every name written to the page: reuse a single
+    // byte buffer across frames so only one frame is held in memory at a time, writing frames first
+    // and the collection last.
     #[cfg(target_arch = "wasm32")]
     let bytes = {
-        let mut total = 0;
-        for &(path, bytes) in &files {
-            publish(None, Some(path), "", "", "", bytes)?;
-            total += bytes.len();
+        let _commit = acquire_commit(cancel)?;
+        let mut buf = Vec::new();
+        let mut total = 0usize;
+        for (k, path) in paths.iter().enumerate() {
+            buf.clear();
+            write_frame(k, &mut buf)?;
+            safe_write::write_atomic(path, &buf, false).map_err(|e| format!("write `{}`: {e}", path.display()))?;
+            total = total.saturating_add(buf.len());
         }
-        total
+        safe_write::write_atomic(&pvd, collection.as_bytes(), false).map_err(|e| format!("write `{}`: {e}", pvd.display()))?;
+        total.saturating_add(collection.len())
     };
-    Ok(PublishedSeries { pvd, frames: frames.len(), bytes })
+    Ok(PublishedSeries { pvd, frames: frame_count, bytes })
 }
 
-/// A hidden name beside `path` for a staged (`stage`) or set-aside (`prev`) copy, unique to this
-/// call so concurrent exports never share one.
-#[cfg(not(target_arch = "wasm32"))]
-fn side_name(path: &Path, role: &str, call: u64) -> PathBuf {
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.{role}-{}-{call}", std::process::id()))
-}
-
-/// Replace the files `files` (each final path with its bytes; the collection last) as one series:
-/// 1. write every file under a staged name and check its length, so a write that fails or comes
-///    up short changes nothing at the final names;
-/// 2. set the earlier file at the last name (the collection) aside, so no collection lists a
-///    half-replaced series;
-/// 3. move each staged file to its final name in order, setting aside any earlier file there.
-///
-/// A failure at any step removes the staged and moved files this call wrote and moves every
-/// set-aside file back, so the earlier series is left as it was. On success the set-aside copies
-/// are removed. `stage` and `rename` do the file work (tests inject failures through them).
-/// Replacements run one at a time in this process (exports run as background jobs, and two to one
-/// path must not interleave their moves). Returns the bytes written.
-#[cfg(not(target_arch = "wasm32"))]
-fn replace_series(
-    files: &[(&Path, &[u8])],
-    stage: &mut dyn FnMut(&Path, &[u8]) -> std::io::Result<()>,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<usize, String> {
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let Some(&(collection, _)) = files.last() else {
-        return Ok(0);
-    };
-
-    // 1. Stage and check every file.
-    let mut staged: Vec<PathBuf> = Vec::with_capacity(files.len());
-    for &(path, bytes) in files {
-        let tmp = side_name(path, "stage", call);
-        let written = stage(&tmp, bytes).and_then(|()| {
-            let len = std::fs::metadata(&tmp)?.len();
-            if len == bytes.len() as u64 { Ok(()) } else { Err(std::io::Error::other(format!("only {len} of {} bytes were written", bytes.len()))) }
-        });
-        if let Err(e) = written {
-            discard(&tmp);
-            staged.iter().for_each(|p| discard(p));
-            return Err(format!("write `{}`: {e}", path.display()));
-        }
-        staged.push(tmp);
-    }
-
-    // 2. and 3. Move the series into place; remember what to undo.
-    let mut placed: Vec<&Path> = Vec::with_capacity(files.len());
-    let mut set_aside: Vec<(PathBuf, &Path)> = Vec::new();
-    let collection_prev = side_name(collection, "prev", call);
-    let mut result = Ok(());
-    if candidate_exists(collection) {
-        match rename(collection, &collection_prev) {
-            Ok(()) => set_aside.push((collection_prev, collection)),
-            Err(e) => result = Err(format!("set the earlier `{}` aside: {e}", collection.display())),
-        }
-    }
-    if result.is_ok() {
-        for (&(path, _), tmp) in files.iter().zip(&staged) {
-            if path != collection && candidate_exists(path) {
-                let prev = side_name(path, "prev", call);
-                if let Err(e) = rename(path, &prev) {
-                    result = Err(format!("set the earlier `{}` aside: {e}", path.display()));
-                    break;
-                }
-                set_aside.push((prev, path));
-            }
-            if let Err(e) = rename(tmp, path) {
-                result = Err(format!("write `{}`: {e}", path.display()));
-                break;
-            }
-            placed.push(path);
-        }
-    }
-    match result {
-        Ok(()) => {
-            for (prev, _) in &set_aside {
-                discard(prev);
-            }
-            Ok(files.iter().map(|(_, b)| b.len()).sum())
-        }
-        Err(why) => {
-            for path in placed.iter().rev() {
-                discard(path);
-            }
-            let mut unrestored = Vec::new();
-            for (prev, path) in set_aside.iter().rev() {
-                if let Err(e) = rename(prev, path) {
-                    unrestored.push(format!("the earlier `{}` is kept as `{}` ({e})", path.display(), prev.display()));
-                }
-            }
-            staged.iter().for_each(|p| discard(p));
-            if unrestored.is_empty() { Err(why) } else { Err(format!("{why}; {}", unrestored.join("; "))) }
-        }
-    }
-}
-
-/// The default series: the first stem whose collection and frame names are all free, each claimed
-/// exclusively. A name taken between the check and the claim moves the series on to the next stem.
-fn publish_default_series(
+/// The default series: stream each frame once into a staged temporary file on disk, acquire the
+/// commit gate, then claim the first stem whose collection and frame names are all free exclusively
+/// via atomic hard-link (or exclusive copy fallback), writing `.pvd` last.
+fn publish_default_series_streamed(
     cache_dir: Option<&str>,
     study_id: &str,
     solve_hash: &str,
-    frames: &[String],
+    frame_count: usize,
     timesteps: &[f64],
+    cancel: Option<&CancelHandle>,
+    mut write_frame: impl FnMut(usize, &mut dyn std::io::Write) -> Result<(), String>,
 ) -> Result<PublishedSeries, String> {
     let first = default_export_path(cache_dir, study_id, "pvd")?;
     ensure_parent_dir(&first)?;
     let dir = folder_of(&first);
     let stem = sanitize_file_stem(study_id);
     let key: String = sanitize_file_stem(solve_hash).chars().take(12).collect();
-    for i in 0..=10_000usize {
-        let base = if i == 0 { stem.clone() } else { format!("{stem}-{key}-{i}") };
-        let pvd = dir.join(format!("{base}.pvd"));
-        let names: Vec<String> = (0..frames.len()).map(|k| format!("{base}_{k:04}.vtu")).collect();
-        if candidate_exists(&pvd) || names.iter().any(|n| candidate_exists(&dir.join(n))) {
-            continue;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Stream every frame once into staged temp files in `<cache>/exports`. Frame bytes do not
+        // depend on the final stem, so an AlreadyExists collision retries cheaply without re-rendering.
+        let mut batch = StagedFileBatch::new();
+        for k in 0..frame_count {
+            let placeholder = dir.join(format!("{stem}_{k:04}.vtu"));
+            batch.stage_with(placeholder, cancel, |w| write_frame(k, w))?;
         }
-        let collection = crate::export_vtu::pvd_collection_string(&names, timesteps)?;
-        match claim_series(&pvd, &dir, &names, frames, &collection) {
-            Ok(bytes) => return Ok(PublishedSeries { pvd, frames: frames.len(), bytes }),
-            Err(SeriesClaim::Taken) => {}
-            Err(SeriesClaim::Failed(why)) => return Err(why),
+        let frames_bytes = batch.total_bytes();
+        let _commit = acquire_commit(cancel)?;
+
+        for i in 0..=10_000usize {
+            let base = if i == 0 { stem.clone() } else { format!("{stem}-{key}-{i}") };
+            let pvd = dir.join(format!("{base}.pvd"));
+            let names: Vec<String> = (0..frame_count).map(|k| format!("{base}_{k:04}.vtu")).collect();
+            if candidate_exists(&pvd) || names.iter().any(|n| candidate_exists(&dir.join(n))) {
+                continue;
+            }
+            let collection = crate::export_vtu::pvd_collection_string(&names, timesteps)?;
+            match claim_staged_series(&pvd, &dir, &names, batch.files(), &collection) {
+                Ok(collection_bytes) => {
+                    sync_parent_dir(&pvd);
+                    // Drop `batch` uncommitted to unlink temporary `.stage-*` names while leaving
+                    // every hard-linked/copied final frame file intact.
+                    return Ok(PublishedSeries { pvd, frames: frame_count, bytes: frames_bytes.saturating_add(collection_bytes) });
+                }
+                Err(SeriesClaim::Taken) => {}
+                Err(SeriesClaim::Failed(why)) => return Err(why),
+            }
         }
+        Err(format!("No unused export name for `{}`", first.display()))
     }
-    Err(format!("No unused export name for `{}`", first.display()))
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _commit = acquire_commit(cancel)?;
+        for i in 0..=10_000usize {
+            let base = if i == 0 { stem.clone() } else { format!("{stem}-{key}-{i}") };
+            let pvd = dir.join(format!("{base}.pvd"));
+            let names: Vec<String> = (0..frame_count).map(|k| format!("{base}_{k:04}.vtu")).collect();
+            if candidate_exists(&pvd) || names.iter().any(|n| candidate_exists(&dir.join(n))) {
+                continue;
+            }
+            let collection = crate::export_vtu::pvd_collection_string(&names, timesteps)?;
+            let mut buf = Vec::new();
+            let mut total = 0usize;
+            for (k, name) in names.iter().enumerate() {
+                buf.clear();
+                write_frame(k, &mut buf)?;
+                let target = dir.join(name);
+                safe_write::create_atomic(&target, &buf).map_err(|e| format!("write `{}`: {e}", target.display()))?;
+                total = total.saturating_add(buf.len());
+            }
+            safe_write::create_atomic(&pvd, collection.as_bytes()).map_err(|e| format!("write `{}`: {e}", pvd.display()))?;
+            return Ok(PublishedSeries { pvd, frames: frame_count, bytes: total.saturating_add(collection.len()) });
+        }
+        Err(format!("No unused export name for `{}`", first.display()))
+    }
 }
 
 /// Why a default series could not claim its names.
+#[cfg(not(target_arch = "wasm32"))]
 enum SeriesClaim {
     /// A name was taken after the check: the series moves on to another stem.
     Taken,
     Failed(String),
 }
 
-/// Claim every frame, then the collection, exclusively. On any refusal, the names this call
-/// claimed are removed again.
-fn claim_series(pvd: &Path, dir: &Path, names: &[String], frames: &[String], collection: &str) -> Result<usize, SeriesClaim> {
-    let mut claimed = Vec::with_capacity(names.len() + 1);
-    match claim_all(pvd, dir, names, frames, collection, &mut claimed) {
-        Ok(bytes) => Ok(bytes),
-        Err((kind, why)) => {
+/// Claim every staged frame, then the collection, exclusively. On any refusal, the target names
+/// this call claimed are removed again while staged source files remain intact for retry.
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_staged_series(pvd: &Path, dir: &Path, names: &[String], staged: &[StagedFile], collection: &str) -> Result<usize, SeriesClaim> {
+    let mut claimed: Vec<PathBuf> = Vec::with_capacity(names.len() + 1);
+    for (name, file) in names.iter().zip(staged) {
+        let target = dir.join(name);
+        if let Err(e) = claim_staged_file(&file.staged_path, &target) {
             for path in &claimed {
                 discard(path);
             }
-            if kind == std::io::ErrorKind::AlreadyExists { Err(SeriesClaim::Taken) } else { Err(SeriesClaim::Failed(why)) }
+            return if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(SeriesClaim::Taken)
+            } else {
+                Err(SeriesClaim::Failed(format!("write `{}`: {e}", target.display())))
+            };
+        }
+        claimed.push(target);
+    }
+    if let Err(e) = safe_write::create_atomic(pvd, collection.as_bytes()) {
+        for path in &claimed {
+            discard(path);
+        }
+        return if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Err(SeriesClaim::Taken)
+        } else {
+            Err(SeriesClaim::Failed(format!("write `{}`: {e}", pvd.display())))
+        };
+    }
+    Ok(collection.len())
+}
+
+/// Test-only helper exercising failure injection across staging and atomic series replacement.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn replace_series(
+    files: &[(&Path, &[u8])],
+    stage: &mut dyn FnMut(&Path, &[u8]) -> std::io::Result<()>,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<usize, String> {
+    let mut batch = StagedFileBatch::new();
+    for &(path, bytes) in files {
+        let tmp = side_name(path, "stage", batch.call);
+        let written = stage(&tmp, bytes).and_then(|()| {
+            let len = std::fs::metadata(&tmp)?.len();
+            if len == bytes.len() as u64 { Ok(()) } else { Err(std::io::Error::other(format!("only {len} of {} bytes were written", bytes.len()))) }
+        });
+        if let Err(e) = written {
+            discard(&tmp);
+            return Err(format!("write `{}`: {e}", path.display()));
+        }
+        batch.files.push(StagedFile { staged_path: tmp, final_path: path.to_path_buf(), byte_len: bytes.len() });
+    }
+    batch.commit_series_replace_with(None, rename, None)
+}
+
+/// Test-only helper verifying partial default-series rollback when a claim collides.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn claim_series(pvd: &Path, dir: &Path, names: &[String], frames: &[String], collection: &str) -> Result<usize, SeriesClaim> {
+    let mut batch = StagedFileBatch::new();
+    for (name, text) in names.iter().zip(frames) {
+        if let Err(why) = batch.stage_bytes(dir.join(name), text.as_bytes(), None) {
+            return Err(SeriesClaim::Failed(why));
         }
     }
-}
-
-fn claim_all(
-    pvd: &Path,
-    dir: &Path,
-    names: &[String],
-    frames: &[String],
-    collection: &str,
-    claimed: &mut Vec<PathBuf>,
-) -> Result<usize, (std::io::ErrorKind, String)> {
-    let mut total = 0;
-    for (name, text) in names.iter().zip(frames) {
-        claim(&dir.join(name), text.as_bytes(), claimed)?;
-        total += text.len();
-    }
-    claim(pvd, collection.as_bytes(), claimed)?;
-    Ok(total + collection.len())
-}
-
-/// Create `path` with `bytes` only if nothing has that name, and record it as claimed.
-fn claim(path: &Path, bytes: &[u8], claimed: &mut Vec<PathBuf>) -> Result<(), (std::io::ErrorKind, String)> {
-    safe_write::create_atomic(path, bytes).map_err(|e| (e.kind(), format!("write `{}`: {e}", path.display())))?;
-    claimed.push(path.to_owned());
-    Ok(())
+    let frames_bytes = batch.total_bytes();
+    claim_staged_series(pvd, dir, names, batch.files(), collection).map(|c| frames_bytes + c)
 }
 
 #[cfg(test)]
@@ -678,5 +1169,150 @@ mod tests {
         assert_eq!(kept.len(), 1, "{err}");
         assert_eq!(kept[0].1, collection.as_bytes(), "the earlier collection is intact under its kept name");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A write after cancellation fails at once through `write!`/`write_all` instead of being
+    /// retried forever (an `Interrupted` error kind would make `write_all` spin).
+    #[test]
+    fn a_cancelled_writer_fails_write_all_instead_of_spinning() {
+        use std::io::Write as _;
+        let cancel = CancelHandle::new();
+        let mut sink = Vec::new();
+        let mut w = CancelCountingWriter::new(&mut sink, Some(&cancel));
+        assert!(write!(w, "first").is_ok());
+        assert!(cancel.try_cancel());
+        w.since_check = CANCEL_CHECK_INTERVAL;
+        let err = write!(w, "after cancel").expect_err("a cancelled write must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(w.was_cancelled());
+        assert!(w.flush().is_err_and(|e| e.kind() != std::io::ErrorKind::Interrupted));
+    }
+
+    /// E2: barrier-synchronized cancellation during staging (before commit) leaves earlier files
+    /// completely untouched and removes every staged temp file; cancellation once commit enters
+    /// returns `false` and the replacement series lands atomically.
+    #[test]
+    fn staged_series_cancel_before_and_during_commit_is_consistent() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!("fx-publication-e2-series-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pvd = dir.join("anim.pvd");
+        let old: Vec<String> = (0..4).map(|k| format!("<old-frame-{k}/>")).collect();
+        let steps = [0.0, 1.0, 2.0, 3.0];
+        publish_series(None, Some(&pvd), "s", "h", &old, &steps).unwrap();
+        let before = listing(&dir);
+
+        // 1. Cancel midway through frame staging: earlier series untouched, zero temp files left.
+        let cancel_mid = CancelHandle::new();
+        let at_frame2 = Arc::new(Barrier::new(2));
+        let after_cancel = Arc::new(Barrier::new(2));
+        let handle = {
+            let pvd = pvd.clone();
+            let cancel = cancel_mid.clone();
+            let at = Arc::clone(&at_frame2);
+            let cont = Arc::clone(&after_cancel);
+            std::thread::spawn(move || {
+                publish_series_streamed(None, Some(&pvd), "s", "h2", 4, &steps, Some(&cancel), |k, w| {
+                    if k == 2 {
+                        at.wait();
+                        cont.wait();
+                    }
+                    write!(w, "<new-frame-{k}/>").map_err(|e| e.to_string())
+                })
+            })
+        };
+        at_frame2.wait();
+        assert!(cancel_mid.try_cancel(), "cancel before commit must return true");
+        after_cancel.wait();
+        let err = handle.join().unwrap().expect_err("cancelled series must abort");
+        assert_eq!(err, EXPORT_CANCELLED);
+        assert_eq!(listing(&dir), before, "earlier series untouched and zero staged temp files left");
+
+        // 2. Cancel right after entering commit critical section: returns false, series publishes.
+        let cancel_late = CancelHandle::new();
+        let entered_commit = Arc::new(Barrier::new(2));
+        let release_commit = Arc::new(Barrier::new(2));
+        let names: Vec<String> = (0..4).map(|k| format!("anim_{k:04}.vtu")).collect();
+        let new_collection = crate::export_vtu::pvd_collection_string(&names, &steps).unwrap();
+        let handle = {
+            let dir = dir.clone();
+            let pvd = pvd.clone();
+            let names = names.clone();
+            let new_collection = new_collection.clone();
+            let cancel = cancel_late.clone();
+            let entered = Arc::clone(&entered_commit);
+            let release = Arc::clone(&release_commit);
+            std::thread::spawn(move || {
+                let mut batch = StagedFileBatch::new();
+                for (k, name) in names.iter().enumerate() {
+                    batch.stage_bytes(dir.join(name), format!("<committed-frame-{k}/>").as_bytes(), Some(&cancel))?;
+                }
+                batch.stage_bytes(pvd, new_collection.as_bytes(), Some(&cancel))?;
+                batch.commit_series_replace_with(
+                    Some(&cancel),
+                    &mut |from, to| std::fs::rename(from, to),
+                    Some(&mut || {
+                        entered.wait();
+                        release.wait();
+                    }),
+                )
+            })
+        };
+        entered_commit.wait();
+        assert!(!cancel_late.try_cancel(), "cancel once commit begins must return false");
+        release_commit.wait();
+        let written = handle.join().unwrap().expect("committed series must finish");
+        assert!(written > 0);
+        assert_eq!(std::fs::read_to_string(&pvd).unwrap(), new_collection);
+        assert_eq!(std::fs::read_to_string(dir.join("anim_0003.vtu")).unwrap(), "<committed-frame-3/>");
+        let hidden: Vec<_> = listing(&dir).into_iter().filter(|(n, _)| n.starts_with('.')).collect();
+        assert!(hidden.is_empty(), "zero leftover staging/prev files: {hidden:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1: `publish_series_streamed` stages each frame directly onto disk before the next frame is
+    /// even requested, and rolls back cleanly with zero leftover files on mid-series error.
+    #[test]
+    fn streamed_series_stages_one_frame_at_a_time_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir().join(format!("fx-publication-g1-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pvd = dir.join("stream32.pvd");
+        let steps: Vec<f64> = (0..32).map(|k| k as f64 * 0.01).collect();
+
+        // Count staged files on disk as each frame callback runs: frame `k` sees exactly `k`
+        // previously staged files already on disk (plus its own open staged file = `k + 1`).
+        let mut observed_staged = Vec::new();
+        let published = publish_series_streamed(None, Some(&pvd), "s", "h", 32, &steps, None, |k, w| {
+            let staged_now =
+                std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".stage-")).count();
+            observed_staged.push((k, staged_now));
+            write!(w, "<streamed-frame-{k}/>").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(published.frames, 32);
+        assert_eq!(observed_staged.len(), 32);
+        for (k, staged_now) in observed_staged {
+            assert_eq!(staged_now, k + 1, "frame {k} should be streamed directly to disk before frame {}", k + 1);
+        }
+        let hidden: Vec<_> = listing(&dir).into_iter().filter(|(n, _)| n.starts_with('.')).collect();
+        assert!(hidden.is_empty(), "no staged files remain after commit: {hidden:?}");
+        let snapshot_good = listing(&dir);
+
+        // An error on frame 15 rolls back all 15 staged temp files and preserves the earlier series.
+        let err = publish_series_streamed(None, Some(&pvd), "s", "h2", 32, &steps, None, |k, w| {
+            if k == 15 {
+                return Err("synthetic frame error".into());
+            }
+            write!(w, "<broken-frame-{k}/>").map_err(|e| e.to_string())
+        })
+        .expect_err("mid-series failure must fail");
+        assert!(err.contains("synthetic frame error"), "{err}");
+        assert_eq!(listing(&dir), snapshot_good, "rollback preserves earlier 32-frame series and leaves zero temp files");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

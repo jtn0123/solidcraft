@@ -3674,6 +3674,76 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// B1 follow-up: a drop study saved before `velocity_mode` existed solves as it did then (its
+/// start velocity replaces the drop height: a 2 m/s launch, not the fall speed plus 2 m/s), and
+/// the solve says so once. Solving never rewrites the saved study; its next edit stores the
+/// mode and keeps the result.
+#[test]
+fn b1_old_drop_study_without_velocity_mode_solves_as_before_and_warns_once() {
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("b1-old-drop-velocity");
+    let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "DropBlock"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "old-drop",
+            "name": "Old drop",
+            "body": "DropBlock",
+            "analysis": {
+                "kind": "drop_test",
+                "drop_height_m": 0.203943,
+                "initial_velocity_m_s": [0.0, 0.0, -2.0],
+                "floor_offset_m": 0.0001,
+                "floor_friction": 0.0,
+                "duration_s": 0.00025,
+                "frames": 5
+            },
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.01, "quadratic": false, "max_tets": 20000}
+        }),
+    );
+    // Save it as an older version did: no `velocity_mode` in the stored study.
+    let mut raw = s.doc.metadata.get(fx_fea_types::FEA_METADATA_KEY).cloned().unwrap();
+    raw["studies"][0]["analysis"].as_object_mut().unwrap().remove("velocity_mode");
+    let mut old = s.doc.metadata.clone();
+    old.set(solidcraft_doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, raw).unwrap();
+    s.doc_mut().metadata = old;
+    s.mark_saved();
+    let saved = s.doc.metadata.clone();
+
+    let legacy = |res: &Value| -> Vec<String> {
+        res["summary"]["warnings"]
+            .as_array()
+            .map(|ws| ws.iter().filter_map(Value::as_str).filter(|w| w.contains("has no velocity_mode")).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let res = run(&mut s, "sim.solve", json!({"study_id": "old-drop", "worker_bin": wb, "cache_dir": cd}));
+    let launch = res["summary"]["drop_test"]["launch_speed_m_s"].as_f64().unwrap();
+    assert!((launch - 2.0).abs() < 1e-9, "the start velocity replaces the drop height: launch {launch} m/s");
+    let warnings = legacy(&res);
+    assert_eq!(warnings.len(), 1, "{}", res["summary"]["warnings"]);
+    assert!(warnings[0].contains("`old-drop`") && warnings[0].contains("add_to_drop_height"), "{}", warnings[0]);
+    assert_eq!(s.doc.metadata, saved, "solving must not rewrite the saved study");
+    assert!(!s.is_dirty(), "solving an old design must not dirty it");
+    // The cached result reads the same and warns once too.
+    let again = run(&mut s, "sim.solve", json!({"study_id": "old-drop", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(again["cached"], true);
+    assert_eq!(legacy(&again).len(), 1, "{}", again["summary"]["warnings"]);
+
+    // Editing the study stores the mode it ran with: the result stays current, with no warning.
+    let edited = run(&mut s, "sim.study.update", json!({"id": "old-drop", "name": "Old drop (kept)"}));
+    assert_eq!(edited["study"]["analysis"]["velocity_mode"], "replace_drop_height");
+    let after = run(&mut s, "sim.solve", json!({"study_id": "old-drop", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(after["cached"], true, "storing the resolved mode must not make the result stale");
+    assert_eq!(after["staleness"]["solve_hash"], res["staleness"]["solve_hash"]);
+    assert!(legacy(&after).is_empty(), "{}", after["summary"]["warnings"]);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 #[test]
 fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
     let worker_bin = locate_fea_worker();
@@ -3911,4 +3981,601 @@ fn background_command_solve_reports_progress_completes_and_cancels() {
     assert!(after.last().unwrap().get("result").is_none());
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// D1: sequences across studies, edits and restarts, each with paired controls. Every test drives
+// a real `Session` and the real `fea-worker`, and checks the placement, the model settings and the
+// result identity after each transition (A1, A2, A3, A4, B2, E1 of the 2026-12-18 regrade).
+// ---------------------------------------------------------------------------------------------
+
+/// `s.execute` with the error as text (for refusals a sequence expects).
+fn try_run(s: &mut Session, id: &str, p: Value) -> Result<Value, String> {
+    s.execute(id, &p).map_err(|e| e.to_string())
+}
+
+/// A fresh strict session (a new document: a new `uid`, so no in-process solve memory).
+fn strict_session() -> Session {
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    s
+}
+
+/// Study `id` as `sim.study.list` gives it.
+fn listed_study(s: &mut Session, id: &str) -> Value {
+    let listed = run(s, "sim.study.list", json!({}));
+    listed["studies"].as_array().and_then(|all| all.iter().find(|st| st["id"] == id).cloned()).unwrap_or_else(|| panic!("no study `{id}`: {listed}"))
+}
+
+/// The placement single-body study `id` is bound to (`occurrence_path`), if any.
+fn bound_placement(s: &Session, id: &str) -> Option<Vec<u64>> {
+    fx_engine_fea::assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).studies.get(id).map(|b| b.key.occurrence_path.clone())
+}
+
+/// A reply's `param_warnings` as text.
+fn param_warnings(reply: &Value) -> Vec<String> {
+    reply["param_warnings"].as_array().map(|ws| ws.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// How many results a cache holds (one folder each).
+fn cached_results(cache_dir: &std::path::Path) -> usize {
+    std::fs::read_dir(cache_dir.join("results")).map(|d| d.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0)
+}
+
+/// `NumberOfPoints` of a surface VTU.
+fn vtu_point_count(xml: &str) -> usize {
+    let at = xml.find("NumberOfPoints=\"").expect("VTU NumberOfPoints") + "NumberOfPoints=\"".len();
+    let end = at + xml[at..].find('"').expect("NumberOfPoints closing quote");
+    xml[at..end].parse().expect("numeric NumberOfPoints")
+}
+
+fn rel_diff(a: f64, b: f64) -> f64 {
+    (a - b).abs() / a.abs().max(b.abs()).max(f64::MIN_POSITIVE)
+}
+
+/// A1 (identity 3A/3B): a 1 mm aluminium shell on a 10 mm plate, set on the plate's body row of an
+/// assembly, survives `sim.study.update {bodies: []}`: the collapsed study reads exactly like a
+/// hand-built single-body study (material, shell, mesh, supports, loads, geometry and solve hash)
+/// and solves to the same deflection. The bug turned it into a steel block ~2,800x stiffer.
+#[test]
+fn d1_a1_collapsing_an_assembly_keeps_the_retained_shell_and_matches_a_hand_built_single_body() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let alu = json!({"name": "Aluminum 6061", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 95e6});
+    let titanium = json!({"name": "Titanium Ti-6Al-4V", "young_pa": 110e9, "poisson": 0.34, "density_kg_m3": 4430.0, "yield_pa": 880e6});
+    let mesh = json!({"target_size_m": 0.005, "quadratic": true, "max_tets": 15000});
+    let shell = json!({"thickness_m": 0.001, "offset": 0.5, "face_names": ["F1:+z"]});
+    let plate_a = json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "PlateA"});
+    let block_b = json!({"length": 20, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "BlockB"});
+
+    // Control: the hand-built single-body study in its own design and cache.
+    let ref_cache = temp_cache_dir("d1-a1-ref");
+    let mut r = strict_session();
+    run(&mut r, "solid.box", plate_a.clone());
+    run(
+        &mut r,
+        "sim.study.create",
+        json!({
+            "id": "ref_single", "name": "Expected Singleton", "body": "PlateA", "use_cad_material": false,
+            "material": alu, "mesh": mesh, "shell": shell,
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "pressure", "name": "LoadTop", "pressure_pa": 1000.0, "face_names": ["F1:+z"]}]
+        }),
+    );
+    let reference_study = listed_study(&mut r, "ref_single");
+    let reference = run(&mut r, "sim.solve", json!({"study_id": "ref_single", "worker_bin": wb, "cache_dir": ref_cache.to_string_lossy()}));
+    assert_eq!(reference["cached"], false);
+    let ref_u = reference["summary"]["max_displacement_m"].as_f64().unwrap();
+    let ref_vm = reference["summary"]["max_von_mises_pa"].as_f64().unwrap();
+    let ref_force = &reference["summary"]["applied_force_n"];
+    let ref_fz = ref_force[2].as_f64().unwrap();
+    assert!((ref_fz + 1.0).abs() < 1e-3, "1000 Pa on the 100 x 10 mm top is a 1 N resultant: {ref_force}");
+
+    // 3A: a two-body tied assembly; 3B: a one-row `bodies` list. Both collapse with `bodies: []`.
+    let body_a = json!({
+        "key": {"definition": "PlateA", "occurrence_path": []}, "label": "PlateA",
+        "use_cad_material": false, "material": alu, "mesh": mesh, "shell": shell
+    });
+    let body_b = json!({"key": {"definition": "BlockB", "occurrence_path": []}, "label": "BlockB", "use_cad_material": false, "material": titanium});
+    let cases = [
+        (
+            "two-body",
+            true,
+            json!([body_a, body_b]),
+            json!([{"name": "Join", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}]),
+        ),
+        ("one-body", false, json!([body_a]), json!([])),
+    ];
+    for (tag, with_b, bodies, ties) in cases {
+        let cache = temp_cache_dir(&format!("d1-a1-{tag}"));
+        let mut s = strict_session();
+        run(&mut s, "solid.box", plate_a.clone());
+        if with_b {
+            run(&mut s, "solid.box", block_b.clone());
+        }
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "asm", "name": "Assembly Shell Study", "bodies": bodies,
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                "loads": [{"kind": "pressure", "name": "LoadTop", "pressure_pa": 1000.0, "face_refs": [{"body": 0, "face": "F1:+z"}]}],
+                "ties": ties
+            }),
+        );
+        let before = listed_study(&mut s, "asm");
+        assert_eq!(before["bodies"].as_array().map(Vec::len), Some(if with_b { 2 } else { 1 }), "{tag}: {before}");
+
+        let collapsed_reply = run(&mut s, "sim.study.update", json!({"id": "asm", "bodies": []}));
+        let warnings = param_warnings(&collapsed_reply);
+        if with_b {
+            assert!(warnings.iter().any(|w| w.contains("Join")), "{tag}: the dropped tie is named: {warnings:?}");
+        }
+        assert!(
+            !warnings.iter().any(|w| w.to_lowercase().contains("steel")),
+            "{tag}: the retained body keeps its aluminium, no fallback steel: {warnings:?}"
+        );
+
+        // After the collapse the study reads like the hand-built one.
+        let after = listed_study(&mut s, "asm");
+        assert!(after["bodies"].as_array().is_none_or(Vec::is_empty), "{tag}: single-body now: {after}");
+        assert_eq!(after["body"], "PlateA", "{tag}");
+        for field in ["material", "use_cad_material", "shell", "mesh", "constraints", "loads"] {
+            assert_eq!(after[field], reference_study[field], "{tag}: `{field}` differs from the hand-built study");
+        }
+        assert_eq!(after["shell"]["thickness_m"], 0.001, "{tag}: the 1 mm shell is kept");
+        assert_eq!(after["mesh"]["target_size_m"], 0.005, "{tag}: the body's target size is kept");
+        assert_eq!(after["material"]["name"], "Aluminum 6061", "{tag}");
+
+        let solved = run(&mut s, "sim.solve", json!({"study_id": "asm", "worker_bin": wb, "cache_dir": cache.to_string_lossy()}));
+        assert_eq!(solved["cached"], false, "{tag}: solved in its own cache");
+        assert_eq!(solved["staleness"]["geometry_hash"], reference["staleness"]["geometry_hash"], "{tag}");
+        assert_eq!(solved["staleness"]["solve_hash"], reference["staleness"]["solve_hash"], "{tag}: same model, same solve identity");
+        assert_eq!(&solved["summary"]["applied_force_n"], ref_force, "{tag}");
+        let u = solved["summary"]["max_displacement_m"].as_f64().unwrap();
+        let vm = solved["summary"]["max_von_mises_pa"].as_f64().unwrap();
+        eprintln!(
+            "D1/A1 {tag}: collapsed u={:.6} mm vm={:.4} MPa | hand-built u={:.6} mm vm={:.4} MPa",
+            u * 1e3,
+            vm * 1e-6,
+            ref_u * 1e3,
+            ref_vm * 1e-6
+        );
+        assert!(rel_diff(u, ref_u) < 1e-6, "{tag}: deflection {u} vs hand-built {ref_u}");
+        assert!(rel_diff(vm, ref_vm) < 1e-6, "{tag}: stress {vm} vs hand-built {ref_vm}");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+    // The 1 mm shell bends visibly: millimetres, not the solid block's micrometres.
+    assert!(ref_u > 1e-3, "1 mm aluminium shell under 1 N deflects over 1 mm: {ref_u}");
+    let _ = std::fs::remove_dir_all(&ref_cache);
+}
+
+/// A2 (bindings 1a-1d): a single-body study bound to an occurrence that is then deleted must not
+/// move onto the surviving copy (40 mm away) because of `sim.study.update {bodies: []}`. Controls:
+/// no update and a name-only update refuse too; an explicit body selection rebinds and solves.
+#[test]
+fn d1_a2_empty_bodies_update_after_deleting_the_placement_still_refuses_the_copy() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("d1-a2");
+    let cd = cache.to_string_lossy().into_owned();
+
+    // Solve on the original occurrence, then delete it; returns (session, first solve, original, copy).
+    let setup = || -> (Session, Value, u64, u64) {
+        let mut s = strict_session();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}));
+        let original = part["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "name": "one", "id": "one", "body": "Bar",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 15000},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F3:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Force", "face_names": ["F3:+x"], "force_n": [0, 0, 1]}]
+            }),
+        );
+        assert_eq!(bound_placement(&s, "one"), Some(vec![original]), "bound to the original at creation");
+        let first = run(&mut s, "sim.solve", json!({"study_id": "one", "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(bound_placement(&s, "one"), Some(vec![original]));
+        run(&mut s, "selection.delete", json!({"occurrences": [original]}));
+        assert_eq!(bound_placement(&s, "one"), Some(vec![original]), "deleting the placement keeps the binding");
+        (s, first, original, copy)
+    };
+    let refused = |s: &mut Session, original: u64, tag: &str| {
+        let err = try_run(s, "sim.solve", json!({"study_id": "one", "worker_bin": wb, "cache_dir": cd})).expect_err(tag);
+        assert!(err.contains("no longer exists") && err.contains(&format!("instance path {original}")), "{tag}: {err}");
+        assert_eq!(bound_placement(s, "one"), Some(vec![original]), "{tag}: still bound to the deleted placement");
+    };
+
+    // 1a control: no update.
+    let (mut s, first, original, copy) = setup();
+    assert_ne!(original, copy);
+    let first_geom = first["staleness"]["geometry_hash"].as_str().unwrap().to_owned();
+    let first_u = first["summary"]["max_displacement_m"].as_f64().unwrap();
+    refused(&mut s, original, "1a no update");
+
+    // 1b control: a name-only update.
+    let (mut s, ..) = setup();
+    let upd = run(&mut s, "sim.study.update", json!({"id": "one", "name": "one"}));
+    assert_eq!(bound_placement(&s, "one"), Some(vec![original]), "1b: {upd}");
+    refused(&mut s, original, "1b name-only update");
+
+    // 1c (the A2 bug): `bodies: []` on an already single-body study keeps the binding and refuses.
+    let (mut s, ..) = setup();
+    let upd = run(&mut s, "sim.study.update", json!({"id": "one", "bodies": []}));
+    assert_eq!(bound_placement(&s, "one"), Some(vec![original]), "1c: an empty list is not a new selection: {upd}");
+    let study = listed_study(&mut s, "one");
+    assert_eq!(study["body"], "Bar");
+    assert!(study["bodies"].as_array().is_none_or(Vec::is_empty));
+    refused(&mut s, original, "1c empty bodies update");
+    // Repeating the empty update changes nothing either.
+    run(&mut s, "sim.study.update", json!({"id": "one", "bodies": []}));
+    refused(&mut s, original, "1c repeated empty bodies update");
+
+    // 1d control: an explicit selection rebinds to the copy and solves it (a different placement).
+    let (mut s, ..) = setup();
+    run(&mut s, "sim.study.update", json!({"id": "one", "body": "Bar"}));
+    assert_eq!(bound_placement(&s, "one"), Some(vec![copy]), "1d: explicitly reselected the copy");
+    let moved = run(&mut s, "sim.solve", json!({"study_id": "one", "worker_bin": wb, "cache_dir": cd}));
+    let moved_geom = moved["staleness"]["geometry_hash"].as_str().unwrap();
+    assert_ne!(moved_geom, first_geom, "the copy sits 40 mm away: other geometry");
+    let moved_u = moved["summary"]["max_displacement_m"].as_f64().unwrap();
+    eprintln!("D1/A2: original geom {first_geom:.12} u={:.6e} m; reselected copy geom {moved_geom:.12} u={moved_u:.6e} m", first_u);
+    assert!(rel_diff(moved_u, first_u) < 0.02, "the same bar under the same load: {moved_u} vs {first_u}");
+    assert_eq!(moved["summary"]["applied_force_n"][2].as_f64().map(|f| (f - 1.0).abs() < 1e-9), Some(true));
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// A3 (identity exp1/exp2): a curved shaft solved at relative tolerance 0.01 is found again after
+/// a restart when exported without a `solve_hash`, even after (a) another study reused the same
+/// cached result or (b) another design reused its study id with another tolerance. Control: naming
+/// the solve gives the same export. The bug re-solved at 0.002 (4,081 nodes instead of 1,468).
+#[test]
+fn d1_a3_curved_tolerance_survives_shared_results_shared_study_ids_and_restarts() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let shaft = |radius: f64, study_id: &str| -> Session {
+        let mut s = strict_session();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 30.0, "body_name": "Bar"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "name": study_id, "id": study_id, "body": "Bar",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 15000},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:top"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Force", "face_names": ["F1:bottom"], "force_n": [0, 0, -1000]}]
+            }),
+        );
+        s
+    };
+    let solve = |s: &mut Session, id: &str, cd: &str, tol: Option<f64>| -> Value {
+        let mut p = json!({"study_id": id, "worker_bin": wb, "cache_dir": cd});
+        if let Some(rel) = tol {
+            p["tolerance_relative"] = json!(rel);
+        }
+        run(s, "sim.solve", p)
+    };
+    // Export in a fresh session (a restart); returns (reply, VTU points, VTU peak averaged stress).
+    let export_after_restart = |radius: f64, id: &str, cache: &std::path::Path, solve_hash: Option<&str>| -> (Value, usize, f64) {
+        let mut s = shaft(radius, id);
+        let out = cache.join(format!("{id}-{}.vtu", solve_hash.map_or("default", |_| "named")));
+        let mut p = json!({"study_id": id, "out_path": out.to_string_lossy(), "worker_bin": wb, "cache_dir": cache.to_string_lossy()});
+        if let Some(h) = solve_hash {
+            p["solve_hash"] = json!(h);
+        }
+        let reply = run(&mut s, "sim.export.vtu", p);
+        let xml = std::fs::read_to_string(&out).unwrap();
+        let vm = vtu_data_array_f64(&xml, "von_mises_avg_pa").into_iter().fold(0.0, f64::max);
+        (reply, vtu_point_count(&xml), vm)
+    };
+
+    // (a) exp1: shaft_a solved at 0.01; shaft_b (another design file, same part) reuses that result.
+    let cache = temp_cache_dir("d1-a3-cross-study");
+    let cd = cache.to_string_lossy().into_owned();
+    let a = solve(&mut shaft(10.0, "shaft_a"), "shaft_a", &cd, Some(0.01));
+    assert_eq!(a["cached"], false);
+    let hash_a = a["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+    let nodes_a = a["summary"]["node_count"].as_u64().unwrap();
+    let vm_a = a["summary"]["max_von_mises_pa"].as_f64().unwrap();
+    let b = solve(&mut shaft(10.0, "shaft_b"), "shaft_b", &cd, Some(0.01));
+    assert_eq!(b["cached"], true, "shaft_b reuses shaft_a's result");
+    assert_eq!(b["staleness"]["solve_hash"].as_str(), Some(hash_a.as_str()));
+    assert_eq!(cached_results(&cache), 1);
+
+    let (unnamed, unnamed_points, unnamed_vm) = export_after_restart(10.0, "shaft_a", &cache, None);
+    let (named, named_points, named_vm) = export_after_restart(10.0, "shaft_a", &cache, Some(&hash_a));
+    eprintln!(
+        "D1/A3 exp1: solve nodes={nodes_a} vm={:.4} MPa; export after restart unnamed points={unnamed_points} vm={:.4} MPa, named points={named_points} vm={:.4} MPa",
+        vm_a * 1e-6,
+        unnamed_vm * 1e-6,
+        named_vm * 1e-6
+    );
+    assert_eq!(unnamed["solve_hash"].as_str(), Some(hash_a.as_str()), "the restart finds shaft_a's 0.01 solve: {unnamed}");
+    assert_ne!(unnamed["fresh_solve"], true, "{unnamed}");
+    assert!(param_warnings(&unnamed).is_empty(), "{unnamed}");
+    assert_eq!(named["solve_hash"].as_str(), Some(hash_a.as_str()));
+    assert_eq!((unnamed_points, unnamed_vm.to_bits()), (named_points, named_vm.to_bits()), "the unnamed export is the named solve");
+    assert!(rel_diff(unnamed_vm, vm_a) < 1e-6, "export peak {unnamed_vm} vs solve peak {vm_a}");
+    // shaft_b, after the restart too, still reads the shared result.
+    let (b_export, ..) = export_after_restart(10.0, "shaft_b", &cache, None);
+    assert_eq!(b_export["solve_hash"].as_str(), Some(hash_a.as_str()));
+    assert_eq!(cached_results(&cache), 1, "no export solved again");
+    let _ = std::fs::remove_dir_all(&cache);
+
+    // (b) exp2: two designs share the study id `shaft`; the second solves at the default tolerance
+    // or at a non-default 0.02. After a restart each design reads its own solve.
+    for second_tol in [None, Some(0.02)] {
+        let tag = second_tol.map_or("default".to_owned(), |t| format!("{t}"));
+        let cache = temp_cache_dir(&format!("d1-a3-same-id-{tag}"));
+        let cd = cache.to_string_lossy().into_owned();
+        let d1 = solve(&mut shaft(10.0, "shaft"), "shaft", &cd, Some(0.01));
+        let d2 = solve(&mut shaft(14.0, "shaft"), "shaft", &cd, second_tol);
+        let (h1, h2) = (d1["staleness"]["solve_hash"].as_str().unwrap().to_owned(), d2["staleness"]["solve_hash"].as_str().unwrap().to_owned());
+        assert_ne!(h1, h2);
+        assert_eq!(cached_results(&cache), 2);
+
+        let (d1_unnamed, d1_points, d1_vm) = export_after_restart(10.0, "shaft", &cache, None);
+        let (_, d1_named_points, d1_named_vm) = export_after_restart(10.0, "shaft", &cache, Some(&h1));
+        let (d2_unnamed, ..) = export_after_restart(14.0, "shaft", &cache, None);
+        eprintln!(
+            "D1/A3 exp2 ({tag}): D1 solve nodes={} vm={:.4} MPa; D1 export unnamed points={d1_points} vm={:.4} MPa (named {d1_named_points}, {:.4} MPa)",
+            d1["summary"]["node_count"],
+            d1["summary"]["max_von_mises_pa"].as_f64().unwrap() * 1e-6,
+            d1_vm * 1e-6,
+            d1_named_vm * 1e-6
+        );
+        assert_eq!(d1_unnamed["solve_hash"].as_str(), Some(h1.as_str()), "{tag}: design 1 reads its 0.01 solve: {d1_unnamed}");
+        assert_ne!(d1_unnamed["fresh_solve"], true, "{tag}");
+        assert_eq!((d1_points, d1_vm.to_bits()), (d1_named_points, d1_named_vm.to_bits()), "{tag}");
+        assert_eq!(d2_unnamed["solve_hash"].as_str(), Some(h2.as_str()), "{tag}: design 2 reads its own solve: {d2_unnamed}");
+        assert_ne!(d2_unnamed["fresh_solve"], true, "{tag}");
+        assert_eq!(cached_results(&cache), 2, "{tag}: no export solved again");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+}
+
+/// A4 (bindings 2a-2d): removing one of two bodies that share one 100 N force keeps 100 N on the
+/// survivor (the stored convention) but says so, naming the removed face and the remaining force;
+/// the survivor then deflects twice as far. Control: separate 50 N loads drop the removed one.
+#[test]
+fn d1_a4_removing_part_of_a_shared_load_warns_and_the_survivor_carries_the_stated_force() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("d1-a4");
+    let cd = cache.to_string_lossy().into_owned();
+    let bar_a = json!({"key": {"definition": "BarA", "occurrence_path": []}, "label": "BarA"});
+    let bar_b = json!({"key": {"definition": "BarB", "occurrence_path": []}, "label": "BarB"});
+    let shared = json!([{"kind": "force_on_faces", "name": "SharedForce", "face_refs": [{"body": 0, "face": "F1:+x"}, {"body": 1, "face": "F2:+x"}], "force_n": [0.0, 0.0, 100.0]}]);
+    let separate = json!([
+        {"kind": "force_on_faces", "name": "ForceA", "face_refs": [{"body": 0, "face": "F1:+x"}], "force_n": [0.0, 0.0, 50.0]},
+        {"kind": "force_on_faces", "name": "ForceB", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0.0, 0.0, 50.0]}
+    ]);
+    let mut results = Vec::new();
+    for (tag, loads) in [("shared", shared), ("separate", separate)] {
+        let mut s = strict_session();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BarA"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "BarB"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "mb", "name": "mb", "bodies": [bar_a, bar_b],
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 15000},
+                "constraints": [
+                    {"kind": "fixed", "name": "ClampA", "face_refs": [{"body": 0, "face": "F1:-x"}]},
+                    {"kind": "fixed", "name": "ClampB", "face_refs": [{"body": 1, "face": "F2:-x"}]}
+                ],
+                "loads": loads
+            }),
+        );
+        let both = run(&mut s, "sim.solve", json!({"study_id": "mb", "worker_bin": wb, "cache_dir": cd}));
+        let upd = run(&mut s, "sim.study.update", json!({"id": "mb", "bodies": [bar_a]}));
+        let warnings = param_warnings(&upd);
+        let after = listed_study(&mut s, "mb");
+        let one = run(&mut s, "sim.solve", json!({"study_id": "mb", "worker_bin": wb, "cache_dir": cd}));
+        let (u_both, u_one) = (both["summary"]["max_displacement_m"].as_f64().unwrap(), one["summary"]["max_displacement_m"].as_f64().unwrap());
+        let fz_one = one["summary"]["applied_force_n"][2].as_f64().unwrap();
+        eprintln!("D1/A4 {tag}: both bodies u={:.5} mm; BarA alone u={:.5} mm, Fz={fz_one:.3} N; warnings {warnings:?}", u_both * 1e3, u_one * 1e3);
+        assert_ne!(both["staleness"]["geometry_hash"], one["staleness"]["geometry_hash"], "{tag}: BarB left the model");
+        assert!(warnings.iter().any(|w| w.contains("ClampB")), "{tag}: the dropped support is named: {warnings:?}");
+        results.push((tag, warnings, after, u_both, u_one, fz_one));
+    }
+    let (_, shared_w, shared_after, shared_both, shared_one, shared_fz) = &results[0];
+    assert!(
+        shared_w
+            .iter()
+            .any(|w| w.contains("SharedForce") && w.contains("BarB :: F2:+x") && w.contains("(0, 0, 100) N") && w.contains("BarA :: F1:+x")),
+        "partial removal names the removed face and the force left on the survivor: {shared_w:?}"
+    );
+    assert_eq!(shared_after["loads"][0]["force_n"], json!([0.0, 0.0, 100.0]), "the total-force convention is kept");
+    assert!((shared_fz - 100.0).abs() < 1e-6);
+    assert!(rel_diff(shared_one / shared_both, 2.0) < 0.01, "the survivor now carries twice its share: {shared_one} vs {shared_both}");
+
+    let (_, sep_w, sep_after, sep_both, sep_one, sep_fz) = &results[1];
+    assert!(sep_w.iter().any(|w| w.contains("ForceB")), "the removed load is named: {sep_w:?}");
+    assert!(!sep_w.iter().any(|w| w.contains("ForceA")), "the kept load is untouched: {sep_w:?}");
+    assert_eq!(sep_after["loads"].as_array().map(Vec::len), Some(1));
+    assert!((sep_fz - 50.0).abs() < 1e-6);
+    assert!(rel_diff(*sep_one, *sep_both) < 0.01, "control: the survivor keeps its own 50 N: {sep_one} vs {sep_both}");
+    assert!(rel_diff(*shared_both, *sep_both) < 0.01, "both models agree before the removal");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// B2 (bindings 3a-3e): a two-stage (preload) schedule naming `Bolt` must refer to exactly one
+/// mechanical load. Controls: distinct names preload only the bolt (small stress at the half step)
+/// and preloading both explicitly gives the full stress there; duplicate names, and a heat load
+/// sharing the name in either order, are refused at create and at update.
+#[test]
+fn d1_b2_duplicate_preload_names_are_refused_while_distinct_names_stage_the_load() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("d1-b2");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let mech = |name: &str, f: [f64; 3]| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": f});
+    let heat = |name: &str| json!({"kind": "heat_flux", "name": name, "face_names": ["F1:+x"], "flux_w_m2": 1000.0});
+    let nl = |preloads: Value| json!({"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.5, "max_increments": 20, "preload_loads": preloads});
+    let create = |s: &mut Session, id: &str, loads: Value, preloads: Value| {
+        try_run(
+            s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": "Bar",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.005, "quadratic": true, "max_tets": 15000},
+                "analysis": nl(preloads),
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                "loads": loads
+            }),
+        )
+    };
+    let half_step_vm = |reply: &Value| -> f64 {
+        let history = reply["summary"]["nonlinear"]["history"].as_array().unwrap_or_else(|| panic!("nonlinear history: {reply}"));
+        let half = history.iter().find(|h| h["load_factor"].as_f64().is_some_and(|f| (f - 0.5).abs() < 1e-9)).expect("a step at load factor 0.5");
+        half["max_von_mises_pa"].as_f64().unwrap()
+    };
+
+    // 3a control: distinct names, only `Bolt` preloaded.
+    create(&mut s, "staged", json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0])]), json!(["Bolt"])).unwrap();
+    let staged = run(&mut s, "sim.solve", json!({"study_id": "staged", "worker_bin": wb, "cache_dir": cd}));
+    // 3b control: both preloaded explicitly.
+    create(&mut s, "both", json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0])]), json!(["Bolt", "Service"])).unwrap();
+    let both = run(&mut s, "sim.solve", json!({"study_id": "both", "worker_bin": wb, "cache_dir": cd}));
+    let (vm_staged, vm_both) = (half_step_vm(&staged), half_step_vm(&both));
+    eprintln!("D1/B2: half-step peak stress: bolt preloaded alone {:.3} MPa, both preloaded {:.3} MPa", vm_staged * 1e-6, vm_both * 1e-6);
+    assert!(vm_both > 10.0 * vm_staged, "staging only the bolt leaves the transverse load for stage two: {vm_staged} vs {vm_both}");
+    let final_staged = staged["summary"]["max_von_mises_pa"].as_f64().unwrap();
+    assert!(rel_diff(final_staged, both["summary"]["max_von_mises_pa"].as_f64().unwrap()) < 1e-6, "the elastic end state agrees");
+
+    // 3c: two mechanical loads named `Bolt` -> refused; 3d/3e: a heat load named `Bolt`, either order.
+    let dup = json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Bolt", [0.0, 0.0, 50.0])]);
+    let err = create(&mut s, "dup", dup.clone(), json!(["Bolt"])).unwrap_err();
+    assert!(err.contains("matches 2 loads") && err.contains("unique"), "{err}");
+    for (tag, loads) in [
+        ("mechanical then heat", json!([mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0]), heat("Bolt")])),
+        ("heat then mechanical", json!([heat("Bolt"), mech("Bolt", [100.0, 0.0, 0.0]), mech("Service", [0.0, 0.0, 50.0])])),
+    ] {
+        let err = create(&mut s, "dup-heat", loads, json!(["Bolt"])).unwrap_err();
+        assert!(err.contains("matches 2 loads"), "{tag}: {err}");
+    }
+    let listed = run(&mut s, "sim.study.list", json!({}));
+    let ids: Vec<&str> = listed["studies"].as_array().unwrap().iter().filter_map(|st| st["id"].as_str()).collect();
+    assert_eq!(ids, ["staged", "both"], "refused studies are not stored");
+
+    // Editing the valid staged study into duplicate names is refused and leaves it as it was.
+    let before = listed_study(&mut s, "staged");
+    let err = try_run(&mut s, "sim.study.update", json!({"id": "staged", "loads": dup})).unwrap_err();
+    assert!(err.contains("matches 2 loads"), "{err}");
+    assert_eq!(listed_study(&mut s, "staged"), before);
+    let again = run(&mut s, "sim.solve", json!({"study_id": "staged", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(again["cached"], true, "the unchanged study reads its earlier solve");
+    assert_eq!(again["staleness"]["solve_hash"], staged["staleness"]["solve_hash"]);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// E1 (export repro2): after a cached assembly solve, renaming the component (`Part` -> `Widget`)
+/// must refresh every qualified name the cache hit reports and exports (body summaries, the stress
+/// jump faces and warnings, the surface VTU, the report), and a face-scoped convergence check by
+/// the new name must track that face, not fall back to the global peak. Control: the same renamed
+/// design solved in a fresh cache.
+#[test]
+fn d1_e1_component_rename_after_a_cached_assembly_solve_refreshes_every_face_name() {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("d1-e1");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+    let original = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "pair", "name": "Pair",
+            "bodies": [
+                {"key": {"definition": "Block", "occurrence_path": [original]}, "label": "Block"},
+                {"key": {"definition": "Block", "occurrence_path": [copy]}, "label": "Block (Part:2)"}
+            ],
+            "mesh": {"target_size_m": 0.006, "quadratic": true},
+            "ties": [{"name": "Weld", "main": [{"body": 0, "face": "F3:+x"}], "secondary": [{"body": 1, "face": "F3:-x"}]}],
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 0, "face": "F3:-x"}]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F3:+x"}], "force_n": [500, 0, 0]}]
+        }),
+    );
+    let old_face = "Block (Part:2)::F3:+y";
+    let new_face = "Block (Widget:2)::F3:+y";
+    let converge = |s: &mut Session, face: &str, cd: &str| {
+        run(s, "sim.converge", json!({"study_id": "pair", "face_name": face, "worker_bin": wb, "cache_dir": cd}))
+    };
+    let tracked = |conv: &Value| -> Vec<f64> {
+        conv["report"]["levels"].as_array().unwrap().iter().map(|l| l["tracked_von_mises_pa"].as_f64().unwrap()).collect()
+    };
+    let face_lines = |xml: &str| -> Vec<String> { xml.lines().filter(|l| l.contains("::F")).map(|l| l.trim().to_owned()).collect() };
+
+    // Before the rename: solve and a face-scoped check by the old name.
+    let first = run(&mut s, "sim.solve", json!({"study_id": "pair", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(first["cached"], false);
+    assert_eq!(first["bodies"], json!(["Block", "Block (Part:2)"]));
+    let conv_old = converge(&mut s, old_face, &cd);
+    let target_old = conv_old["report"]["tracked_target"].as_str().unwrap().to_owned();
+    assert!(target_old.contains(old_face) && !target_old.contains("global peak"), "{target_old}");
+
+    // Rename the component: the cache hit (same solve) reports the new names only.
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Widget"}));
+    let hit = run(&mut s, "sim.solve", json!({"study_id": "pair", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(hit["cached"], true, "a rename changes no geometry: the same solve");
+    assert_eq!(hit["staleness"]["solve_hash"], first["staleness"]["solve_hash"]);
+    assert_eq!(hit["bodies"], json!(["Block", "Block (Widget:2)"]));
+    let hit_text = hit.to_string();
+    assert!(!hit_text.contains("Part:2"), "no stale qualified name survives the cache hit: {hit_text}");
+    let ids: Vec<&str> = hit["summary"]["body_summaries"].as_array().unwrap().iter().filter_map(|b| b["id"].as_str()).collect();
+    assert_eq!(ids, ["Block", "Block (Widget:2)"]);
+
+    let conv_new = converge(&mut s, new_face, &cd);
+    let target_new = conv_new["report"]["tracked_target"].as_str().unwrap().to_owned();
+    eprintln!("D1/E1: before rename `{target_old}` {:?}; after rename (cached) `{target_new}` {:?}", tracked(&conv_old), tracked(&conv_new));
+    assert!(target_new.contains(new_face) && !target_new.contains("global peak"), "the renamed face is found: {target_new}");
+    assert_eq!(tracked(&conv_new), tracked(&conv_old), "the same face is tracked under its new name");
+    assert!(!conv_new.to_string().contains("Part:2"), "{conv_new}");
+    // Control: the stale name is no face any more, and says so.
+    let conv_stale = converge(&mut s, old_face, &cd);
+    assert!(conv_stale["report"]["tracked_target"].as_str().unwrap().contains("global peak"), "{conv_stale}");
+
+    let vtu_path = cache.join("renamed.vtu");
+    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "pair", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_ne!(vtu["fresh_solve"], true, "{vtu}");
+    assert_eq!(vtu["solve_hash"], hit["staleness"]["solve_hash"], "the export reads the cached solve");
+    let vtu_text = std::fs::read_to_string(&vtu_path).unwrap();
+    assert!(vtu_text.contains(new_face) && !vtu_text.contains("Part:2"), "the exported surface carries the new face names");
+    let html_path = cache.join("renamed.html");
+    run(&mut s, "sim.report.html", json!({"study_id": "pair", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("Widget:2") && !html.contains("Part:2"), "the report names the renamed component only");
+
+    // Control: the renamed design in a fresh cache (a real solve) gives the same names and values.
+    let fresh_cache = temp_cache_dir("d1-e1-fresh");
+    let fcd = fresh_cache.to_string_lossy().into_owned();
+    let mut f = strict_session();
+    f.doc = s.doc.clone();
+    let fresh = run(&mut f, "sim.solve", json!({"study_id": "pair", "worker_bin": wb, "cache_dir": fcd}));
+    assert_eq!(fresh["cached"], false);
+    assert_eq!(fresh["staleness"]["solve_hash"], hit["staleness"]["solve_hash"]);
+    for field in ["body_summaries", "stress_jump", "warnings", "max_von_mises_pa", "max_displacement_m"] {
+        assert_eq!(fresh["summary"][field], hit["summary"][field], "cache hit vs fresh solve: `{field}`");
+    }
+    let conv_fresh = converge(&mut f, new_face, &fcd);
+    assert_eq!(conv_fresh["report"]["tracked_target"], conv_new["report"]["tracked_target"]);
+    assert_eq!(tracked(&conv_fresh), tracked(&conv_new));
+    let fresh_vtu_path = fresh_cache.join("fresh.vtu");
+    run(&mut f, "sim.export.vtu", json!({"study_id": "pair", "out_path": fresh_vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": fcd}));
+    let fresh_vtu = std::fs::read_to_string(&fresh_vtu_path).unwrap();
+    assert_eq!(face_lines(&vtu_text), face_lines(&fresh_vtu), "the cached export's face list matches a fresh solve's");
+    assert!(!face_lines(&vtu_text).is_empty());
+    let _ = std::fs::remove_dir_all(&cache);
+    let _ = std::fs::remove_dir_all(&fresh_cache);
 }
