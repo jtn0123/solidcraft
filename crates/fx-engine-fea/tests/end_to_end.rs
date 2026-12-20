@@ -500,6 +500,96 @@ fn cad_to_worker_axial_bar_exact_gate() {
 }
 
 #[test]
+fn analytical_solid_cantilever_signed_bending_and_energy() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("signed-bending");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let (b, h, e) = (0.012_f64, 0.008_f64, 200e9);
+    let ei = e * b * (h * h * h) / 12.0;
+
+    // Euler-Bernoulli reference. Zero Poisson ratio removes lateral restraint at the clamp.
+    // At L/h >= 20 the rectangular-section shear correction is at most 0.15% of tip travel.
+    for length in [0.16_f64, 0.24] {
+        let mut s = strict_session();
+        run(&mut s, "solid.box", json!({"length": length * 1e3, "width": 12, "height": 8, "corner": [0, 0, 0], "body_name": "Beam"}));
+        let [up, down] = [("up", 10.0_f64), ("down", -10.0)].map(|(id, force)| {
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": id, "name": id, "body": "Beam",
+                    "material": {"name": "Elastic", "young_pa": e, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                    "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 100000},
+                    "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                    "loads": [{"kind": "force_on_faces", "name": "Bend", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, force]}]
+                }),
+            );
+            let result = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+            assert_eq!(result["cached"], false);
+            let sum = &result["summary"];
+            let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+            let sf = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cd)).unwrap();
+            let components = ["disp_x", "disp_y", "disp_z"].map(|name| sf.field(0, name).unwrap());
+            let tip = force * (length * length * length) / (3.0 * ei);
+            let slope = force * (length * length) / (2.0 * ei);
+            let energy = force * tip / 2.0;
+            let measured = sum["strain_energy_j"].as_f64().unwrap();
+            let case = format!("cantilever L={length} m F={force} N");
+            let (mut tip_sum, mut tip_count) = (0.0, 0.0);
+            let mut fibers = [(0.0, 0.0); 2];
+            for (i, p) in sf.positions_m.iter().enumerate() {
+                let u = sf.frames[0].displacements_m[i];
+                assert_eq!(components.map(|field| field.values[i]), u, "{case} node {i}");
+                if (f64::from(p[0]) - length).abs() > 1e-7 {
+                    continue;
+                }
+                let [ux, _, uz] = u.map(f64::from);
+                assert!((uz - tip).abs() < 0.01 * tip.abs(), "{case} at {p:?}: uz={uz}, expected {tip}");
+                tip_sum += uz;
+                tip_count += 1.0;
+                // On the outer fibers u_x = -(z - h/2) * slope, with opposite signs across the depth.
+                for (side, z) in [0.0, h].into_iter().enumerate() {
+                    if (f64::from(p[2]) - z).abs() < 1e-7 {
+                        let expected = -(z - h / 2.0) * slope;
+                        assert!((ux - expected).abs() < 0.01 * expected.abs(), "{case} at {p:?}: ux={ux}, expected {expected}");
+                        fibers[side].0 += ux;
+                        fibers[side].1 += 1.0;
+                    }
+                }
+            }
+            let [bottom, top] = fibers.map(|(total, count)| {
+                assert!(count > 0.0, "{case}: missing outer fiber at tip");
+                total / count
+            });
+            let mean_uz = tip_sum / tip_count;
+            let mean_slope = (bottom - top) / h;
+            let force_err = sum["equilibrium_force_residual_n"].as_f64().unwrap() / force.abs();
+            let moment_err = sum["moment_equilibrium_residual_n_m"].as_f64().unwrap() / (force.abs() * length);
+            eprintln!(
+                "{case}: mean uz={mean_uz:e}/{tip:e} m, slope={mean_slope:e}/{slope:e}, U={measured:e}/{energy:e} J, Rz={}/{} N, \
+                 force residual/|F|={force_err:e}, moment residual/|FL|={moment_err:e}",
+                sum["reaction_force_n"][2], -force
+            );
+            assert!((0.0..1e-6).contains(&force_err), "{case}: force residual/|F|={force_err}");
+            assert!((0.0..1e-6).contains(&moment_err), "{case}: moment residual/|FL|={moment_err}");
+            assert!((measured - energy).abs() < 0.01 * energy, "{case}: U={measured}, expected {energy}");
+            for (axis, requested) in [0.0, 0.0, force].into_iter().enumerate() {
+                let applied = sum["applied_force_n"][axis].as_f64().unwrap();
+                let reaction = sum["reaction_force_n"][axis].as_f64().unwrap();
+                assert!((applied - requested).abs() < 1e-6 * force.abs(), "{case} axis {axis}: applied={applied}");
+                assert!((reaction + requested).abs() < 1e-6 * force.abs(), "{case} axis {axis}: reaction={reaction}");
+            }
+            (mean_uz, mean_slope, measured)
+        });
+        assert!(rel_diff(up.0, -down.0) < 1e-6, "tip displacement must reverse at L={length}");
+        assert!(rel_diff(up.1, -down.1) < 1e-6, "slope must reverse at L={length}");
+        assert!(rel_diff(up.2, down.2) < 1e-6, "energy must be unchanged at L={length}");
+    }
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+
+#[test]
 fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
@@ -1432,6 +1522,113 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
 }
 
 #[test]
+fn analytical_guided_bar_axial_modes_and_participation() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("guided-bar-modal");
+    let solve = |length_mm: f64, young: f64, rho: f64| {
+        let mut s = strict_session();
+        run(&mut s, "solid.box", json!({"length": length_mm, "width": 8, "height": 8, "corner": [0, 0, 0], "body_name": "Bar"}));
+        // Each symmetry plane holds only its normal displacement. The side guides suppress
+        // bending and torsion, while the axial motion is fixed at x=0 and free at x=L.
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "guided", "name": "Guided axial modes", "body": "Bar",
+                "analysis": {"kind": "modal", "modes": 3},
+                "material": {"name": "Bar material", "young_pa": young, "poisson": 0.0, "density_kg_m3": rho, "yield_pa": 250e6},
+                "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 100000},
+                "constraints": [
+                    {"kind": "symmetry", "name": "Root", "face_names": ["F1:-x"]},
+                    {"kind": "symmetry", "name": "Left", "face_names": ["F1:-y"]},
+                    {"kind": "symmetry", "name": "Right", "face_names": ["F1:+y"]},
+                    {"kind": "symmetry", "name": "Bottom", "face_names": ["F1:-z"]},
+                    {"kind": "symmetry", "name": "Top", "face_names": ["F1:+z"]}
+                ],
+                "loads": []
+            }),
+        );
+        let result =
+            run(&mut s, "sim.solve", json!({"study_id": "guided", "worker_bin": worker.to_string_lossy(), "cache_dir": cache.to_string_lossy()}));
+        assert_eq!(result["cached"], false);
+        let modal: fx_fea_types::WireModalSummary = serde_json::from_value(result["summary"]["modal"].clone()).unwrap();
+        assert_eq!(modal.rigid_body_mode_count, 0);
+        assert_eq!(modal.modes.len(), 3);
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).expect("guided bar FXSF");
+        assert_eq!(surface.frames.len(), modal.modes.len());
+        let length = length_mm * 1e-3;
+        let mass = rho * length * 0.008 * 0.008;
+        eprintln!("Guided bar {length_mm} mm, mass = {} kg (exact {mass})", modal.total_mass_kg);
+        assert!((modal.total_mass_kg / mass - 1.0).abs() < 1e-5);
+
+        // At ν=0, u_x = sin(nπx/2L) is an exact 3D mode for odd n. Its mean is 2/(nπ)
+        // and its mean square is 1/2, so the effective mass fraction is 8/(nπ)².
+        let mut cumulative = 0.0;
+        let mut frequencies = [0.0; 3];
+        for (i, mode) in modal.modes.iter().enumerate() {
+            assert_eq!(mode.mode_number, i + 1);
+            assert!(!mode.is_rigid_body);
+            let n = (2 * i + 1) as f64;
+            let hz = n * (young / rho).sqrt() / (4.0 * length);
+            let n_pi = n * std::f64::consts::PI;
+            let fraction = 8.0 / (n_pi * n_pi);
+            let effective = mass * fraction;
+            cumulative += fraction;
+            frequencies[i] = mode.frequency_hz;
+
+            // Surface modal assurance criterion (MAC) ignores eigenvector sign and scale.
+            // Compare with (sin(nπx/2L), 0, 0), retaining transverse motion in the norm.
+            let frame = &surface.frames[i];
+            assert_eq!(frame.sample_index, Some(i as u32));
+            assert_eq!(frame.displacements_m.len(), surface.positions_m.len());
+            let (mut dot, mut exact_sq, mut measured_sq) = (0.0, 0.0, 0.0);
+            for (p, u) in surface.positions_m.iter().zip(&frame.displacements_m) {
+                let axial = cad_geom::det::sin(n_pi * f64::from(p[0]) / (2.0 * length));
+                let [ux, uy, uz] = u.map(f64::from);
+                dot += axial * ux;
+                exact_sq += axial * axial;
+                measured_sq += ux * ux + uy * uy + uz * uz;
+            }
+            assert!(exact_sq > 0.0 && measured_sq > 0.0);
+            let mac = dot * dot / (exact_sq * measured_sq);
+            eprintln!(
+                "Guided bar {length_mm} mm, mode {} = {:.5} Hz (exact {hz}), axial mass fraction {:.7} (exact {fraction:.7}), MAC {mac:.9}",
+                mode.mode_number, mode.frequency_hz, mode.effective_mass_ratio[0]
+            );
+            assert!(mac > 0.999);
+            assert!((mode.frequency_hz / hz - 1.0).abs() < 0.01);
+            assert!((mode.effective_mass_ratio[0] / fraction - 1.0).abs() < 0.01);
+            assert!((mode.effective_mass_kg[0] / effective - 1.0).abs() < 0.01);
+            assert!((mode.participation[0].abs() / effective.sqrt() - 1.0).abs() < 0.01);
+            assert!(mode.effective_mass_ratio[1..].iter().all(|r| r.abs() < 1e-5));
+
+            // Solver conventions for mass-normalized modes must agree to roundoff.
+            let roundoff = 16.0 * f64::EPSILON;
+            let omega = std::f64::consts::TAU * mode.frequency_hz;
+            assert!(rel_diff(frame.value.unwrap(), mode.frequency_hz) < roundoff);
+            assert!(rel_diff(mode.eigenvalue, omega * omega) < roundoff);
+            for (axis, kg) in mode.effective_mass_kg.into_iter().enumerate() {
+                let gamma = mode.participation[axis];
+                assert!(rel_diff(kg, gamma * gamma) < roundoff);
+                assert!(rel_diff(kg, mode.effective_mass_ratio[axis] * modal.total_mass_axis_kg[axis]) < roundoff);
+            }
+        }
+        assert!((modal.cumulative_mass_ratio[0] / cumulative - 1.0).abs() < 0.01);
+        frequencies
+    };
+
+    // Wave speed drops from 5000 to 4000 m/s while length grows by 1.6×.
+    let short = solve(100.0, 200e9, 8000.0);
+    let long = solve(160.0, 72e9, 4500.0);
+    for (a, b) in short.into_iter().zip(long) {
+        assert!((b / a / 0.5 - 1.0).abs() < 0.01, "guided bar frequency ratio {} (exact 0.5)", b / a);
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
 fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
@@ -2173,6 +2370,157 @@ fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
     }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+fn solve_thermal_box(tag: &str, [length, width, height]: [u32; 3], study: Value) -> (Value, fx_fea_types::WireSurfaceField) {
+    let mut s = strict_session();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir(tag);
+    let ping = run(&mut s, "sim.ping", json!({"worker_bin": worker}));
+    assert_eq!(ping["worker_available"], true, "{ping}");
+    run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": [0, 0, 0], "body_name": "Solid"}));
+    let id = study["id"].clone();
+    run(&mut s, "sim.study.create", study);
+    let result = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": worker, "cache_dir": cache}));
+    assert_eq!(result["cached"], false);
+    let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+    let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(cache.to_str().unwrap())).unwrap();
+    assert!(surface.positions_m.iter().any(|p| (f64::from(p[0]) / (f64::from(length) * 1e-3) - 0.5).abs() < 0.1));
+    let _ = std::fs::remove_dir_all(cache);
+    (result["summary"].clone(), surface)
+}
+
+#[test]
+fn analytical_steady_rod_with_convection_reverses_boundary_heat() {
+    use fx_fea_types::{FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE};
+
+    let _worker_lane = acquire_worker_test_lane();
+    let (length, area, k, h) = (0.073, 0.011 * 0.007, 37.0, 437.0);
+    for (held, air) in [(113.0, 17.0), (11.0, 86.0)] {
+        let (summary, sf) = solve_thermal_box(
+            "analytical-rod",
+            [73, 11, 7],
+            json!({
+                "id": "rod", "name": "Rod with film", "body": "Solid", "analysis": {"kind": "thermal"},
+                "material": {"name": "Rod", "young_pa": 200e9, "poisson": 0.3, "conductivity_w_m_k": k},
+                "mesh": {"target_size_m": 0.004, "quadratic": true, "max_tets": 40000},
+                "constraints": [{"kind": "temperature", "name": "Held", "face_names": ["F1:-x"], "temperature_c": held}],
+                "loads": [{"kind": "convection", "name": "Film", "face_names": ["F1:+x"], "film_w_m2_k": h, "ambient_temp_c": air}]
+            }),
+        );
+        // Conduction and film resistances in series. Heat is positive into the solid at each boundary.
+        let flux: f64 = (held - air) / (length / k + 1.0 / h);
+        let watts = area * flux;
+        let th: fx_fea_types::WireThermalSummary = serde_json::from_value(summary["thermal"].clone()).unwrap();
+        assert_eq!(th.boundary_heat_flows.len(), 2);
+        let flow = |name| th.boundary_heat_flows.iter().find(|b| b.name == name).unwrap().net_heat_w;
+        eprintln!("Rod held/film {:.8}/{:.8} W (exact {watts:.8}/{:.8}), bal={:.2e}", flow("Held"), flow("Film"), -watts, th.heat_balance_error_rel);
+        for actual in [flow("Held"), -flow("Film")] {
+            assert!((actual - watts).abs() <= 0.001 * watts.abs());
+        }
+        for total in [th.total_heat_in_w, th.total_heat_out_w] {
+            assert!((total - watts.abs()).abs() <= 0.001 * watts.abs());
+        }
+        assert!(!th.heat_flow_negligible && (0.0..=1e-7).contains(&th.heat_balance_error_rel));
+        assert!((th.max_heat_flux_w_m2 - flux.abs()).abs() <= 0.001 * flux.abs());
+        let temperatures = &sf.field(0, FIELD_TEMPERATURE).unwrap().values;
+        assert_eq!(temperatures.len(), sf.positions_m.len());
+        for (p, &temperature) in sf.positions_m.iter().zip(temperatures) {
+            let exact = held - flux * f64::from(p[0]) / k;
+            assert!((f64::from(temperature) - exact).abs() <= 0.001 * flux.abs() * length / k, "{p:?}: {temperature} vs {exact}");
+        }
+        for (field, exact) in [(FIELD_HEAT_FLUX_X, flux), (FIELD_HEAT_FLUX_Y, 0.0), (FIELD_HEAT_FLUX_Z, 0.0), (FIELD_HEAT_FLUX_MAG, flux.abs())] {
+            let values = &sf.field(0, field).unwrap().values;
+            assert_eq!(values.len(), sf.positions_m.len());
+            assert!(values.iter().all(|&v| (f64::from(v) - exact).abs() <= 0.001 * flux.abs()), "{field} expected {exact}");
+        }
+    }
+}
+
+#[test]
+fn analytical_transient_slab_converges_to_insulated_end_fourier_solution() {
+    use cad_geom::det::DetMath;
+
+    let _worker_lane = acquire_worker_test_lane();
+    let (length, k, rho, cp) = (0.040, 39.0, 7800.0, 500.0);
+    let (initial, held, end) = (101.0, 21.0, 64.0);
+    // T(0,t) = held, dT/dx(L,t) = 0. Project the uniform initial excess on half-integer sine modes.
+    // At t >= 32 s the Fourier number is >= 0.2 and the first omitted exponential is below 1e-60.
+    let exact = |x: f64, t: f64| {
+        let fo = k * t / (rho * cp * length * length);
+        let modes = (0..8).map(|n| {
+            let beta = (f64::from(n) + 0.5) * std::f64::consts::PI;
+            2.0 * (beta * x / length).det_sin() * (-beta * beta * fo).det_exp() / beta
+        });
+        held + (initial - held) * modes.sum::<f64>()
+    };
+    let tolerance = 0.005 * (initial - held);
+    let mut previous_error = f64::INFINITY;
+    let mut mesh_counts = None;
+    let [t64, t128, t256] = [(1.005, 64), (0.501, 128), (0.2505, 256)].map(|(requested, steps)| {
+        let (summary, sf) = solve_thermal_box(
+            "analytical-slab",
+            [40, 6, 4],
+            json!({
+                "id": "slab", "name": "Insulated slab", "body": "Solid",
+                "analysis": {"kind": "transient_thermal", "initial_temp_c": initial, "end_time_s": end, "dt_s": requested, "theta": 1.0},
+                "material": {"name": "Slab", "young_pa": 200e9, "poisson": 0.3, "conductivity_w_m_k": k,
+                             "density_kg_m3": rho, "specific_heat_j_kg_k": cp},
+                "mesh": {"target_size_m": 0.002, "quadratic": true, "max_tets": 40000},
+                "constraints": [{"kind": "temperature", "name": "Held", "face_names": ["F1:-x"], "temperature_c": held}], "loads": []
+            }),
+        );
+        let counts = (summary["node_count"].as_u64().unwrap(), summary["element_count"].as_u64().unwrap());
+        assert!(counts.0 > 0 && counts.1 > 0);
+        assert_eq!(counts, *mesh_counts.get_or_insert(counts), "mesh changed at {steps} steps");
+        let tr: fx_fea_types::WireTransientThermalSummary = serde_json::from_value(summary["transient_thermal"].clone()).unwrap();
+        let dt = end / steps as f64;
+        assert_eq!((tr.dt_s, tr.step_count, tr.actual_dt_s), (requested, steps, Some(dt)));
+        assert_eq!(tr.history.len(), steps + 1);
+        for (i, point) in tr.history.iter().enumerate() {
+            let time = i as f64 * dt;
+            assert_eq!(point.time_s, time);
+            if time >= end / 2.0 {
+                assert!((point.min_temperature_c - held).abs() < 1e-6);
+                assert!((point.max_temperature_c - exact(length, time)).abs() <= tolerance, "dt={dt}, t={time}: {point:?}");
+            }
+        }
+        assert_eq!(sf.frames.last().unwrap().sample_index, Some(steps as u32));
+        let mut worst = 0.0_f64;
+        let mut samples = 0;
+        let mut previous_index = None;
+        for (i, frame) in sf.frames.iter().enumerate() {
+            let index = frame.sample_index.unwrap() as usize;
+            assert!(previous_index.is_none_or(|prev| prev < index), "frame {i} out of order at sample {index}");
+            previous_index = Some(index);
+            let time = tr.history[index].time_s;
+            assert_eq!(frame.value, Some(time));
+            if time < end / 2.0 {
+                continue;
+            }
+            let temperatures = &sf.field(i, fx_fea_types::FIELD_TEMPERATURE).unwrap().values;
+            assert_eq!(temperatures.len(), sf.positions_m.len());
+            samples += temperatures.len();
+            for (p, &temperature) in sf.positions_m.iter().zip(temperatures) {
+                let error = (f64::from(temperature) - exact(f64::from(p[0]), time)).abs();
+                assert!(error <= tolerance, "dt={dt}, t={time}, {p:?}: error {error} K");
+                worst = worst.max(error);
+            }
+        }
+        assert!(samples > 0, "no late temperature samples at {steps} steps");
+        let target = exact(length, end);
+        let actual = tr.max_temperature_c;
+        let error = (actual - target).abs();
+        eprintln!("Slab: {steps} steps of {dt}s, insulated end = {actual:.6} C (exact {target:.6}), max late profile error = {worst:.6} K");
+        assert!(actual > target, "expected positive backward Euler error at dt={dt}");
+        assert!(error < 0.01 * (target - held) && error < previous_error, "dt={dt}, error {error} K, previous {previous_error} K");
+        previous_error = error;
+        actual
+    });
+    // Halving dt halves the leading backward Euler error. Differences cancel the fixed spatial error.
+    let ratio = (t64 - t128) / (t128 - t256);
+    eprintln!("Slab time refinement ratio = {ratio:.6} (first-order limit 2)");
+    assert!((1.8..=2.2).contains(&ratio), "expected first-order convergence, got ratio {ratio}");
 }
 
 #[test]

@@ -2,7 +2,7 @@
 # Local macOS CI runner for the SolidCraft FEA fork.
 #
 # Usage: scripts/fx-local-ci.sh [OPTIONS]
-#   --quick                  skip solidcraft-cli build, replay harness, and CLI smoke check
+#   --quick                  skip CLI build, command label check, replays and CLI smoke check
 #   --full                   default checks plus solidcraft-ui-egui lib clippy and full
 #                            SolidCraft-FEA.app bundle (dist/SolidCraft-FEA/SolidCraft-FEA.app)
 #   --jobs N                 Cargo build jobs (default: CARGO_BUILD_JOBS or 4)
@@ -472,6 +472,7 @@ step_repo_checks() {
     cd "$ROOT"
     cargo xtask layers
     cargo xtask lists
+    cargo xtask i18n --check --no-registry
     cargo xtask licences --check
     cargo xtask skills
   )
@@ -618,6 +619,7 @@ step_build_cli() {
   (
     cd "$ROOT"
     cargo build --locked --offline -j "$JOBS" -p solidcraft-cli
+    cargo xtask i18n --check --cli "$APP_TARGET/debug/solidcraft-cli"
   )
 }
 
@@ -674,14 +676,14 @@ echo "SolidCraft FEA local CI (mode=$MODE, jobs=$JOBS, worker=$WORKER_DIR)"
 echo "Test binaries=$SOLIDCRAFT_TEST_JOBS threads=$RUST_TEST_THREADS Rayon=$RAYON_NUM_THREADS disk reserve=${RESERVE_GIB}GiB build allowance=${GROWTH_GIB}GiB"
 run_step "Seam ledger & script/workflow linters" step_seam_and_linters
 run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
-run_step "Repo checks (layers, lists, licences, skills)" step_repo_checks
+run_step "Repo checks (layers, lists, translations, licences, skills)" step_repo_checks
 run_step "Rustfmt check (FEA crates)" step_rustfmt_check
 run_step "Clippy (fx-* crates, all targets)" step_clippy_fea
 run_step "Wasm32 check (fx-* crates)" step_wasm_check
 run_step "Tests (fx-*, engine-app, UI, launcher and viewport seams)" step_tests
 
 if [[ "$MODE" != "quick" ]]; then
-  run_step "Build solidcraft-cli" step_build_cli
+  run_step "Build solidcraft-cli and check command labels" step_build_cli
 
   # A missing harness is a failure here (step_replay_harness exits 1), never a silent skip.
   if [[ "$SKIP_REPLAY" -eq 1 ]]; then
@@ -696,7 +698,7 @@ if [[ "$MODE" != "quick" ]]; then
     run_step "macOS CLI bundle smoke" step_cli_smoke
   fi
 else
-  record_skip "Build solidcraft-cli" "--quick"
+  record_skip "Build solidcraft-cli and check command labels" "--quick"
   record_skip "Replay harness (verify_fea_fixes.py)" "--quick"
   record_skip "macOS CLI bundle smoke" "--quick"
 fi

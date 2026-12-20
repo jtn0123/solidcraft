@@ -2,6 +2,8 @@
 
 This guide explains how to tell validated SolidCraft FEA outputs from indicative estimates, what warnings mean, and what to verify before making a design decision. All command inputs and results use canonical SI units (`m`, `Pa`, `N`, `°C`, `s`, `Hz`, `W`, `kg/m³`).
 
+See the [verification protocol](fx-fea-verification.md) for reproducible analytical checks and their limits.
+
 ## Validated outputs vs. indicative estimates
 
 | Study / output | Status | What to check |
