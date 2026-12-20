@@ -223,6 +223,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.minimum_radius",
     // Every triangle of the shown bodies, projected.
     "inspect.silhouette",
+    // Reads the design's saved FEA study metadata without touching window state.
+    "sim.study.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -4687,5 +4689,33 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    #[test]
+    fn sim_study_list_is_read_on_a_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Bar"})).unwrap();
+        h.app.run("sim.study.create", json!({"id": "bar-study", "name": "Bar Study", "body": "Bar"})).unwrap();
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let here = h.app.run("sim.study.list", json!({})).unwrap();
+        assert_eq!(here["studies"][0]["id"], "bar-study");
+        let request = ControlRequest::new("engine.execute", json!({"command": "sim.study.list", "params": {}}));
+        assert!(copy_read_for(&h.app.session, &request.0).is_some(), "sim.study.list is read on a copy");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (req, reply) = request;
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "sim.study.list left the window thread");
+            assert_eq!(h.app.control_answering.len(), 1, "the study list is queued as a copy read");
+            h.app.finish_control_answers_for_test().unwrap();
+            let beside = reply.try_recv().expect("answered once the copy is done");
+            assert_eq!(beside["ok"], true, "{beside}");
+            assert_eq!(beside["result"], here);
+        }
+        assert!(Arc::ptr_eq(&doc, &h.app.session.doc), "sim.study.list left the design as it was");
+        assert_eq!(history, h.app.session.undo.len());
     }
 }

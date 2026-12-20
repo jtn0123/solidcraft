@@ -1,51 +1,41 @@
 name: SolidCraft FEA Checks
 
-# The fork's own CI, in parallel jobs so a one-line FEA mistake surfaces in minutes, not after an
-# hour of upstream-wide guardrails. `changes` looks at what a push or pull request touched and the
-# other jobs run only when they could fail ("FEA" below means crates/fx-* and the fork's own files;
-# "upstream" means any other code, which is what an upstream merge or a seam edit changes):
-#   checks     seam ledger (against tangency-labs/solidcraft main), scripts, skills, layers,
-#              lists, translations (catalogs only)                       always       ~4 min
-#   fea          every FEA crate and engine-app in one build, then the   any code
-#                end-to-end tests against the pinned fea-worker; then
-#                solidcraft-cli, whose command table must have an English
-#                catalog entry for every label (the FEA commands included)
-#   macos-smoke  Apple Silicon macOS bundle smoke check: pinned worker,  any code
-#                genuine GUI SolidCraft-FEA.app packaging + codesign,
-#                sibling discovery, isolated Application Support, real
-#                solve and async cancellation, CLI-only smoke guard
-#                (`bundle-fea-macos.sh` + targeted `end_to_end` gates)
-#   clippy       FEA crates and every upstream crate that carries the seam any code
-#   wasm       `cargo xtask wasm`                                        any code
-#   shared     `cargo xtask shared`, shared crates in scratch workspaces upstream     ~27 min
-#   viewport   viewport/viewport-gpu tests on lavapipe+llvmpipe          upstream     ~8 min
-#   ui-egui    the ui-egui seam tests (Simulate tab, hook, tab tables)   upstream, fx-ui-fea
-#              (ui-egui itself unoptimised: its test binary builds on every run)
-# A change to Cargo.toml, Cargo.lock, the toolchain or this file counts as upstream. Scheduled and
-# manual runs run everything; so does a push whose previous commit cannot be fetched.
+# Repository checks run first. For code changes, Linux runs the pinned worker, FEA tests,
+# command coverage, labels, replay, Clippy and wasm. Changes outside the fork also run shared
+# crate and viewport checks. UI tests cover those changes plus the FEA UI and its catalogs.
+# Main pushes with code or packaging changes also test the signed macOS bundle. Pull requests
+# stay on Linux. Manual runs default to all jobs. Unknown diffs select all eligible jobs.
 #
 # Build caches. rust-cache keeps only third-party crates, never workspace crates, so every job
 # would recompile all of SolidCraft on every run. Two other caches keep them:
-# - fea, macos-smoke and ui-egui build and link (tests), so they use sccache, which caches every
-#   crate it can (not test binaries, build scripts or proc macros) under `fx-sccache-<job>-<run>`.
-# - clippy and wasm only check (no code generated), which sccache cannot cache, so they keep their
-#   whole build folder under `fx-target-<job>-<run>` with the commit it was built from. The next
-#   run dates every file that commit already had to 2000, so cargo treats those crates as built,
-#   and only the files changed since then (and the crates that use them) are checked again. A
-#   change to Cargo.lock or the toolchain starts a fresh folder, so old crates do not pile up.
-# Each job deletes its older entries after saving, so the fork stays inside GitHub's 10 GB per
-# repository; rust-cache keeps only the cargo registry for those four. Only successful runs on
-# `main` save caches; pull requests restore them read-only.
-# Upstream merges are rehearsed weekly by fx-upstream-merge.yml (docs/fork-merge-runbook.md).
+# - fea, ui-egui and macos-smoke build and link (tests), so they use sccache, which caches
+#   every crate it can (not test binaries, build scripts or proc macros) under
+#   `fx-sccache-<job>-<run>`.
+# - clippy-wasm only checks (no code generated), which sccache cannot cache, so it keeps its
+#   whole build folder under `fx-target-clippy-wasm-<run>` with the commit it was built from. The
+#   next run dates every file that commit already had to 2000, so cargo treats those crates as
+#   built, and only the files changed since then (and the crates that use them) are checked again.
+#   A change to Cargo.lock or the toolchain starts a fresh folder, so old crates do not pile up.
+# The jobs above delete older entries after saving and use rust-cache only for the registry.
+# Pull requests restore caches read-only.
+# Upstream merges can be rehearsed on demand via fx-upstream-merge.yml (docs/fork-merge-runbook.md).
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Linux job scope: fea (checks, fea, clippy-wasm) or all (adds shared, viewport, ui-egui)"
+        type: choice
+        options: [fea, all]
+        default: all
+      macos_smoke:
+        description: "Also run the macOS bundled solver smoke check (macos-latest)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -67,17 +57,21 @@ env:
   SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
-  changes:
-    name: What changed
+  checks:
+    name: Seam ledger and repository checks
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      macos: ${{ steps.diff.outputs.macos }}
       upstream: ${{ steps.diff.outputs.upstream }}
       uiegui: ${{ steps.diff.outputs.uiegui }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # The ledger, `layers` and `app-geometry` take the merge base with upstream's main.
+          fetch-depth: 0
 
       - name: Classify the changed files
         id: diff
@@ -85,21 +79,31 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          DISPATCH_SCOPE: ${{ inputs.scope || 'all' }}
         run: |
           everything() {
-            for k in code upstream uiegui; do echo "$k=true" >> "$GITHUB_OUTPUT"; done
-            echo "Running every job: $1"
+            for k in code upstream uiegui macos; do echo "$k=true" >> "$GITHUB_OUTPUT"; done
+            echo "Selecting full scope: $1"
             exit 0
           }
           case "$EVENT" in
             push) base="$BEFORE" ;;
             pull_request) base="$PR_BASE" ;;
+            workflow_dispatch)
+              if [ "$DISPATCH_SCOPE" = "fea" ]; then
+                { echo "code=true"; echo "upstream=false"; echo "uiegui=false"; } | tee -a "$GITHUB_OUTPUT"
+                echo "Selecting FEA scope for Linux (workflow_dispatch scope=fea)"
+                exit 0
+              fi
+              everything "a workflow_dispatch run (scope=$DISPATCH_SCOPE)"
+              ;;
             *) everything "a $EVENT run" ;;
           esac
           if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || [[ "$base" =~ ^0+$ ]]; then everything "no previous commit"; fi
-          # Two trees are all a diff needs, so one shallow fetch of the base is enough.
-          git fetch -q --no-tags --depth=1 origin "$base" || everything "previous commit $base cannot be fetched"
-          git diff --name-only "$base" HEAD > "$RUNNER_TEMP/changed.txt" || everything "the diff failed"
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git fetch -q --no-tags --depth=1 origin "$base" || everything "previous commit $base cannot be fetched"
+          fi
+          git diff --no-renames --name-only "$base" HEAD > "$RUNNER_TEMP/changed.txt" || everything "the diff failed"
           echo "$(wc -l < "$RUNNER_TEMP/changed.txt") file(s) changed since ${base:0:10}"
 
           any() { grep -Eq "$1" "$RUNNER_TEMP/changed.txt" && echo true || echo false; }
@@ -112,20 +116,12 @@ jobs:
           code=$(other "$docs")
           upstream=$(other "$docs|$fork")
           [ "$(any "$global")" = true ] && upstream=true
-          uiegui=$upstream; [ "$(any '^crates/fx-ui-fea/')" = true ] && uiegui=true
+          macos=$(other "$docs|^\.github/workflows/fx-upstream-merge\.yml$|^scripts/(check-seam-ledger|fx-local-ci)\.sh$")
+          uiegui=$upstream
+          if [ "$code" = true ] && [ "$(any '^(crates/fx-ui-fea/|assets/locales/pending/fx-)')" = true ]; then uiegui=true; fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
           [ "$upstream" = true ] && code=true
           { echo "code=$code"; echo "upstream=$upstream"; echo "uiegui=$uiegui"; } | tee -a "$GITHUB_OUTPUT"
-
-  checks:
-    name: Seam ledger and repository checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          # The ledger, `layers` and `app-geometry` take the merge base with upstream's main.
-          fetch-depth: 0
 
       # An Actions checkout has only `origin` (this fork), whose main is the fork's own work, so
       # judge the seam against upstream itself.
@@ -179,14 +175,14 @@ jobs:
         run: cargo xtask lists
 
       # Catalog coverage only, as upstream's repository checks run it. The command labels need
-      # the app's command table: the `labels` job builds solidcraft-cli and checks them there.
+      # the app's command table: the `fea` job builds solidcraft-cli and checks them there.
       - name: Translations in the complete catalogs
         run: cargo xtask i18n --check --no-registry
 
   shared:
     name: Shared crates build on their own (xtask shared)
-    needs: changes
-    if: needs.changes.outputs.upstream == 'true'
+    needs: checks
+    if: needs.checks.outputs.upstream == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -215,34 +211,34 @@ jobs:
       - name: Shared crates build on their own
         run: cargo xtask shared
 
-  wasm:
-    name: Web build (wasm32)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+  clippy-wasm:
+    name: Clippy and Web build (wasm32)
+    needs: checks
+    if: needs.checks.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       actions: write # deletes this job's older build folders
     env:
-      TARGET_CACHE: fx-target-wasm
+      TARGET_CACHE: fx-target-clippy-wasm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - *free-disk
+
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - &registry-cache
-        name: Cache the cargo registry
+      - name: Cache the cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ env.TARGET_CACHE }}
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - &restore-target
-        name: Restore the build folder
+      - name: Restore the build folder
         uses: actions/cache/restore@v4
         with:
           path: target
@@ -254,13 +250,12 @@ jobs:
       # after a successful build, so every crate in it matches that commit); files that commit
       # already had are dated 2000 (folders included) and only the ones changed since then, and
       # their folders, keep today's date.
-      - &date-sources
-        name: Keep the crates this push did not change
+      - name: Keep the crates this push did not change
         run: |
           stamp=target/.fx-built-from
           if [ -s "$stamp" ]; then
             built="$(cat "$stamp")"
-            if git fetch -q --no-tags --depth=1 origin "$built" && git diff --name-only "$built" HEAD > "$RUNNER_TEMP/since.txt"; then
+            if git fetch -q --no-tags --depth=1 origin "$built" && git diff --no-renames --name-only "$built" HEAD > "$RUNNER_TEMP/since.txt"; then
               if grep -Eq '^(Cargo\.lock|rust-toolchain\.toml)$' "$RUNNER_TEMP/since.txt"; then
                 echo "Cargo.lock or the toolchain changed since ${built:0:10}: starting a fresh build folder"
                 rm -rf target
@@ -287,55 +282,11 @@ jobs:
           mkdir -p target
           git rev-parse HEAD > "$stamp"
 
-      - name: Web build (wasm32)
-        run: cargo xtask wasm
-
-      - &save-target
-        name: Save the build folder
-        if: success() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: target
-          key: ${{ env.TARGET_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - &delete-old-targets
-        name: Delete this job's older build folders
-        if: success() && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP: ${{ env.TARGET_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          gh cache list -R "$GITHUB_REPOSITORY" --key "$TARGET_CACHE-" --limit 100 --json id,key \
-            -q ".[] | select(.key != \"$KEEP\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
-
-  clippy:
-    name: Clippy (FEA crates and the seam crates)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: write # deletes this job's older build folders
-    env:
-      TARGET_CACHE: fx-target-clippy
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - *free-disk
-
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - *registry-cache
-      - *restore-target
-      - *date-sources
-
       # The `ci` profile, as upstream's Native Linux Clippy runs it, so upstream code in the seam
       # crates (ui-egui, engine-app, viewport, viewport-gpu) is linted exactly as upstream lints it.
       # --all-targets also compiles ui-egui's tests, so a fx-* change that breaks the hook's build
-      # fails here even when the ui-egui job is skipped.
+      # fails here even when the ui-egui job is skipped. Running `cargo xtask wasm` right after
+      # reuses the host build scripts and proc macros compiled under `--profile ci`.
       - name: Clippy on FEA crates and the seam crates
         run: >
           cargo clippy --locked --profile ci
@@ -344,13 +295,29 @@ jobs:
           -p solidcraft-ui-egui -p solidcraft-engine-app
           --all-targets -- -D warnings
 
-      - *save-target
-      - *delete-old-targets
+      - name: Web build (wasm32)
+        run: cargo xtask wasm
+
+      - name: Save the build folder
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: target
+          key: ${{ env.TARGET_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete this job's older build folders
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ env.TARGET_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key "$TARGET_CACHE-" --limit 100 --json id,key \
+            -q ".[] | select(.key != \"$KEEP\") | .id" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
 
   fea:
     name: FEA, engine-app and cross-repo end-to-end tests
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    needs: checks
+    if: needs.checks.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -447,6 +414,12 @@ jobs:
           cargo build --locked -p solidcraft-cli -p xtask
           target/debug/xtask i18n --check --cli target/debug/solidcraft-cli
 
+      - name: Kernel command coverage and exemptions
+        run: target/debug/xtask kernel-cases --coverage --cli target/debug/solidcraft-cli
+
+      - name: FEA launcher data and cache isolation
+        run: cargo test --locked -p solidcraft-engine --lib macos_fea_launchers_isolate_engine_data_and_cache
+
       - name: Tracked FEA replay harness
         id: replay
         run: |
@@ -484,8 +457,10 @@ jobs:
 
   macos-smoke:
     name: macOS bundled solver smoke check
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    needs: checks
+    if: >-
+      (github.event_name == 'push' && needs.checks.outputs.macos == 'true') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.macos_smoke != 'false')
     runs-on: macos-latest
     timeout-minutes: 120
     permissions:
@@ -636,52 +611,10 @@ jobs:
             -q ".[] | select(.key != \"$SCCACHE_KEY\") | .id" \
             | while IFS= read -r id; do if [ -n "$id" ]; then gh cache delete -R "$GITHUB_REPOSITORY" "$id"; fi; done
 
-  viewport:
-    name: Viewport shader and analysis tests
-    needs: changes
-    if: needs.changes.outputs.upstream == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      # viewport-gpu's offscreen tests run on Mesa's lavapipe (software Vulkan); a test that would
-      # skip for want of an adapter fails instead.
-      VIEWPORT_TEST_GPU: software
-      VIEWPORT_TEST_REQUIRE_GPU: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - *free-disk
-
-      - name: Install software Vulkan and OpenGL drivers (lavapipe, llvmpipe)
-        run: |
-          sudo apt-get update
-          # Vulkan (lavapipe) plus Mesa's software OpenGL through EGL (llvmpipe): viewport-gpu's
-          # OpenGL tests need a GL adapter, and GitHub's ubuntu image ships neither driver.
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
-
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: fx-ui
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Built with the `ci` profile, as upstream's test job does. The scalar-field (contour,
-      # isoline, safety factor, ghost) shader and its uniform layout: naga validation, the OpenGL
-      # fragment-shader rules and the offscreen draws. Neither crate depends on crates/fx-*.
-      - name: Viewport shader and analysis tests
-        run: |
-          cargo test --locked --profile ci -p solidcraft-viewport --lib
-          cargo test --locked --profile ci -p solidcraft-viewport-gpu --lib
-
   ui-egui:
-    name: ui-egui seam tests
-    needs: changes
-    if: needs.changes.outputs.uiegui == 'true'
+    name: Viewport and ui-egui seam tests
+    needs: checks
+    if: needs.checks.outputs.uiegui == 'true'
     runs-on: ubuntu-latest
     # A cold build of ui-egui's tests (over 600k lines) has needed more than 90 minutes.
     timeout-minutes: 300
@@ -705,6 +638,8 @@ jobs:
       - name: Install software Vulkan and OpenGL drivers (lavapipe, llvmpipe)
         run: |
           sudo apt-get update
+          # Vulkan (lavapipe) plus Mesa's software OpenGL through EGL (llvmpipe): viewport-gpu's
+          # OpenGL tests need a GL adapter, and GitHub's ubuntu image ships neither driver.
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
 
       - name: Install the pinned toolchain
@@ -735,10 +670,21 @@ jobs:
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
+      # Built with the `ci` profile, sharing Mesa and sccache with ui-egui below. The scalar-field
+      # (contour, isoline, safety factor, ghost) shader and its uniform layout: naga validation,
+      # the OpenGL fragment-shader rules and the offscreen draws. Neither crate depends on
+      # crates/fx-*, so this step runs only when upstream/global files changed.
+      - name: Viewport shader and analysis tests
+        if: needs.checks.outputs.upstream == 'true'
+        env:
+          VIEWPORT_TEST_GPU: software
+          VIEWPORT_TEST_REQUIRE_GPU: "1"
+        run: |
+          cargo test --locked --profile ci -p solidcraft-viewport --lib
+          cargo test --locked --profile ci -p solidcraft-viewport-gpu --lib
+
       # Compiling and running are separate steps so the step times show which one is slow. The
-      # tests cover crates/ui-egui/src/fx_fea_hook.rs and workspace.rs's tests: the Simulate tab,
-      # the edited tab table and the contextual-tab expectations, where a hand-resolved upstream
-      # merge breaks first.
+      # tests cover the FEA hook, Simulate tab, workspace tables, command help, tooltips and read dispatch.
       # sccache keeps every crate below ui-egui, but not ui-egui's own test binary, which builds
       # on every run. Unoptimised it builds about three times faster (113 s instead of 329 s on
       # four cores, measured) and the seam tests run as fast (12 s instead of 11 s); the crates
@@ -747,7 +693,12 @@ jobs:
         run: cargo test --locked --profile ci --config "$UI_EGUI_O0" -p solidcraft-ui-egui --lib --no-run
 
       - name: ui-egui seam tests
-        run: cargo test --locked --profile ci --config "$UI_EGUI_O0" -p solidcraft-ui-egui --lib -- fx_fea workspace::tests
+        run: >
+          cargo test --locked --profile ci --config "$UI_EGUI_O0" -p solidcraft-ui-egui --lib --
+          fx_fea workspace::tests command_help::tests sim_study_list_is_read_on_a_copy
+          colour_tokens_tests::analysis_shader_colours_come_from_the_uniform
+          copy_read_audit_tests::every_reading_runs_on_a_copy_or_says_why_it_stays_on_the_window
+          every_preferences_setting_has_a_tooltip preview_modifier_filter_and_help_remain_editable
 
       - name: Compiler cache statistics
         if: always()

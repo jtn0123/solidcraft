@@ -3841,13 +3841,22 @@ fn b1_old_drop_study_without_velocity_mode_solves_as_before_and_warns_once() {
     assert_eq!(again["cached"], true);
     assert_eq!(legacy(&again).len(), 1, "{}", again["summary"]["warnings"]);
 
-    // Editing the study stores the mode it ran with: the result stays current, with no warning.
+    // Editing the study stores the mode it ran with and clears only the legacy warning.
     let edited = run(&mut s, "sim.study.update", json!({"id": "old-drop", "name": "Old drop (kept)"}));
     assert_eq!(edited["study"]["analysis"]["velocity_mode"], "replace_drop_height");
     let after = run(&mut s, "sim.solve", json!({"study_id": "old-drop", "worker_bin": wb, "cache_dir": cd}));
     assert_eq!(after["cached"], true, "storing the resolved mode must not make the result stale");
     assert_eq!(after["staleness"]["solve_hash"], res["staleness"]["solve_hash"]);
     assert!(legacy(&after).is_empty(), "{}", after["summary"]["warnings"]);
+
+    assert_eq!(res["cached"], false);
+    for result in [&res, &again, &after] {
+        assert_eq!(result["summary"]["drop_test"]["floor_contact_detected"], true);
+        let warnings = result["summary"]["warnings"].as_array().unwrap();
+        let mesh: Vec<_> = warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("mesh-dependent estimates")).collect();
+        assert_eq!(mesh.len(), 1, "{warnings:?}");
+        assert!(mesh[0].contains("safety factors") && mesh[0].contains("finer mesh"));
+    }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

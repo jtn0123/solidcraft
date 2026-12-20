@@ -198,7 +198,7 @@ pub const TOPOLOGY_NEEDS_SUPPORTS: &str =
 
 /// Message `sim.converge` returns for an explicit-dynamics drop test.
 pub const CONVERGE_DROP_REFUSAL: &str =
-    "3-level stress convergence applies to static studies; a drop test computes an impact over time (check its mesh with a Static study)";
+    "3-level stress convergence applies to static studies. Repeat the drop test with a finer mesh and compare peak stresses.";
 /// Message `sim.converge` returns for a random vibration (PSD) study.
 pub const CONVERGE_PSD_REFUSAL: &str =
     "3-level stress convergence applies to static studies; a random vibration study computes RMS responses (check its mesh with a Static study)";
@@ -2276,7 +2276,7 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
         worker::relabel_cached_result(&mut summary, surface_field.as_mut(), &study.id, body_ids);
         require_complete_strength(&mut summary, study, bodies.iter());
         add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
-        add_warnings(&mut summary.warnings, study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect());
+        add_drop_warnings(&mut summary, study);
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
             volume_field,
@@ -2435,6 +2435,18 @@ pub fn fallback_material_warning(body: &str, material: &WireMaterial) -> String 
         material.name,
         material.young_pa * 1e-9
     )
+}
+
+fn add_drop_warnings(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy) {
+    let mut warnings: Vec<_> = study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect();
+    if summary.drop_test.as_ref().is_some_and(|drop| drop.floor_contact_detected) {
+        warnings.push(
+            "Local impact stress peaks and their safety factors are mesh-dependent estimates. Repeat the drop test with a finer mesh and compare \
+             the results before relying on them."
+                .to_owned(),
+        );
+    }
+    add_warnings(&mut summary.warnings, warnings);
 }
 
 /// Append each of `more` to `warnings` once.
@@ -2721,7 +2733,7 @@ fn solve_prepared_inner(
     let mut summary = executed.summary;
     require_complete_strength(&mut summary, study, prepared.bodies());
     add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
-    add_warnings(&mut summary.warnings, study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect());
+    add_drop_warnings(&mut summary, study);
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
     Ok((
@@ -8051,5 +8063,22 @@ exit 1\n",
         ] {
             assert!(upd(&mut s, bad_analysis.clone()).is_err(), "worker-out-of-range drop settings must be refused: {bad_analysis}");
         }
+    }
+
+    #[test]
+    fn panel_command_echoes_visibility_and_never_mutates_document() {
+        let mut s = bar_session();
+        let doc = s.doc.clone();
+        let undo_before = s.undo.len();
+        for params in [json!({}), json!({"visible": true}), json!({"visible": false})] {
+            let result = s.execute("sim.panel", &params).unwrap();
+            assert_eq!(result, params);
+            assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+            assert_eq!(s.undo.len(), undo_before);
+        }
+        assert!(s.execute("sim.panel", &json!({"visible": "yes"})).is_err());
+        assert!(s.execute("sim.panel", &json!({"unknown": 1})).is_err());
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+        assert_eq!(s.undo.len(), undo_before);
     }
 }

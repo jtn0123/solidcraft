@@ -370,6 +370,7 @@ WORKER_VERSION="$(json_string "$WORKER_INFO" worker_version)"
 WORKER_REPORTED_REV="$(json_string "$WORKER_INFO" worker_git_rev)"
 WORKER_FIELDCRAFT_REV="$(json_string "$WORKER_INFO" fieldcraft_rev)"
 WORKER_SHA256="$(sha256_file "$STAGED_WORKER")"
+PRIMARY_SHA256="$(sha256_file "$STAGED_PRIMARY")"
 if [[ -z "$APP_PROTOCOL" || -z "$WORKER_PROTOCOL" || -z "$WORKER_VERSION" || -z "$WORKER_FIELDCRAFT_REV" ]]; then
   echo "error: could not parse worker version JSON (app_proto='${APP_PROTOCOL}', worker_proto='${WORKER_PROTOCOL}', version='${WORKER_VERSION}', fieldcraft='${WORKER_FIELDCRAFT_REV}'): $WORKER_INFO" >&2
   exit 1
@@ -438,6 +439,7 @@ app_version=$APP_VERSION
 app_git_rev=$APP_GIT_REV
 app_worktree=$APP_WORKTREE
 app_binary_source=$PRIMARY_BIN_SOURCE
+app_binary_sha256=$PRIMARY_SHA256
 bundle_identifier=$bid
 app_support_dir=\$HOME/Library/Application Support/SolidCraft-FEA
 worker_pin_rev=$PINNED_WORKER_REV
@@ -509,6 +511,7 @@ PLIST
 set -euo pipefail
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUPPORT="$HOME/Library/Application Support/SolidCraft-FEA"
+export FX_FEA_MACOS=1
 export SOLIDCRAFT_SETTINGS_DIR="$SUPPORT"
 export SOLIDCRAFT_RECOVERY_DIR="$SUPPORT/recovery"
 export SOLIDCRAFT_CONTROL_DIR="$SUPPORT/control"
@@ -523,9 +526,6 @@ LAUNCHER
   chmod 755 "$APP_MACOS/solidcraft-fea-launcher"
   /bin/bash -n "$APP_MACOS/solidcraft-fea-launcher"
 
-  write_bundle_info "$APP_RESOURCES/BUNDLE-INFO.txt" "$BUNDLE_ID"
-  cp "$APP_RESOURCES/BUNDLE-INFO.txt" "$OUT_DIR/BUNDLE-INFO.txt"
-
   echo "==> Signing SolidCraft-FEA.app"
   # Finder metadata or a quarantine flag makes strict verification fail; clear every xattr first.
   xattr -cr "$APP_BUNDLE"
@@ -534,10 +534,22 @@ LAUNCHER
     codesign --force --sign - --timestamp=none "$bin"
     codesign --verify --strict "$bin"
   done
+  # Signing changes Mach-O bytes. Record the nested copies after signing and before sealing.
+  NESTED_APP_SHA256="$(sha256_file "$APP_MACOS/solidcraft")"
+  NESTED_WORKER_SHA256="$(sha256_file "$APP_MACOS/fea-worker")"
+  write_bundle_info "$APP_RESOURCES/BUNDLE-INFO.txt" "$BUNDLE_ID"
+  printf 'nested_app_binary_sha256=%s\nnested_worker_binary_sha256=%s\n' \
+    "$NESTED_APP_SHA256" "$NESTED_WORKER_SHA256" >>"$APP_RESOURCES/BUNDLE-INFO.txt"
+  cp "$APP_RESOURCES/BUNDLE-INFO.txt" "$OUT_DIR/BUNDLE-INFO.txt"
   codesign --force --sign - --timestamp=none "$APP_BUNDLE"
   if ! codesign --verify --strict --deep "$APP_BUNDLE" >/dev/null 2>&1; then
     codesign --verify --strict --deep --verbose=2 "$APP_BUNDLE" >&2 || true
     echo "error: $APP_BUNDLE has no valid code signature after signing" >&2
+    exit 1
+  fi
+  if [[ "$(sha256_file "$APP_MACOS/solidcraft")" != "$NESTED_APP_SHA256" ||
+        "$(sha256_file "$APP_MACOS/fea-worker")" != "$NESTED_WORKER_SHA256" ]]; then
+    echo "error: nested executable changed during bundle signing" >&2
     exit 1
   fi
   ACTUAL_BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw "$APP_BUNDLE/Contents/Info.plist")"
@@ -808,7 +820,7 @@ if [[ "$RUN_SMOKE" -eq 1 ]]; then
       echo "error: bundle touched stock SolidCraft support directory '$STOCK_SUPPORT'" >&2
       exit 1
     fi
-    echo "    separate application data & env override ok: $EXPECTED_SUPPORT"
+    echo "    CLI launcher directories and worker/cache override ok: $EXPECTED_SUPPORT"
 
     # 4. Real CAD -> FEA axial bar solve + explicit async job_id & cancellation through bundled launcher.
     run_solve_and_cancel_smoke "$SMOKE_HOME" "$EXPECTED_CACHE" "$STOCK_SUPPORT" \
@@ -850,6 +862,10 @@ if [[ "$RUN_SMOKE" -eq 1 ]]; then
     run_solve_and_cancel_smoke "$SMOKE_HOME" "$EXPECTED_CACHE" "$STOCK_SUPPORT" \
       "$STAGED_PRIMARY"
   fi
+  if [[ -e "$SMOKE_HOME/Library/Caches/SolidCraft" ]]; then
+    echo "error: smoke check touched stock SolidCraft cache" >&2
+    exit 1
+  fi
 else
   echo "==> Skipping packaging-time smoke check (--skip-smoke)"
 fi
@@ -870,7 +886,7 @@ and always uses the fea-worker inside it.
 
 Launch with isolated settings and cache (FX_FEA_WORKER_BIN pins this bundle's worker over any
 value already set in your shell):
-  SOLIDCRAFT_SETTINGS_DIR="$APP_SUPPORT" SOLIDCRAFT_RECOVERY_DIR="$APP_SUPPORT/recovery" \\
+  FX_FEA_MACOS=1 SOLIDCRAFT_SETTINGS_DIR="$APP_SUPPORT" SOLIDCRAFT_RECOVERY_DIR="$APP_SUPPORT/recovery" \\
   SOLIDCRAFT_CONTROL_DIR="$APP_SUPPORT/control" FX_FEA_CACHE_DIR="$APP_SUPPORT/cache" \\
   FX_FEA_WORKER_BIN="$OUT_DIR/fea-worker" \\
   "$OUT_DIR/solidcraft" --new-instance

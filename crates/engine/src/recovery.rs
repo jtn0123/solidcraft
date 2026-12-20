@@ -51,6 +51,27 @@ pub fn default_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+// FEA launchers isolate the engine's logs, libraries and disposable files too.
+// Keep the engine cache separate from the worker's solve cache.
+fn macos_folder(launcher: Option<&str>, cache: bool) -> &'static str {
+    match (launcher, cache) {
+        (Some("1"), true) => "Library/Application Support/SolidCraft-FEA/app-cache",
+        (Some("1"), false) => "Library/Application Support/SolidCraft-FEA",
+        (_, true) => "Library/Caches/SolidCraft",
+        (_, false) => "Library/Application Support/SolidCraft",
+    }
+}
+
+#[test]
+fn macos_fea_launchers_isolate_engine_data_and_cache() {
+    assert_eq!(macos_folder(Some("1"), false), "Library/Application Support/SolidCraft-FEA");
+    assert_eq!(macos_folder(Some("1"), true), "Library/Application Support/SolidCraft-FEA/app-cache");
+    for marker in [None, Some(""), Some("0")] {
+        assert_eq!(macos_folder(marker, false), "Library/Application Support/SolidCraft");
+        assert_eq!(macos_folder(marker, true), "Library/Caches/SolidCraft");
+    }
+}
+
 /// SolidCraft's per-user data folder (the recovery folder's parent unless
 /// `SOLIDCRAFT_RECOVERY_DIR` moves that): `%LOCALAPPDATA%\SolidCraft`,
 /// `~/Library/Application Support/SolidCraft`, or `$XDG_DATA_HOME/solidcraft`
@@ -60,7 +81,7 @@ pub fn data_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         Some(env("LOCALAPPDATA")?.join("SolidCraft"))
     } else if cfg!(target_os = "macos") {
-        Some(env("HOME")?.join("Library/Application Support/SolidCraft"))
+        Some(env("HOME")?.join(macos_folder(std::env::var("FX_FEA_MACOS").ok().as_deref(), false)))
     } else {
         Some(env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))?.join("solidcraft"))
     }
@@ -75,7 +96,7 @@ pub fn cache_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         Some(env("LOCALAPPDATA")?.join("SolidCraft"))
     } else if cfg!(target_os = "macos") {
-        Some(env("HOME")?.join("Library/Caches/SolidCraft"))
+        Some(env("HOME")?.join(macos_folder(std::env::var("FX_FEA_MACOS").ok().as_deref(), true)))
     } else {
         Some(env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))?.join("solidcraft"))
     }

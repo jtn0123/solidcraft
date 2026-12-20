@@ -626,6 +626,22 @@ sheet.measure_body                measures a body's thickness and modelled bend 
 sheet.rule_library                the standard library's listing, makes nothing: crates/engine/src/cmd/sheet_tests.rs and crates/doc/src/sheet_library_tests.rs
 sheet.rules                       a listing of sheet metal rules
 sheet.tab                         a sketch region joined to a panel: crates/engine/tests/unit/cmd/sheet_surface_tab_tests.rs
+sim.cancel                        FEA background job cancellation, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.converge                      FEA 3-level mesh convergence study, no geometry: tested in crates/fx-engine-fea/src/lib.rs, crates/fx-engine-fea/src/jobs.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.export.stl                    FEA topology STL export, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.export.vtu                    FEA VTU field export, no geometry: tested in crates/fx-engine-fea/src/jobs.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.optimize                      FEA parametric design optimization on design copies, no geometry: tested in crates/fx-engine-fea/src/optimize.rs, crates/fx-engine-fea/src/jobs.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.panel                         Simulation panel visibility, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/ui-egui/src/fx_fea_hook.rs
+sim.ping                          FEA worker probe, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.report.html                   FEA HTML report export, no geometry: tested in crates/fx-engine-fea/src/lib.rs, crates/fx-engine-fea/tests/end_to_end.rs and crates/ui-egui/src/fx_fea_hook.rs
+sim.solve                         FEA solver invocation, no geometry: tested in crates/fx-engine-fea/src/lib.rs, crates/fx-engine-fea/src/jobs.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.status                        FEA background job status query, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.study.create                  FEA study metadata creation, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.study.delete                  FEA study metadata deletion, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.study.list                    FEA study metadata listing, no geometry: tested in crates/fx-engine-fea/src/lib.rs, crates/fx-engine-fea/tests/end_to_end.rs and crates/ui-egui/src/control_job.rs
+sim.study.update                  FEA study metadata update, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.sweep                         FEA parametric design sweep on design copies, no geometry: tested in crates/fx-engine-fea/src/sweep.rs, crates/fx-engine-fea/src/jobs.rs and crates/fx-engine-fea/tests/end_to_end.rs
+sim.ties.suggest                  FEA bonded-tie proximity query, no geometry: tested in crates/fx-engine-fea/src/lib.rs and crates/fx-engine-fea/tests/end_to_end.rs
 sketch.arc.tangent                2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.auto_constrain             2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.auto_constrain_from_datum  2D sketch only (the sketch solver and engine tests); no kernel operation

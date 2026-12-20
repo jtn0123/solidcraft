@@ -1,29 +1,22 @@
 name: SolidCraft FEA upstream merge rehearsal
 
-# Weekly (and on demand): merge tangency-labs/solidcraft main into a scratch copy of the fork's `main`, report
-# every conflict (files and hunks) in the job summary, and, when the merge is clean, run the seam
-# ledger and the fast checks against the merged tree. It never pushes: the checkout keeps no
-# credentials and the token can only read. The real merge is done by hand: docs/fork-merge-runbook.md.
+# On-demand rehearsal: merge tangency-labs/solidcraft main into a scratch copy of the fork's
+# `main`, report every conflict (files and hunks) in the job summary, and, when the merge is
+# clean, run the seam ledger and the fast checks against the merged tree. It never pushes: the
+# checkout keeps no credentials and the token can only read. The real merge is done by hand:
+# docs/fork-merge-runbook.md.
 #
-# GitHub fires `schedule` only from the repository's default branch, which is the fork's `main`.
-# Start it by hand from Actions > "Run workflow", or
-# `gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref main`; the push trigger below
-# also rehearses once whenever this file or the ledger script changes.
+# Triggered only via `workflow_dispatch` (no weekly cron or push trigger) to keep fork Actions
+# usage minimal. Start it from Actions > "Run workflow", or:
+# `gh workflow run fx-upstream-merge.yml -R jtn0123/solidcraft --ref main`.
 
 on:
-  schedule:
-    - cron: "23 6 * * 1"
   workflow_dispatch:
     inputs:
       upstream_ref:
         description: "Upstream branch to rehearse merging"
         type: string
         default: main
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/fx-upstream-merge.yml
-      - scripts/check-seam-ledger.sh
 
 permissions:
   contents: read
@@ -48,7 +41,7 @@ jobs:
       - name: Checkout main
         uses: actions/checkout@v4
         with:
-          # A scheduled run checks out the default branch unless told otherwise.
+          # Always rehearse against main, even when dispatched from another branch.
           ref: main
           fetch-depth: 0
           # Nothing in this job may push.

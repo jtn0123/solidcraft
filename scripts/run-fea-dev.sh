@@ -7,6 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_SUPPORT="${HOME}/Library/Application Support/SolidCraft-FEA"
 
+export FX_FEA_MACOS=1
 export SOLIDCRAFT_SETTINGS_DIR="${SOLIDCRAFT_SETTINGS_DIR:-$APP_SUPPORT}"
 export SOLIDCRAFT_RECOVERY_DIR="${SOLIDCRAFT_RECOVERY_DIR:-$APP_SUPPORT/recovery}"
 export SOLIDCRAFT_CONTROL_DIR="${SOLIDCRAFT_CONTROL_DIR:-$APP_SUPPORT/control}"

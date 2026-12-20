@@ -1,0 +1,82 @@
+{
+  "en": {
+    "help.sim.converge": "Runs the active study across three finer meshes and compares stress and displacement at each step. Use it to check that the mesh is fine enough for reliable results.",
+    "help.sim.export.vtu": "Writes the active study's mesh and solved fields to a VTU file. Use it to inspect or archive simulation results in external VTK post-processing tools.",
+    "help.sim.panel": "Opens or closes the Simulation panel for setting up studies and viewing contours. Use it to pick bodies, materials, constraints, loads and result plots.",
+    "help.sim.ping": "Checks that the external simulation worker is installed and reports its capabilities. Use it to confirm the solver is ready before running a study.",
+    "help.sim.report.html": "Writes a self-contained HTML report of the active study's setup, summary metrics and warnings. Use it to share or archive simulation results outside the app.",
+    "help.sim.solve": "Meshes the study's geometry and solves it in the background with the simulation worker. Use it to compute stresses, displacements, modes, temperatures or airflow.",
+    "help.sim.study.create": "Opens the Simulation panel ready to name and create a new study in this design. Use it to start a static, modal, thermal, nonlinear, drop, topology or airflow analysis.",
+    "help.sim.study.list": "Opens the Simulation panel showing the simulation studies saved in this design. Use it to review, switch between or manage existing studies."
+  },
+  "ar": {
+    "help.sim.converge": "يشغّل الدراسة النشطة عبر ثلاث شبكات أدق ويقارن الإجهاد والإزاحة في كل خطوة. استخدمه للتحقق من أن الشبكة دقيقة بما يكفي للحصول على نتائج موثوقة.",
+    "help.sim.export.vtu": "يكتب شبكة الدراسة النشطة وحقولها المحلولة في ملف VTU. استخدمه لفحص نتائج المحاكاة أو أرشفتها في أدوات المعالجة اللاحقة الخارجية لملفات VTK.",
+    "help.sim.panel": "يفتح أو يغلق لوحة المحاكاة لإعداد الدراسات وعرض الخرائط الكنتورية. استخدمه لاختيار الأجسام والمواد والقيود والأحمال ومخططات النتائج.",
+    "help.sim.ping": "يتحقق من تثبيت عامل المحاكاة الخارجي ويعرض قدراته. استخدمه للتأكد من جاهزية المُحلِّل قبل تشغيل الدراسة.",
+    "help.sim.report.html": "يكتب تقرير HTML مستقلاً يتضمن إعداد الدراسة النشطة ومقاييس الملخص والتحذيرات. استخدمه لمشاركة نتائج المحاكاة أو أرشفتها خارج التطبيق.",
+    "help.sim.solve": "ينشئ شبكة لهندسة الدراسة ويحلها في الخلفية باستخدام عامل المحاكاة. استخدمه لحساب الإجهادات أو الإزاحات أو الأنماط أو درجات الحرارة أو تدفق الهواء.",
+    "help.sim.study.create": "يفتح لوحة المحاكاة جاهزة لتسمية دراسة جديدة وإنشائها في هذا التصميم. استخدمه لبدء تحليل ساكن أو نمطي أو حراري أو غير خطي أو سقوط أو طوبولوجيا أو تدفق هواء.",
+    "help.sim.study.list": "يفتح لوحة المحاكاة لعرض دراسات المحاكاة المحفوظة في هذا التصميم. استخدمه لمراجعة الدراسات الموجودة أو التبديل بينها أو إدارتها."
+  },
+  "de": {
+    "help.sim.converge": "Führt die aktive Studie auf drei feineren Netzen aus und vergleicht Spannung und Verschiebung in jedem Schritt. Prüft, ob das Netz fein genug für verlässliche Ergebnisse ist.",
+    "help.sim.export.vtu": "Schreibt das Netz und die berechneten Felder der aktiven Studie in eine VTU-Datei. Damit lassen sich Simulationsergebnisse in externen VTK-Werkzeugen prüfen oder archivieren.",
+    "help.sim.panel": "Öffnet oder schließt das Simulationspanel zum Einrichten von Studien und Anzeigen von Konturplots. Wählen Sie dort Körper, Werkstoffe, Lagerungen, Lasten und Ergebnisdarstellungen.",
+    "help.sim.ping": "Prüft, ob der externe Simulations-Worker installiert ist, und meldet dessen Fähigkeiten. Bestätigt vor dem Lauf einer Studie, dass der Löser bereit ist.",
+    "help.sim.report.html": "Schreibt einen eigenständigen HTML-Bericht mit Aufbau, Kennwerten und Warnungen der aktiven Studie. Damit lassen sich Simulationsergebnisse außerhalb der App teilen oder archivieren.",
+    "help.sim.solve": "Vernetzt die Geometrie der Studie und löst sie im Hintergrund mit dem Simulations-Worker. Berechnet Spannungen, Verschiebungen, Eigenformen, Temperaturen oder Luftströmungen.",
+    "help.sim.study.create": "Öffnet das Simulationspanel, um in diesem Entwurf eine neue Studie zu benennen und anzulegen. Startet eine Statik-, Modal-, Wärme-, Nichtlinear-, Fall-, Topologie- oder Strömungsanalyse.",
+    "help.sim.study.list": "Öffnet das Simulationspanel mit den in diesem Entwurf gespeicherten Simulationsstudien. Damit prüfen, wechseln oder verwalten Sie vorhandene Studien."
+  },
+  "he": {
+    "help.sim.converge": "מריץ את המחקר הפעיל על שלוש רשתות עדינות יותר ומשווה מאמץ והזזה בכל שלב. משמש לבדיקה שהרשת עדינה מספיק לקבלת תוצאות אמינות.",
+    "help.sim.export.vtu": "כותב את הרשת והשדות הפתורים של המחקר הפעיל לקובץ VTU. משמש לבדיקת תוצאות הסימולציה או לארכובן בכלי עיבוד־המשך חיצוניים של VTK.",
+    "help.sim.panel": "פותח או סוגר את חלונית הסימולציה להגדרת מחקרים ולהצגת מפות קונטור. משמש לבחירת גופים, חומרים, אילוצים, עומסים וגרפי תוצאות.",
+    "help.sim.ping": "בודק שמעבד הסימולציה החיצוני מותקן ומדווח על יכולותיו. משמש לוודא שהפותר מוכן לפני הרצת מחקר.",
+    "help.sim.report.html": "כותב דוח HTML עצמאי של הגדרת המחקר הפעיל, מדדי הסיכום והאזהרות. משמש לשיתוף או ארכוב תוצאות הסימולציה מחוץ ליישום.",
+    "help.sim.solve": "יוצר רשת לגאומטריית המחקר ופותר אותו ברקע בעזרת מעבד הסימולציה. משמש לחישוב מאמצים, הזזות, אופני תנודה, טמפרטורות או זרימת אוויר.",
+    "help.sim.study.create": "פותח את חלונית הסימולציה מוכנה למתן שם וליצירת מחקר חדש בתכן זה. משמש להתחלת ניתוח סטטי, מודאלי, תרמי, לא־ליניארי, נפילה, טופולוגיה או זרימת אוויר.",
+    "help.sim.study.list": "פותח את חלונית הסימולציה ומציג את מחקרי הסימולציה השמורים בתכן זה. משמש לסקירה, מעבר או ניהול של מחקרים קיימים."
+  },
+  "ja": {
+    "help.sim.converge": "アクティブなスタディを 3 段階の細かいメッシュで解析し、各段階の応力と変位を比較します。信頼できる結果を得るのにメッシュが十分細かいか確認するときに使います。",
+    "help.sim.export.vtu": "アクティブなスタディのメッシュと解析結果の場を VTU ファイルに書き出します。外部の VTK ポスト処理ツールでシミュレーション結果を確認・保存するときに使います。",
+    "help.sim.panel": "スタディの設定やコンター表示を行うシミュレーションパネルを開閉します。ボディ、材料、拘束、荷重、結果プロットを選ぶときに使います。",
+    "help.sim.ping": "外部のシミュレーションワーカーがインストールされているか確認し、対応機能を報告します。スタディを実行する前にソルバーの準備ができているか確かめるときに使います。",
+    "help.sim.report.html": "アクティブなスタディの設定、要約指標、警告をまとめた単体の HTML レポートを書き出します。アプリ外でシミュレーション結果を共有・保存するときに使います。",
+    "help.sim.solve": "スタディの形状にメッシュを生成し、シミュレーションワーカーでバックグラウンド解析を実行します。応力、変位、固有モード、温度、気流を計算するときに使います。",
+    "help.sim.study.create": "この設計に新しいスタディの名前を付けて作成できる状態でシミュレーションパネルを開きます。静解析、固有値、伝熱、非線形、落下、トポロジー、気流解析を始めるときに使います。",
+    "help.sim.study.list": "この設計に保存されているシミュレーションスタディの一覧をシミュレーションパネルで開きます。既存のスタディを確認、切り替え、管理するときに使います。"
+  },
+  "ko": {
+    "help.sim.converge": "활성 스터디를 세 단계의 더 조밀한 메시로 실행하고 각 단계의 응력과 변위를 비교합니다. 신뢰할 수 있는 결과를 얻기에 메시가 충분히 조밀한지 확인할 때 사용합니다.",
+    "help.sim.export.vtu": "활성 스터디의 메시와 해석된 결과 필드를 VTU 파일로 저장합니다. 외부 VTK 후처리 도구에서 시뮬레이션 결과를 검토하거나 보관할 때 사용합니다.",
+    "help.sim.panel": "스터디를 설정하고 컨투어를 볼 수 있는 시뮬레이션 패널을 열거나 닫습니다. 본체, 재료, 구속, 하중 및 결과 플롯을 선택할 때 사용합니다.",
+    "help.sim.ping": "외부 시뮬레이션 워커가 설치되어 있는지 확인하고 지원 기능을 보고합니다. 스터디를 실행하기 전에 솔버가 준비되었는지 확인할 때 사용합니다.",
+    "help.sim.report.html": "활성 스터디의 설정, 요약 지표 및 경고가 담긴 독립형 HTML 보고서를 작성합니다. 앱 외부에서 시뮬레이션 결과를 공유하거나 보관할 때 사용합니다.",
+    "help.sim.solve": "스터디의 형상을 메시로 분할하고 시뮬레이션 워커로 백그라운드에서 해석합니다. 응력, 변위, 모드, 온도 또는 기류를 계산할 때 사용합니다.",
+    "help.sim.study.create": "이 설계에서 새 스터디 이름을 입력하고 만들 수 있도록 시뮬레이션 패널을 엽니다. 정적, 모드, 열, 비선형, 낙하, 토폴로지 또는 기류 해석을 시작할 때 사용합니다.",
+    "help.sim.study.list": "이 설계에 저장된 시뮬레이션 스터디 목록을 시뮬레이션 패널에서 엽니다. 기존 스터디를 검토하거나 전환하고 관리할 때 사용합니다."
+  },
+  "vi": {
+    "help.sim.converge": "Chạy nghiên cứu đang chọn trên ba mức lưới mịn hơn và so sánh ứng suất cùng chuyển vị ở từng bước. Dùng để kiểm tra lưới đã đủ mịn cho kết quả tin cậy hay chưa.",
+    "help.sim.export.vtu": "Ghi lưới và các trường kết quả đã giải của nghiên cứu đang chọn ra tệp VTU. Dùng để kiểm tra hoặc lưu trữ kết quả mô phỏng bằng công cụ hậu xử lý VTK bên ngoài.",
+    "help.sim.panel": "Mở hoặc đóng bảng Mô phỏng để thiết lập nghiên cứu và xem biểu đồ đồng mức. Dùng để chọn khối, vật liệu, ràng buộc, tải trọng và biểu đồ kết quả.",
+    "help.sim.ping": "Kiểm tra bộ giải mô phỏng bên ngoài đã được cài đặt chưa và báo cáo khả năng hỗ trợ của nó. Dùng để xác nhận bộ giải sẵn sàng trước khi chạy nghiên cứu.",
+    "help.sim.report.html": "Xuất báo cáo HTML độc lập gồm thiết lập, các chỉ số tóm tắt và cảnh báo của nghiên cứu đang chọn. Dùng để chia sẻ hoặc lưu trữ kết quả mô phỏng ngoài ứng dụng.",
+    "help.sim.solve": "Chia lưới hình học của nghiên cứu và giải ở chế độ nền bằng bộ giải mô phỏng. Dùng để tính ứng suất, chuyển vị, dạng dao động, nhiệt độ hoặc luồng khí.",
+    "help.sim.study.create": "Mở bảng Mô phỏng sẵn sàng đặt tên và tạo nghiên cứu mới trong thiết kế này. Dùng để bắt đầu phân tích tĩnh, dao động riêng, nhiệt, phi tuyến, thả rơi, tô pô hoặc luồng khí.",
+    "help.sim.study.list": "Mở bảng Mô phỏng hiển thị các nghiên cứu mô phỏng đã lưu trong thiết kế này. Dùng để xem lại, chuyển đổi hoặc quản lý các nghiên cứu hiện có."
+  },
+  "zh": {
+    "help.sim.converge": "在三组逐步加密的网格上运行当前算例，并对比每一步的应力和位移。用于检查网格是否足够细密以获得可靠结果。",
+    "help.sim.export.vtu": "将当前算例的网格和求解场写入 VTU 文件。用于在外部 VTK 后处理工具中查看或归档仿真结果。",
+    "help.sim.panel": "打开或关闭用于设置算例和查看云图的仿真面板。用于选择实体、材料、约束、载荷和结果云图。",
+    "help.sim.ping": "检查外部仿真求解器是否已安装并报告其支持的功能。用于在运行算例前确认求解器已就绪。",
+    "help.sim.report.html": "生成包含当前算例设置、汇总指标和警告的独立 HTML 报告。用于在应用外分享或归档仿真结果。",
+    "help.sim.solve": "对算例几何划分网格，并通过仿真求解器在后台求解。用于计算应力、位移、模态、温度或气流。",
+    "help.sim.study.create": "打开仿真面板并准备在此设计中命名和创建新算例。用于启动静力学、模态、热学、非线性、跌落、拓扑或气流分析。",
+    "help.sim.study.list": "打开仿真面板以显示此设计中已保存的仿真算例。用于查看、切换或管理现有算例。"
+  }
+}

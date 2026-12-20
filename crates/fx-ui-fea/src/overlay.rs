@@ -5,7 +5,7 @@
 //! (Turbo, Inferno, Coolwarm, Viridis or the safety-factor ramp) under the studio lighting, with
 //! optional discrete bands ([`ContourStyle::Banded`]), anti-aliased isolines, a magenta highlight
 //! for values past the scale (yielding, `SF < 1`) and an iso-clip that dims the safe region.
-//! [`palette_rgb`] repeats the shader's ramps exactly so the legends match the 3D pixels.
+//! [`palette_rgb`] gives legends the same palette colours the shader uses before lighting.
 //!
 //! The undeformed shape rides along ([`OverlayMesh::undeformed_mm`]) as a translucent ghost with
 //! its CAD face boundaries, so the deformation reads against where the part started.
@@ -40,9 +40,9 @@ pub const SF_ISO_HIGH: f32 = 1.5;
 /// Largest safety factor plotted (a near-unstressed corner would otherwise read thousands).
 pub const SF_CAP: f32 = 15.0;
 /// The shader's over-scale (yielding, `SF < low`) highlight, sRGB 0..1.
-pub const OVER_HIGHLIGHT_RGB: [f32; 3] = [0.98, 0.10, 0.45];
+pub const OVER_HIGHLIGHT_RGB: [f32; 3] = ScalarPalette::OVER_HIGHLIGHT_RGB;
 /// The shader's iso-clip slate for the dimmed safe region, sRGB 0..1.
-pub const ISO_CLIP_RGB: [f32; 3] = [0.34, 0.37, 0.42];
+pub const ISO_CLIP_RGB: [f32; 3] = ScalarPalette::ISO_CLIP_RGB;
 /// Base colour of the valued overlay triangles (the shader replaces it with the palette).
 pub const NEUTRAL_RGBA: [u8; 4] = [180, 185, 195, 255];
 /// The undeformed ghost's translucent glass.
@@ -1155,53 +1155,14 @@ fn bounding_span_m(field: &WireSurfaceField) -> Option<f32> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Scientific palettes (the shader's `fea_palette`, exactly)
+// Scientific palettes (single source of truth on `ScalarPalette`, uploaded into `u.ana_c`)
 // ---------------------------------------------------------------------------------------------
 
-/// The shader's `ramp6`: piecewise-linear over six evenly spaced stops.
-fn ramp6(t: f32, stops: &[[f32; 3]]) -> [f32; 3] {
-    let s = t.clamp(0.0, 1.0) * 5.0;
-    let seg = if s < 1.0 {
-        0
-    } else if s < 2.0 {
-        1
-    } else if s < 3.0 {
-        2
-    } else if s < 4.0 {
-        3
-    } else {
-        4
-    };
-    let (Some(a), Some(b)) = (stops.get(seg), stops.get(seg + 1)) else { return [0.0; 3] };
-    let f = s - seg as f32;
-    [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f)
-}
-
-const INFERNO: &[[f32; 3]] =
-    &[[0.08, 0.04, 0.21], [0.36, 0.07, 0.43], [0.71, 0.21, 0.47], [0.93, 0.42, 0.14], [0.99, 0.71, 0.10], [0.99, 1.00, 0.64]];
-const COOLWARM: &[[f32; 3]] =
-    &[[0.15, 0.28, 0.66], [0.39, 0.57, 0.89], [0.78, 0.82, 0.88], [0.91, 0.84, 0.80], [0.91, 0.49, 0.38], [0.71, 0.09, 0.17]];
-const VIRIDIS: &[[f32; 3]] =
-    &[[0.27, 0.01, 0.33], [0.25, 0.27, 0.53], [0.16, 0.47, 0.56], [0.13, 0.66, 0.52], [0.48, 0.82, 0.32], [0.99, 0.91, 0.15]];
-const SAFETY: &[[f32; 3]] = &[[0.92, 0.16, 0.22], [0.95, 0.52, 0.14], [0.95, 0.78, 0.20], [0.22, 0.72, 0.56], [0.19, 0.58, 0.68], [0.26, 0.43, 0.64]];
-
-/// `palette` at `t` in `[0, 1]` (clamped; non-finite reads 0), sRGB 0..1: the same formulas and
-/// stops as the shader's `fea_palette`, so legends match the 3D pixels.
+/// Sample `palette` at `t` in `[0, 1]` (clamped, non-finite reads 0). The returned sRGB values
+/// match the shader's palette before lighting and overlay effects.
 #[must_use]
 pub fn palette_rgb(palette: ScalarPalette, t: f32) -> [f32; 3] {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    match palette {
-        ScalarPalette::Turbo => {
-            let r = 0.135_721_38 + t * (4.615_392_6 + t * (-42.660_32 + t * (132.131_08 + t * (-152.942_4 + t * 59.286_38))));
-            let g = 0.091_402_61 + t * (2.194_188_4 + t * (4.842_966_6 + t * (-14.185_033 + t * (4.277_298_6 + t * 2.829_566))));
-            let b = 0.106_673_3 + t * (12.641_946 + t * (-60.582_05 + t * (110.362_77 + t * (-89.903_11 + t * 27.348_25))));
-            [r, g, b].map(|c| c.clamp(0.0, 1.0))
-        }
-        ScalarPalette::Inferno => ramp6(t, INFERNO),
-        ScalarPalette::Coolwarm => ramp6(t, COOLWARM),
-        ScalarPalette::Viridis => ramp6(t, VIRIDIS),
-        ScalarPalette::SafetyFactor => ramp6(t, SAFETY),
-    }
+    palette.rgb(t)
 }
 
 /// [`palette_rgb`] with the shader's banding: `bands > 1` samples each band's middle.
@@ -2807,5 +2768,14 @@ mod tests {
             }
         }
         assert!(SHADER.contains("if (u.ana.x > 99.5) {"), "the shader tests the FEA contour's id first");
+        for p in [ScalarPalette::Turbo, ScalarPalette::Inferno, ScalarPalette::Coolwarm, ScalarPalette::Viridis, ScalarPalette::SafetyFactor] {
+            let packed = solidcraft_viewport_gpu::view::scalar_field_colors(p, 0.0);
+            for (k, stop) in p.shader_stops().iter().enumerate() {
+                assert_eq!(&packed[4 * k..4 * k + 3], stop, "{p:?} stop {k}");
+            }
+            assert_eq!(&packed[24..27], &OVER_HIGHLIGHT_RGB);
+            assert_eq!(&packed[28..31], &ISO_CLIP_RGB);
+            assert_eq!(&packed[32..35], &ScalarPalette::ISOLINE_RGB);
+        }
     }
 }

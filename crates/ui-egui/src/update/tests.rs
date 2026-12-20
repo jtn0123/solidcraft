@@ -2060,7 +2060,17 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let install = scratch();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
     for name in ["solidcraft-cli", "solidcraft"] {
-        std::fs::copy(sleep, install.0.join(name)).unwrap();
+        let program = install.0.join(name);
+        #[cfg(target_os = "macos")]
+        std::fs::File::create_new(&program).unwrap();
+        std::fs::copy(sleep, &program).unwrap();
+        // macOS can kill a relocated system binary at launch. Sign only the disposable copy.
+        #[cfg(target_os = "macos")]
+        {
+            let output =
+                std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--timestamp=none"]).arg(&program).output().unwrap();
+            assert!(output.status.success(), "codesign {name} failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
     }
     struct Kill(std::process::Child);
     impl Drop for Kill {

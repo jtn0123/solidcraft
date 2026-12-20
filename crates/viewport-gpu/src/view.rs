@@ -3698,6 +3698,17 @@ struct Cut {
     rest: wgpu::RenderPipeline,
 }
 
+/// Ratio of the offscreen render target's pixel size to the logical viewport size (`[1.0, 1.0]`
+/// when drawn at the viewport's own size or given invalid dimensions).
+fn raster_scale(size_px: [f32; 2], own: Option<[u32; 2]>) -> [f32; 2] {
+    let Some([rw, rh]) = own else { return [1.0, 1.0] };
+    let [w, h] = size_px;
+    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && rw > 0 && rh > 0) {
+        return [1.0, 1.0];
+    }
+    [(rw as f32 / w).max(1e-3), (rh as f32 / h).max(1e-3)]
+}
+
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
 pub struct Renderer {
     /// Lazily created depth-only pipelines for feedback over a live product image.
@@ -5788,7 +5799,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), mv.transform));
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5835,6 +5845,7 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        let scale = raster_scale(cb.size_px, own);
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -5885,7 +5896,10 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, reversed, mv.transform, scale));
+        }
+        queue.write_buffer(&res.uniform, 0, &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, reversed, IDENTITY, scale));
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -7035,12 +7049,12 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY)
+    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY, [1.0, 1.0])
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4], scale: [f32; 2]) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model, scale)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7049,7 +7063,7 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
+fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4], scale: [f32; 2]) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7068,8 +7082,15 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
-    v.extend(cb.analysis_colors);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, scale[0], scale[1]]);
+    if cb.analysis[0] > 99.5 {
+        // Fork (FEA add-on): mode 100 (`AnalysisMode::ScalarField`) supplies the active
+        // `ScalarPalette`'s stops/coefficients and overlay accents through `u.ana_c[0..9]`.
+        let palette = solidcraft_viewport::ScalarPalette::from_shader_id(cb.analysis[3]);
+        v.extend(scalar_field_colors(palette, cb.analysis_colors[40]));
+    } else {
+        v.extend(cb.analysis_colors);
+    }
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE, first_moved]);
     v.extend(model.iter().flatten());
     v.extend([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
@@ -7144,6 +7165,27 @@ pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
         *slot = x;
     }
     v[40] = if c.hatch { 1.0 } else { 0.0 };
+    v
+}
+
+/// Fork (FEA add-on): the shader's `ana_c` for `AnalysisMode::ScalarField` (mode 100) — slots
+/// `0..6` hold `palette`'s 6 ramp stops (or Turbo polynomial coefficients), `6` the over-scale
+/// highlight, `7` the iso-clip slate, `8` the isoline ink, `9` spare (alpha 1), and `ana_f.x`
+/// preserves `hatch`.
+pub fn scalar_field_colors(palette: solidcraft_viewport::ScalarPalette, hatch: f32) -> [f32; 44] {
+    let mut v = [0.0; 44];
+    let stops = palette.shader_stops();
+    let accents = [
+        solidcraft_viewport::ScalarPalette::OVER_HIGHLIGHT_RGB,
+        solidcraft_viewport::ScalarPalette::ISO_CLIP_RGB,
+        solidcraft_viewport::ScalarPalette::ISOLINE_RGB,
+        [0.0, 0.0, 0.0],
+    ];
+    let colors = stops.iter().chain(&accents).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
+    for (slot, x) in v.iter_mut().zip(colors) {
+        *slot = x;
+    }
+    v[40] = hatch;
     v
 }
 
@@ -8072,6 +8114,94 @@ mod tests {
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         let [x, y] = solidcraft_viewport::section_hatch(&vp, super::Vec3::X, 1, 64.0, 64.0);
         assert_eq!(hatches(&v)[..2], [x as f32, y as f32]);
+    }
+
+    /// Supersampled offscreen targets carry their actual raster-to-logical ratio into `u.ao.zw`
+    /// for the thin-line width floor and section-cap slope derivatives,
+    /// keeping `UNIFORM_SIZE` and 1× defaults unchanged.
+    #[test]
+    fn supersampled_raster_scale_adjusts_line_floor_and_cap_slope() {
+        assert_eq!(super::raster_scale([200.0, 200.0], None), [1.0, 1.0]);
+        assert_eq!(super::raster_scale([200.0, 200.0], Some([400, 400])), [2.0, 2.0]);
+        assert_eq!(super::raster_scale([400.0, 300.0], Some([600, 450])), [1.5, 1.5]);
+        assert_eq!(super::raster_scale([400.0, 300.0], Some([300, 225])), [0.75, 0.75]);
+        assert_eq!(super::raster_scale([0.0, f32::NAN], Some([400, 400])), [1.0, 1.0]);
+
+        let f = cached_frame();
+        let floats = |bytes: Vec<u8>| -> Vec<f32> {
+            assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
+            bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+        };
+        // `ao` sits at floats 72..76 (after vp=16, back=4, screen=4, clip=24, cap=4, ana=8, acc=8, eye=4),
+        // and `depth` sits at floats 120..124 (after ana_c=40, ana_f=4).
+        let base = floats(super::uniform_bytes(&f, 200.0, 200.0, false, true));
+        assert_eq!(&base[74..76], &[1.0, 1.0]);
+        assert_eq!(base[122], super::FACE_SLOPE);
+
+        let ss2 = floats(super::uniform_bytes_placing(&f, 200.0, 200.0, false, true, super::IDENTITY, [2.0, 2.0]));
+        assert_eq!(&ss2[74..76], &[2.0, 2.0]);
+        assert_eq!(ss2[122], super::FACE_SLOPE);
+    }
+
+    /// Fork (FEA add-on): `AnalysisMode::ScalarField` (mode 100) carries every palette stop /
+    /// Turbo coefficient and overlay accent through `u.ana_c[0..9]` without changing `UNIFORM_SIZE`,
+    /// leaves upstream modes untouched, and keeps FEA shader functions free of hardcoded RGB colours.
+    #[test]
+    fn scalar_field_uniform_carries_palette_colours_and_shader_has_no_colour_literals() {
+        use solidcraft_viewport::{AnalysisMode as A, ScalarPalette as P};
+        let ana_at = 16 + 8 + 4 * super::MAX_SECTION_PLANES + 4;
+        let ana_c_at = ana_at + 8 + 8 + 4 + 4;
+        for palette in [P::Turbo, P::Inferno, P::Coolwarm, P::Viridis, P::SafetyFactor] {
+            let mut f = cached_frame();
+            f.analysis = super::analysis_uniform(
+                Some(A::ScalarField { low: 0.0, high: 100.0, palette, bands: 12, isolines: 10, over_highlight: true, iso_clip: true }),
+                None,
+            );
+            f.analysis_colors[0] = 0.25;
+            f.analysis_colors[40] = 1.0;
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
+            let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            assert_eq!(v[ana_at], 100.0);
+            assert_eq!(v[ana_at + 3], palette.shader_id());
+            let want = super::scalar_field_colors(palette, 1.0);
+            assert_eq!(&v[ana_c_at..ana_c_at + 44], &want, "{palette:?}");
+            for (k, stop) in palette.shader_stops().iter().enumerate() {
+                assert_eq!(&v[ana_c_at + 4 * k..ana_c_at + 4 * k + 3], stop, "{palette:?} stop {k}");
+            }
+            assert_eq!(&v[ana_c_at + 24..ana_c_at + 27], &P::OVER_HIGHLIGHT_RGB);
+            assert_eq!(&v[ana_c_at + 28..ana_c_at + 31], &P::ISO_CLIP_RGB);
+            assert_eq!(&v[ana_c_at + 32..ana_c_at + 35], &P::ISOLINE_RGB);
+            assert_eq!(v[ana_c_at + 40], 1.0);
+        }
+        // Non-ScalarField modes still forward `Frame::analysis_colors` unchanged.
+        let mut draft = cached_frame();
+        draft.analysis = super::analysis_uniform(Some(A::Draft { pull: super::Vec3::Z, angle: 2.0 }), None);
+        draft.analysis_colors = super::analysis_colors(&solidcraft_color::AnalysisColors::DEFAULT);
+        let bytes = super::uniform_bytes(&draft, 64.0, 64.0, false, false);
+        let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        assert_eq!(&v[ana_c_at..ana_c_at + 44], &draft.analysis_colors);
+
+        // FEA shader functions read every colour from `u.ana_c` and keep no RGB literals.
+        let start = super::SHADER.find("fn fea_ramp6(").expect("fea_ramp6 present");
+        let end = super::SHADER[start..].find("\n@fragment").map_or(super::SHADER.len(), |n| start + n);
+        let fea = &super::SHADER[start..end];
+        let mut vec3s = Vec::new();
+        let mut rest = fea;
+        while let Some(i) = rest.find("vec3<f32>(") {
+            let tail = &rest[i..];
+            let close = tail.find(')').unwrap_or(tail.len() - 1);
+            vec3s.push(&tail[..=close]);
+            rest = &tail[close..];
+        }
+        assert_eq!(vec3s, ["vec3<f32>(0.0)", "vec3<f32>(1.0)"], "FEA contour shader must read colours from `u.ana_c`, not literals");
+        let code = fea.lines().map(|line| line.split_once("//").map_or(line, |(code, _)| code).trim());
+        for slot in 0..6 {
+            let key = format!("u.ana_c[{slot}]");
+            assert!(code.clone().any(|line| line.contains(&key)), "FEA contour shader reads `{key}`");
+        }
+        let accents: Vec<_> = code.filter(|line| line.starts_with("col = ")).collect();
+        assert_eq!(accents, ["col = u.ana_c[6].rgb;", "col = u.ana_c[7].rgb;", "col = mix(col, u.ana_c[8].rgb, line_a);"]);
     }
 
     /// A frame with a fixed picture, and a key that names everything it shows.

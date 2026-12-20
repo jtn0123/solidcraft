@@ -5,7 +5,7 @@
 #   --quick                  skip solidcraft-cli build, replay harness, and CLI smoke check
 #   --full                   default checks plus solidcraft-ui-egui lib clippy and full
 #                            SolidCraft-FEA.app bundle (dist/SolidCraft-FEA/SolidCraft-FEA.app)
-#   --jobs N                 Cargo build/test parallelism (default: 4)
+#   --jobs N                 Cargo build jobs (default: CARGO_BUILD_JOBS or 4)
 #   --worker-dir PATH        path to fea-worker checkout (default: ../fea-worker)
 #   --allow-unpinned-worker  allow fea-worker HEAD/worktree/binary rev mismatch against
 #                            crates/fx-engine-fea/fea-worker.rev (warning only)
@@ -18,7 +18,7 @@ set -euo pipefail
 
 ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 MODE="default"
-JOBS="4"
+JOBS="${CARGO_BUILD_JOBS:-4}"
 WORKER_DIR_ARG=""
 ALLOW_UNPINNED_WORKER=0
 SKIP_REPLAY=0
@@ -36,6 +36,8 @@ SUMMARY_PRINTED=0
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  echo "Tests default to one thread. macOS requires 100 GiB free plus 40 GiB for builds."
+  echo "See docs/fork-merge-runbook.md for overrides."
 }
 
 canon_dir() {
@@ -85,6 +87,34 @@ record_skip() {
   STEP_DURATIONS+=("0")
 }
 
+# Check the containing filesystem even on a fresh checkout without target/.
+check_space() {
+  local path="$1" growth="$2" available
+  local required=$((RESERVE_GIB + growth))
+  if (( required == 0 )); then return; fi
+  while [[ ! -e "$path" ]]; do
+    if [[ -L "$path" ]]; then
+      echo "error: broken output symlink: $path" >&2
+      return 1
+    fi
+    path="$(dirname "$path")"
+  done
+  if ! available="$(LC_ALL=C df -Pk "$path" | awk 'NR == 2 {print $4}')" ||
+     ! [[ "$available" =~ ^[0-9]+$ ]]; then
+    echo "error: cannot determine available disk space at $path" >&2
+    return 1
+  fi
+  if (( available < required * 1048576 )); then
+    echo "error: $path has $((available / 1048576)) GiB free, need $required GiB ($RESERVE_GIB reserve + $growth growth)" >&2
+    return 1
+  fi
+}
+
+check_build_space() {
+  check_space "$APP_TARGET" "$GROWTH_GIB"
+  check_space "${TMPDIR:-/tmp}" 0
+}
+
 run_step() {
   local label="$1" fn="$2"
   local step_num=$(( ${#STEP_NAMES[@]} + 1 ))
@@ -92,6 +122,15 @@ run_step() {
   echo "==> [$step_num] $label"
   CURRENT_STEP="$label"
   CURRENT_STEP_START=$SECONDS
+  check_space "$WORK_TMP" 0
+  case "$fn" in
+    step_repo_checks|step_clippy_*|step_wasm_check|step_tests|step_build_cli)
+      check_build_space ;;
+    step_full_macos_bundle)
+      check_build_space
+      check_space "$WORKER_DIR/target" "$GROWTH_GIB"
+      check_space "$ROOT/dist" "$GROWTH_GIB" ;;
+  esac
   "$fn"
   local elapsed=$((SECONDS - CURRENT_STEP_START))
   CURRENT_STEP=""
@@ -190,6 +229,30 @@ if [[ "$INSTALL_HOOK" -eq 1 ]]; then
   install_pre_push_hook
   exit 0
 fi
+
+# Nested Cargo commands (including bundling) and test runners have separate limits.
+export CARGO_BUILD_JOBS="$JOBS"
+export SOLIDCRAFT_TEST_JOBS="${SOLIDCRAFT_TEST_JOBS:-1}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
+export ACTION_MATRIX_JOBS="${ACTION_MATRIX_JOBS:-1}"
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-1}"
+
+RESERVE_GIB=0
+GROWTH_GIB=0
+if [[ "$(uname -s)" == Darwin ]]; then
+  RESERVE_GIB=100
+  GROWTH_GIB=40
+fi
+RESERVE_GIB="${FX_CI_RESERVE_GIB:-$RESERVE_GIB}"
+GROWTH_GIB="${FX_CI_BUILD_GIB:-$GROWTH_GIB}"
+for amount in "$RESERVE_GIB" "$GROWTH_GIB"; do
+  if ! [[ "$amount" =~ ^(0|[1-9][0-9]{0,6})$ ]]; then
+    echo "error: FX_CI_RESERVE_GIB and FX_CI_BUILD_GIB must be whole GiB (0..9999999)" >&2
+    exit 2
+  fi
+done
+APP_TARGET="${CARGO_TARGET_DIR:-target}"
+if [[ "$APP_TARGET" != /* ]]; then APP_TARGET="$ROOT/$APP_TARGET"; fi
 
 if [[ -n "$WORKER_DIR_ARG" ]]; then
   if [[ ! -d "$WORKER_DIR_ARG" ]]; then
@@ -534,8 +597,20 @@ step_tests() {
     export FX_FEA_WORKER_BIN="$WORKER_BIN"
     cargo test --locked --offline -j "$JOBS" \
       -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app
+    # Share one dependency graph across the seam tests. Libtest matches any
+    # filter after --, so fx_fea covers the hook as well as other FEA tests.
+    check_build_space
     cargo test --locked --offline -j "$JOBS" \
-      -p solidcraft-ui-egui --lib fx_fea_hook
+      -p solidcraft-ui-egui -p solidcraft-engine -p solidcraft-viewport -p solidcraft-viewport-gpu --lib -- \
+      fx_fea workspace::tests command_help::tests sim_study_list_is_read_on_a_copy \
+      colour_tokens_tests::analysis_shader_colours_come_from_the_uniform \
+      copy_read_audit_tests::every_reading_runs_on_a_copy_or_says_why_it_stays_on_the_window \
+      every_preferences_setting_has_a_tooltip preview_modifier_filter_and_help_remain_editable \
+      update::tests::a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone \
+      macos_fea_launchers_isolate_engine_data_and_cache \
+      scalar_palette_shader_ids_and_stops_round_trip_cleanly \
+      scalar_field_uniform_carries_palette_colours_and_shader_has_no_colour_literals \
+      shader_is_valid the_uniform_matches_the_shader_layout opengl_fragment_shaders_omit_invariant_frag_coord
   )
 }
 
@@ -555,7 +630,7 @@ step_replay_harness() {
   fi
   local replay_json="$WORK_TMP/verify_fea_fixes.json"
   python3 "$harness" \
-    --cli "$ROOT/target/debug/solidcraft-cli" \
+    --cli "$APP_TARGET/debug/solidcraft-cli" \
     --solver "$WORKER_BIN" \
     --json-out "$replay_json"
 }
@@ -569,7 +644,7 @@ step_cli_smoke() {
       --cli-smoke-only \
       --worker-dir "$WORKER_DIR" \
       --out "$tmp_out" \
-      --cli-bin "$ROOT/target/debug/solidcraft-cli" \
+      --cli-bin "$APP_TARGET/debug/solidcraft-cli" \
       --worker-bin "$WORKER_BIN" \
       --skip-self-test \
       ${ALLOW_UNPINNED_FLAG[@]+"${ALLOW_UNPINNED_FLAG[@]}"}
@@ -596,13 +671,14 @@ step_full_macos_bundle() {
 
 echo "SolidCraft FEA local CI (mode=$MODE, jobs=$JOBS, worker=$WORKER_DIR)"
 
+echo "Test binaries=$SOLIDCRAFT_TEST_JOBS threads=$RUST_TEST_THREADS Rayon=$RAYON_NUM_THREADS disk reserve=${RESERVE_GIB}GiB build allowance=${GROWTH_GIB}GiB"
 run_step "Seam ledger & script/workflow linters" step_seam_and_linters
 run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
 run_step "Repo checks (layers, lists, licences, skills)" step_repo_checks
 run_step "Rustfmt check (FEA crates)" step_rustfmt_check
 run_step "Clippy (fx-* crates, all targets)" step_clippy_fea
 run_step "Wasm32 check (fx-* crates)" step_wasm_check
-run_step "Tests (fx-*, engine-app, ui-egui fx_fea_hook)" step_tests
+run_step "Tests (fx-*, engine-app, UI, launcher and viewport seams)" step_tests
 
 if [[ "$MODE" != "quick" ]]; then
   run_step "Build solidcraft-cli" step_build_cli

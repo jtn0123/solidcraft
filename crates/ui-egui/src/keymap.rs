@@ -893,6 +893,7 @@ fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
     let label = tr!(app, "prefs.preview_reselect_modifier");
+    let tip = tr!(app, "prefs.preview_reselect_modifier_tip");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
     if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
@@ -900,7 +901,7 @@ fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     }
     ui.strong(app.tr_label("Modifier Keys"));
     ui.horizontal_wrapped(|ui| {
-        ui.label(label);
+        ui.label(label).backing_on_hover_text(tip);
         let combo = ui.allocate_ui(egui::vec2(160.0, ui_kit::row_height()), |ui| {
             ui_kit::dropdown_menu(ui, "preview_reselect_modifier", key, |ui| {
                 for choice in PreviewModifier::CHOICES {
@@ -917,6 +918,7 @@ fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
                     crate::scenario::publish_handle(&handle, response.rect.center());
                 }
             })
+            .backing_on_hover_text(tip)
         });
         crate::scenario::publish_handle("prefs:preview_modifier", combo.inner.rect.center());
         let reset =

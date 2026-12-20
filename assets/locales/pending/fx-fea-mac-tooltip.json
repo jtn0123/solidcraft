@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.preview_reselect_modifier_tip": "Holding this key temporarily hides the feature preview so you can pick geometry behind it. Choose None to turn it off."
+  },
+  "ar": {
+    "prefs.preview_reselect_modifier_tip": "يؤدي الضغط مع الاستمرار على هذا المفتاح إلى إخفاء معاينة الميزة مؤقتًا حتى تتمكن من اختيار الهندسة خلفها. اختر «لا شيء» لإيقاف ذلك."
+  },
+  "de": {
+    "prefs.preview_reselect_modifier_tip": "Das Halten dieser Taste blendet die Vorschau des Features vorübergehend aus, damit Sie Geometrie dahinter auswählen können. Wählen Sie Keine zum Ausschalten."
+  },
+  "he": {
+    "prefs.preview_reselect_modifier_tip": "החזקת מקש זה מסתירה זמנית את התצוגה המקדימה של התכונה כדי שתוכלו לבחור גאומטריה שמאחוריה. בחרו ללא כדי לכבות זאת."
+  },
+  "ja": {
+    "prefs.preview_reselect_modifier_tip": "このキーを押している間、フィーチャーのプレビューを一時的に非表示にし、後ろのジオメトリを選択できます。オフにするには「なし」を選びます。"
+  },
+  "ko": {
+    "prefs.preview_reselect_modifier_tip": "이 키를 누르고 있으면 피처 미리보기가 잠시 숨겨져 뒤에 있는 형상을 선택할 수 있습니다. 끄려면 없음을 선택하세요."
+  },
+  "vi": {
+    "prefs.preview_reselect_modifier_tip": "Giữ phím này sẽ tạm thời ẩn bản xem trước của đối tượng để bạn có thể chọn hình học phía sau nó. Chọn Không có để tắt."
+  },
+  "zh": {
+    "prefs.preview_reselect_modifier_tip": "按住此键可暂时隐藏特征预览，以便选取其后的几何体。选择“无”可关闭。"
+  }
+}
