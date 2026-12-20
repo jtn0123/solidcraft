@@ -1,9 +1,9 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, StalenessKeys, SweepReport,
-    WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary,
-    WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaBodyKey, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, StalenessKeys,
+    SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
+    WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,41 @@ pub struct SimStudyListResult {
     pub param_warnings: Vec<String>,
 }
 
+/// One body entry accepted by `sim.study.create` and `sim.study.update`.
+///
+/// Keeping `use_cad_material` optional distinguishes an omitted field from an explicit `false`
+/// override: when omitted, an entry with its own `material` defaults to `false`, while an entry
+/// without one inherits the study's `use_cad_material` (or its existing setting on an update).
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct SimStudyBodyInput {
+    pub key: FeaBodyKey,
+    /// The body's world name when it was added (display only; never used to resolve it).
+    #[serde(default)]
+    pub label: String,
+    /// Solve with the material assigned to the CAD body. Omitted: `false` when `material` is
+    /// given on this entry, else inherits the study's `use_cad_material` policy.
+    #[serde(default)]
+    pub use_cad_material: Option<bool>,
+    /// This body's material override (`None`: the study's material).
+    #[serde(default)]
+    pub material: Option<WireMaterial>,
+    /// This body's mesh settings (`None`: the study's mesh).
+    #[serde(default)]
+    pub mesh: Option<WireMeshSettings>,
+    /// Thin-wall shell idealization of this body (Phase 5C).
+    #[serde(default)]
+    pub shell: Option<WireShellSection>,
+}
+
+impl SimStudyBodyInput {
+    /// Resolve this command input into a persisted [`FeaStudyBody`].
+    #[must_use]
+    pub fn into_study_body(self, inherited_use_cad_material: bool) -> FeaStudyBody {
+        let use_cad_material = FeaStudyBody::resolve_use_cad_material(self.use_cad_material, self.material.is_some(), inherited_use_cad_material);
+        FeaStudyBody { key: self.key, label: self.label, use_cad_material, material: self.material, mesh: self.mesh, shell: self.shell }
+    }
+}
+
 /// Parameters for `sim.study.create`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -115,7 +150,7 @@ pub struct SimStudyCreateParams {
     /// Bodies of a tied multi-body study, keyed by definition and occurrence path (order is the
     /// `face_refs` body index). Omitted: a single-body study of `body`.
     #[serde(default)]
-    pub bodies: Option<Vec<FeaStudyBody>>,
+    pub bodies: Option<Vec<SimStudyBodyInput>>,
     /// Bonded ties between faces of different `bodies`.
     #[serde(default)]
     pub ties: Option<Vec<WireTie>>,
@@ -173,7 +208,7 @@ pub struct SimStudyUpdateParams {
     /// bound to a body follows it by key; what was only on a body that leaves goes too (listed in
     /// `param_warnings` unless this update gives those items itself).
     #[serde(default)]
-    pub bodies: Option<Vec<FeaStudyBody>>,
+    pub bodies: Option<Vec<SimStudyBodyInput>>,
     /// Replace the bonded ties.
     #[serde(default)]
     pub ties: Option<Vec<WireTie>>,
@@ -285,11 +320,33 @@ pub struct SimConvergeParams {
     /// Optional explicit sidecar cache directory override.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Relative chord tolerance to read the study's geometry with (as `sim.solve`). Default: the
+    /// tolerance the study was last solved with (in this document or recorded beside the cache),
+    /// else the standard one.
+    #[serde(default)]
+    pub tolerance_relative: Option<f64>,
+    /// Absolute chord tolerance in mm (as `sim.solve`); at most one of the two tolerances.
+    #[serde(default)]
+    pub tolerance_absolute_mm: Option<f64>,
     /// Wait for the result (`true`) or start a background job and return its `job_id` at once
     /// (`false`; poll `sim.status`, stop with `sim.cancel`). Default: `false` in the desktop app,
     /// whose window must never wait on a solve, else `true`.
     #[serde(default)]
     pub wait: Option<bool>,
+}
+
+/// Requested vs. sampled exterior surface location for a `sim.converge` point probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SimConvergeProbe {
+    /// The `probe_point_m` requested by the caller (metres).
+    pub requested_point_m: [f64; 3],
+    /// The nearest exterior surface vertex actually sampled on the Fine mesh (metres).
+    pub sampled_point_m: [f64; 3],
+    /// Euclidean distance between `requested_point_m` and `sampled_point_m` on the Fine mesh (metres).
+    pub snap_distance_m: f64,
+    /// Largest snap distance between `requested_point_m` and the sampled exterior vertex across
+    /// all three mesh levels (metres).
+    pub max_level_snap_distance_m: f64,
 }
 
 /// Result returned by `sim.converge`.
@@ -299,10 +356,33 @@ pub struct SimConvergeResult {
     pub body: String,
     /// The three levels, the verdict and whether the safety factor is withheld.
     pub report: ConvergenceReport,
-    /// The Fine level's result summary.
+    /// The Fine level's result summary. When peak stress is suspect (`safety_factor_withheld`),
+    /// derived fatigue verdicts are withheld from `fine_summary.fatigue` (moved to
+    /// `diagnostic_fatigue`) and `fine_summary.min_safety_factor` is diagnostic only.
     pub fine_summary: WireResultSummary,
     /// The Fine level's staleness keys.
     pub staleness: StalenessKeys,
+    /// Effective curve/chord tolerance selected during study preparation (`relative` or
+    /// `absolute_mm` with its exact numeric value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_tolerance: Option<EffectiveGeometryTolerance>,
+    /// Point-probe snap diagnostics when `probe_point_m` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<SimConvergeProbe>,
+    /// `true` when the convergence study withheld the headline safety factor (probable singularity).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safety_factor_withheld: bool,
+    /// `true` when derived fatigue verdicts (life cycles, damage, fatigue safety factors) were
+    /// withheld from `fine_summary.fatigue` because the underlying peak stress is suspect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fatigue_withheld: bool,
+    /// Raw Fine-mesh fatigue numbers retained as diagnostics only when `fatigue_withheld` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_fatigue: Option<fx_fea_types::WireFatigueSummary>,
+    /// Raw Fine-mesh minimum safety factor retained as a diagnostic only when
+    /// `safety_factor_withheld` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_fine_safety_factor: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

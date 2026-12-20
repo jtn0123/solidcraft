@@ -767,59 +767,59 @@ mod native {
         Ok(())
     }
 
-    /// Read a cached summary (and optional surface field) for `solve_hash`. A damaged entry (a
-    /// summary that does not parse, or names a surface field that is missing or does not decode)
-    /// is a miss, so the study solves again rather than showing a result without its contours.
+    /// Read a cached summary (and optional surface field) for `solve_hash`. A damaged or legacy
+    /// unchecked entry (missing/invalid commit record, altered `summary.json`, inventory mismatch,
+    /// or any missing/damaged/substituted required field file) is a miss, so the study solves again
+    /// rather than trusting corrupted numbers or incomplete fields.
     pub fn read_cached(cache_root: &Path, solve_hash: &str) -> Option<(WireResultSummary, Option<WireSurfaceField>)> {
         if !is_single_path_component(solve_hash) {
             return None;
         }
         let _lock = lock_cache_read(cache_root);
         let dir = cache_root.join("results").join(solve_hash);
-        let bytes = std::fs::read(dir.join("summary.json")).ok()?;
-        let summary: WireResultSummary = serde_json::from_slice(&bytes).ok()?;
-        if summary.protocol_version != PROTOCOL_VERSION || summary.job_id != solve_hash {
-            return None;
+        let (commit, summary) = read_verified_commit_and_summary(&dir, solve_hash).ok()?;
+        if let Some(vf_rec) = commit.volume_field.as_ref() {
+            // A committed volume field must be intact and match its recorded digest, or the hit
+            // would leave cut views and STL export without it, solve after solve.
+            WireVolumeField::from_bytes(&read_bound_file(&dir, VOLUME_FIELD_NAME, Some(vf_rec))?).ok()?;
         }
-        // The field files must be the ones committed with this entry: an entry from before the
-        // record existed, or a file replaced since (even by a valid field of another solve), is
-        // a miss.
-        let fields = read_fields_meta(&dir, solve_hash)?;
-        if summary.volume_field_file.is_some() {
-            // A volume field the summary names must be the intact one committed with it, or the
-            // hit would leave the cut views and STL export without it, solve after solve.
-            WireVolumeField::from_bytes(&read_bound_file(&dir, VOLUME_FIELD_NAME, fields.volume_field.as_ref())?).ok()?;
+        if let Some(vtu_rec) = commit.volume_vtu.as_ref() {
+            // A committed volume mesh must also be intact before trusting the entry.
+            read_bound_volume_vtu(&dir, solve_hash, vtu_rec).ok()?;
         }
-        let surface_field = match summary.surface_field_file.as_deref() {
-            Some(rel) => {
-                if !is_plain_rel_path(rel) {
-                    return None;
-                }
-                Some(WireSurfaceField::from_bytes(&read_bound_file(&dir, rel, fields.surface_field.as_ref())?).ok()?)
-            }
+        let surface_field = match commit.surface_field.as_ref() {
+            Some(sf_rec) => Some(WireSurfaceField::from_bytes(&read_bound_file(&dir, SURFACE_FIELD_NAME, Some(sf_rec))?).ok()?),
             None => None,
         };
         Some((summary, surface_field))
     }
 
-    /// Read only the cached surface field for `solve_hash`, if present and the one committed
-    /// with the entry.
+    /// Read only the cached surface field for `solve_hash`, if the entry's commit record and
+    /// summary verify cleanly and the surface field matches its committed length and SHA-256.
     pub fn read_cached_surface_field(cache_root: &Path, solve_hash: &str) -> Option<WireSurfaceField> {
         if !is_single_path_component(solve_hash) {
             return None;
         }
         let _lock = lock_cache_read(cache_root);
         let dir = cache_root.join("results").join(solve_hash);
-        let fields = read_fields_meta(&dir, solve_hash)?;
-        let bytes = read_bound_file(&dir, SURFACE_FIELD_NAME, fields.surface_field.as_ref())?;
+        let (commit, _summary) = read_verified_commit_and_summary(&dir, solve_hash).ok()?;
+        let bytes = read_bound_file(&dir, SURFACE_FIELD_NAME, commit.surface_field.as_ref())?;
         WireSurfaceField::from_bytes(&bytes).ok()
     }
+
+    /// File name of the serialized solve summary kept in a result's cache entry.
+    pub const SUMMARY_NAME: &str = "summary.json";
 
     /// File name of the surface result field kept in a result's cache entry.
     pub const SURFACE_FIELD_NAME: &str = "surface_field.bin";
 
-    /// File name of the record binding a result's field files to its committed entry.
-    pub const FIELDS_META_NAME: &str = "fields.meta.json";
+    /// File name of the separate final commit record binding `summary.json` and the entry's
+    /// required files to a committed solve entry. Written last so a partial write or legacy
+    /// unchecked entry never looks committed.
+    pub const COMMIT_META_NAME: &str = "commit.meta.json";
+
+    /// Legacy field record name written before [`COMMIT_META_NAME`] covered `summary.json`.
+    pub const LEGACY_FIELDS_META_NAME: &str = "fields.meta.json";
 
     /// Recorded byte length and SHA-256 digest of one cached file.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -832,62 +832,192 @@ mod native {
         pub(super) fn of(bytes: &[u8]) -> Self {
             Self { byte_len: bytes.len() as u64, sha256: sha256_bytes_hex(bytes) }
         }
-    }
 
-    /// The field files committed with a cache entry ([`FIELDS_META_NAME`]), written before the
-    /// entry's `summary.json` and bound to its job.
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub(super) struct FieldsMeta {
-        pub(super) protocol_version: u32,
-        pub(super) job_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(super) surface_field: Option<CachedFileRecord>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(super) volume_field: Option<CachedFileRecord>,
-    }
-
-    /// The entry's field record, if present and bound to `solve_hash` in this protocol.
-    fn read_fields_meta(dir: &Path, solve_hash: &str) -> Option<FieldsMeta> {
-        let meta: FieldsMeta = serde_json::from_slice(&std::fs::read(dir.join(FIELDS_META_NAME)).ok()?).ok()?;
-        (meta.protocol_version == PROTOCOL_VERSION && meta.job_id == solve_hash).then_some(meta)
-    }
-
-    /// The bytes of `dir/rel`, only when they match `record` in length and SHA-256 (the length
-    /// is checked before the file is read).
-    fn read_bound_file(dir: &Path, rel: &str, record: Option<&CachedFileRecord>) -> Option<Vec<u8>> {
-        let record = record?;
-        let path = dir.join(rel);
-        if std::fs::metadata(&path).ok()?.len() != record.byte_len {
-            return None;
+        pub(super) fn is_valid(&self) -> bool {
+            self.byte_len > 0 && is_solve_hash_name(&self.sha256)
         }
-        let bytes = std::fs::read(&path).ok()?;
-        (CachedFileRecord::of(&bytes) == *record).then_some(bytes)
     }
 
-    /// File name of the volume mesh kept in a result's cache entry.
-    pub const VOLUME_VTU_NAME: &str = "mesh.vtu";
-
-    /// File name of the integrity record paired with [`VOLUME_VTU_NAME`] in a result's cache entry.
-    pub const VOLUME_VTU_META_NAME: &str = "mesh.vtu.meta.json";
-
-    /// File name of the volume result field (`FXVF` v1) kept in a result's cache entry.
-    pub const VOLUME_FIELD_NAME: &str = "volume_field.bin";
-
-    /// Recorded identity, byte length, and SHA-256 digest of a cached volume `.vtu` file.
+    /// Recorded source filename, byte length, and SHA-256 digest of a cached volume `.vtu` file.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub(super) struct VolumeVtuMeta {
-        pub(super) protocol_version: u32,
-        pub(super) job_id: String,
+    pub(super) struct CommittedVolumeVtu {
         pub(super) source_file: String,
         pub(super) byte_len: u64,
         pub(super) sha256: String,
     }
 
+    impl CommittedVolumeVtu {
+        pub(super) fn is_valid(&self) -> bool {
+            is_plain_rel_path(&self.source_file) && self.byte_len > 0 && is_solve_hash_name(&self.sha256)
+        }
+    }
+
+    /// Separate final commit record for a cache entry ([`COMMIT_META_NAME`]), written last after
+    /// all payload files and `summary.json`. Readers verify `summary.json`'s byte length, SHA-256,
+    /// and required file inventory against this record before trusting any summary values or
+    /// filenames.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct EntryCommitMeta {
+        pub(super) protocol_version: u32,
+        pub(super) job_id: String,
+        pub(super) summary: CachedFileRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) surface_field: Option<CachedFileRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) volume_field: Option<CachedFileRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) volume_vtu: Option<CommittedVolumeVtu>,
+    }
+
+    /// Verify [`COMMIT_META_NAME`] and [`SUMMARY_NAME`] (byte length, SHA-256 digest, protocol,
+    /// job binding, and required file inventory) before trusting any values or filenames from the
+    /// cached summary.
+    fn read_verified_commit_and_summary(dir: &Path, solve_hash: &str) -> Result<(EntryCommitMeta, WireResultSummary), String> {
+        let commit_path = dir.join(COMMIT_META_NAME);
+        let commit_bytes = std::fs::read(&commit_path).map_err(|e| format!("cached entry commit record `{COMMIT_META_NAME}` cannot be read: {e}"))?;
+        let commit: EntryCommitMeta =
+            serde_json::from_slice(&commit_bytes).map_err(|e| format!("parse cached entry commit record `{COMMIT_META_NAME}`: {e}"))?;
+        if commit.protocol_version != PROTOCOL_VERSION {
+            return Err(format!(
+                "cached entry commit record protocol_version {} does not match expected {PROTOCOL_VERSION}",
+                commit.protocol_version
+            ));
+        }
+        if commit.job_id != solve_hash {
+            return Err(format!("cached entry commit record belongs to job `{}`, expected `{solve_hash}`", commit.job_id));
+        }
+        if !commit.summary.is_valid() {
+            return Err(format!("cached entry commit record `{COMMIT_META_NAME}` has an invalid summary record"));
+        }
+        if let Some(rec) = &commit.surface_field
+            && !rec.is_valid()
+        {
+            return Err(format!("cached entry commit record `{COMMIT_META_NAME}` has an invalid surface field record"));
+        }
+        if let Some(rec) = &commit.volume_field
+            && !rec.is_valid()
+        {
+            return Err(format!("cached entry commit record `{COMMIT_META_NAME}` has an invalid volume field record"));
+        }
+        if let Some(vtu) = &commit.volume_vtu
+            && !vtu.is_valid()
+        {
+            return Err(format!("cached entry commit record `{COMMIT_META_NAME}` has an invalid volume mesh record"));
+        }
+
+        let summary_path = dir.join(SUMMARY_NAME);
+        let summary_meta = std::fs::metadata(&summary_path).map_err(|e| format!("cached summary `{SUMMARY_NAME}` cannot be read: {e}"))?;
+        if summary_meta.len() == 0 {
+            return Err(format!("cached summary `{SUMMARY_NAME}` is empty (expected {} bytes)", commit.summary.byte_len));
+        }
+        if summary_meta.len() != commit.summary.byte_len {
+            return Err(format!(
+                "cached summary `{SUMMARY_NAME}` length mismatch (got {} bytes, expected {})",
+                summary_meta.len(),
+                commit.summary.byte_len
+            ));
+        }
+        let summary_bytes = std::fs::read(&summary_path).map_err(|e| format!("read cached summary `{}`: {e}", summary_path.display()))?;
+        if summary_bytes.len() as u64 != commit.summary.byte_len {
+            return Err(format!(
+                "cached summary `{SUMMARY_NAME}` length mismatch (got {} bytes, expected {})",
+                summary_bytes.len(),
+                commit.summary.byte_len
+            ));
+        }
+        let actual_summary_sha = sha256_bytes_hex(&summary_bytes);
+        if actual_summary_sha != commit.summary.sha256 {
+            return Err(format!(
+                "cached summary `{SUMMARY_NAME}` SHA-256 mismatch (got `{actual_summary_sha}`, expected `{}`)",
+                commit.summary.sha256
+            ));
+        }
+
+        let summary: WireResultSummary =
+            serde_json::from_slice(&summary_bytes).map_err(|e| format!("parse cached summary `{}`: {e}", summary_path.display()))?;
+        if summary.protocol_version != PROTOCOL_VERSION {
+            return Err(format!("cached summary protocol_version {} does not match expected {PROTOCOL_VERSION}", summary.protocol_version));
+        }
+        if summary.job_id != solve_hash {
+            return Err(format!("cached summary job_id `{}` does not match `{solve_hash}`", summary.job_id));
+        }
+
+        match (&commit.surface_field, summary.surface_field_file.as_deref()) {
+            (Some(_), Some(rel)) if rel == SURFACE_FIELD_NAME => {}
+            (None, None) => {}
+            _ => return Err(format!("cached summary `surface_field_file` disagrees with commit record for `{solve_hash}`")),
+        }
+        match (&commit.volume_field, summary.volume_field_file.as_deref()) {
+            (Some(_), Some(rel)) if rel == VOLUME_FIELD_NAME => {}
+            (None, None) => {}
+            _ => return Err(format!("cached summary `volume_field_file` disagrees with commit record for `{solve_hash}`")),
+        }
+        match (&commit.volume_vtu, summary.volume_vtu_file.as_deref()) {
+            (Some(vtu), Some(rel)) if rel == vtu.source_file => {}
+            (None, None) => {}
+            _ => return Err(format!("cached summary `volume_vtu_file` disagrees with commit record for `{solve_hash}`")),
+        }
+
+        Ok((commit, summary))
+    }
+
+    /// The bytes of `dir/rel`, only when they match `record` in length and SHA-256 (the length
+    /// is checked before the file is read).
+    fn read_bound_file(dir: &Path, rel: &str, record: Option<&CachedFileRecord>) -> Option<Vec<u8>> {
+        let record = record.filter(|r| r.is_valid())?;
+        let path = dir.join(rel);
+        if std::fs::metadata(&path).ok()?.len() != record.byte_len {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        (bytes.len() as u64 == record.byte_len && sha256_bytes_hex(&bytes) == record.sha256).then_some(bytes)
+    }
+
+    /// Read and verify `dir/mesh.vtu` against its committed length, SHA-256, and VTK envelope.
+    fn read_bound_volume_vtu(dir: &Path, solve_hash: &str, record: &CommittedVolumeVtu) -> Result<Vec<u8>, String> {
+        let vtu_path = dir.join(VOLUME_VTU_NAME);
+        let meta = match std::fs::metadata(&vtu_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is missing for job `{solve_hash}`"));
+            }
+            Err(e) => return Err(format!("read cached volume mesh `{}`: {e}", vtu_path.display())),
+        };
+        if meta.len() == 0 {
+            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is empty (expected {} bytes)", record.byte_len));
+        }
+        if meta.len() != record.byte_len {
+            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` length mismatch (got {} bytes, expected {})", meta.len(), record.byte_len));
+        }
+        let bytes = std::fs::read(&vtu_path).map_err(|e| format!("read cached volume mesh `{}`: {e}", vtu_path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is empty (expected {} bytes)", record.byte_len));
+        }
+        if bytes.len() as u64 != record.byte_len {
+            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` length mismatch (got {} bytes, expected {})", bytes.len(), record.byte_len));
+        }
+        let actual_sha256 = sha256_bytes_hex(&bytes);
+        if actual_sha256 != record.sha256 {
+            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` SHA-256 mismatch (got `{actual_sha256}`, expected `{}`)", record.sha256));
+        }
+        validate_volume_vtu_bytes(&bytes).map_err(|reason| format!("cached volume mesh `{VOLUME_VTU_NAME}` is invalid: {reason}"))?;
+        Ok(bytes)
+    }
+
+    /// File name of the volume mesh kept in a result's cache entry.
+    pub const VOLUME_VTU_NAME: &str = "mesh.vtu";
+
+    /// Legacy integrity record name paired with [`VOLUME_VTU_NAME`] before [`COMMIT_META_NAME`].
+    pub const LEGACY_VOLUME_VTU_META_NAME: &str = "mesh.vtu.meta.json";
+
+    /// File name of the volume result field (`FXVF` v1) kept in a result's cache entry.
+    pub const VOLUME_FIELD_NAME: &str = "volume_field.bin";
+
     /// Validated volume `.vtu` bytes and integrity metadata staged from a worker run.
     #[derive(Debug)]
     pub(super) struct VolumeVtuPayload {
         pub(super) bytes: Vec<u8>,
-        pub(super) meta: VolumeVtuMeta,
+        pub(super) meta: CommittedVolumeVtu,
     }
 
     /// Validated outputs collected from a completed `fea-worker` invocation before cache publication.
@@ -900,17 +1030,17 @@ mod native {
         pub(super) volume_field_bytes: Option<Vec<u8>>,
     }
 
-    /// Read the cached volume result field for `solve_hash`, if one was kept, is the file
-    /// committed with the entry and decodes cleanly (an older cache entry without one or without
-    /// its field record, or a damaged or replaced file, is `None`).
+    /// Read the cached volume result field for `solve_hash`, if the entry's commit record and
+    /// summary verify cleanly and the volume field matches its committed length and SHA-256 (an
+    /// older unchecked entry, or a damaged or replaced file, is `None`).
     pub fn read_cached_volume_field(cache_root: &Path, solve_hash: &str) -> Option<WireVolumeField> {
         if !is_single_path_component(solve_hash) {
             return None;
         }
         let _lock = lock_cache_read(cache_root);
         let dir = cache_root.join("results").join(solve_hash);
-        let fields = read_fields_meta(&dir, solve_hash)?;
-        let bytes = read_bound_file(&dir, VOLUME_FIELD_NAME, fields.volume_field.as_ref())?;
+        let (commit, _summary) = read_verified_commit_and_summary(&dir, solve_hash).ok()?;
+        let bytes = read_bound_file(&dir, VOLUME_FIELD_NAME, commit.volume_field.as_ref())?;
         WireVolumeField::from_bytes(&bytes).ok()
     }
 
@@ -929,108 +1059,45 @@ mod native {
         if let Err(reason) = validate_volume_vtu_bytes(&bytes) {
             return Err(SolveFailure::plain(format!("fea-worker wrote a damaged volume mesh `{rel}` ({reason}); the result was not used")));
         }
-        let meta = VolumeVtuMeta {
-            protocol_version: PROTOCOL_VERSION,
-            job_id: solve_hash.to_owned(),
-            source_file: rel.to_owned(),
-            byte_len: bytes.len() as u64,
-            sha256: sha256_bytes_hex(&bytes),
-        };
+        let meta = CommittedVolumeVtu { source_file: rel.to_owned(), byte_len: bytes.len() as u64, sha256: sha256_bytes_hex(&bytes) };
         Ok(VolumeVtuPayload { bytes, meta })
     }
 
     /// Read and validate the cached volume mesh (`mesh.vtu`) bytes for `solve_hash` in a single read.
     ///
     /// Returns:
-    /// - `Ok(Some(bytes))` when `summary.json`, `mesh.vtu.meta.json`, and `mesh.vtu` are present,
-    ///   bound to `solve_hash` and `PROTOCOL_VERSION`, match the recorded byte length and SHA-256
-    ///   digest, and form a non-empty VTK `UnstructuredGrid` payload.
-    /// - `Ok(None)` on a clean cache miss (no cached volume mesh files and no recorded volume VTU).
-    /// - `Err(reason)` when a cached volume mesh or its metadata is missing its record, empty,
-    ///   truncated, substituted, or bound to another job.
+    /// - `Ok(Some(bytes))` when `commit.meta.json`, `summary.json`, and `mesh.vtu` are present,
+    ///   bound to `solve_hash` and `PROTOCOL_VERSION`, match the recorded byte lengths and SHA-256
+    ///   digests, and form a non-empty VTK `UnstructuredGrid` payload.
+    /// - `Ok(None)` on a clean cache miss (no cache entry on disk, or a verified committed entry
+    ///   that records no volume mesh and has no stray `mesh.vtu`).
+    /// - `Err(reason)` when a cache entry is legacy/unverified (missing `commit.meta.json`), has a
+    ///   tampered or mismatched `summary.json`, or has a missing, empty, truncated, substituted, or
+    ///   stray volume mesh.
     pub fn read_cached_volume_vtu(cache_root: &Path, solve_hash: &str) -> Result<Option<Vec<u8>>, String> {
         if !is_single_path_component(solve_hash) {
             return Err(format!("invalid solve hash `{solve_hash}`"));
         }
         let _lock = lock_cache_read(cache_root);
         let dir = cache_root.join("results").join(solve_hash);
-        let summary_path = dir.join("summary.json");
-        let meta_path = dir.join(VOLUME_VTU_META_NAME);
-        let vtu_path = dir.join(VOLUME_VTU_NAME);
 
-        // Read in reverse commit order (`summary.json` is committed last) and read `mesh.vtu` once.
-        let summary_read = std::fs::read(&summary_path);
-        let meta_read = std::fs::read(&meta_path);
-        let vtu_read = std::fs::read(&vtu_path);
+        let any_present = [COMMIT_META_NAME, SUMMARY_NAME, VOLUME_VTU_NAME, LEGACY_VOLUME_VTU_META_NAME, LEGACY_FIELDS_META_NAME]
+            .iter()
+            .any(|name| dir.join(name).exists());
+        if !any_present {
+            return Ok(None);
+        }
 
-        let summary_missing = matches!(&summary_read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-        let meta_missing = matches!(&meta_read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-        let vtu_missing = matches!(&vtu_read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-
-        if vtu_missing && meta_missing {
-            if summary_missing {
-                return Ok(None);
+        let (commit, _summary) = read_verified_commit_and_summary(&dir, solve_hash)?;
+        match commit.volume_vtu.as_ref() {
+            None => {
+                if dir.join(VOLUME_VTU_NAME).exists() || dir.join(LEGACY_VOLUME_VTU_META_NAME).exists() {
+                    return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is not recorded by commit record for `{solve_hash}`"));
+                }
+                Ok(None)
             }
-            let summary_bytes = summary_read.map_err(|e| format!("read cached summary `{}`: {e}", summary_path.display()))?;
-            let summary: WireResultSummary =
-                serde_json::from_slice(&summary_bytes).map_err(|e| format!("parse cached summary `{}`: {e}", summary_path.display()))?;
-            if summary.protocol_version == PROTOCOL_VERSION && summary.job_id == solve_hash && summary.volume_vtu_file.is_none() {
-                return Ok(None);
-            }
-            if summary.volume_vtu_file.is_some() {
-                return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is missing for job `{solve_hash}`"));
-            }
-            return Err(format!("cached summary for `{solve_hash}` does not match protocol {PROTOCOL_VERSION} and job id"));
+            Some(vtu_rec) => read_bound_volume_vtu(&dir, solve_hash, vtu_rec).map(Some),
         }
-
-        let summary_bytes = summary_read.map_err(|e| format!("read cached summary `{}`: {e}", summary_path.display()))?;
-        let summary: WireResultSummary =
-            serde_json::from_slice(&summary_bytes).map_err(|e| format!("parse cached summary `{}`: {e}", summary_path.display()))?;
-        if summary.protocol_version != PROTOCOL_VERSION {
-            return Err(format!("cached summary protocol_version {} does not match expected {PROTOCOL_VERSION}", summary.protocol_version));
-        }
-        if summary.job_id != solve_hash {
-            return Err(format!("cached summary job_id `{}` does not match `{solve_hash}`", summary.job_id));
-        }
-        let Some(recorded_rel) = summary.volume_vtu_file.as_deref() else {
-            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is not recorded by summary for `{solve_hash}`"));
-        };
-        if !is_plain_rel_path(recorded_rel) {
-            return Err(format!("cached summary names invalid volume mesh path `{recorded_rel}`"));
-        }
-
-        let meta_bytes = meta_read.map_err(|e| format!("cached volume mesh integrity record `{VOLUME_VTU_META_NAME}` cannot be read: {e}"))?;
-        let meta: VolumeVtuMeta =
-            serde_json::from_slice(&meta_bytes).map_err(|e| format!("parse cached volume mesh integrity record `{VOLUME_VTU_META_NAME}`: {e}"))?;
-        if meta.protocol_version != PROTOCOL_VERSION {
-            return Err(format!("cached volume mesh metadata protocol_version {} does not match expected {PROTOCOL_VERSION}", meta.protocol_version));
-        }
-        if meta.job_id != solve_hash {
-            return Err(format!("cached volume mesh belongs to job `{}`, expected `{solve_hash}`", meta.job_id));
-        }
-        if meta.source_file != recorded_rel {
-            return Err(format!("cached volume mesh source `{}` does not match summary `{recorded_rel}`", meta.source_file));
-        }
-        if meta.byte_len == 0 {
-            return Err("cached volume mesh metadata records an empty file".into());
-        }
-        if !is_solve_hash_name(&meta.sha256) {
-            return Err("cached volume mesh metadata contains an invalid SHA-256 digest".into());
-        }
-
-        let bytes = vtu_read.map_err(|e| format!("read cached volume mesh `{}`: {e}", vtu_path.display()))?;
-        if bytes.is_empty() {
-            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` is empty (expected {} bytes)", meta.byte_len));
-        }
-        if bytes.len() as u64 != meta.byte_len {
-            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` length mismatch (got {} bytes, expected {})", bytes.len(), meta.byte_len));
-        }
-        let actual_sha256 = sha256_bytes_hex(&bytes);
-        if actual_sha256 != meta.sha256 {
-            return Err(format!("cached volume mesh `{VOLUME_VTU_NAME}` SHA-256 mismatch (got `{actual_sha256}`, expected `{}`)", meta.sha256));
-        }
-        validate_volume_vtu_bytes(&bytes).map_err(|reason| format!("cached volume mesh `{VOLUME_VTU_NAME}` is invalid: {reason}"))?;
-        Ok(Some(bytes))
     }
 
     /// The cached volume mesh for `solve_hash`, if one was exported and passes integrity validation.
@@ -1044,7 +1111,8 @@ mod native {
 
     /// Publish all files of one solve entry into `<cache_root>/results/<solve_hash>/` under the
     /// exclusive cache lock so concurrent same-job writers and readers never observe torn state,
-    /// then prune oldest cache entries beyond caps and orphaned job directories older than 1 hour.
+    /// writing [`COMMIT_META_NAME`] last as the final commit record, then prune oldest cache
+    /// entries beyond caps and orphaned job directories older than 1 hour.
     pub(super) fn commit_cache_entry(
         cache_root: &Path,
         solve_hash: &str,
@@ -1056,48 +1124,67 @@ mod native {
         if !is_single_path_component(solve_hash) {
             return Err(format!("invalid solve hash `{solve_hash}`"));
         }
+        if summary.protocol_version != PROTOCOL_VERSION || summary.job_id != solve_hash {
+            return Err(format!("cannot commit summary for job `{}` under `{solve_hash}`", summary.job_id));
+        }
+        match (surface_field_bytes.is_some(), summary.surface_field_file.as_deref()) {
+            (true, Some(rel)) if rel == SURFACE_FIELD_NAME => {}
+            (false, None) => {}
+            _ => return Err("cannot commit cache entry: summary `surface_field_file` disagrees with staged surface field".into()),
+        }
+        match (volume_field_bytes.is_some(), summary.volume_field_file.as_deref()) {
+            (true, Some(rel)) if rel == VOLUME_FIELD_NAME => {}
+            (false, None) => {}
+            _ => return Err("cannot commit cache entry: summary `volume_field_file` disagrees with staged volume field".into()),
+        }
+        match (volume_vtu, summary.volume_vtu_file.as_deref()) {
+            (Some(v), Some(rel)) if rel == v.meta.source_file && v.meta.is_valid() => {}
+            (None, None) => {}
+            _ => return Err("cannot commit cache entry: summary `volume_vtu_file` disagrees with staged volume mesh".into()),
+        }
+
         let _lock = lock_cache_write(cache_root)?;
         let dir = cache_root.join("results").join(solve_hash);
         std::fs::create_dir_all(&dir).map_err(|e| format!("create cache dir `{}`: {e}", dir.display()))?;
 
         let summary_bytes = serde_json::to_vec_pretty(summary).map_err(|e| format!("serialize summary: {e}"))?;
-        let vtu_meta_bytes =
-            volume_vtu.map(|v| serde_json::to_vec_pretty(&v.meta).map_err(|e| format!("serialize volume mesh metadata: {e}"))).transpose()?;
-
-        let fields_meta = FieldsMeta {
+        let commit_meta = EntryCommitMeta {
             protocol_version: PROTOCOL_VERSION,
             job_id: solve_hash.to_owned(),
+            summary: CachedFileRecord::of(&summary_bytes),
             surface_field: surface_field_bytes.map(CachedFileRecord::of),
             volume_field: volume_field_bytes.map(CachedFileRecord::of),
+            volume_vtu: volume_vtu.map(|v| v.meta.clone()),
         };
-        let fields_meta_bytes = serde_json::to_vec_pretty(&fields_meta).map_err(|e| format!("serialize field record: {e}"))?;
+        let commit_meta_bytes = serde_json::to_vec_pretty(&commit_meta).map_err(|e| format!("serialize cache commit record: {e}"))?;
 
-        if let Some(sf_bytes) = surface_field_bytes {
-            write_file_atomic(&dir, SURFACE_FIELD_NAME, sf_bytes)?;
-        }
-        if let Some(vf_bytes) = volume_field_bytes {
-            write_file_atomic(&dir, VOLUME_FIELD_NAME, vf_bytes)?;
-        }
-        write_file_atomic(&dir, FIELDS_META_NAME, &fields_meta_bytes)?;
-        if let (Some(vtu), Some(meta_bytes)) = (volume_vtu, vtu_meta_bytes.as_deref()) {
-            write_file_atomic(&dir, VOLUME_VTU_NAME, &vtu.bytes)?;
-            if let Err(e) = write_file_atomic(&dir, VOLUME_VTU_META_NAME, meta_bytes) {
-                let _ = std::fs::remove_file(dir.join(VOLUME_VTU_NAME));
-                let _ = std::fs::remove_file(dir.join(VOLUME_VTU_META_NAME));
-                return Err(e);
+        // Invalidate any prior commit record before mutating payloads so an interrupted write can
+        // never expose a mix of old commit metadata and new files.
+        let _ = std::fs::remove_file(dir.join(COMMIT_META_NAME));
+        let _ = std::fs::remove_file(dir.join(LEGACY_FIELDS_META_NAME));
+        let _ = std::fs::remove_file(dir.join(LEGACY_VOLUME_VTU_META_NAME));
+
+        match surface_field_bytes {
+            Some(sf_bytes) => write_file_atomic(&dir, SURFACE_FIELD_NAME, sf_bytes)?,
+            None => {
+                let _ = std::fs::remove_file(dir.join(SURFACE_FIELD_NAME));
             }
         }
-        if let Err(e) = write_file_atomic(&dir, "summary.json", &summary_bytes) {
-            if volume_vtu.is_some() {
-                let _ = std::fs::remove_file(dir.join(VOLUME_VTU_NAME));
-                let _ = std::fs::remove_file(dir.join(VOLUME_VTU_META_NAME));
+        match volume_field_bytes {
+            Some(vf_bytes) => write_file_atomic(&dir, VOLUME_FIELD_NAME, vf_bytes)?,
+            None => {
+                let _ = std::fs::remove_file(dir.join(VOLUME_FIELD_NAME));
             }
-            return Err(e);
         }
-        if summary.volume_vtu_file.is_none() {
-            let _ = std::fs::remove_file(dir.join(VOLUME_VTU_NAME));
-            let _ = std::fs::remove_file(dir.join(VOLUME_VTU_META_NAME));
+        match volume_vtu {
+            Some(vtu) => write_file_atomic(&dir, VOLUME_VTU_NAME, &vtu.bytes)?,
+            None => {
+                let _ = std::fs::remove_file(dir.join(VOLUME_VTU_NAME));
+            }
         }
+        write_file_atomic(&dir, SUMMARY_NAME, &summary_bytes)?;
+        // Final commit record published last after every required payload and `summary.json`.
+        write_file_atomic(&dir, COMMIT_META_NAME, &commit_meta_bytes)?;
 
         evict_cache_with_limits(cache_root, solve_hash, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES, Duration::from_secs(ORPHAN_JOB_AGE_SECS));
         Ok(())
@@ -1400,8 +1487,13 @@ mod native {
             None => (None, None),
         };
 
+        if sf_bytes.is_some() {
+            summary.surface_field_file = Some(SURFACE_FIELD_NAME.to_owned());
+        }
+
         // Validate any requested volume mesh before removing job_dir; cache publication happens
-        // atomically under the exclusive cache lock alongside `summary.json`.
+        // atomically under the exclusive cache lock alongside `summary.json` and the final commit
+        // record.
         let volume_vtu = match summary.volume_vtu_file.as_deref() {
             Some(rel) => match read_and_validate_volume_vtu(solve_hash, &results_dir, rel) {
                 Ok(payload) => Some(payload),
@@ -1419,11 +1511,9 @@ mod native {
             .filter(|rel| is_plain_rel_path(rel))
             .and_then(|rel| std::fs::read(results_dir.join(rel)).ok())
             .filter(|bytes| WireVolumeField::from_bytes(bytes).is_ok());
-        if volume_field_bytes.is_none() {
-            // No usable volume field is kept: the cached summary must not name one, or every
-            // later read of the entry would miss.
-            summary.volume_field_file = None;
-        }
+        // Keep `summary.volume_field_file` aligned with the committed cache file name (or `None`
+        // when no usable volume field is kept so later reads never miss).
+        summary.volume_field_file = volume_field_bytes.as_ref().map(|_| VOLUME_FIELD_NAME.to_owned());
 
         let _ = std::fs::remove_dir_all(&job_dir);
         Ok(WorkerRunOutput { summary, surface_field: sf, surface_field_bytes: sf_bytes, volume_vtu, volume_field_bytes })
@@ -2053,6 +2143,7 @@ pub(crate) fn execute_job_for_fingerprint(
             relabel_cached_result_for_job(&mut cached_summary, cached_sf.as_mut(), job);
             return Ok(ExecutedJob { summary: cached_summary, surface_field: cached_sf, cached: true, volume_vtu_bytes: None });
         }
+        let _sync_permit = crate::jobs::try_acquire_sync_slot().map_err(SolveFailure::plain)?;
         let identity = require_worker_identity_full(explicit_worker)?;
         if let Some(expected) = expected_fingerprint
             && !expected.is_empty()
@@ -2621,8 +2712,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Write `<root>/results/<hash>/` as a committed entry: `summary` and `fields` (each file's
-    /// bytes, recorded in the entry's field record).
+    /// Write `<root>/results/<hash>/` as a committed entry: payload files, `summary.json`, and
+    /// finally the separate commit record `commit.meta.json`.
     fn write_entry(root: &std::path::Path, hash: &str, summary: &str, surface: Option<&[u8]>, volume: Option<&[u8]>) -> std::path::PathBuf {
         let entry = root.join("results").join(hash);
         std::fs::create_dir_all(&entry).unwrap();
@@ -2632,14 +2723,16 @@ mod tests {
         if let Some(bytes) = volume {
             std::fs::write(entry.join(native::VOLUME_FIELD_NAME), bytes).unwrap();
         }
-        let meta = native::FieldsMeta {
+        std::fs::write(entry.join(native::SUMMARY_NAME), summary).unwrap();
+        let meta = native::EntryCommitMeta {
             protocol_version: fx_fea_types::PROTOCOL_VERSION,
             job_id: hash.to_owned(),
+            summary: native::CachedFileRecord::of(summary.as_bytes()),
             surface_field: surface.map(native::CachedFileRecord::of),
             volume_field: volume.map(native::CachedFileRecord::of),
+            volume_vtu: None,
         };
-        std::fs::write(entry.join(native::FIELDS_META_NAME), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-        std::fs::write(entry.join("summary.json"), summary).unwrap();
+        std::fs::write(entry.join(native::COMMIT_META_NAME), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
         entry
     }
 
@@ -2657,13 +2750,14 @@ mod tests {
         .unwrap()
     }
 
-    /// R6: a damaged cache entry is a miss (the study solves again), never a result shown
-    /// without its contours or from a summary that does not parse.
+    /// R6 + E2: a damaged cache entry (including altered summary numbers, cleared filenames,
+    /// same-length summary edits, or missing/legacy commit records) is a miss, never trusted.
     #[test]
     fn a_damaged_cache_entry_is_not_trusted() {
         let root = temp_root("damaged-cache");
         let hash = hash_name(3);
-        let entry = write_entry(&root, &hash, &summary_json(&hash), Some(&surface_field_bytes()), None);
+        let original_summary = summary_json(&hash);
+        let entry = write_entry(&root, &hash, &original_summary, Some(&surface_field_bytes()), None);
         let (summary, field) = native::read_cached(&root, &hash).expect("an intact entry is a hit");
         assert_eq!(summary.job_id, hash);
         assert!(field.is_some());
@@ -2675,17 +2769,55 @@ mod tests {
         std::fs::remove_file(entry.join("surface_field.bin")).unwrap();
         assert!(native::read_cached(&root, &hash).is_none(), "a missing surface field is a miss");
         std::fs::write(entry.join("surface_field.bin"), &good).unwrap();
-        let text = summary_json(&hash);
-        std::fs::write(entry.join("summary.json"), &text[..text.len() / 2]).unwrap();
+        std::fs::write(entry.join("summary.json"), &original_summary[..original_summary.len() / 2]).unwrap();
         assert!(native::read_cached(&root, &hash).is_none(), "a truncated summary is a miss");
         std::fs::write(entry.join("summary.json"), summary_json("another-hash")).unwrap();
         assert!(native::read_cached(&root, &hash).is_none(), "a summary of another solve is a miss");
+
+        // E2: altering summary numbers (different length OR exact same byte length) must be caught.
+        let mut forged: serde_json::Value = serde_json::from_str(&original_summary).unwrap();
+        forged["max_von_mises_pa"] = serde_json::json!(1.0);
+        forged["min_safety_factor"] = serde_json::json!(999.0);
+        std::fs::write(entry.join("summary.json"), forged.to_string()).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "an edited summary with invented safety factor is a miss");
+        assert!(native::read_cached_surface_field(&root, &hash).is_none(), "surface field read refuses entry with tampered summary");
+
+        let same_len_summary = original_summary.replacen("\"max_von_mises_pa\":1.0", "\"max_von_mises_pa\":9.0", 1);
+        assert_eq!(same_len_summary.len(), original_summary.len(), "same-length summary tamper must exercise SHA-256");
+        assert_ne!(same_len_summary, original_summary);
+        std::fs::write(entry.join("summary.json"), &same_len_summary).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a same-length summary edit is caught by SHA-256");
+
+        // E2: clearing `surface_field_file` in summary.json cannot bypass the surface field check.
+        let mut null_sf: serde_json::Value = serde_json::from_str(&original_summary).unwrap();
+        null_sf["surface_field_file"] = serde_json::Value::Null;
+        std::fs::write(entry.join("summary.json"), null_sf.to_string()).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "clearing surface_field_file in summary.json is a miss");
+
+        // E2: even if the commit record is edited to match a summary with null surface_field_file,
+        // disagreement between the commit record's required field inventory and summary.json fails.
+        let null_sf_text = null_sf.to_string();
+        let bad_inventory = native::EntryCommitMeta {
+            protocol_version: fx_fea_types::PROTOCOL_VERSION,
+            job_id: hash.clone(),
+            summary: native::CachedFileRecord::of(null_sf_text.as_bytes()),
+            surface_field: Some(native::CachedFileRecord::of(&good)),
+            volume_field: None,
+            volume_vtu: None,
+        };
+        std::fs::write(entry.join(native::COMMIT_META_NAME), serde_json::to_vec_pretty(&bad_inventory).unwrap()).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "inventory disagreement between commit record and summary is rejected");
+
+        // Restoring the original committed entry hits cleanly again.
+        write_entry(&root, &hash, &original_summary, Some(&good), None);
+        assert!(native::read_cached(&root, &hash).is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// E1: the field files of a cache entry are bound to it by length and SHA-256. A complete,
-    /// valid field of another solve put in its place is a miss, as is an entry from before the
-    /// record existed; the volume field is checked the same way.
+    /// E1 + E2: the summary and field files of a cache entry are bound to it by length and SHA-256
+    /// in a separate final commit record. A valid field of another solve put in its place is a
+    /// miss, as is a legacy unchecked entry (bare or `fields.meta.json`-only without
+    /// `commit.meta.json`); the volume field is checked the same way.
     #[test]
     fn a_valid_field_file_from_another_entry_is_not_trusted() {
         let root = temp_root("substituted-field");
@@ -2720,16 +2852,24 @@ mod tests {
         assert!(native::read_cached(&root, &hash).is_some());
         assert!(native::read_cached_volume_field(&root, &hash).is_some());
 
-        // A record of another entry does not vouch for this one's files.
+        // A commit record of another entry does not vouch for this one's files.
         let other_hash = hash_name(6);
         let other_entry = write_entry(&root, &other_hash, &summary_json(&other_hash), Some(&mine), Some(&volume));
-        std::fs::copy(other_entry.join(native::FIELDS_META_NAME), entry.join(native::FIELDS_META_NAME)).unwrap();
-        assert!(native::read_cached(&root, &hash).is_none(), "another entry's field record is a miss");
+        std::fs::copy(other_entry.join(native::COMMIT_META_NAME), entry.join(native::COMMIT_META_NAME)).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "another entry's commit record is a miss");
         assert!(native::read_cached_volume_field(&root, &hash).is_none());
 
-        // An entry written before the record existed is a miss: the study solves again.
-        std::fs::remove_file(entry.join(native::FIELDS_META_NAME)).unwrap();
-        assert!(native::read_cached(&root, &hash).is_none(), "an unrecorded entry is a miss");
+        // A legacy unchecked entry (missing `commit.meta.json`, even with legacy `fields.meta.json`)
+        // is rejected gracefully as a miss so the study solves again.
+        std::fs::remove_file(entry.join(native::COMMIT_META_NAME)).unwrap();
+        let legacy_fields = serde_json::json!({
+            "protocol_version": fx_fea_types::PROTOCOL_VERSION,
+            "job_id": hash,
+            "surface_field": native::CachedFileRecord::of(&mine),
+            "volume_field": native::CachedFileRecord::of(&volume),
+        });
+        std::fs::write(entry.join(native::LEGACY_FIELDS_META_NAME), serde_json::to_vec_pretty(&legacy_fields).unwrap()).unwrap();
+        assert!(native::read_cached(&root, &hash).is_none(), "a legacy fields.meta.json-only entry is a miss");
         assert!(native::read_cached_surface_field(&root, &hash).is_none());
         assert!(native::read_cached_volume_field(&root, &hash).is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -2982,21 +3122,29 @@ mod tests {
     fn write_verified_volume_entry(root: &std::path::Path, hash: &str, vtu: &[u8]) {
         let entry = root.join("results").join(hash);
         std::fs::create_dir_all(&entry).unwrap();
-        std::fs::write(entry.join("summary.json"), summary_json_with_volume(hash, Some(native::VOLUME_VTU_NAME))).unwrap();
-        std::fs::write(entry.join("surface_field.bin"), surface_field_bytes()).unwrap();
+        let summary_text = summary_json_with_volume(hash, Some(native::VOLUME_VTU_NAME));
+        let sf = surface_field_bytes();
+        std::fs::write(entry.join(native::SUMMARY_NAME), &summary_text).unwrap();
+        std::fs::write(entry.join(native::SURFACE_FIELD_NAME), &sf).unwrap();
         std::fs::write(entry.join(native::VOLUME_VTU_NAME), vtu).unwrap();
-        let meta = native::VolumeVtuMeta {
+        let commit = native::EntryCommitMeta {
             protocol_version: fx_fea_types::PROTOCOL_VERSION,
             job_id: hash.to_owned(),
-            source_file: native::VOLUME_VTU_NAME.to_owned(),
-            byte_len: vtu.len() as u64,
-            sha256: native::sha256_bytes_hex(vtu),
+            summary: native::CachedFileRecord::of(summary_text.as_bytes()),
+            surface_field: Some(native::CachedFileRecord::of(&sf)),
+            volume_field: None,
+            volume_vtu: Some(native::CommittedVolumeVtu {
+                source_file: native::VOLUME_VTU_NAME.to_owned(),
+                byte_len: vtu.len() as u64,
+                sha256: native::sha256_bytes_hex(vtu),
+            }),
         };
-        std::fs::write(entry.join(native::VOLUME_VTU_META_NAME), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        std::fs::write(entry.join(native::COMMIT_META_NAME), serde_json::to_vec_pretty(&commit).unwrap()).unwrap();
     }
 
-    /// E1: cached volume VTU validation verifies recorded length, SHA-256, job binding, and VTK
-    /// envelope in a single read, rejecting empty, truncated, substituted, or unverified entries.
+    /// E1 + E2: cached volume VTU validation verifies the commit record, summary length/SHA-256,
+    /// volume length/SHA-256, job binding, and VTK envelope, rejecting empty, truncated,
+    /// substituted, tampered-summary, or legacy unverified entries.
     #[test]
     fn recorded_volume_vtu_cache_rejects_empty_truncated_substituted_and_unverified_entries() {
         let root = temp_root("vol-vtu-validation");
@@ -3010,10 +3158,8 @@ mod tests {
         assert_eq!(native::read_cached_volume_vtu(&root, &hash).unwrap(), None);
         assert!(native::cached_volume_vtu(&root, &hash).is_none());
 
-        // Clean cache miss when summary exists without volume_vtu_file and no mesh.vtu is present.
-        let entry = root.join("results").join(&hash);
-        std::fs::create_dir_all(&entry).unwrap();
-        std::fs::write(entry.join("summary.json"), summary_json(&hash)).unwrap();
+        // Clean cache miss when a committed entry exists without volume_vtu and no mesh.vtu is present.
+        let entry = write_entry(&root, &hash, &summary_json(&hash), Some(&surface_field_bytes()), None);
         assert_eq!(native::read_cached_volume_vtu(&root, &hash).unwrap(), None);
 
         // Intact recorded entry is a verified hit.
@@ -3039,36 +3185,52 @@ mod tests {
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         assert!(native::cached_volume_vtu(&root, &hash).is_none());
 
-        // 4. Both mesh.vtu and mesh.vtu.meta.json copied from another job (job binding mismatch).
+        // 4. Both mesh.vtu and commit.meta.json copied from another job (job binding mismatch).
         write_verified_volume_entry(&root, &other_hash, &same_len_sub);
         let other_entry = root.join("results").join(&other_hash);
         std::fs::copy(other_entry.join(native::VOLUME_VTU_NAME), entry.join(native::VOLUME_VTU_NAME)).unwrap();
-        std::fs::copy(other_entry.join(native::VOLUME_VTU_META_NAME), entry.join(native::VOLUME_VTU_META_NAME)).unwrap();
+        std::fs::copy(other_entry.join(native::COMMIT_META_NAME), entry.join(native::COMMIT_META_NAME)).unwrap();
         let err = native::read_cached_volume_vtu(&root, &hash).unwrap_err();
         assert!(err.contains("belongs to job"), "{err}");
         assert!(native::cached_volume_vtu(&root, &hash).is_none());
 
-        // 5. Legacy/unverified cache entry missing mesh.vtu.meta.json.
+        // 5. Legacy/unverified cache entry missing commit.meta.json (even if legacy mesh.vtu.meta.json exists).
         write_verified_volume_entry(&root, &hash, &good_vtu);
-        std::fs::remove_file(entry.join(native::VOLUME_VTU_META_NAME)).unwrap();
+        std::fs::remove_file(entry.join(native::COMMIT_META_NAME)).unwrap();
+        let legacy_meta = serde_json::json!({
+            "protocol_version": fx_fea_types::PROTOCOL_VERSION,
+            "job_id": hash,
+            "source_file": native::VOLUME_VTU_NAME,
+            "byte_len": good_vtu.len(),
+            "sha256": native::sha256_bytes_hex(&good_vtu),
+        });
+        std::fs::write(entry.join(native::LEGACY_VOLUME_VTU_META_NAME), serde_json::to_vec_pretty(&legacy_meta).unwrap()).unwrap();
         let err = native::read_cached_volume_vtu(&root, &hash).unwrap_err();
-        assert!(err.contains(native::VOLUME_VTU_META_NAME), "{err}");
+        assert!(err.contains(native::COMMIT_META_NAME), "{err}");
         assert!(native::cached_volume_vtu(&root, &hash).is_none());
+        let _ = std::fs::remove_file(entry.join(native::LEGACY_VOLUME_VTU_META_NAME));
 
-        // 6. Stray mesh.vtu when summary.json does not record a volume mesh.
-        write_verified_volume_entry(&root, &hash, &good_vtu);
-        std::fs::write(entry.join("summary.json"), summary_json(&hash)).unwrap();
+        // 6. Stray mesh.vtu when committed entry does not record a volume mesh.
+        write_entry(&root, &hash, &summary_json(&hash), Some(&surface_field_bytes()), None);
+        std::fs::write(entry.join(native::VOLUME_VTU_NAME), &good_vtu).unwrap();
         let err = native::read_cached_volume_vtu(&root, &hash).unwrap_err();
         assert!(err.contains("not recorded"), "{err}");
+        let _ = std::fs::remove_file(entry.join(native::VOLUME_VTU_NAME));
 
-        // 7. Missing mesh.vtu when summary.json records volume_vtu_file.
+        // 7. Missing mesh.vtu when committed entry records volume_vtu.
         write_verified_volume_entry(&root, &hash, &good_vtu);
         std::fs::remove_file(entry.join(native::VOLUME_VTU_NAME)).unwrap();
-        std::fs::remove_file(entry.join(native::VOLUME_VTU_META_NAME)).unwrap();
         let err = native::read_cached_volume_vtu(&root, &hash).unwrap_err();
         assert!(err.contains("missing"), "{err}");
 
-        // 8. Hostile solve_hash path traversal is refused.
+        // 8. Tampered summary.json on an otherwise intact volumetric entry is rejected.
+        write_verified_volume_entry(&root, &hash, &good_vtu);
+        std::fs::write(entry.join(native::SUMMARY_NAME), summary_json(&hash)).unwrap();
+        let err = native::read_cached_volume_vtu(&root, &hash).unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert!(native::cached_volume_vtu(&root, &hash).is_none());
+
+        // 9. Hostile solve_hash path traversal is refused.
         assert!(native::read_cached_volume_vtu(&root, "../escape").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3079,6 +3241,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fresh_worker_summary_job_id_and_volume_vtu_are_validated() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let src = temp_root("fresh-job-validation-src");
         let good_sf = surface_field_bytes();
         let good_vtu = sample_volume_vtu("fresh-ok");
@@ -3283,6 +3446,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn volumetric_vtu_export_rejects_damaged_cache_and_resolves_once_or_errors() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_box_doc_and_study();
         let root = temp_root("vol-export-e1");
         let cache = root.join("cache");
@@ -3331,13 +3495,13 @@ exit 1",
         assert_eq!(exp4.bytes, vtu_good.len());
         assert_eq!(std::fs::read(&out4).unwrap(), vtu_good);
 
-        // 5. Cross-job substituted VTU + metadata -> rejected, re-solved ONCE, authentic bytes exported.
+        // 5. Cross-job substituted VTU + commit record -> rejected, re-solved ONCE, authentic bytes exported.
         let other_hash = hash_name(77);
         write_verified_volume_entry(&cache, &other_hash, &vtu_sub);
         std::fs::copy(cache.join("results").join(&other_hash).join(native::VOLUME_VTU_NAME), &cached_vtu).unwrap();
         std::fs::copy(
-            cache.join("results").join(&other_hash).join(native::VOLUME_VTU_META_NAME),
-            cache.join("results").join(&exp1.solve_hash).join(native::VOLUME_VTU_META_NAME),
+            cache.join("results").join(&other_hash).join(native::COMMIT_META_NAME),
+            cache.join("results").join(&exp1.solve_hash).join(native::COMMIT_META_NAME),
         )
         .unwrap();
         let out5 = root.join("out5.vtu");
@@ -3478,6 +3642,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn cfd_volumetric_export_reads_the_cached_volume_field_without_a_solve() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_cfd_doc_and_study();
         let root = temp_root("cfd-vol-export");
         let cache = root.join("cache");
@@ -3534,6 +3699,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn cfd_solves_request_the_full_mesh_and_the_export_prefers_it() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (cfd_doc, cfd) = simple_cfd_doc_and_study();
         let (solid_doc, solid) = simple_box_doc_and_study();
         let root = temp_root("cfd-full-mesh");
@@ -3586,6 +3752,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn cfd_volumetric_export_repairs_a_damaged_full_mesh_with_one_solve() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_cfd_doc_and_study();
         let root = temp_root("cfd-mesh-repair");
         let cache = root.join("cache");
@@ -3625,6 +3792,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn shell_study_volumetric_export_is_refused_before_any_solve() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_box_doc_and_study();
         let shell = shell_study(study.clone());
         assert!(crate::export_vtu::is_shell_study(&shell));
@@ -3661,6 +3829,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn all_frames_export_writes_one_vtu_per_frame_beside_a_pvd_collection() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_box_doc_and_study();
         let root = temp_root("all-frames-export");
         let cache_str = root.join("cache").to_string_lossy().into_owned();
@@ -3720,6 +3889,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn worker_executable_identity_distinguishes_rebuilds_from_same_revision() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let (doc_json, study) = simple_box_doc_and_study();
         let root = temp_root("worker-identity-f1");
         let cache = root.join("cache");
@@ -3810,6 +3980,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn executable_replacement_between_prepare_and_invocation_cannot_cache_under_old_identity() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         use std::os::unix::fs::PermissionsExt;
 
         let (doc_json, study) = simple_box_doc_and_study();
@@ -3917,6 +4088,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn concurrent_same_job_writes_keep_volume_cache_consistent() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let root = temp_root("concurrent-same-job-e1");
         let cache = root.join("cache");
         let hash = hash_name(33);
@@ -3929,9 +4101,7 @@ exit 1",
         let sum_plain: WireResultSummary = serde_json::from_str(&summary_json(&hash)).unwrap();
         let payload_for = |bytes: &[u8]| native::VolumeVtuPayload {
             bytes: bytes.to_vec(),
-            meta: native::VolumeVtuMeta {
-                protocol_version: fx_fea_types::PROTOCOL_VERSION,
-                job_id: hash.clone(),
+            meta: native::CommittedVolumeVtu {
                 source_file: native::VOLUME_VTU_NAME.to_owned(),
                 byte_len: bytes.len() as u64,
                 sha256: native::sha256_bytes_hex(bytes),
@@ -4220,6 +4390,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn execute_job_cache_hit_refreshes_surface_field_and_stress_jump_after_rename() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let root = temp_root("e1-cache-rename-hit");
         let cache = root.join("cache");
         let cache_str = cache.to_string_lossy().into_owned();
@@ -4390,6 +4561,7 @@ exit 1",
     #[cfg(unix)]
     #[test]
     fn incompatible_protocol_3_and_missing_capability_workers_are_refused_before_dispatch() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
         let root = temp_root("f1-pre-dispatch-caps");
         let cache_str = root.join("cache").to_string_lossy().into_owned();
         let counter_p3 = root.join("runs-p3.log");
@@ -4476,5 +4648,211 @@ echo run >> '{}'\nexit 1",
         assert!(!after_commit.try_cancel(), "cancel too late once committing");
         assert!(!after_commit.is_cancelled());
         assert!(after_commit.try_begin_commit().is_some(), "re-entering commit is idempotent");
+    }
+
+    /// E2: tampering with `summary.json` (invented stress/safety factor or clearing
+    /// `surface_field_file`) or encountering a legacy unchecked cache (`fields.meta.json` without
+    /// `commit.meta.json`) triggers a fresh solve, restores authentic numbers, and commits the
+    /// verified record while cleaning up legacy metadata files.
+    #[cfg(unix)]
+    #[test]
+    fn e2_corrupted_summary_and_legacy_cache_trigger_fresh_solve_and_upgrade_commit_record() {
+        let _budget = crate::jobs::test_exclusive_slot_budget();
+        let (doc_json, study) = simple_box_doc_and_study();
+        let root = temp_root("e2-summary-integrity");
+        let cache = root.join("cache");
+        let cache_str = cache.to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let counter = root.join("runs.log");
+        let sf_bytes = surface_field_bytes();
+        std::fs::write(&sf_src, &sf_bytes).unwrap();
+
+        let worker = counting_fake_worker("e2-integrity-worker", "e2", &counter, &sf_src, None, false);
+        let wb = worker.to_string_lossy().into_owned();
+        let tol = crate::default_exchange_tolerance();
+
+        // 1. Cold solve writes `summary.json`, `surface_field.bin`, and final `commit.meta.json`.
+        let r1 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(!r1.cached);
+        assert_eq!(run_count(&counter), 1);
+        let entry = cache.join("results").join(&r1.staleness.solve_hash);
+        assert!(entry.join(native::COMMIT_META_NAME).is_file());
+        assert!(!entry.join(native::LEGACY_FIELDS_META_NAME).exists());
+
+        // Warm solve hits cache without invoking worker.
+        let r2 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(r2.cached);
+        assert_eq!(run_count(&counter), 1);
+
+        // 2. Corrupt `summary.json` with an invented safety factor and stress.
+        let summary_path = entry.join(native::SUMMARY_NAME);
+        let mut forged: serde_json::Value = serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        forged["max_von_mises_pa"] = serde_json::json!(1.0);
+        forged["min_safety_factor"] = serde_json::json!(999.0);
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
+        assert!(matches!(crate::check_study_status(&doc_json, &study, tol, Some(&wb), Some(&cache_str)), CheckOutcome::Stale { .. }));
+        let r3 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(!r3.cached, "tampered summary must trigger a fresh solve");
+        assert_eq!(run_count(&counter), 2);
+        assert_eq!(r3.summary.min_safety_factor, r1.summary.min_safety_factor);
+        assert_eq!(r3.summary.max_von_mises_pa, r1.summary.max_von_mises_pa);
+
+        // 3. Clearing `surface_field_file` in `summary.json` must also miss and rebuild cleanly.
+        let mut null_sf: serde_json::Value = serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        null_sf["surface_field_file"] = serde_json::Value::Null;
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&null_sf).unwrap()).unwrap();
+        let r4 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(!r4.cached, "clearing surface_field_file must trigger a fresh solve");
+        assert_eq!(run_count(&counter), 3);
+        assert!(r4.surface_field.is_some());
+
+        // 4. Legacy pre-E2 cache entry (`fields.meta.json`, no `commit.meta.json`) is rejected
+        // gracefully, re-solved once, and upgraded to `commit.meta.json`.
+        std::fs::remove_file(entry.join(native::COMMIT_META_NAME)).unwrap();
+        let legacy_fields = serde_json::json!({
+            "protocol_version": fx_fea_types::PROTOCOL_VERSION,
+            "job_id": r1.staleness.solve_hash,
+            "surface_field": native::CachedFileRecord::of(&sf_bytes),
+        });
+        std::fs::write(entry.join(native::LEGACY_FIELDS_META_NAME), serde_json::to_vec_pretty(&legacy_fields).unwrap()).unwrap();
+        assert!(matches!(crate::check_study_status(&doc_json, &study, tol, Some(&wb), Some(&cache_str)), CheckOutcome::Stale { .. }));
+        let r5 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(!r5.cached, "legacy unchecked cache entry must trigger a fresh solve");
+        assert_eq!(run_count(&counter), 4);
+        assert!(entry.join(native::COMMIT_META_NAME).is_file());
+        assert!(!entry.join(native::LEGACY_FIELDS_META_NAME).exists(), "upgrade removes legacy metadata");
+
+        // Follow-up solve hits the upgraded cache cleanly.
+        let r6 = crate::run_study_pipeline(&doc_json, &study, tol, Some(&wb), Some(&cache_str), false, None, None).unwrap();
+        assert!(r6.cached);
+        assert_eq!(run_count(&counter), 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G1: `execute_job_for_fingerprint` acquires a synchronous slot ONLY after a verified cache
+    /// miss (or `bypass_cache: true`), so verified cache hits succeed even when all 4 slots are
+    /// busy, evicted/uncommitted entries and bypasses are refused without invoking the worker,
+    /// and a background job inherits its slot without self-refusing at full 4-slot saturation.
+    #[cfg(unix)]
+    #[test]
+    fn g1_execute_job_acquires_slot_after_cache_miss_and_preserves_cache_hits_and_async_nesting() {
+        let _exclusive = crate::jobs::test_exclusive_slot_budget();
+        let root = temp_root("g1-worker-slot");
+        let cache = root.join("cache");
+        let cache_str = cache.to_string_lossy().into_owned();
+        let sf_src = root.join("surface_field.bin");
+        let counter = root.join("runs.log");
+        std::fs::write(&sf_src, surface_field_bytes()).unwrap();
+
+        let worker = counting_fake_worker("g1-worker-slot", "g1-slot", &counter, &sf_src, None, false);
+        let wb = worker.to_string_lossy().into_owned();
+        let direct_hash = hash_name(91);
+        let mut job = any_job();
+        job.job_id = direct_hash.clone();
+
+        // Cold run populates a verified cache entry and releases its sync slot immediately.
+        let cold = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), false, None, None)
+            .expect("cold solve succeeds");
+        assert!(!cold.cached);
+        assert_eq!(run_count(&counter), 1);
+        assert_eq!(crate::jobs::active_slots(), 0);
+
+        // Fill all MAX_RUNNING (4) global slots with real background jobs.
+        let entered = Arc::new(std::sync::Barrier::new(crate::jobs::MAX_RUNNING + 1));
+        let mut gates = Vec::new();
+        for _ in 0..crate::jobs::MAX_RUNNING {
+            let entered = Arc::clone(&entered);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let _ = crate::jobs::start("sim.solve", "g1-busy", move |_, _| {
+                entered.wait();
+                let _ = rx.recv();
+                Ok(crate::jobs::JobDone { reply: serde_json::json!({}), completed: None })
+            })
+            .expect("start busy job");
+            gates.push(tx);
+        }
+        entered.wait();
+        assert_eq!(crate::jobs::active_slots(), crate::jobs::MAX_RUNNING);
+
+        // 1. Verified cache hit serves cleanly without consuming a slot or invoking the worker.
+        let hit = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), false, None, None)
+            .expect("verified cache hit must succeed even when all 4 slots are busy");
+        assert!(hit.cached);
+        assert_eq!(run_count(&counter), 1);
+
+        // 2. bypass_cache skips the cache and is refused before launching the worker.
+        let bypass_err = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), true, None, None)
+            .err()
+            .expect("bypass_cache must be refused when all 4 slots are busy");
+        assert!(bypass_err.to_string().contains("already running"), "{bypass_err}");
+        assert_eq!(run_count(&counter), 1);
+
+        // 3. Evicted cache entry misses and is refused right after the miss (no eviction race).
+        let entry_dir = cache.join("results").join(&direct_hash);
+        std::fs::remove_dir_all(&entry_dir).unwrap();
+        let miss_err = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), false, None, None)
+            .err()
+            .expect("evicted cache entry must miss and be refused when all 4 slots are busy");
+        assert!(miss_err.to_string().contains("already running"), "{miss_err}");
+        assert_eq!(run_count(&counter), 1);
+
+        // 4. Uncommitted/invalid cache entry also misses and is refused without running the worker.
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(entry_dir.join(native::SUMMARY_NAME), summary_json(&direct_hash)).unwrap();
+        let invalid_err = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), false, None, None)
+            .err()
+            .expect("uncommitted cache entry must miss and be refused when all 4 slots are busy");
+        assert!(invalid_err.to_string().contains("already running"), "{invalid_err}");
+        assert_eq!(run_count(&counter), 1);
+
+        // 5. Release one background job (3 remain busy) and run a 4th background job that calls
+        // `execute_job_for_fingerprint` with `bypass_cache: true`: it inherits its own slot at
+        // full 4-slot saturation instead of demanding a 5th slot.
+        drop(gates.pop());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::jobs::active_slots() >= crate::jobs::MAX_RUNNING && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(crate::jobs::active_slots(), crate::jobs::MAX_RUNNING - 1);
+
+        let nested_id = {
+            let job = job.clone();
+            let direct_hash = direct_hash.clone();
+            let wb = wb.clone();
+            let cache_str = cache_str.clone();
+            crate::jobs::start("sim.solve", "g1-nested", move |cancel, progress| {
+                let executed =
+                    execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), true, Some(cancel), Some(progress))
+                        .map_err(|e| e.to_string())?;
+                Ok(crate::jobs::JobDone { reply: serde_json::json!({"cached": executed.cached}), completed: None })
+            })
+            .expect("4th background job fits in the freed slot")
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let nested_snap = loop {
+            let snap = crate::jobs::snapshot(Some(&nested_id)).expect("nested job known");
+            if snap.state != crate::schema::SimJobState::Running || std::time::Instant::now() > deadline {
+                break snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(nested_snap.state, crate::schema::SimJobState::Done, "error: {:?}", nested_snap.error);
+        assert_eq!(run_count(&counter), 2);
+
+        // 6. Release remaining busy jobs; synchronous bypass_cache solve succeeds again and frees its slot.
+        gates.clear();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::jobs::active_slots() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(crate::jobs::active_slots(), 0);
+        let after = execute_job_for_fingerprint(&job, &direct_hash, None, false, Some(&wb), Some(&cache_str), true, None, None)
+            .expect("sync solve succeeds once slots are free");
+        assert!(!after.cached);
+        assert_eq!(run_count(&counter), 3);
+        assert_eq!(crate::jobs::active_slots(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

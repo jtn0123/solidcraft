@@ -6,9 +6,10 @@
 //! `fea-worker` for its full volume mesh ([`fx_fea_types::WireJob::export_volume_vtu`]), keeps it
 //! in the result's cache entry and copies it out.
 //!
-//! A modal or linear buckling (multi-frame) result also writes every mode's shape as
-//! `Mode_N_Shape` (vector) and `Mode_N_Mag` (scalar) point data; a single static frame's output
-//! is unchanged.
+//! A modal or linear buckling (multi-frame) result writes every mode's normalized dimensionless
+//! shape as `Mode_N_Shape` (vector) and `Mode_N_Mag` (scalar) point data without physical
+//! displacement units (`Displacement` / `disp_*_m`), matching the volumetric `.vtu`; a single
+//! static frame's output is unchanged.
 //!
 //! A thermal result writes its temperature as `Temperature_C` and its heat-flux magnitude as
 //! `HeatFlux_W_m2` (plus the `HeatFlux_Vector_W_m2` vector when the worker sent its components).
@@ -88,6 +89,10 @@ pub struct CanonicalVtuField {
 
 /// Point-data vector name of nodal displacement (m, 3 components).
 pub const VTU_DISPLACEMENT: &str = "Displacement";
+/// Point-data vector name of a single-frame dimensionless mode shape (3 components).
+pub const VTU_MODE_SHAPE: &str = "ModeShape";
+/// Point-data scalar name of a single-frame dimensionless mode-shape magnitude (1 component).
+pub const VTU_MODE_MAG: &str = "ModeShape_Mag";
 /// Point-data scalar name of nodal-averaged von Mises stress (Pa, 1 component).
 pub const VTU_VON_MISES_AVG: &str = "von_mises_avg_pa";
 /// Cell-data scalar name of per-triangle peak unaveraged von Mises stress (Pa, 1 component).
@@ -155,11 +160,42 @@ pub fn canonical_vtu_field(wire_name: &str) -> Option<CanonicalVtuField> {
     CANONICAL_VTU_FIELDS.iter().copied().find(|entry| entry.wire_name == wire_name)
 }
 
-/// The point-data name of a field: canonical fields use [`CANONICAL_VTU_FIELDS`] so surface and
-/// volume exports always agree; any custom field falls back to `<name>_<unit>`.
+fn is_disp_scalar_field(name: &str) -> bool {
+    matches!(name, FIELD_DISP_MAG | FIELD_DISP_X | FIELD_DISP_Y | FIELD_DISP_Z)
+}
+
+fn is_dimensionless_unit(unit: &str) -> bool {
+    let u = unit.trim();
+    u.is_empty() || u == "1" || u.eq_ignore_ascii_case("dimensionless") || u.eq_ignore_ascii_case("normalized")
+}
+
+fn normalize_unit_for_compare(unit: &str) -> String {
+    let trimmed = unit.trim();
+    if is_dimensionless_unit(trimmed) {
+        return String::new();
+    }
+    match trimmed {
+        "°C" | "degC" | "C" | "c" => "c".to_owned(),
+        "W/m²" | "W/m^2" | "w/m^2" => "w/m^2".to_owned(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn units_compatible(field_unit: &str, canonical_unit: &str) -> bool {
+    normalize_unit_for_compare(field_unit) == normalize_unit_for_compare(canonical_unit)
+}
+
+/// The point-data name of a field: canonical fields use [`CANONICAL_VTU_FIELDS`] when the field's
+/// unit agrees with the canonical unit so surface and volume exports stay aligned without stamping
+/// physical unit suffixes (such as `_m`) onto dimensionless mode-shape fields.
 fn field_array_name(name: &str, unit: &str) -> String {
-    if let Some(canonical) = canonical_vtu_field(name) {
+    if let Some(canonical) = canonical_vtu_field(name)
+        && units_compatible(unit, canonical.unit)
+    {
         return canonical.vtu_name.to_owned();
+    }
+    if is_dimensionless_unit(unit) {
+        return array_name(name);
     }
     let unit = array_name(unit).to_ascii_lowercase();
     if unit.is_empty() || unit == "field" || unit == "1" { array_name(name) } else { array_name(&format!("{name}_{unit}")) }
@@ -301,23 +337,62 @@ fn displacement_length(u: [f32; 3]) -> f32 {
     form_maths::selection_unit(v).map_or(0.0, |dir| form_maths::component_along(v, dir) as f32)
 }
 
-/// Stream one mode's shape vector and magnitude as point data.
-fn write_mode_arrays_to<W: std::io::Write + ?Sized>(
+struct ModeExportEntry<'a> {
+    frame_idx: usize,
+    frame: &'a SurfaceFrame,
+    shape_name: String,
+    mag_name: String,
+}
+
+/// Collect the mode frames to write along with unique `Mode_N_Shape` / `Mode_N_Mag` names.
+fn collect_mode_exports(field: &WireSurfaceField) -> Vec<ModeExportEntry<'_>> {
+    let mut used = Vec::new();
+    let mut entries = Vec::new();
+    for (frame_idx, frame) in field.frames.iter().enumerate() {
+        let Some(mode) = frame_mode_number(field, frame_idx) else {
+            continue;
+        };
+        let mut shape_name = format!("Mode_{mode}_Shape");
+        let mut mag_name = format!("Mode_{mode}_Mag");
+        if used.contains(&shape_name) {
+            // Two frames claimed the same mode number: keep both, distinctly named.
+            shape_name = format!("Mode_{mode}_{}_Shape", used.len());
+            mag_name = format!("Mode_{mode}_{}_Mag", used.len());
+        }
+        used.push(shape_name.clone());
+        entries.push(ModeExportEntry { frame_idx, frame, shape_name, mag_name });
+    }
+    entries
+}
+
+/// Whether `shown` is a peak-normalized dimensionless mode shape (modal or linear buckling) rather
+/// than a physical displacement state in metres.
+fn is_normalized_mode_frame(field: &WireSurfaceField, shown: usize, write_modes: bool) -> bool {
+    let Some(frame) = field.frame(shown) else {
+        return false;
+    };
+    if labelled_mode_number(frame.label.trim()).is_some() {
+        return true;
+    }
+    if write_modes && frame_mode_number(field, shown).is_some() {
+        return true;
+    }
+    let nv = field.positions_m.len();
+    let node_fields: Vec<_> = frame.fields.iter().filter(|x| x.location == FieldLocation::Node && x.values.len() == nv).collect();
+    let has_non_disp = node_fields.iter().any(|f| !is_disp_scalar_field(&f.name));
+    let has_disp = node_fields.iter().any(|f| is_disp_scalar_field(&f.name));
+    !has_non_disp && has_disp && node_fields.iter().filter(|f| is_disp_scalar_field(&f.name)).all(|f| is_dimensionless_unit(&f.unit))
+}
+
+/// Stream one normalized mode's shape vector and magnitude as point data.
+fn write_shape_and_mag_to<W: std::io::Write + ?Sized>(
     out: &mut VtuStreamWriter<'_, W>,
     frame: &SurfaceFrame,
-    mode: usize,
+    shape_name: &str,
+    mag_name: &str,
     nv: usize,
-    used: &mut Vec<String>,
 ) -> Result<(), String> {
-    let mut shape = format!("Mode_{mode}_Shape");
-    let mut mag = format!("Mode_{mode}_Mag");
-    if used.contains(&shape) {
-        // Two frames claimed the same mode number: keep both, distinctly named.
-        shape = format!("Mode_{mode}_{}_Shape", used.len());
-        mag = format!("Mode_{mode}_{}_Mag", used.len());
-    }
-    used.push(shape.clone());
-    out.open_array("Float32", &shape, 3)?;
+    out.open_array("Float32", shape_name, 3)?;
     for i in 0..nv {
         let u = frame.displacements_m.get(i).copied().unwrap_or([0.0; 3]);
         for c in u {
@@ -325,7 +400,7 @@ fn write_mode_arrays_to<W: std::io::Write + ?Sized>(
         }
     }
     out.close_array()?;
-    out.open_array("Float32", &mag, 1)?;
+    out.open_array("Float32", mag_name, 1)?;
     match frame.fields.iter().find(|f| f.name == FIELD_DISP_MAG && f.location == FieldLocation::Node && f.values.len() == nv) {
         Some(f) => {
             for &v in &f.values {
@@ -809,10 +884,17 @@ pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
         .collect();
     let unavg = field.field(shown, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
 
+    let is_mode_frame = is_normalized_mode_frame(field, shown, write_modes);
+    let mode_entries = if write_modes { collect_mode_exports(field) } else { Vec::new() };
+
     let mut out = VtuStreamWriter::new(writer, cancel);
     out.check_cancel()?;
     out.push_str("<?xml version=\"1.0\"?>\n")?;
-    out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2.")?;
+    if is_mode_frame {
+        out.push_str("<!-- SolidCraft FEA exterior result surface. Coordinates in metres; mode shapes are dimensionless (peak-normalized).")?;
+    } else {
+        out.push_str("<!-- SolidCraft FEA exterior result surface. Units: metres, pascals, degrees Celsius, W/m^2.")?;
+    }
     if let Some(label) = &frame_label {
         out.write_fmt_args(format_args!(" Frame: {} (index {} of {}).", comment_text(label), shown, field.frames.len()))?;
     }
@@ -834,49 +916,74 @@ pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
     }
     out.write_fmt_args(format_args!("    <Piece NumberOfPoints=\"{nv}\" NumberOfCells=\"{nt}\">\n"))?;
 
-    // Point data: displacement vector and every nodal scalar.
-    out.write_fmt_args(format_args!("      <PointData Vectors=\"{VTU_DISPLACEMENT}\""))?;
-    if has_vm {
-        out.write_fmt_args(format_args!(" Scalars=\"{VTU_VON_MISES_AVG}\""))?;
-    } else if has_temperature {
-        out.write_fmt_args(format_args!(" Scalars=\"{VTU_TEMPERATURE}\""))?;
-    } else if has_density {
-        out.write_fmt_args(format_args!(" Scalars=\"{VTU_DENSITY}\""))?;
-    }
-    out.push_str(">\n")?;
-    out.open_array("Float32", VTU_DISPLACEMENT, 3)?;
-    let disp = frame.map_or(&[][..], |f| f.displacements_m.as_slice());
-    for i in 0..nv {
-        let u = disp.get(i).copied().unwrap_or([0.0; 3]);
-        for c in u {
-            out.push_f32(c)?;
+    if is_mode_frame {
+        if write_modes && let Some(active) = mode_entries.iter().find(|e| e.frame_idx == shown).or_else(|| mode_entries.first()) {
+            // Normalized modal/buckling export: emit dimensionless `Mode_N_Shape` and `Mode_N_Mag`
+            // arrays only (matching the volumetric `.vtu`) with no false physical displacement
+            // arrays or `_m` unit suffixes (E3).
+            out.write_fmt_args(format_args!("      <PointData Vectors=\"{}\" Scalars=\"{}\">\n", active.shape_name, active.mag_name))?;
+            for entry in &mode_entries {
+                write_shape_and_mag_to(&mut out, entry.frame, &entry.shape_name, &entry.mag_name, nv)?;
+            }
+        } else {
+            // Single-frame mode export (e.g. `.pvd` series): emit dimensionless `ModeShape` and
+            // `ModeShape_Mag` without `Displacement`, `_m`, or multi-mode `Mode_*` arrays.
+            out.write_fmt_args(format_args!("      <PointData Vectors=\"{VTU_MODE_SHAPE}\" Scalars=\"{VTU_MODE_MAG}\">\n"))?;
+            if let Some(f) = frame {
+                write_shape_and_mag_to(&mut out, f, VTU_MODE_SHAPE, VTU_MODE_MAG, nv)?;
+            }
         }
-    }
-    out.close_array()?;
-    for f in &node_fields {
-        let arr_name = field_array_name(&f.name, &f.unit);
-        out.open_array("Float32", &arr_name, 1)?;
-        for &v in &f.values {
-            out.push_f32(v)?;
+        for f in node_fields.iter().filter(|f| !is_disp_scalar_field(&f.name)) {
+            let arr_name = field_array_name(&f.name, &f.unit);
+            out.open_array("Float32", &arr_name, 1)?;
+            for &v in &f.values {
+                out.push_f32(v)?;
+            }
+            out.close_array()?;
         }
-        out.close_array()?;
-    }
-    if let [qx, qy, qz] = flux_components.as_slice() {
-        out.open_array("Float32", VTU_HEAT_FLUX_VECTOR, 3)?;
+        out.push_str("      </PointData>\n")?;
+    } else {
+        // Point data: physical displacement vector and every nodal scalar.
+        out.write_fmt_args(format_args!("      <PointData Vectors=\"{VTU_DISPLACEMENT}\""))?;
+        if has_vm {
+            out.write_fmt_args(format_args!(" Scalars=\"{VTU_VON_MISES_AVG}\""))?;
+        } else if has_temperature {
+            out.write_fmt_args(format_args!(" Scalars=\"{VTU_TEMPERATURE}\""))?;
+        } else if has_density {
+            out.write_fmt_args(format_args!(" Scalars=\"{VTU_DENSITY}\""))?;
+        }
+        out.push_str(">\n")?;
+        out.open_array("Float32", VTU_DISPLACEMENT, 3)?;
+        let disp = frame.map_or(&[][..], |f| f.displacements_m.as_slice());
         for i in 0..nv {
-            for c in [qx, qy, qz] {
-                out.push_f32(c.values.get(i).copied().unwrap_or(0.0))?;
+            let u = disp.get(i).copied().unwrap_or([0.0; 3]);
+            for c in u {
+                out.push_f32(c)?;
             }
         }
         out.close_array()?;
-    }
-    let mut used = Vec::new();
-    for (idx, frame) in field.frames.iter().enumerate().filter(|_| write_modes) {
-        if let Some(mode) = frame_mode_number(field, idx) {
-            write_mode_arrays_to(&mut out, frame, mode, nv, &mut used)?;
+        for f in &node_fields {
+            let arr_name = field_array_name(&f.name, &f.unit);
+            out.open_array("Float32", &arr_name, 1)?;
+            for &v in &f.values {
+                out.push_f32(v)?;
+            }
+            out.close_array()?;
         }
+        if let [qx, qy, qz] = flux_components.as_slice() {
+            out.open_array("Float32", VTU_HEAT_FLUX_VECTOR, 3)?;
+            for i in 0..nv {
+                for c in [qx, qy, qz] {
+                    out.push_f32(c.values.get(i).copied().unwrap_or(0.0))?;
+                }
+            }
+            out.close_array()?;
+        }
+        for entry in &mode_entries {
+            write_shape_and_mag_to(&mut out, entry.frame, &entry.shape_name, &entry.mag_name, nv)?;
+        }
+        out.push_str("      </PointData>\n")?;
     }
-    out.push_str("      </PointData>\n")?;
 
     // Cell data: unaveraged von Mises (each triangle's largest corner) and CAD face index.
     out.push_str("      <CellData Scalars=\"cad_face_id\">\n")?;
@@ -2421,13 +2528,114 @@ mod tests {
         assert_eq!(volume_field_frame(&sum, &sf), None);
 
         let xml = surface_vtu_string_frame(&sf, selected_export_frame(&sum, &sf, 1)).unwrap();
-        assert_eq!(array(&xml, "Displacement")[3..6], ["0", "1", "0"], "primary displacement is the selected mode");
+        assert!(
+            xml.contains("<PointData Vectors=\"Mode_2_Shape\" Scalars=\"Mode_2_Mag\">"),
+            "selected mode is the active dimensionless vector/scalar: {xml}"
+        );
+        assert!(
+            !xml.contains("Name=\"Displacement\"")
+                && !xml.contains("disp_mag_m")
+                && !xml.contains("disp_x_m")
+                && !xml.contains("disp_y_m")
+                && !xml.contains("disp_z_m"),
+            "normalized mode export must not emit physical displacement arrays: {xml}"
+        );
         assert_eq!(array(&xml, "Mode_1_Shape")[3..6], ["1", "0", "0"]);
         assert_eq!(array(&xml, "Mode_2_Shape")[3..6], ["0", "1", "0"]);
         assert_eq!(array(&xml, "frame_index"), ["1"]);
         assert_eq!(array(&xml, "frame_count"), ["2"]);
         assert!(xml.contains("Frame: Mode 2 - - bend (index 1 of 2)."), "sanitized comment: {xml}");
         assert_eq!(xml.matches("--").count(), 2, "comment delimiters remain balanced");
+    }
+
+    /// E3: modal and buckling surface `.vtu` exports emit dimensionless normalized mode arrays
+    /// (`Mode_N_Shape` / `Mode_N_Mag`, or `ModeShape` / `ModeShape_Mag` for single-frame series)
+    /// without false physical `Displacement` or `_m` unit suffixes, while static/harmonic controls
+    /// preserve physical metre arrays.
+    #[test]
+    fn e3_normalized_modal_and_buckling_vtu_omit_false_physical_displacement_units() {
+        // Canonical field naming must respect field units so dimensionless `disp_*` never gains `_m`.
+        assert_eq!(field_array_name(FIELD_DISP_MAG, ""), "disp_mag");
+        assert_eq!(field_array_name(FIELD_DISP_X, ""), "disp_x");
+        assert_eq!(field_array_name(FIELD_DISP_Y, "dimensionless"), "disp_y");
+        assert_eq!(field_array_name(FIELD_DISP_Z, "1"), "disp_z");
+        assert_eq!(field_array_name(FIELD_DISP_MAG, "m"), "disp_mag_m");
+        assert_eq!(field_array_name(FIELD_DISP_X, "m"), "disp_x_m");
+        assert_eq!(field_array_name(FIELD_TEMPERATURE, "°C"), VTU_TEMPERATURE);
+        assert_eq!(field_array_name(FIELD_HEAT_FLUX_MAG, "W/m²"), VTU_HEAT_FLUX);
+
+        let make_worker_mode_frame = |label: &str, disp: Vec<[f32; 3]>| -> SurfaceFrame {
+            let mag: Vec<f32> = disp.iter().map(|u| displacement_length(*u)).collect();
+            let comp = |axis: usize| -> Vec<f32> { disp.iter().map(|u| u[axis]).collect() };
+            SurfaceFrame {
+                label: label.into(),
+                max_displacement_m: 1.0,
+                fields: vec![
+                    node_scalar(FIELD_DISP_MAG, "", mag),
+                    node_scalar(FIELD_DISP_X, "", comp(0)),
+                    node_scalar(FIELD_DISP_Y, "", comp(1)),
+                    node_scalar(FIELD_DISP_Z, "", comp(2)),
+                ],
+                displacements_m: disp,
+                value: None,
+                sample_index: None,
+            }
+        };
+
+        // 1. Modal surface VTU: matches volumetric `Mode_1_Shape` / `Mode_1_Mag` naming with zero
+        // physical displacement arrays or `_m` suffixes.
+        let mut modal = field();
+        modal.frames = vec![
+            make_worker_mode_frame("Mode 1", vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.5, 0.0], [0.0; 3]]),
+            make_worker_mode_frame("Mode 2", vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 0.5], [0.0; 3]]),
+        ];
+        let modal_xml = surface_vtu_string(&modal).unwrap();
+        assert!(modal_xml.contains("<PointData Vectors=\"Mode_1_Shape\" Scalars=\"Mode_1_Mag\">"), "{modal_xml}");
+        assert!(modal_xml.contains("mode shapes are dimensionless (peak-normalized)"), "{modal_xml}");
+        assert_eq!(array(&modal_xml, "Mode_1_Shape")[3..6], ["0", "1", "0"]);
+        assert_eq!(array(&modal_xml, "Mode_1_Mag")[1], "1");
+        assert_eq!(array(&modal_xml, "Mode_2_Shape")[3..6], ["1", "0", "0"]);
+        for forbidden in ["Name=\"Displacement\"", "disp_mag_m", "disp_x_m", "disp_y_m", "disp_z_m"] {
+            assert!(!modal_xml.contains(forbidden), "modal VTU must not contain `{forbidden}`: {modal_xml}");
+        }
+
+        // 2. Buckling surface VTU: same dimensionless mode naming, no false physical units.
+        let mut buckle = field();
+        buckle.frames = vec![
+            make_worker_mode_frame("Buckling Mode 1 (λ = 2.45)", vec![[0.0; 3], [0.0, 0.0, 1.0], [0.0; 3], [0.0; 3]]),
+            make_worker_mode_frame("Buckling Mode 2 (λ = 9.80)", vec![[0.0; 3], [0.0, 1.0, 0.0], [0.0; 3], [0.0; 3]]),
+        ];
+        let buckle_xml = surface_vtu_string(&buckle).unwrap();
+        assert!(buckle_xml.contains("<PointData Vectors=\"Mode_1_Shape\" Scalars=\"Mode_1_Mag\">"), "{buckle_xml}");
+        assert_eq!(array(&buckle_xml, "Mode_1_Shape")[3..6], ["0", "0", "1"]);
+        assert_eq!(array(&buckle_xml, "Mode_2_Shape")[3..6], ["0", "1", "0"]);
+        for forbidden in ["Name=\"Displacement\"", "disp_mag_m", "disp_x_m", "disp_y_m", "disp_z_m"] {
+            assert!(!buckle_xml.contains(forbidden), "buckling VTU must not contain `{forbidden}`: {buckle_xml}");
+        }
+
+        // 3. Single-frame mode export (e.g. `all_frames` `.pvd` series): uses dimensionless
+        // `ModeShape` / `ModeShape_Mag` with no `Displacement`, no `_m`, and no `Mode_`.
+        let single_modal_xml = surface_vtu_string_frame(&modal, VtuFrame::Single(1)).unwrap();
+        assert!(single_modal_xml.contains(&format!("<PointData Vectors=\"{VTU_MODE_SHAPE}\" Scalars=\"{VTU_MODE_MAG}\">")), "{single_modal_xml}");
+        assert_eq!(array(&single_modal_xml, VTU_MODE_SHAPE)[3..6], ["1", "0", "0"]);
+        assert_eq!(array(&single_modal_xml, VTU_MODE_MAG)[1], "1");
+        for forbidden in ["Name=\"Displacement\"", "disp_mag_m", "disp_x_m", "disp_y_m", "disp_z_m", "Mode_"] {
+            assert!(!single_modal_xml.contains(forbidden), "single-frame modal VTU must not contain `{forbidden}`: {single_modal_xml}");
+        }
+
+        // 4. Physical displacement controls (static & harmonic) retain `Displacement` and `disp_*_m`.
+        let static_xml = surface_vtu_string(&field()).unwrap();
+        assert!(static_xml.contains("<PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">"), "{static_xml}");
+        assert_eq!(array(&static_xml, "Displacement").len(), 12);
+        assert_eq!(array(&static_xml, "disp_mag_m").len(), 4);
+
+        let mut harm = harmonic_field();
+        harm.frames[1].fields =
+            vec![node_scalar(FIELD_DISP_MAG, "m", vec![0.0, 4e-4, 0.0, 2e-4]), node_scalar(FIELD_DISP_Z, "m", vec![0.0, 4e-4, 0.0, 2e-4])];
+        let harm_xml = surface_vtu_string_frame(&harm, VtuFrame::Single(1)).unwrap();
+        assert!(harm_xml.contains("<PointData Vectors=\"Displacement\">"), "{harm_xml}");
+        assert_eq!(array(&harm_xml, "disp_mag_m")[1], "0.0004");
+        assert_eq!(array(&harm_xml, "disp_z_m")[1], "0.0004");
     }
 
     /// E3: canonical field names, units, and component counts stay aligned across surface VTU and

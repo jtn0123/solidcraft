@@ -7044,8 +7044,9 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_sh
                     .backing_on_hover_text("Study inputs or non-varied model geometry changed after this sweep started");
             }
             if provisional {
-                draw_pill(ui, "Provisional", t.warning, t.warning.gamma_multiply(0.18))
-                    .backing_on_hover_text("Results rest on provisional assumptions (such as assumed steel, inferred faces, or unsettled airflow)");
+                draw_pill(ui, "Provisional", t.warning, t.warning.gamma_multiply(0.18)).backing_on_hover_text(
+                    "Results rest on provisional assumptions (such as assumed steel, inferred faces, unsettled airflow, or decoupled shell thickness)",
+                );
             }
         });
     }
@@ -7298,6 +7299,10 @@ pub fn optimize_summary_lines(report: &OptimizeReport) -> Vec<(String, bool)> {
         false,
     ));
     match report.best() {
+        Some(best) if best.error.is_some() => lines.push(("No design was solved".to_owned(), true)),
+        Some(best) if !best.objective_value.is_some_and(f64::is_finite) => {
+            lines.push(("Best design has no valid objective value".to_owned(), true));
+        }
         Some(best) if best.feasible && (report.provisional_feasibility || best.provisional_feasibility) => {
             lines.push(("Provisional feasibility: winner relies on unverified assumptions (check warnings)".to_owned(), true));
         }
@@ -7369,8 +7374,41 @@ fn draw_optimize_chart(ui: &mut egui::Ui, report: &OptimizeReport) {
     resp.backing_on_hover_text("Each design's objective (dots) and the best so far (line), better upwards");
 }
 
+/// Action eligibility for the optimization report's best candidate (C1, B4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptimizeApplyState {
+    /// Current, verified, feasible winner with a valid finite objective — Apply Optimal enabled.
+    Qualified,
+    /// Study or non-varied model changed since the run — Apply Optimal disabled.
+    Stale,
+    /// Constraints held only under provisional assumptions — Apply Optimal disabled.
+    Provisional,
+    /// Valid solved candidate, but one or more limits were missed — Apply Optimal disabled,
+    /// separate explicit action offered to try the infeasible design.
+    Infeasible,
+    /// Candidate failed or lacks a valid finite objective — Apply Optimal disabled.
+    Invalid,
+}
+
+fn optimize_apply_state(report: &OptimizeReport, best: &OptimizePoint, stale: bool) -> OptimizeApplyState {
+    if stale {
+        return OptimizeApplyState::Stale;
+    }
+    if best.error.is_some() || !best.objective_value.is_some_and(f64::is_finite) {
+        return OptimizeApplyState::Invalid;
+    }
+    if !best.feasible {
+        return OptimizeApplyState::Infeasible;
+    }
+    if report.provisional_feasibility || best.provisional_feasibility {
+        return OptimizeApplyState::Provisional;
+    }
+    OptimizeApplyState::Qualified
+}
+
 /// The optimization's results: staleness and provisional/shell notices, the summary, the best
-/// design with Apply Optimal (disabled when stale), the chart and the history table.
+/// design with Apply Optimal (only enabled for a current, verified, feasible winner with a valid
+/// objective), the chart and the history table.
 fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool, is_shell: bool, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let has_modeled_mass = report.evaluations.iter().any(|p| p.modeled_mass_kg.is_some_and(f64::is_finite));
@@ -7383,7 +7421,7 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
             }
             if provisional {
                 draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18)).backing_on_hover_text(
-                    "The winning design passed limits under provisional assumptions (e.g. assumed steel, inferred faces, or unsettled airflow)",
+                    "The winning design passed limits under provisional assumptions (e.g. assumed steel, inferred faces, unsettled airflow, or decoupled shell thickness)",
                 );
             }
         });
@@ -7413,14 +7451,28 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
                 .wrap(),
             );
         }
-        let tip = if stale {
-            "Study or model changed since this optimization ran — run Optimize again before applying"
-        } else {
-            "Set the parameters to the best design (one undoable change each)"
+        let state = optimize_apply_state(report, best, stale);
+        let can_apply_optimal = state == OptimizeApplyState::Qualified;
+        let tip = match state {
+            OptimizeApplyState::Qualified => "Set the parameters to the best design (one undoable change each)",
+            OptimizeApplyState::Stale => "Study or model changed since this optimization ran — run Optimize again before applying",
+            OptimizeApplyState::Provisional => {
+                "Winner relies on provisional assumptions (check warnings) — verify material, face bindings, airflow, or shell thickness before applying as optimal"
+            }
+            OptimizeApplyState::Infeasible => "No design met every limit — Apply Optimal requires a feasible winner with a valid objective",
+            OptimizeApplyState::Invalid => "Best design has no valid objective value — run Optimize again before applying",
         };
-        if ui.add_enabled(!stale, egui::Button::new("Apply Optimal")).backing_on_hover_text(tip).clicked() {
-            actions.extend(optimize_apply_actions(report, best));
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(can_apply_optimal, egui::Button::new("Apply Optimal")).backing_on_hover_text(tip).clicked() {
+                actions.extend(optimize_apply_actions(report, best));
+            }
+            if state == OptimizeApplyState::Infeasible {
+                let try_tip = "Apply this closest design even though it missed one or more limits (one undoable change each)";
+                if ui.button("Try Infeasible Design").backing_on_hover_text(try_tip).clicked() {
+                    actions.extend(optimize_apply_actions(report, best));
+                }
+            }
+        });
     }
     ui.add_space(t.space_2);
     draw_optimize_chart(ui, report);
@@ -7447,7 +7499,7 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
                 ui.label(head("Limits"));
                 ui.end_row();
                 for (i, point) in report.evaluations.iter().enumerate() {
-                    let marker = if report.best_index == Some(i) { "★" } else { "" };
+                    let marker = if report.best_index == Some(i) && point.error.is_none() { "★" } else { "" };
                     ui.label(cell(format!("{}{marker}", i + 1)));
                     ui.label(cell(point.expressions.join(", ")));
                     if let Some(why) = point.error.as_deref() {
@@ -12032,6 +12084,91 @@ mod tests {
         assert!(shell_modal_texts.iter().any(|t| t.starts_with("Modeled Shell Mass:")), "{shell_modal_texts:?}");
         let (_, solid_modal_texts) = body_frame(|ui, _| show_modal_results(&mut st, ui, &modal, false, Color32::WHITE));
         assert!(solid_modal_texts.iter().any(|t| t.starts_with("Total Mass:")), "{solid_modal_texts:?}");
+    }
+
+    #[test]
+    fn c1_and_b4_apply_optimal_requires_current_verified_feasible_winner() {
+        let (mut s, study) = sweep_session(true);
+        let ctx = egui::Context::default();
+
+        // 1. Current, verified, feasible winner: Apply Optimal enabled, Try Infeasible Design hidden.
+        let mut st = State { open: true, ..Default::default() };
+        st.record_optimize_report(&s, optimize_report());
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(texts.iter().any(|(t, _)| t == "Apply Optimal"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Try Infeasible Design"), "feasible winner must not offer infeasible action");
+        let (actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert_eq!(actions, vec![("parameters.change".to_owned(), json!({"name": "len", "expression": "75 mm"}))]);
+
+        // 2. C1 infeasible best_index (e.g. exp2b_unmet_and_budget, 0 designs met limits):
+        // Apply Optimal is disabled; separate "Try Infeasible Design" applies the closest point.
+        let mut infeasible_rep = optimize_report();
+        infeasible_rep.best_index = Some(2);
+        infeasible_rep.best_objective = Some(0.044);
+        st.record_optimize_report(&s, infeasible_rep.clone());
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(texts.iter().any(|(t, _)| t == "Apply Optimal"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "Try Infeasible Design"), "infeasible report must offer explicit fallback action: {texts:?}");
+        let (opt_actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert!(opt_actions.is_empty(), "Apply Optimal must be disabled on infeasible best_index: {opt_actions:?}");
+        let (try_actions, _) = click_text(&ctx, &mut st, &s, &study, "Try Infeasible Design");
+        assert_eq!(try_actions, vec![("parameters.change".to_owned(), json!({"name": "len", "expression": "55 mm"}))]);
+
+        // 3. B4 provisional winner (decoupled CAD/shell mass or fallback assumptions):
+        // Apply Optimal is disabled even when best_index is available and feasible.
+        let mut provisional_rep = optimize_report();
+        provisional_rep.evaluations[1].modeled_mass_kg = Some(0.0157);
+        provisional_rep.evaluations[1].provisional_feasibility = true;
+        provisional_rep.provisional_feasibility = true;
+        st.record_optimize_report(&s, provisional_rep);
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(texts.iter().any(|(t, _)| t == "Provisional Feasibility"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Try Infeasible Design"), "provisional report should not offer infeasible button");
+        let (prov_actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert!(prov_actions.is_empty(), "Apply Optimal must be disabled on provisional result: {prov_actions:?}");
+
+        // Report-level provisional_feasibility alone also blocks Apply Optimal.
+        let mut report_prov_only = optimize_report();
+        report_prov_only.provisional_feasibility = true;
+        st.record_optimize_report(&s, report_prov_only);
+        let (prov_only_actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+        assert!(prov_only_actions.is_empty(), "report-level provisional_feasibility must block Apply Optimal: {prov_only_actions:?}");
+
+        // 4. Failed candidate with forced best_index: Apply Optimal not offered, summary says no design solved.
+        let mut failed_rep = optimize_report();
+        failed_rep.best_index = Some(3);
+        failed_rep.best_objective = None;
+        st.record_optimize_report(&s, failed_rep.clone());
+        assert!(optimize_summary_lines(&failed_rep).last().is_some_and(|(t, warn)| *warn && t == "No design was solved"));
+        let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+        assert!(!texts.iter().any(|(t, _)| t == "Apply Optimal"), "failed best_index must not show Apply Optimal: {texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Try Infeasible Design"));
+
+        // 5. Missing or non-finite objective on a feasible candidate blocks Apply Optimal.
+        for bad_obj in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut bad_obj_rep = optimize_report();
+            bad_obj_rep.evaluations[1].objective_value = bad_obj;
+            bad_obj_rep.best_objective = bad_obj;
+            st.record_optimize_report(&s, bad_obj_rep.clone());
+            assert!(optimize_summary_lines(&bad_obj_rep).last().is_some_and(|(t, warn)| *warn && t.contains("valid objective")));
+            let (_, _, texts) = optimizer_frame(&ctx, &mut st, &s, &study, Vec::new());
+            assert!(!texts.iter().any(|(t, _)| t == "Try Infeasible Design"));
+            let (bad_actions, _) = click_text(&ctx, &mut st, &s, &study, "Apply Optimal");
+            assert!(bad_actions.is_empty(), "invalid objective {bad_obj:?} must block Apply Optimal: {bad_actions:?}");
+        }
+
+        // 6. Stale infeasible report disables Apply Optimal and hides Try Infeasible Design.
+        st.record_optimize_report(&s, infeasible_rep);
+        s.execute(
+            "sim.study.update",
+            &json!({"id": study.id, "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [500.0, 0.0, 0.0]}]}),
+        )
+        .unwrap();
+        let updated_study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|x| x.id == study.id).unwrap();
+        let (_, _, stale_texts) = optimizer_frame(&ctx, &mut st, &s, &updated_study, Vec::new());
+        assert!(!stale_texts.iter().any(|(t, _)| t == "Try Infeasible Design"), "stale infeasible report must not allow applying");
+        let (stale_actions, _) = click_text(&ctx, &mut st, &s, &updated_study, "Apply Optimal");
+        assert!(stale_actions.is_empty(), "stale infeasible report must disable Apply Optimal: {stale_actions:?}");
     }
 
     #[test]

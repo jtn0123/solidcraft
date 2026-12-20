@@ -128,13 +128,32 @@ fn html_results_safety_factor(html: &str) -> Option<f64> {
     Some(sf)
 }
 
-fn locate_fea_worker() -> PathBuf {
-    if let Ok(env_bin) = std::env::var("FX_FEA_WORKER_BIN") {
-        let pb = PathBuf::from(env_bin);
-        if pb.is_file() {
-            return pb;
+fn resolve_fea_worker_path(env_bin: Option<&std::ffi::OsStr>, sibling: PathBuf) -> Result<PathBuf, String> {
+    if let Some(raw) = env_bin {
+        let raw_display = raw.to_string_lossy();
+        if raw_display.trim().is_empty() {
+            return Err("FX_FEA_WORKER_BIN is set but empty; pass a valid fea-worker binary path or unset it".into());
         }
+        let pb = PathBuf::from(raw);
+        if pb.is_file() {
+            return Ok(pb);
+        }
+        return Err(format!(
+            "FX_FEA_WORKER_BIN is set to `{}`, which does not point to an existing file (refusing to fall back to {})",
+            pb.display(),
+            sibling.display()
+        ));
     }
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    Err(format!(
+        "fea-worker release binary not found at {}; build it with `cargo build --release` in fea-worker or set FX_FEA_WORKER_BIN",
+        sibling.display()
+    ))
+}
+
+fn locate_fea_worker() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap();
     let sibling = workspace_root.parent().unwrap().join("fea-worker").join("target").join("release").join(if cfg!(windows) {
@@ -142,12 +161,82 @@ fn locate_fea_worker() -> PathBuf {
     } else {
         "fea-worker"
     });
-    assert!(
-        sibling.is_file(),
-        "fea-worker release binary not found at {}; build it with `cargo build --release` in fea-worker or set FX_FEA_WORKER_BIN",
-        sibling.display()
-    );
-    sibling
+    let env_bin = std::env::var_os("FX_FEA_WORKER_BIN");
+    resolve_fea_worker_path(env_bin.as_deref(), sibling).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Test-only bounded concurrency lanes so integration test cases invoking the real `fea-worker`
+/// share at most `MAX_WORKER_TEST_LANES` concurrent cases instead of tripping the production
+/// `fx_engine_fea::jobs::MAX_RUNNING` (4) cap under default `cargo test` parallelism. Keeping
+/// normal cases to 3 lanes leaves 1 slot headroom for a briefly exiting cancelled job thread
+/// without retrying errors or relaxing production limits.
+const MAX_WORKER_TEST_LANES: usize = 3;
+
+struct WorkerTestLaneState {
+    active: usize,
+    exclusive_active: bool,
+    exclusive_waiters: usize,
+}
+
+struct WorkerTestLanePool {
+    state: std::sync::Mutex<WorkerTestLaneState>,
+    cv: std::sync::Condvar,
+}
+
+static WORKER_TEST_LANES: std::sync::OnceLock<WorkerTestLanePool> = std::sync::OnceLock::new();
+
+fn worker_test_lane_pool() -> &'static WorkerTestLanePool {
+    WORKER_TEST_LANES.get_or_init(|| WorkerTestLanePool {
+        state: std::sync::Mutex::new(WorkerTestLaneState { active: 0, exclusive_active: false, exclusive_waiters: 0 }),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+#[must_use]
+struct WorkerTestLaneGuard {
+    exclusive: bool,
+}
+
+impl Drop for WorkerTestLaneGuard {
+    fn drop(&mut self) {
+        let pool = worker_test_lane_pool();
+        let mut state = pool.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.exclusive {
+            state.exclusive_active = false;
+        } else {
+            state.active = state.active.saturating_sub(1);
+        }
+        pool.cv.notify_all();
+    }
+}
+
+fn acquire_worker_test_lane() -> WorkerTestLaneGuard {
+    let pool = worker_test_lane_pool();
+    let mut state = pool.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while state.exclusive_active || state.exclusive_waiters > 0 || state.active >= MAX_WORKER_TEST_LANES {
+        state = pool.cv.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    state.active += 1;
+    WorkerTestLaneGuard { exclusive: false }
+}
+
+#[cfg(unix)]
+fn acquire_exclusive_worker_test_lane() -> WorkerTestLaneGuard {
+    let pool = worker_test_lane_pool();
+    {
+        let mut state = pool.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.exclusive_waiters += 1;
+        while state.exclusive_active || state.active > 0 {
+            state = pool.cv.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.exclusive_waiters -= 1;
+        state.exclusive_active = true;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fx_engine_fea::jobs::active_slots() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    WorkerTestLaneGuard { exclusive: true }
 }
 
 #[test]
@@ -233,6 +322,7 @@ fn study_crud_is_undoable_evaluates_zero_geometry_and_rejects_bad_topology() {
 
 #[test]
 fn cad_to_worker_axial_bar_exact_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("axial-bar");
 
@@ -411,6 +501,7 @@ fn cad_to_worker_axial_bar_exact_gate() {
 
 #[test]
 fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("quarter-cyl");
 
@@ -633,6 +724,7 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
 
 #[test]
 fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase2a-gates");
     let wb_str = worker_bin.to_string_lossy().into_owned();
@@ -756,6 +848,7 @@ fn phase2a_staleness_undo_broken_bc_and_under_constrained_gates() {
 
 #[test]
 fn phase2a_curved_face_force_matches_request_to_1e_6() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase2a-curved-force");
     let wb_str = worker_bin.to_string_lossy().into_owned();
@@ -806,6 +899,7 @@ fn phase2a_curved_face_force_matches_request_to_1e_6() {
 
 #[test]
 fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase2c-oracles");
     let wb_str = worker_bin.to_string_lossy().into_owned();
@@ -977,6 +1071,7 @@ fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
 
 #[test]
 fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase2d-bar");
     let mut s = solidcraft_engine_app::session();
@@ -1184,6 +1279,7 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
 
 #[test]
 fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_withheld() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase2d-singularity");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -1319,6 +1415,7 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
 
 #[test]
 fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase3a-modal");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -1432,6 +1529,7 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
 
 #[test]
 fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase3b-buckling");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -1530,6 +1628,7 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
 
 #[test]
 fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase3c-multibody");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2060,6 +2159,7 @@ fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
 
 #[test]
 fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase3d-thermal");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2336,6 +2436,7 @@ fn phase3d_solidcraft_thermal_and_thermo_mechanical_gates() {
 
 #[test]
 fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase4a-nonlinear");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2486,6 +2587,7 @@ fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
 
 #[test]
 fn phase4b_solidcraft_parametric_design_sweep_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase4b-sweep");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2547,6 +2649,7 @@ fn phase4b_solidcraft_parametric_design_sweep_gate() {
 
 #[test]
 fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase4c-trans-harm");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2739,6 +2842,7 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
 
 #[test]
 fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase5c-fat-vol-shell");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -2906,6 +3010,7 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
 
 #[test]
 fn phase5d_solidcraft_design_optimizer_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase5d-optimize");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -3204,6 +3309,7 @@ fn phase5d_solidcraft_design_optimizer_gate() {
 
 #[test]
 fn phase5d_solidcraft_topology_opt_gate() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase5d-topology");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -3325,6 +3431,7 @@ fn phase5d_solidcraft_topology_opt_gate() {
 
 #[test]
 fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase5b-drop-psd-riks");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -3680,6 +3787,7 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
 /// mode and keeps the result.
 #[test]
 fn b1_old_drop_study_without_velocity_mode_solves_as_before_and_warns_once() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("b1-old-drop-velocity");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -3746,6 +3854,7 @@ fn b1_old_drop_study_without_velocity_mode_solves_as_before_and_warns_once() {
 
 #[test]
 fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
+    let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
     let cache_dir = temp_cache_dir("phase5a-cfd-cht");
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
@@ -3924,6 +4033,7 @@ fn follow_job(s: &mut Session, job_id: &str) -> Vec<Value> {
 /// with the fallback steel, and the result names it (U3).
 #[test]
 fn background_command_solve_reports_progress_completes_and_cancels() {
+    let _worker_lane = acquire_worker_test_lane();
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     let wb = locate_fea_worker().to_string_lossy().into_owned();
@@ -4039,6 +4149,7 @@ fn rel_diff(a: f64, b: f64) -> f64 {
 /// and solves to the same deflection. The bug turned it into a steel block ~2,800x stiffer.
 #[test]
 fn d1_a1_collapsing_an_assembly_keeps_the_retained_shell_and_matches_a_hand_built_single_body() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let alu = json!({"name": "Aluminum 6061", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": 95e6});
     let titanium = json!({"name": "Titanium Ti-6Al-4V", "young_pa": 110e9, "poisson": 0.34, "density_kg_m3": 4430.0, "yield_pa": 880e6});
@@ -4154,6 +4265,7 @@ fn d1_a1_collapsing_an_assembly_keeps_the_retained_shell_and_matches_a_hand_buil
 /// no update and a name-only update refuse too; an explicit body selection rebinds and solves.
 #[test]
 fn d1_a2_empty_bodies_update_after_deleting_the_placement_still_refuses_the_copy() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache = temp_cache_dir("d1-a2");
     let cd = cache.to_string_lossy().into_owned();
@@ -4235,6 +4347,7 @@ fn d1_a2_empty_bodies_update_after_deleting_the_placement_still_refuses_the_copy
 /// the solve gives the same export. The bug re-solved at 0.002 (4,081 nodes instead of 1,468).
 #[test]
 fn d1_a3_curved_tolerance_survives_shared_results_shared_study_ids_and_restarts() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let shaft = |radius: f64, study_id: &str| -> Session {
         let mut s = strict_session();
@@ -4343,6 +4456,7 @@ fn d1_a3_curved_tolerance_survives_shared_results_shared_study_ids_and_restarts(
 /// the survivor then deflects twice as far. Control: separate 50 N loads drop the removed one.
 #[test]
 fn d1_a4_removing_part_of_a_shared_load_warns_and_the_survivor_carries_the_stated_force() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache = temp_cache_dir("d1-a4");
     let cd = cache.to_string_lossy().into_owned();
@@ -4411,6 +4525,7 @@ fn d1_a4_removing_part_of_a_shared_load_warns_and_the_survivor_carries_the_state
 /// sharing the name in either order, are refused at create and at update.
 #[test]
 fn d1_b2_duplicate_preload_names_are_refused_while_distinct_names_stage_the_load() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache = temp_cache_dir("d1-b2");
     let cd = cache.to_string_lossy().into_owned();
@@ -4484,6 +4599,7 @@ fn d1_b2_duplicate_preload_names_are_refused_while_distinct_names_stage_the_load
 /// design solved in a fresh cache.
 #[test]
 fn d1_e1_component_rename_after_a_cached_assembly_solve_refreshes_every_face_name() {
+    let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache = temp_cache_dir("d1-e1");
     let cd = cache.to_string_lossy().into_owned();
@@ -4578,4 +4694,377 @@ fn d1_e1_component_rename_after_a_cached_assembly_solve_refreshes_every_face_nam
     assert!(!face_lines(&vtu_text).is_empty());
     let _ = std::fs::remove_dir_all(&cache);
     let _ = std::fs::remove_dir_all(&fresh_cache);
+}
+
+#[test]
+fn locate_fea_worker_fails_clearly_when_explicit_env_path_is_missing() {
+    let dir = temp_cache_dir("locate-worker-helper");
+    let sibling = dir.join("sibling-fea-worker");
+    let explicit = dir.join("explicit-fea-worker");
+    std::fs::write(&sibling, b"sibling").unwrap();
+    std::fs::write(&explicit, b"explicit").unwrap();
+
+    // An explicit missing FX_FEA_WORKER_BIN must fail clearly and never silently fall back.
+    let missing = dir.join("does-not-exist-fea-worker");
+    let err = resolve_fea_worker_path(Some(missing.as_os_str()), sibling.clone()).unwrap_err();
+    assert!(
+        err.contains("FX_FEA_WORKER_BIN") && err.contains("refusing to fall back"),
+        "expected clear missing-env error without fallback, got: {err}"
+    );
+
+    // An explicit empty/whitespace FX_FEA_WORKER_BIN must also fail clearly.
+    let err = resolve_fea_worker_path(Some(std::ffi::OsStr::new("   ")), sibling.clone()).unwrap_err();
+    assert!(err.contains("FX_FEA_WORKER_BIN") && err.contains("empty"), "got: {err}");
+
+    // An explicit existing FX_FEA_WORKER_BIN takes precedence over the sibling binary.
+    assert_eq!(resolve_fea_worker_path(Some(explicit.as_os_str()), sibling.clone()).unwrap(), explicit);
+
+    // Only when FX_FEA_WORKER_BIN is unset does the helper fall back to the sibling binary.
+    assert_eq!(resolve_fea_worker_path(None, sibling.clone()).unwrap(), sibling);
+
+    // When unset and sibling is missing, report the missing sibling path clearly.
+    let missing_sibling = dir.join("missing-sibling");
+    let err = resolve_fea_worker_path(None, missing_sibling).unwrap_err();
+    assert!(err.contains("fea-worker release binary not found"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E2: cached solves verify `summary.json` and every required payload file against the separate
+/// final commit record (`commit.meta.json`) before trusting cached results, and gracefully reject
+/// tampered summaries or legacy unchecked cache entries by re-solving and upgrading the entry.
+#[test]
+fn e2_corrupted_cached_summary_and_legacy_cache_recompute_authentic_results_and_report() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("e2-cache-integrity");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "e2-bar",
+            "name": "E2 Axial Bar",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+
+    let first = run(&mut s, "sim.solve", json!({"study_id": "e2-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(first["cached"], false);
+    let solve_hash = first["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+    let orig_vm = first["summary"]["max_von_mises_pa"].as_f64().unwrap();
+    let orig_sf = first["summary"]["min_safety_factor"].as_f64().unwrap();
+    assert!(orig_vm > 1e6 && orig_sf > 1.0 && orig_sf < 100.0, "unexpected authentic baseline: vm={orig_vm}, sf={orig_sf}");
+
+    let entry_dir = cache.join("results").join(&solve_hash);
+    assert!(entry_dir.join("commit.meta.json").is_file(), "fresh solve must publish commit.meta.json");
+    let hit = run(&mut s, "sim.solve", json!({"study_id": "e2-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(hit["cached"], true);
+
+    // Case 1: tamper summary.json metrics (max_von_mises_pa = 1.0, min_safety_factor = 999.0).
+    let summary_path = entry_dir.join("summary.json");
+    let mut tampered: Value = serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+    tampered["max_von_mises_pa"] = json!(1.0);
+    tampered["min_safety_factor"] = json!(999.0);
+    std::fs::write(&summary_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+
+    let healed = run(&mut s, "sim.solve", json!({"study_id": "e2-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(healed["cached"], false, "tampered summary.json must be rejected as a cache miss");
+    let healed_vm = healed["summary"]["max_von_mises_pa"].as_f64().unwrap();
+    let healed_sf = healed["summary"]["min_safety_factor"].as_f64().unwrap();
+    assert!((healed_vm - orig_vm).abs() / orig_vm < 1e-6, "healed vm={healed_vm} vs orig={orig_vm}");
+    assert!((healed_sf - orig_sf).abs() / orig_sf < 1e-6, "healed sf={healed_sf} vs orig={orig_sf}");
+
+    // Tamper again and verify sim.report.html never trusts the falsified safety factor.
+    std::fs::write(&summary_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    let report_path = cache.join("e2_report.html");
+    run(&mut s, "sim.report.html", json!({"study_id": "e2-bar", "out_path": report_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    let html = std::fs::read_to_string(&report_path).unwrap();
+    let report_sf = html_results_safety_factor(&html).expect("report should include authentic safety factor");
+    assert!((report_sf - orig_sf).abs() < 0.5 && report_sf < 100.0, "report must not print tampered SF 999: got {report_sf}");
+
+    // Case 2: tamper summary.json to clear surface_field_file -> rejected, re-solved, export succeeds.
+    let mut cleared: Value = serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+    cleared["surface_field_file"] = Value::Null;
+    std::fs::write(&summary_path, serde_json::to_vec_pretty(&cleared).unwrap()).unwrap();
+
+    let vtu_path = cache.join("e2_healed.vtu");
+    let vtu = run(&mut s, "sim.export.vtu", json!({"study_id": "e2-bar", "out_path": vtu_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(vtu["fresh_solve"], true, "summary with cleared surface_field_file must trigger fresh solve");
+    let vtu_xml = std::fs::read_to_string(&vtu_path).unwrap();
+    assert!(vtu_xml.contains("Name=\"von_mises_avg_pa\""), "healed export must contain surface stress data");
+
+    // Case 3: legacy unchecked cache (no commit.meta.json, only summary.json + legacy fields.meta.json)
+    // is rejected gracefully as a miss and upgraded to a verified commit record.
+    std::fs::remove_file(entry_dir.join("commit.meta.json")).unwrap();
+    std::fs::write(entry_dir.join("fields.meta.json"), b"{\"protocol_version\":1,\"job_id\":\"legacy\"}").unwrap();
+    let upgraded = run(&mut s, "sim.solve", json!({"study_id": "e2-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(upgraded["cached"], false, "legacy unchecked cache without commit.meta.json must miss gracefully");
+    assert!(entry_dir.join("commit.meta.json").is_file(), "re-solve must upgrade legacy entry to commit.meta.json");
+    assert!(!entry_dir.join("fields.meta.json").exists(), "legacy fields.meta.json must be cleaned up on upgrade");
+    let upgraded_hit = run(&mut s, "sim.solve", json!({"study_id": "e2-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(upgraded_hit["cached"], true, "upgraded entry must now serve verified cache hits");
+
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// E3: modal and linear buckling surface `.vtu` exports emit dimensionless normalized mode arrays
+/// (`Mode_N_Shape` / `Mode_N_Mag`, matching volumetric `.vtu`, and `ModeShape` / `ModeShape_Mag`
+/// for single-frame `.pvd` series) without false physical `Displacement` or `_m` unit suffixes,
+/// while static exports keep physical displacement arrays in metres.
+#[test]
+fn e3_modal_and_buckling_vtu_exports_use_dimensionless_mode_names_while_static_keeps_metres() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("e3-vtu-modes");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+
+    run(&mut s, "solid.box", json!({"length": 120, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+    let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+    let mesh = json!({"target_size_m": 0.008, "quadratic": true, "max_tets": 80000});
+
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "e3-modal",
+            "name": "E3 Modal",
+            "body": "Beam",
+            "analysis": {"kind": "modal", "modes": 2},
+            "material": steel,
+            "mesh": mesh,
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": []
+        }),
+    );
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "e3-buckle",
+            "name": "E3 Buckling",
+            "body": "Beam",
+            "analysis": {"kind": "buckle", "modes": 2},
+            "material": steel,
+            "mesh": mesh,
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Compress", "face_names": ["F1:+x"], "force_n": [-1000.0, 0.0, 0.0]}]
+        }),
+    );
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "e3-static",
+            "name": "E3 Static Control",
+            "body": "Beam",
+            "material": steel,
+            "mesh": mesh,
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+
+    for study_id in ["e3-modal", "e3-buckle"] {
+        let surf_path = cache.join(format!("{study_id}_surf.vtu"));
+        let vol_path = cache.join(format!("{study_id}_vol.vtu"));
+        run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": study_id, "out_path": surf_path.to_string_lossy(), "volumetric": false, "worker_bin": wb, "cache_dir": cd}),
+        );
+        run(
+            &mut s,
+            "sim.export.vtu",
+            json!({"study_id": study_id, "out_path": vol_path.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}),
+        );
+        let surf_xml = std::fs::read_to_string(&surf_path).unwrap();
+        let vol_xml = std::fs::read_to_string(&vol_path).unwrap();
+        for (kind, xml) in [("surface", &surf_xml), ("volume", &vol_xml)] {
+            assert!(
+                xml.contains("<PointData Vectors=\"Mode_1_Shape\" Scalars=\"Mode_1_Mag\">"),
+                "{study_id} {kind} VTU must expose dimensionless Mode_1_Shape / Mode_1_Mag as primary"
+            );
+            for required in ["Name=\"Mode_1_Shape\"", "Name=\"Mode_1_Mag\"", "Name=\"Mode_2_Shape\"", "Name=\"Mode_2_Mag\""] {
+                assert!(xml.contains(required), "{study_id} {kind} VTU missing {required}");
+            }
+            for forbidden in ["Name=\"Displacement\"", "disp_mag_m", "disp_x_m", "disp_y_m", "disp_z_m"] {
+                assert!(!xml.contains(forbidden), "{study_id} {kind} VTU must not carry physical unit array {forbidden}");
+            }
+        }
+    }
+
+    // All-frames modal `.pvd` series uses dimensionless `ModeShape` / `ModeShape_Mag` without `_m`.
+    let pvd_path = cache.join("e3_modal_series.pvd");
+    let series = run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "e3-modal", "out_path": pvd_path.to_string_lossy(), "all_frames": true, "worker_bin": wb, "cache_dir": cd}),
+    );
+    assert_eq!(series["frames"].as_u64(), Some(2));
+    let pvd_xml = std::fs::read_to_string(&pvd_path).unwrap();
+    let frame_files: Vec<String> = pvd_xml.split("file=\"").skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned).collect();
+    assert_eq!(frame_files.len(), 2, "{pvd_xml}");
+    for rel in &frame_files {
+        let frame_xml = std::fs::read_to_string(cache.join(rel)).unwrap();
+        assert!(frame_xml.contains("<PointData Vectors=\"ModeShape\" Scalars=\"ModeShape_Mag\">"), "{rel}");
+        for forbidden in ["Name=\"Displacement\"", "disp_mag_m", "disp_x_m", "disp_y_m", "disp_z_m", "Mode_"] {
+            assert!(!frame_xml.contains(forbidden), "{rel} must not contain `{forbidden}`");
+        }
+    }
+
+    // Static control preserves physical displacement arrays in metres on both surface and volume.
+    let static_surf = cache.join("e3_static_surf.vtu");
+    let static_vol = cache.join("e3_static_vol.vtu");
+    run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "e3-static", "out_path": static_surf.to_string_lossy(), "volumetric": false, "worker_bin": wb, "cache_dir": cd}),
+    );
+    run(
+        &mut s,
+        "sim.export.vtu",
+        json!({"study_id": "e3-static", "out_path": static_vol.to_string_lossy(), "volumetric": true, "worker_bin": wb, "cache_dir": cd}),
+    );
+    for (kind, path) in [("surface", &static_surf), ("volume", &static_vol)] {
+        let xml = std::fs::read_to_string(path).unwrap();
+        for required in [
+            "Name=\"Displacement\"",
+            "Name=\"disp_mag_m\"",
+            "Name=\"disp_x_m\"",
+            "Name=\"disp_y_m\"",
+            "Name=\"disp_z_m\"",
+            "Name=\"von_mises_avg_pa\"",
+        ] {
+            assert!(xml.contains(required), "static {kind} VTU must preserve {required}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// G1 end-to-end: with 4 real async `sim.solve` jobs occupying the global cap, a synchronous
+/// `sim.solve { wait: true }` still serves a verified cache hit from the real `fea-worker` while
+/// refusing `bypass_cache: true` and evicted cache misses until slots free up.
+#[cfg(unix)]
+#[test]
+fn g1_four_async_solves_refuse_fifth_sync_worker_run_while_serving_cache_hits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct CancelJobsOnDrop(Vec<String>);
+
+    impl Drop for CancelJobsOnDrop {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                let _ = fx_engine_fea::jobs::cancel(Some(id));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while fx_engine_fea::jobs::active_slots() > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    let _exclusive = acquire_exclusive_worker_test_lane();
+    let mut started_jobs = CancelJobsOnDrop(Vec::new());
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("g1-e2e-slots");
+    let cd = cache.to_string_lossy().into_owned();
+
+    let version_json = json!({
+        "protocol_version": fx_fea_types::PROTOCOL_VERSION,
+        "worker_version": "0.1.0",
+        "worker_git_rev": "47ed7b89",
+        "fieldcraft_rev": "cd61ee70",
+        "capabilities": fx_fea_types::WORKER_CAPABILITIES,
+    })
+    .to_string();
+    let blocking_path = cache.join("blocking-fea-worker");
+    let blocking_script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"version\" ]; then\n\
+  echo '{version_json}'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"run\" ]; then\n\
+  echo '{{\"stage\":\"solving\",\"message\":\"Holding slot\"}}'\n\
+  cat > /dev/null\n\
+  exit 130\n\
+fi\n\
+exit 1\n"
+    );
+    std::fs::write(&blocking_path, blocking_script).unwrap();
+    std::fs::set_permissions(&blocking_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..200 {
+        match std::process::Command::new(&blocking_path).arg("version").status() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    let blocking_wb = blocking_path.to_string_lossy().into_owned();
+
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "g1-bar",
+            "name": "G1 Axial Bar",
+            "body": "Bar",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.008, "quadratic": true, "max_tets": 50000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
+        }),
+    );
+
+    // Populate a verified cache entry using the real fea-worker.
+    let cold = run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(cold["cached"], false);
+    let solve_hash = cold["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+    assert_eq!(fx_engine_fea::jobs::active_slots(), 0);
+
+    // Saturate all 4 global slots with running async sim.solve jobs.
+    for _ in 0..fx_engine_fea::jobs::MAX_RUNNING {
+        let started =
+            run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": false, "bypass_cache": true, "worker_bin": blocking_wb, "cache_dir": cd}));
+        assert_eq!(started["status"], "running", "{started}");
+        started_jobs.0.push(started["job_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(fx_engine_fea::jobs::active_slots(), fx_engine_fea::jobs::MAX_RUNNING);
+
+    // 1. Verified cache hit under wait: true succeeds without consuming a solver slot.
+    let hit = run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(hit["cached"], true);
+    assert_eq!(hit["staleness"]["solve_hash"], solve_hash);
+
+    // 2. bypass_cache: true under wait: true is refused under 4-async saturation.
+    let bypass_err =
+        try_run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": true, "bypass_cache": true, "worker_bin": wb, "cache_dir": cd}))
+            .unwrap_err();
+    assert!(bypass_err.contains("already running"), "{bypass_err}");
+
+    // 3. Evicted cache entry under wait: true misses and is refused under 4-async saturation.
+    std::fs::remove_dir_all(cache.join("results").join(&solve_hash)).unwrap();
+    let miss_err = try_run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": true, "worker_bin": wb, "cache_dir": cd})).unwrap_err();
+    assert!(miss_err.contains("already running"), "{miss_err}");
+
+    // Cancel all 4 blocking async jobs and verify real solve succeeds once slots free up.
+    drop(started_jobs);
+    assert_eq!(fx_engine_fea::jobs::active_slots(), 0);
+    let after = run(&mut s, "sim.solve", json!({"study_id": "g1-bar", "wait": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(after["cached"], false);
+    assert_eq!(after["staleness"]["solve_hash"], solve_hash);
+    assert_eq!(fx_engine_fea::jobs::active_slots(), 0);
+
+    let _ = std::fs::remove_dir_all(&cache);
 }

@@ -86,13 +86,19 @@ class HtmlReportParser(html.parser.HTMLParser):
         self._row_cells: list[tuple[str, str]] = []
         self._cell_tag: str | None = None
         self._cell_buf: list[str] = []
+        self._in_li = False
+        self._li_buf: list[str] = []
         self.tables: list[dict[str, Any]] = []
+        self.list_items: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         if tag == "h2":
             self._in_h2 = True
             self._h2_buf = []
+        elif tag == "li":
+            self._in_li = True
+            self._li_buf = []
         elif tag == "table":
             self._in_table = True
             self._table_id = attr_map.get("id") or ""
@@ -109,6 +115,11 @@ class HtmlReportParser(html.parser.HTMLParser):
         if tag == "h2" and self._in_h2:
             self._in_h2 = False
             self.current_h2 = " ".join("".join(self._h2_buf).split())
+        elif tag == "li" and self._in_li:
+            self._in_li = False
+            text = " ".join("".join(self._li_buf).split())
+            if text:
+                self.list_items.append((self.current_h2, text))
         elif tag in ("th", "td") and self._cell_tag == tag:
             text = " ".join("".join(self._cell_buf).split())
             self._row_cells.append((tag, text))
@@ -130,6 +141,8 @@ class HtmlReportParser(html.parser.HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_h2:
             self._h2_buf.append(data)
+        if self._in_li:
+            self._li_buf.append(data)
         if self._cell_tag is not None:
             self._cell_buf.append(data)
 
@@ -208,6 +221,7 @@ def run_cli(
     env = os.environ.copy()
     env["FX_FEA_WORKER_BIN"] = str(solver_path.resolve())
     env["FX_FEA_CACHE_DIR"] = str(cache_dir.resolve())
+    env.setdefault("RUST_MIN_STACK", "8388608")
 
     t0 = time.monotonic()
     try:
@@ -342,6 +356,11 @@ def parse_vtu_summary(vtu_path: Path) -> dict[str, Any]:
                         ]
                         info["max_mag"] = max(mags)
                         info["min_mag"] = min(mags)
+                        xs = vals[0::3]
+                        ys = vals[1::3]
+                        zs = vals[2::3]
+                        info["min_xyz"] = [min(xs), min(ys), min(zs)]
+                        info["max_xyz"] = [max(xs), max(ys), max(zs)]
             point_arrays[name] = info
 
     return {
@@ -1748,6 +1767,1641 @@ def check_same_name_default_exports_e2(
     )
 
 
+def _cli_error_text(res: CliRunResult) -> str:
+    parts: list[str] = []
+    if isinstance(res.error, dict):
+        cmd = res.error.get("command")
+        msg = res.error.get("error")
+        if cmd:
+            parts.append(f"command={cmd}")
+        if msg:
+            parts.append(str(msg))
+    if res.stderr.strip():
+        parts.append(res.stderr.strip())
+    return " | ".join(parts)
+
+
+def _parse_html_report(html_path: Path) -> tuple[HtmlReportParser | None, str | None]:
+    if not html_path.is_file():
+        return None, f"Expected HTML report at {html_path}, file missing"
+    parser = HtmlReportParser()
+    parser.feed(html_path.read_text(encoding="utf-8", errors="replace"))
+    return parser, None
+
+
+def _html_results_row(parser: HtmlReportParser, label_lower: str) -> str | None:
+    for tbl in parser.tables:
+        if tbl["section"].lower() == "results":
+            for row in tbl["rows"]:
+                if len(row) >= 2 and row[0][0] == "th" and row[0][1].lower() == label_lower:
+                    return row[1][1]
+    return None
+
+
+def _html_table_by_id_or_section(
+    parser: HtmlReportParser, table_id: str | None = None, section_lower: str | None = None
+) -> dict[str, Any] | None:
+    for tbl in parser.tables:
+        if table_id and tbl["id"] == table_id:
+            return tbl
+        if section_lower and tbl["section"].lower() == section_lower:
+            return tbl
+    return None
+
+
+def check_v4_b1_drop_staggered(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    """v4/B1: Staggered multi-body drop must preserve every body's peak across duration extension."""
+    t0 = time.monotonic()
+    case_dir = run_dir / "10_v4_b1_drop_staggered"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    def drop_bodies() -> list[dict[str, Any]]:
+        return [
+            {
+                "key": {"definition": "BoxA", "occurrence_path": []},
+                "label": "BoxA",
+                "use_cad_material": False,
+                "material": {
+                    "name": "Steel",
+                    "young_pa": 200e9,
+                    "poisson": 0.3,
+                    "density_kg_m3": 7850.0,
+                    "yield_pa": 250e6,
+                },
+            },
+            {
+                "key": {"definition": "BoxB", "occurrence_path": []},
+                "label": "BoxB",
+                "use_cad_material": False,
+                "material": {
+                    "name": "WeakAl",
+                    "young_pa": 70e9,
+                    "poisson": 0.33,
+                    "density_kg_m3": 2700.0,
+                    "yield_pa": 30e6,
+                },
+            },
+        ]
+
+    def drop_study_step(study_id: str, name: str, duration_s: float) -> dict[str, Any]:
+        return {
+            "command": "sim.study.create",
+            "params": {
+                "id": study_id,
+                "name": name,
+                "bodies": drop_bodies(),
+                "analysis": {
+                    "kind": "drop_test",
+                    "drop_height_m": 1.0,
+                    "initial_velocity_m_s": [0.0, 0.0, 0.0],
+                    "velocity_mode": "add_to_drop_height",
+                    "floor_normal": [0.0, 0.0, 1.0],
+                    "floor_offset_m": 0.00003,
+                    "floor_friction": 0.0,
+                    "duration_s": duration_s,
+                    "frames": 6,
+                },
+                "mesh": {"target_size_m": 0.01, "quadratic": False},
+            },
+        }
+
+    geom_steps = [
+        {
+            "command": "solid.box",
+            "params": {"length": 20.0, "width": 20.0, "height": 20.0, "corner": [0.0, 0.0, 0.0], "body_name": "BoxA"},
+        },
+        {
+            "command": "solid.box",
+            "params": {"length": 20.0, "width": 20.0, "height": 20.0, "corner": [40.0, 0.0, 0.58], "body_name": "BoxB"},
+        },
+    ]
+
+    fresh_script = geom_steps + [
+        drop_study_step("drop_short", "Multi-body staggered drop short control", 0.0005),
+        {"command": "sim.solve", "params": {"study_id": "drop_short", "wait": True}},
+        drop_study_step("drop_long", "Multi-body staggered drop extended duration", 0.05),
+        {"command": "sim.solve", "params": {"study_id": "drop_long", "wait": True}},
+        {
+            "command": "sim.report.html",
+            "params": {"study_id": "drop_long", "out_path": "./scratch/drop_long.html", "wait": True},
+        },
+    ]
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=max(timeout_s, 240.0),
+        stdin_payload=json.dumps(fresh_script),
+        json_out_name="fresh_result.json",
+    )
+    if not res.ok or len(res.steps) < 7:
+        msg = f"staggered drop script failed (rc={res.returncode}, steps={len(res.steps)}, err={_cli_error_text(res)})"
+        return CheckResult("v4_b1_drop_staggered", "v4/B1", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    short_step = res.steps[3]
+    long_step = res.steps[5]
+    html_step = res.steps[6]
+    short_sum = short_step.get("summary") or {}
+    long_sum = long_step.get("summary") or {}
+
+    if short_step.get("cached") is not False:
+        diagnostics.append(f"Expected fresh solve for drop_short, got cached={short_step.get('cached')!r}")
+    if long_step.get("cached") is not False:
+        diagnostics.append(f"Expected fresh solve for drop_long, got cached={long_step.get('cached')!r}")
+
+    short_bodies = {str(b.get("id")): b for b in (short_sum.get("body_summaries") or [])}
+    long_bodies = {str(b.get("id")): b for b in (long_sum.get("body_summaries") or [])}
+
+    for lbl, bmap in (("drop_short", short_bodies), ("drop_long", long_bodies)):
+        if "BoxA" not in bmap or "BoxB" not in bmap:
+            diagnostics.append(f"{lbl}: missing BoxA/BoxB in body_summaries: {sorted(bmap)}")
+
+    short_dt = short_sum.get("drop_test") or {}
+    long_dt = long_sum.get("drop_test") or {}
+    if short_dt.get("floor_contact_detected") is not True:
+        diagnostics.append(f"drop_short: floor_contact_detected={short_dt.get('floor_contact_detected')!r}")
+    if long_dt.get("floor_contact_detected") is not True:
+        diagnostics.append(f"drop_long: floor_contact_detected={long_dt.get('floor_contact_detected')!r}")
+
+    short_sf = short_sum.get("min_safety_factor")
+    long_sf = long_sum.get("min_safety_factor")
+    short_vm = short_sum.get("max_von_mises_pa")
+    long_vm = long_sum.get("max_von_mises_pa")
+
+    if "BoxA" in short_bodies and "BoxB" in short_bodies and "BoxA" in long_bodies and "BoxB" in long_bodies:
+        s_a_vm = short_bodies["BoxA"].get("max_von_mises_pa")
+        s_b_vm = short_bodies["BoxB"].get("max_von_mises_pa")
+        s_b_sf = short_bodies["BoxB"].get("min_safety_factor")
+        l_a_vm = long_bodies["BoxA"].get("max_von_mises_pa")
+        l_a_sf = long_bodies["BoxA"].get("min_safety_factor")
+        l_b_vm = long_bodies["BoxB"].get("max_von_mises_pa")
+        l_b_sf = long_bodies["BoxB"].get("min_safety_factor")
+
+        # Short control sanity
+        if not isinstance(s_a_vm, (int, float)) or s_a_vm < 50e6:
+            diagnostics.append(f"drop_short control sanity failed: BoxA max_von_mises_pa={s_a_vm!r} (expected ~215 MPa)")
+        if not isinstance(s_b_vm, (int, float)) or s_b_vm < 30e6:
+            diagnostics.append(f"drop_short control sanity failed: BoxB max_von_mises_pa={s_b_vm!r} (expected ~79 MPa)")
+        if not isinstance(s_b_sf, (int, float)) or s_b_sf >= 1.0:
+            diagnostics.append(f"drop_short control sanity failed: BoxB min_safety_factor={s_b_sf!r} (expected < 1.0)")
+        if not isinstance(short_sf, (int, float)) or short_sf >= 1.0:
+            diagnostics.append(f"drop_short control sanity failed: overall min_safety_factor={short_sf!r} (expected < 1.0)")
+
+        # Duration-extension monotonicity: longer run must never lose an earlier impact peak
+        if isinstance(s_a_vm, (int, float)) and isinstance(l_a_vm, (int, float)):
+            if l_a_vm < s_a_vm * 0.99:
+                diagnostics.append(
+                    f"Extending drop duration lowered BoxA peak stress: {s_a_vm/1e6:.2f} MPa (0.5 ms) -> {l_a_vm/1e6:.2f} MPa (50 ms)"
+                )
+        if isinstance(s_b_vm, (int, float)) and isinstance(l_b_vm, (int, float)):
+            if l_b_vm < s_b_vm * 0.99:
+                diagnostics.append(
+                    f"Extending drop duration missed BoxB impact peak: {s_b_vm/1e6:.2f} MPa (0.5 ms) -> {l_b_vm/1e6:.2f} MPa (50 ms)"
+                )
+        if not isinstance(l_b_sf, (int, float)) or l_b_sf >= 1.0:
+            diagnostics.append(
+                f"drop_long BoxB min_safety_factor={l_b_sf!r} >= 1.0 (missed yield; 0.5 ms control was {s_b_sf!r})"
+            )
+        elif isinstance(s_b_sf, (int, float)) and l_b_sf > s_b_sf * 1.01:
+            diagnostics.append(
+                f"Extending drop duration raised BoxB min_safety_factor: {s_b_sf:.4f} (0.5 ms) -> {l_b_sf:.4f} (50 ms)"
+            )
+        if not isinstance(long_sf, (int, float)) or long_sf >= 1.0:
+            diagnostics.append(
+                f"drop_long overall min_safety_factor={long_sf!r} >= 1.0 (false pass! 0.5 ms control was {short_sf!r})"
+            )
+        elif isinstance(short_sf, (int, float)) and long_sf > short_sf * 1.01:
+            diagnostics.append(
+                f"Extending drop duration raised overall min_safety_factor: {short_sf:.4f} (0.5 ms) -> {long_sf:.4f} (50 ms)"
+            )
+        if (
+            isinstance(long_sf, (int, float))
+            and isinstance(l_a_sf, (int, float))
+            and isinstance(l_b_sf, (int, float))
+            and not rel_close(long_sf, min(l_a_sf, l_b_sf), 1e-3)
+        ):
+            diagnostics.append(
+                f"drop_long overall min_safety_factor ({long_sf:.4f}) != min(BoxA={l_a_sf:.4f}, BoxB={l_b_sf:.4f})"
+            )
+        if isinstance(short_vm, (int, float)) and isinstance(long_vm, (int, float)) and long_vm < short_vm * 0.99:
+            diagnostics.append(
+                f"Extending drop duration lowered overall max_von_mises_pa: {short_vm/1e6:.2f} -> {long_vm/1e6:.2f} MPa"
+            )
+        dt_peak_vm = long_dt.get("peak_von_mises_pa")
+        if isinstance(dt_peak_vm, (int, float)) and isinstance(long_vm, (int, float)) and not rel_close(dt_peak_vm, long_vm, 1e-3):
+            diagnostics.append(
+                f"drop_long drop_test.peak_von_mises_pa ({dt_peak_vm/1e6:.2f} MPa) != summary.max_von_mises_pa ({long_vm/1e6:.2f} MPa)"
+            )
+
+    # HTML report truthfulness for drop_long
+    html_path = Path(html_step.get("path", str(cache_dir / "drop_long.html")))
+    if not html_path.is_absolute():
+        html_path = (case_dir / html_path).resolve()
+    parser, html_err = _parse_html_report(html_path)
+    html_peak_vm_cell: str | None = None
+    html_sf_cell: str | None = None
+    html_boxb_vm_cell: str | None = None
+    html_boxb_sf_cell: str | None = None
+    if html_err or parser is None:
+        diagnostics.append(html_err or "Failed to parse drop_long.html")
+    else:
+        drop_tbl = _html_table_by_id_or_section(
+            parser, table_id="drop-results", section_lower="drop test results"
+        )
+        if drop_tbl is None:
+            diagnostics.append("drop_long.html missing 'Drop Test Results' table")
+        else:
+            for row in drop_tbl["rows"]:
+                if len(row) >= 2 and row[0][0] == "th":
+                    hdr = row[0][1].lower()
+                    if "peak von mises" in hdr:
+                        html_peak_vm_cell = row[1][1]
+                    elif "safety factor" in hdr:
+                        html_sf_cell = row[1][1]
+            if html_peak_vm_cell is None:
+                diagnostics.append("drop_long.html Drop Test Results table missing 'Peak von Mises stress' row")
+            elif isinstance(long_vm, (int, float)):
+                parsed_vm = parse_leading_float(html_peak_vm_cell)
+                if parsed_vm is None or not rel_close(parsed_vm, long_vm / 1e6, 0.02):
+                    diagnostics.append(
+                        f"drop_long.html Peak von Mises stress ({html_peak_vm_cell!r}) disagrees with JSON ({long_vm/1e6:.4f} MPa)"
+                    )
+
+        if html_sf_cell is None:
+            html_sf_cell = _html_results_row(parser, "safety factor")
+        if html_sf_cell is not None:
+            parsed_sf = parse_leading_float(html_sf_cell)
+            if parsed_sf is None or parsed_sf >= 1.0:
+                diagnostics.append(
+                    f"drop_long.html headline Safety factor is {html_sf_cell!r} (expected < 1.0 reflecting BoxB yield)"
+                )
+            elif isinstance(long_sf, (int, float)) and not rel_close(parsed_sf, long_sf, 0.02):
+                diagnostics.append(
+                    f"drop_long.html headline Safety factor ({parsed_sf:.4f}) disagrees with JSON ({long_sf:.4f})"
+                )
+
+        btbl = _html_table_by_id_or_section(parser, table_id="body-table", section_lower="bodies")
+        if btbl is None or len(btbl["rows"]) < 2:
+            diagnostics.append("drop_long.html missing Bodies table")
+        else:
+            hdrs = [c[1].lower() for c in btbl["rows"][0]]
+            idx_vm = next((i for i, h in enumerate(hdrs) if "stress" in h or "von mises" in h), None)
+            idx_sf = next((i for i, h in enumerate(hdrs) if "sf" in h or "safety" in h), None)
+            for row in btbl["rows"][1:]:
+                if row and row[0][1] == "BoxB":
+                    if idx_vm is not None and idx_vm < len(row):
+                        html_boxb_vm_cell = row[idx_vm][1]
+                    if idx_sf is not None and idx_sf < len(row):
+                        html_boxb_sf_cell = row[idx_sf][1]
+            if html_boxb_vm_cell is None or html_boxb_sf_cell is None:
+                diagnostics.append("drop_long.html Bodies table missing BoxB stress/SF cells")
+            else:
+                vm_mpa = parse_leading_float(html_boxb_vm_cell)
+                sf_val = parse_leading_float(html_boxb_sf_cell)
+                if vm_mpa is None or vm_mpa < 30.0:
+                    diagnostics.append(
+                        f"drop_long.html BoxB Peak Stress is {html_boxb_vm_cell!r} (expected > 30 MPa)"
+                    )
+                elif (
+                    "BoxB" in long_bodies
+                    and isinstance(long_bodies["BoxB"].get("max_von_mises_pa"), (int, float))
+                    and not rel_close(vm_mpa, long_bodies["BoxB"]["max_von_mises_pa"] / 1e6, 0.02)
+                ):
+                    diagnostics.append(
+                        f"drop_long.html BoxB Peak Stress ({html_boxb_vm_cell!r}) disagrees with JSON "
+                        f"({long_bodies['BoxB']['max_von_mises_pa']/1e6:.4f} MPa)"
+                    )
+                if sf_val is None or sf_val >= 1.0:
+                    diagnostics.append(
+                        f"drop_long.html BoxB Min SF is {html_boxb_sf_cell!r} (expected < 1.0)"
+                    )
+                elif (
+                    "BoxB" in long_bodies
+                    and isinstance(long_bodies["BoxB"].get("min_safety_factor"), (int, float))
+                    and not rel_close(sf_val, long_bodies["BoxB"]["min_safety_factor"], 0.02)
+                ):
+                    diagnostics.append(
+                        f"drop_long.html BoxB Min SF ({html_boxb_sf_cell!r}) disagrees with JSON "
+                        f"({long_bodies['BoxB']['min_safety_factor']:.4f})"
+                    )
+
+    # Fresh vs warm-cache parity on drop_long (cache hit is near-instant)
+    cached_script = geom_steps + [
+        drop_study_step("drop_long", "Multi-body staggered drop extended duration", 0.05),
+        {"command": "sim.solve", "params": {"study_id": "drop_long", "wait": True}},
+    ]
+    cached_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(cached_script),
+        json_out_name="cached_result.json",
+    )
+    cached_hit: bool | None = None
+    if not cached_res.ok or len(cached_res.steps) < 4:
+        diagnostics.append(f"Warm-cache replay for drop_long failed: {_cli_error_text(cached_res)}")
+    else:
+        c_step = cached_res.steps[3]
+        c_sum = c_step.get("summary") or {}
+        cached_hit = c_step.get("cached")
+        if cached_hit is not True:
+            diagnostics.append(f"Expected warm-cache hit on drop_long replay, got cached={cached_hit!r}")
+        f_hash = (long_step.get("staleness") or {}).get("solve_hash")
+        c_hash = (c_step.get("staleness") or {}).get("solve_hash")
+        if f_hash != c_hash:
+            diagnostics.append(f"drop_long fresh vs cached solve_hash mismatch: {f_hash!r} vs {c_hash!r}")
+        c_sf = c_sum.get("min_safety_factor")
+        if isinstance(long_sf, (int, float)) and isinstance(c_sf, (int, float)) and not rel_close(long_sf, c_sf, 1e-9):
+            diagnostics.append(f"drop_long fresh vs cached min_safety_factor mismatch: {long_sf} vs {c_sf}")
+        c_bodies = {str(b.get("id")): b for b in (c_sum.get("body_summaries") or [])}
+        if "BoxB" in long_bodies and "BoxB" in c_bodies:
+            f_b_vm = long_bodies["BoxB"].get("max_von_mises_pa")
+            c_b_vm = c_bodies["BoxB"].get("max_von_mises_pa")
+            if isinstance(f_b_vm, (int, float)) and isinstance(c_b_vm, (int, float)) and not rel_close(f_b_vm, c_b_vm, 1e-9):
+                diagnostics.append(f"drop_long fresh vs cached BoxB stress mismatch: {f_b_vm} vs {c_b_vm}")
+
+    passed = not diagnostics
+    summary = (
+        f"50 ms staggered drop preserves BoxB impact ({long_bodies.get('BoxB', {}).get('max_von_mises_pa', 0.0)/1e6:.2f} MPa, "
+        f"SF={long_sf:.4f} vs 0.5 ms control SF={short_sf:.4f}), HTML & warm cache match"
+        if passed and isinstance(long_sf, (int, float)) and isinstance(short_sf, (int, float))
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="v4_b1_drop_staggered",
+        issue_ref="v4/B1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "short_min_sf": short_sf,
+            "long_min_sf": long_sf,
+            "short_box_a_vm_pa": short_bodies.get("BoxA", {}).get("max_von_mises_pa"),
+            "short_box_b_vm_pa": short_bodies.get("BoxB", {}).get("max_von_mises_pa"),
+            "long_box_a_vm_pa": long_bodies.get("BoxA", {}).get("max_von_mises_pa"),
+            "long_box_b_vm_pa": long_bodies.get("BoxB", {}).get("max_von_mises_pa"),
+            "html_peak_vm": html_peak_vm_cell,
+            "html_headline_sf": html_sf_cell,
+            "html_boxb_vm": html_boxb_vm_cell,
+            "html_boxb_sf": html_boxb_sf_cell,
+            "warm_cache_hit": cached_hit,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_v4_a1_material_inheritance(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    """v4/A1: Omitted assembly body material settings inherit study CAD policy and disclose fallbacks."""
+    t0 = time.monotonic()
+    case_dir = run_dir / "11_v4_a1_material_inheritance"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    steel_mat = {
+        "name": "Structural Steel",
+        "young_pa": 200e9,
+        "poisson": 0.3,
+        "density_kg_m3": 7850.0,
+        "yield_pa": 250e6,
+    }
+
+    def make_series_bar_script(
+        *, assign_aluminum: bool, body_mode: str, study_name: str, html_out: str | None = None
+    ) -> list[dict[str, Any]]:
+        steps: list[dict[str, Any]] = [
+            {
+                "command": "solid.box",
+                "params": {"length": 50.0, "width": 10.0, "height": 10.0, "corner": [0.0, 0.0, 0.0], "body_name": "SteelBar"},
+            },
+            {
+                "command": "solid.box",
+                "params": {"length": 50.0, "width": 10.0, "height": 10.0, "corner": [50.0, 0.0, 0.0], "body_name": "AlBar"},
+            },
+        ]
+        if assign_aluminum:
+            steps.append(
+                {"command": "material.assign", "params": {"bodies": ["SteelBar", "AlBar"], "material": "Aluminum"}}
+            )
+
+        bodies: list[dict[str, Any]] = [
+            {
+                "key": {"definition": "SteelBar", "occurrence_path": []},
+                "label": "SteelBar",
+                "mesh": {"target_size_m": 0.004, "quadratic": True, "max_tets": 80000},
+            },
+            {
+                "key": {"definition": "AlBar", "occurrence_path": []},
+                "label": "AlBar",
+                "mesh": {"target_size_m": 0.005, "quadratic": True, "max_tets": 80000},
+            },
+        ]
+        if body_mode == "explicit_cad":
+            for b in bodies:
+                b["use_cad_material"] = True
+        elif body_mode == "explicit_steel":
+            for b in bodies:
+                b["use_cad_material"] = False
+                b["material"] = dict(steel_mat)
+
+        steps.append(
+            {
+                "command": "sim.study.create",
+                "params": {
+                    "id": "bar",
+                    "name": study_name,
+                    "bodies": bodies,
+                    "constraints": [{"kind": "fixed", "name": "Wall", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                    "loads": [
+                        {
+                            "kind": "force_on_faces",
+                            "name": "Pull",
+                            "face_refs": [{"body": 1, "face": "F2:+x"}],
+                            "force_n": [10000.0, 0.0, 0.0],
+                        }
+                    ],
+                    "ties": [
+                        {
+                            "name": "Joint",
+                            "main": [{"body": 0, "face": "F1:+x"}],
+                            "secondary": [{"body": 1, "face": "F2:-x"}],
+                        }
+                    ],
+                },
+            }
+        )
+        steps.append({"command": "sim.solve", "params": {"study_id": "bar", "wait": True}})
+        if html_out is not None:
+            steps.append({"command": "sim.report.html", "params": {"study_id": "bar", "out_path": html_out, "wait": True}})
+        return steps
+
+    def run_variant(tag: str, steps: list[dict[str, Any]], cache_subdir: str, json_name: str) -> CliRunResult:
+        cdir = case_dir / cache_subdir
+        cdir.mkdir(parents=True, exist_ok=True)
+        return run_cli(
+            cli_path=cli_path,
+            solver_path=solver_path,
+            script_path=None,
+            cwd=case_dir,
+            cache_dir=cdir,
+            timeout_s=timeout_s,
+            stdin_payload=json.dumps(steps),
+            json_out_name=json_name,
+        )
+
+    # 1) Omitted material & use_cad_material with CAD Aluminum assigned
+    inh_steps = make_series_bar_script(
+        assign_aluminum=True,
+        body_mode="omit",
+        study_name="Series Bar (inherited CAD Aluminum)",
+        html_out="./scratch_inherited/inherited.html",
+    )
+    inh_res = run_variant("inherited", inh_steps, "scratch_inherited", "inherited_fresh.json")
+    # 2) Explicit use_cad_material=true control
+    exp_cad_steps = make_series_bar_script(
+        assign_aluminum=True,
+        body_mode="explicit_cad",
+        study_name="Series Bar (explicit CAD Aluminum)",
+    )
+    exp_cad_res = run_variant("explicit_cad", exp_cad_steps, "scratch_explicit_cad", "explicit_cad.json")
+    # 3) Explicit use_cad_material=false override control (must stay Steel despite CAD Aluminum)
+    exp_steel_steps = make_series_bar_script(
+        assign_aluminum=True,
+        body_mode="explicit_steel",
+        study_name="Series Bar (explicit Steel override)",
+    )
+    exp_steel_res = run_variant("explicit_steel", exp_steel_steps, "scratch_explicit_steel", "explicit_steel.json")
+    # 4) Omitted material & use_cad_material with NO CAD material assigned (must disclose fallback)
+    fb_steps = make_series_bar_script(
+        assign_aluminum=False,
+        body_mode="omit",
+        study_name="Series Bar (omitted, no CAD material fallback)",
+        html_out="./scratch_fallback/fallback.html",
+    )
+    fb_res = run_variant("fallback", fb_steps, "scratch_fallback", "fallback_fresh.json")
+
+    for lbl, r, min_steps in (
+        ("inherited_cad_al", inh_res, 6),
+        ("explicit_cad_al", exp_cad_res, 5),
+        ("explicit_override_steel", exp_steel_res, 5),
+        ("omitted_no_cad_fallback", fb_res, 5),
+    ):
+        if not r.ok or len(r.steps) < min_steps:
+            diagnostics.append(f"{lbl} failed (rc={r.returncode}, steps={len(r.steps)}, err={_cli_error_text(r)})")
+
+    if diagnostics:
+        return CheckResult(
+            "v4_a1_material_inheritance", "v4/A1", False, diagnostics[0], diagnostics, elapsed_s=time.monotonic() - t0
+        )
+
+    inh_solve = inh_res.steps[4]
+    inh_html_step = inh_res.steps[5]
+    exp_cad_solve = exp_cad_res.steps[4]
+    exp_steel_solve = exp_steel_res.steps[4]
+    fb_solve = fb_res.steps[3]
+    fb_html_step = fb_res.steps[4]
+
+    inh_sum = inh_solve.get("summary") or {}
+    exp_cad_sum = exp_cad_solve.get("summary") or {}
+    exp_steel_sum = exp_steel_solve.get("summary") or {}
+    fb_sum = fb_solve.get("summary") or {}
+
+    inh_disp = inh_sum.get("max_displacement_m")
+    exp_cad_disp = exp_cad_sum.get("max_displacement_m")
+    exp_steel_disp = exp_steel_sum.get("max_displacement_m")
+    fb_disp = fb_sum.get("max_displacement_m")
+    inh_sf = inh_sum.get("min_safety_factor")
+    exp_cad_sf = exp_cad_sum.get("min_safety_factor")
+
+    if inh_solve.get("cached") is not False:
+        diagnostics.append(f"inherited_cad_al expected fresh solve, got cached={inh_solve.get('cached')!r}")
+    if fb_solve.get("cached") is not False:
+        diagnostics.append(f"omitted_no_cad_fallback expected fresh solve, got cached={fb_solve.get('cached')!r}")
+
+    # Control sanity
+    if not isinstance(exp_cad_disp, (int, float)) or not (0.12e-3 <= exp_cad_disp <= 0.17e-3):
+        diagnostics.append(f"explicit_cad_al control sanity failed: max_displacement_m={exp_cad_disp!r} (expected ~0.1446 mm)")
+    if not isinstance(exp_steel_disp, (int, float)) or not (0.04e-3 <= exp_steel_disp <= 0.06e-3):
+        diagnostics.append(
+            f"explicit_override_steel control failed: explicit use_cad_material=false gave max_displacement_m={exp_steel_disp!r} (expected ~0.0498 mm)"
+        )
+
+    # Core A1 check: omitted body settings must inherit study CAD policy and match explicit_cad_al
+    if isinstance(inh_disp, (int, float)) and isinstance(exp_cad_disp, (int, float)):
+        if not rel_close(inh_disp, exp_cad_disp, 1e-3):
+            extra = ""
+            if isinstance(exp_steel_disp, (int, float)) and rel_close(inh_disp, exp_steel_disp, 0.02):
+                extra = " (silently solved as Structural Steel instead of assigned CAD Aluminum!)"
+            diagnostics.append(
+                f"inherited_cad_al max_displacement_m={inh_disp*1e3:.4f} mm != explicit CAD Aluminum "
+                f"{exp_cad_disp*1e3:.4f} mm{extra}"
+            )
+    if isinstance(inh_sf, (int, float)) and isinstance(exp_cad_sf, (int, float)) and not rel_close(inh_sf, exp_cad_sf, 1e-3):
+        diagnostics.append(
+            f"inherited_cad_al min_safety_factor={inh_sf:.4f} != explicit CAD Aluminum {exp_cad_sf:.4f}"
+        )
+
+    # HTML report truthfulness for inherited_cad_al
+    inh_html_path = Path(inh_html_step.get("path", str(case_dir / "scratch_inherited" / "inherited.html")))
+    if not inh_html_path.is_absolute():
+        inh_html_path = (case_dir / inh_html_path).resolve()
+    inh_parser, inh_html_err = _parse_html_report(inh_html_path)
+    html_mat_rows: dict[str, str] = {}
+    if inh_html_err or inh_parser is None:
+        diagnostics.append(inh_html_err or "Failed to parse inherited.html")
+    else:
+        mtbl = _html_table_by_id_or_section(inh_parser, table_id="material-table", section_lower="material")
+        if mtbl is None or len(mtbl["rows"]) < 2:
+            diagnostics.append("inherited.html missing Material table")
+        else:
+            for row in mtbl["rows"][1:]:
+                if len(row) >= 4:
+                    body_id = row[0][1]
+                    mat_name = row[1][1]
+                    young_cell = row[3][1]
+                    html_mat_rows[body_id] = f"{mat_name} ({young_cell})"
+                    if "aluminum" not in mat_name.lower() or "steel" in mat_name.lower():
+                        diagnostics.append(
+                            f"inherited.html Material table reports {body_id} as {mat_name!r} ({young_cell!r}), expected Aluminum"
+                        )
+            for req_body in ("SteelBar", "AlBar"):
+                if req_body not in html_mat_rows:
+                    diagnostics.append(f"inherited.html Material table missing row for {req_body}")
+
+        btbl = _html_table_by_id_or_section(inh_parser, table_id="body-table", section_lower="bodies")
+        if btbl is not None and len(btbl["rows"]) >= 2:
+            hdrs = [c[1].lower() for c in btbl["rows"][0]]
+            idx_mat = next((i for i, h in enumerate(hdrs) if "material" in h), None)
+            if idx_mat is not None:
+                for row in btbl["rows"][1:]:
+                    if row and idx_mat < len(row):
+                        b_mat = row[idx_mat][1]
+                        if "aluminum" not in b_mat.lower() or "steel" in b_mat.lower():
+                            diagnostics.append(
+                                f"inherited.html Bodies table reports {row[0][1]} material as {b_mat!r}, expected Aluminum"
+                            )
+
+        disp_cell = _html_results_row(inh_parser, "maximum displacement")
+        if disp_cell is not None and isinstance(inh_disp, (int, float)):
+            disp_mm = parse_leading_float(disp_cell)
+            if disp_mm is None or not rel_close(disp_mm, inh_disp * 1e3, 0.02):
+                diagnostics.append(
+                    f"inherited.html Maximum displacement ({disp_cell!r}) disagrees with JSON ({inh_disp*1e3:.4f} mm)"
+                )
+
+    # Fallback disclosure when no CAD material is assigned
+    if isinstance(fb_disp, (int, float)) and isinstance(exp_steel_disp, (int, float)) and not rel_close(fb_disp, exp_steel_disp, 1e-3):
+        diagnostics.append(
+            f"omitted_no_cad_fallback max_displacement_m={fb_disp*1e3:.4f} mm != Steel fallback {exp_steel_disp*1e3:.4f} mm"
+        )
+    fb_warnings = [str(w) for w in (fb_sum.get("warnings") or [])]
+
+    def has_fallback_warning(warnings_list: list[str], body_id: str) -> bool:
+        bl = body_id.lower()
+        return any(
+            bl in w.lower() and ("fallback" in w.lower() or "no cad material" in w.lower() or "default" in w.lower())
+            for w in warnings_list
+        )
+
+    for body_id in ("SteelBar", "AlBar"):
+        if not has_fallback_warning(fb_warnings, body_id):
+            diagnostics.append(
+                f"omitted_no_cad_fallback silently fell back to Steel for {body_id} with no fallback warning (warnings={fb_warnings!r})"
+            )
+
+    fb_html_path = Path(fb_html_step.get("path", str(case_dir / "scratch_fallback" / "fallback.html")))
+    if not fb_html_path.is_absolute():
+        fb_html_path = (case_dir / fb_html_path).resolve()
+    fb_parser, fb_html_err = _parse_html_report(fb_html_path)
+    if fb_html_err or fb_parser is None:
+        diagnostics.append(fb_html_err or "Failed to parse fallback.html")
+    else:
+        fb_html_warn_items = [text for sec, text in fb_parser.list_items if "warning" in sec.lower()]
+        fb_mtbl = _html_table_by_id_or_section(fb_parser, table_id="material-table", section_lower="material")
+        fb_html_haystack = " ".join(fb_html_warn_items)
+        if fb_mtbl is not None:
+            fb_html_haystack += " " + " ".join(c[1] for row in fb_mtbl["rows"] for c in row)
+        if "fallback" not in fb_html_haystack.lower() and "no cad material" not in fb_html_haystack.lower():
+            diagnostics.append(
+                f"fallback.html does not disclose fallback material use in Warnings or Material table (warnings={fb_html_warn_items!r})"
+            )
+
+    # Fresh vs warm-cache parity on both inherited_cad_al and omitted_no_cad_fallback
+    inh_cached_res = run_variant(
+        "inherited_cached",
+        make_series_bar_script(assign_aluminum=True, body_mode="omit", study_name="Series Bar (inherited CAD Aluminum)"),
+        "scratch_inherited",
+        "inherited_cached.json",
+    )
+    inh_warm_hit: bool | None = None
+    if not inh_cached_res.ok or len(inh_cached_res.steps) < 5:
+        diagnostics.append(f"inherited_cad_al warm-cache replay failed: {_cli_error_text(inh_cached_res)}")
+    else:
+        c_step = inh_cached_res.steps[4]
+        c_sum = c_step.get("summary") or {}
+        inh_warm_hit = c_step.get("cached")
+        if inh_warm_hit is not True:
+            diagnostics.append(f"inherited_cad_al warm-cache replay expected cached=True, got {inh_warm_hit!r}")
+        if (inh_solve.get("staleness") or {}).get("solve_hash") != (c_step.get("staleness") or {}).get("solve_hash"):
+            diagnostics.append("inherited_cad_al fresh vs cached solve_hash mismatch")
+        if isinstance(inh_disp, (int, float)) and isinstance(c_sum.get("max_displacement_m"), (int, float)):
+            if not rel_close(inh_disp, c_sum["max_displacement_m"], 1e-9):
+                diagnostics.append("inherited_cad_al fresh vs cached max_displacement_m mismatch")
+
+    fb_cached_res = run_variant(
+        "fallback_cached",
+        make_series_bar_script(assign_aluminum=False, body_mode="omit", study_name="Series Bar (omitted, no CAD material fallback)"),
+        "scratch_fallback",
+        "fallback_cached.json",
+    )
+    fb_warm_hit: bool | None = None
+    if not fb_cached_res.ok or len(fb_cached_res.steps) < 4:
+        diagnostics.append(f"omitted_no_cad_fallback warm-cache replay failed: {_cli_error_text(fb_cached_res)}")
+    else:
+        fc_step = fb_cached_res.steps[3]
+        fc_sum = fc_step.get("summary") or {}
+        fb_warm_hit = fc_step.get("cached")
+        if fb_warm_hit is not True:
+            diagnostics.append(f"omitted_no_cad_fallback warm-cache replay expected cached=True, got {fb_warm_hit!r}")
+        fc_warnings = [str(w) for w in (fc_sum.get("warnings") or [])]
+        for body_id in ("SteelBar", "AlBar"):
+            if not has_fallback_warning(fc_warnings, body_id):
+                diagnostics.append(
+                    f"omitted_no_cad_fallback warm-cache solve dropped fallback warning for {body_id} (warnings={fc_warnings!r})"
+                )
+
+    passed = not diagnostics
+    summary = (
+        f"omitted assembly material inherited CAD Aluminum ({inh_disp*1e3:.4f} mm == explicit {exp_cad_disp*1e3:.4f} mm; "
+        f"explicit Steel override={exp_steel_disp*1e3:.4f} mm), HTML & fallback warnings & warm cache verified"
+        if passed
+        and isinstance(inh_disp, (int, float))
+        and isinstance(exp_cad_disp, (int, float))
+        and isinstance(exp_steel_disp, (int, float))
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="v4_a1_material_inheritance",
+        issue_ref="v4/A1",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "inherited_disp_m": inh_disp,
+            "explicit_cad_disp_m": exp_cad_disp,
+            "explicit_steel_disp_m": exp_steel_disp,
+            "fallback_disp_m": fb_disp,
+            "inherited_sf": inh_sf,
+            "explicit_cad_sf": exp_cad_sf,
+            "html_material_rows": html_mat_rows,
+            "fallback_warnings": fb_warnings,
+            "inherited_warm_cache_hit": inh_warm_hit,
+            "fallback_warm_cache_hit": fb_warm_hit,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_v4_b2_shell_opposite_skin(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    """v4/B2: Opposite-skin tangential forces on offset shells must preserve transfer moments and bending sign."""
+    t0 = time.monotonic()
+    case_dir = run_dir / "12_v4_b2_shell_opposite_skin"
+    cache_dir = case_dir / "scratch"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    def shell_study(study_id: str, shell_face: str, loads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "command": "sim.study.create",
+                "params": {
+                    "id": study_id,
+                    "name": study_id,
+                    "body": "Body1",
+                    "use_cad_material": False,
+                    "material": {
+                        "name": "Steel0",
+                        "young_pa": 200e9,
+                        "poisson": 0.0,
+                        "density_kg_m3": 7850.0,
+                        "yield_pa": 250e6,
+                    },
+                    "mesh": {"target_size_m": 0.005, "quadratic": True, "max_tets": 100000},
+                    "shell": {"face_names": [shell_face], "thickness_m": 0.001, "offset": 0.5},
+                    "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                    "loads": loads,
+                },
+            },
+            {"command": "sim.solve", "params": {"study_id": study_id, "wait": True}},
+            {
+                "command": "sim.export.vtu",
+                "params": {"study_id": study_id, "out_path": f"./scratch/{study_id}.vtu", "wait": True},
+            },
+        ]
+
+    box_step = {
+        "command": "solid.box",
+        "params": {"corner": [0.0, 0.0, 0.0], "length": 100.0, "width": 20.0, "height": 1.0},
+    }
+    cases_spec = [
+        (
+            "top_skin_off05",
+            "F1:+z",
+            [{"kind": "force_on_faces", "name": "TopShear", "face_names": ["F1:+z"], "force_n": [1000.0, 0.0, 0.0]}],
+        ),
+        (
+            "opp_skin_off05",
+            "F1:+z",
+            [{"kind": "force_on_faces", "name": "BotShear", "face_names": ["F1:-z"], "force_n": [1000.0, 0.0, 0.0]}],
+        ),
+        (
+            "sym_skins_off05",
+            "F1:+z",
+            [
+                {"kind": "force_on_faces", "name": "TopShear", "face_names": ["F1:+z"], "force_n": [500.0, 0.0, 0.0]},
+                {"kind": "force_on_faces", "name": "BotShear", "face_names": ["F1:-z"], "force_n": [500.0, 0.0, 0.0]},
+            ],
+        ),
+        (
+            "couple_skins_off05",
+            "F1:+z",
+            [
+                {"kind": "force_on_faces", "name": "TopShear", "face_names": ["F1:+z"], "force_n": [1000.0, 0.0, 0.0]},
+                {"kind": "force_on_faces", "name": "BotShear", "face_names": ["F1:-z"], "force_n": [-1000.0, 0.0, 0.0]},
+            ],
+        ),
+        (
+            "ctrl_bot_as_shell",
+            "F1:-z",
+            [{"kind": "force_on_faces", "name": "BotShear", "face_names": ["F1:-z"], "force_n": [1000.0, 0.0, 0.0]}],
+        ),
+    ]
+
+    script: list[dict[str, Any]] = [box_step]
+    for sid, sface, loads in cases_spec:
+        script.extend(shell_study(sid, sface, loads))
+
+    res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(script),
+        json_out_name="shell_fresh.json",
+    )
+    if not res.ok or len(res.steps) < 1 + 3 * len(cases_spec):
+        msg = f"shell opposite-skin script failed (rc={res.returncode}, steps={len(res.steps)}, err={_cli_error_text(res)})"
+        return CheckResult("v4_b2_shell_opposite_skin", "v4/B2", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    measured: dict[str, dict[str, Any]] = {}
+    for idx, (sid, _, _) in enumerate(cases_spec):
+        solve_step = res.steps[1 + idx * 3 + 1]
+        vtu_step = res.steps[1 + idx * 3 + 2]
+        s = solve_step.get("summary") or {}
+        vtu_path = Path(vtu_step.get("path", str(cache_dir / f"{sid}.vtu")))
+        if not vtu_path.is_absolute():
+            vtu_path = (case_dir / vtu_path).resolve()
+        min_uz: float | None = None
+        max_uz: float | None = None
+        if not vtu_path.is_file():
+            diagnostics.append(f"{sid}: exported VTU missing at {vtu_path}")
+        else:
+            try:
+                vinfo = parse_vtu_summary(vtu_path)
+                disp_arr = vinfo["point_arrays"].get("Displacement") or {}
+                if "min_xyz" in disp_arr and "max_xyz" in disp_arr:
+                    min_uz = float(disp_arr["min_xyz"][2])
+                    max_uz = float(disp_arr["max_xyz"][2])
+                else:
+                    diagnostics.append(f"{sid}: VTU missing Displacement vector min/max")
+            except Exception as exc:
+                diagnostics.append(f"{sid}: failed to parse VTU {vtu_path}: {exc}")
+
+        if solve_step.get("cached") is not False:
+            diagnostics.append(f"{sid}: expected fresh solve, got cached={solve_step.get('cached')!r}")
+        eq_f = s.get("equilibrium_error_rel")
+        eq_m = s.get("moment_equilibrium_error_rel")
+        if isinstance(eq_f, (int, float)) and eq_f > 1e-6:
+            diagnostics.append(f"{sid}: force equilibrium_error_rel={eq_f:.3e} > 1e-6")
+        if isinstance(eq_m, (int, float)) and eq_m > 1e-6:
+            diagnostics.append(f"{sid}: moment_equilibrium_error_rel={eq_m:.3e} > 1e-6")
+
+        measured[sid] = {
+            "solve_hash": (solve_step.get("staleness") or {}).get("solve_hash"),
+            "max_disp_m": s.get("max_displacement_m"),
+            "max_vm_pa": s.get("max_von_mises_pa"),
+            "min_sf": s.get("min_safety_factor"),
+            "strain_energy_j": s.get("strain_energy_j"),
+            "applied_force_n": s.get("applied_force_n"),
+            "min_uz_m": min_uz,
+            "max_uz_m": max_uz,
+        }
+
+    # 1) Controls: top_skin_off05 bends -z (~-5 mm), ctrl_bot_as_shell bends +z (~+5 mm)
+    top = measured["top_skin_off05"]
+    ctrl_bot = measured["ctrl_bot_as_shell"]
+    opp = measured["opp_skin_off05"]
+    sym = measured["sym_skins_off05"]
+    cpl = measured["couple_skins_off05"]
+
+    if not isinstance(top["min_uz_m"], (int, float)) or not rel_close(top["min_uz_m"], -0.005, 0.05):
+        diagnostics.append(f"top_skin_off05 control unexpected min_uz={top['min_uz_m']!r} m (expected ~-0.005 m)")
+    if not isinstance(ctrl_bot["max_uz_m"], (int, float)) or not rel_close(ctrl_bot["max_uz_m"], 0.005, 0.05):
+        diagnostics.append(f"ctrl_bot_as_shell control unexpected max_uz={ctrl_bot['max_uz_m']!r} m (expected ~+0.005 m)")
+
+    # 2) Reference-skin invariance: opp_skin_off05 loads physical bottom skin F1:-z (+1000 N), must match ctrl_bot_as_shell (+z bending)
+    if isinstance(opp["max_uz_m"], (int, float)) and isinstance(opp["min_uz_m"], (int, float)) and isinstance(ctrl_bot["max_uz_m"], (int, float)):
+        if not (opp["max_uz_m"] > 0.0 and rel_close(opp["max_uz_m"], ctrl_bot["max_uz_m"], 0.05) and opp["max_uz_m"] > 10.0 * abs(opp["min_uz_m"])):
+            diagnostics.append(
+                f"opp_skin_off05 bent the wrong way / disagreed with ctrl_bot_as_shell: "
+                f"opp uz=[{opp['min_uz_m']:+.5f}, {opp['max_uz_m']:+.5f}] m vs ctrl_bot uz=[{ctrl_bot['min_uz_m']:+.5f}, {ctrl_bot['max_uz_m']:+.5f}] m"
+            )
+    if isinstance(opp["max_vm_pa"], (int, float)) and isinstance(ctrl_bot["max_vm_pa"], (int, float)):
+        if not rel_close(opp["max_vm_pa"], ctrl_bot["max_vm_pa"], 0.05):
+            diagnostics.append(
+                f"opp_skin_off05 max_vm ({opp['max_vm_pa']/1e6:.2f} MPa) != ctrl_bot_as_shell ({ctrl_bot['max_vm_pa']/1e6:.2f} MPa)"
+            )
+
+    # 3) Symmetric skin shear (+500 N on both +z and -z): pure axial tension, zero bending moment
+    #    Analytical: u_x = F*L/(2*E*A) = 1.25e-5 m, sigma = F/A = 50 MPa, uz ~ 0
+    if not isinstance(sym["max_disp_m"], (int, float)) or not rel_close(sym["max_disp_m"], 1.25e-5, 0.10):
+        diagnostics.append(
+            f"sym_skins_off05 max_displacement_m={sym['max_disp_m']!r} m != analytical pure axial 1.25e-5 m "
+            f"(spurious transfer moment not cancelled between +z and -z skins)"
+        )
+    if not isinstance(sym["max_vm_pa"], (int, float)) or not rel_close(sym["max_vm_pa"], 50e6, 0.10):
+        diagnostics.append(
+            f"sym_skins_off05 max_von_mises_pa={sym['max_vm_pa']!r} Pa != analytical pure axial 50 MPa"
+        )
+    if isinstance(sym["min_uz_m"], (int, float)) and isinstance(sym["max_uz_m"], (int, float)):
+        if max(abs(sym["min_uz_m"]), abs(sym["max_uz_m"])) > 1e-4:
+            diagnostics.append(
+                f"sym_skins_off05 produced spurious out-of-plane bending uz=[{sym['min_uz_m']:+.5f}, {sym['max_uz_m']:+.5f}] m (expected ~0)"
+            )
+
+    # 4) Equal-and-opposite skin shear (+1000 N on +z, -1000 N on -z): pure 1 N*m bending couple
+    #    Analytical: F_net = 0, w(L) = -0.010 m, sigma_b = 300 MPa (SF ~ 0.833 < 1.0), U = 0.050 J
+    af = cpl["applied_force_n"] or [0.0, 0.0, 0.0]
+    af_mag = math.sqrt(sum(float(x) ** 2 for x in af))
+    if af_mag > 1e-4:
+        diagnostics.append(f"couple_skins_off05 net applied force {af} has magnitude {af_mag:.3e} N (expected ~0)")
+    if not isinstance(cpl["max_disp_m"], (int, float)) or not rel_close(cpl["max_disp_m"], 0.010, 0.05):
+        diagnostics.append(
+            f"couple_skins_off05 max_displacement_m={cpl['max_disp_m']!r} m != analytical 0.010 m "
+            f"(1 N·m opposite-skin bending couple vanished or mis-scaled)"
+        )
+    if not isinstance(cpl["min_uz_m"], (int, float)) or not rel_close(cpl["min_uz_m"], -0.010, 0.05):
+        diagnostics.append(
+            f"couple_skins_off05 min_uz={cpl['min_uz_m']!r} m != analytical -0.010 m"
+        )
+    if not isinstance(cpl["max_vm_pa"], (int, float)) or not rel_close(cpl["max_vm_pa"], 300e6, 0.05):
+        diagnostics.append(
+            f"couple_skins_off05 max_von_mises_pa={cpl['max_vm_pa']!r} Pa != analytical 300 MPa"
+        )
+    if not isinstance(cpl["min_sf"], (int, float)) or cpl["min_sf"] >= 1.0:
+        diagnostics.append(
+            f"couple_skins_off05 min_safety_factor={cpl['min_sf']!r} >= 1.0 (expected ~0.84 < 1.0 for 300 MPa vs 250 MPa yield)"
+        )
+    if not isinstance(cpl["strain_energy_j"], (int, float)) or not rel_close(cpl["strain_energy_j"], 0.050, 0.05):
+        diagnostics.append(
+            f"couple_skins_off05 strain_energy_j={cpl['strain_energy_j']!r} J != analytical 0.050 J"
+        )
+
+    # 5) Fresh vs warm-cache parity on couple_skins_off05
+    cpl_cached_script = [box_step] + shell_study(
+        "couple_skins_off05",
+        "F1:+z",
+        [
+            {"kind": "force_on_faces", "name": "TopShear", "face_names": ["F1:+z"], "force_n": [1000.0, 0.0, 0.0]},
+            {"kind": "force_on_faces", "name": "BotShear", "face_names": ["F1:-z"], "force_n": [-1000.0, 0.0, 0.0]},
+        ],
+    )[:2]
+    cpl_cached_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=cache_dir,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(cpl_cached_script),
+        json_out_name="couple_cached.json",
+    )
+    couple_warm_hit: bool | None = None
+    if not cpl_cached_res.ok or len(cpl_cached_res.steps) < 3:
+        diagnostics.append(f"couple_skins_off05 warm-cache replay failed: {_cli_error_text(cpl_cached_res)}")
+    else:
+        cs = cpl_cached_res.steps[2]
+        csum = cs.get("summary") or {}
+        couple_warm_hit = cs.get("cached")
+        if couple_warm_hit is not True:
+            diagnostics.append(f"couple_skins_off05 warm-cache replay expected cached=True, got {couple_warm_hit!r}")
+        if (cs.get("staleness") or {}).get("solve_hash") != cpl["solve_hash"]:
+            diagnostics.append("couple_skins_off05 fresh vs cached solve_hash mismatch")
+        if isinstance(cpl["max_disp_m"], (int, float)) and isinstance(csum.get("max_displacement_m"), (int, float)):
+            if not rel_close(cpl["max_disp_m"], csum["max_displacement_m"], 1e-9):
+                diagnostics.append("couple_skins_off05 fresh vs cached max_displacement_m mismatch")
+
+    passed = not diagnostics
+    summary = (
+        f"opposite-skin transfer moments preserved: couple uz={cpl['min_uz_m']*1e3:+.2f} mm ({cpl['max_vm_pa']/1e6:.1f} MPa), "
+        f"sym axial={sym['max_disp_m']*1e3:.4f} mm ({sym['max_vm_pa']/1e6:.1f} MPa), opp matches ctrl_bot (+z)"
+        if passed
+        and isinstance(cpl["min_uz_m"], (int, float))
+        and isinstance(cpl["max_vm_pa"], (int, float))
+        and isinstance(sym["max_disp_m"], (int, float))
+        and isinstance(sym["max_vm_pa"], (int, float))
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="v4_b2_shell_opposite_skin",
+        issue_ref="v4/B2",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={"cases": measured, "couple_warm_cache_hit": couple_warm_hit},
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_v4_b3_thermal_tie_conflict(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    """v4/B3: Conflicting temperatures on a bonded face must be refused in both tie directions and BC orders."""
+    t0 = time.monotonic()
+    case_dir = run_dir / "13_v4_b3_thermal_tie_conflict"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    steel_thermal = {
+        "name": "Steel",
+        "young_pa": 200e9,
+        "poisson": 0.3,
+        "density_kg_m3": 7850.0,
+        "yield_pa": 250e6,
+        "conductivity_w_m_k": 50.0,
+        "thermal_expansion_1_k": 1.2e-5,
+        "specific_heat_j_kg_k": 500.0,
+    }
+
+    def make_thermal_script(
+        *, main_body: int, constraints: list[dict[str, Any]], study_id: str = "s1"
+    ) -> list[dict[str, Any]]:
+        if main_body == 1:
+            tie_main = [{"body": 1, "face": "F2:-y"}]
+            tie_sec = [{"body": 0, "face": "F1:+y"}]
+        else:
+            tie_main = [{"body": 0, "face": "F1:+y"}]
+            tie_sec = [{"body": 1, "face": "F2:-y"}]
+        return [
+            {"command": "solid.box", "params": {"corner": [0.0, 0.0, 0.0], "length": 50.0, "width": 10.0, "height": 10.0}},
+            {
+                "command": "solid.box",
+                "params": {"corner": [0.0, 10.0, 0.0], "length": 50.0, "width": 10.0, "height": 10.0, "operation": "new_body"},
+            },
+            {
+                "command": "sim.study.create",
+                "params": {
+                    "id": study_id,
+                    "name": study_id,
+                    "bodies": [
+                        {
+                            "key": {"definition": "Body1", "occurrence_path": []},
+                            "label": "Body1",
+                            "material": dict(steel_thermal),
+                            "mesh": {"target_size_m": 0.004, "quadratic": True, "max_tets": 100000},
+                            "use_cad_material": False,
+                        },
+                        {
+                            "key": {"definition": "Body2", "occurrence_path": []},
+                            "label": "Body2",
+                            "material": dict(steel_thermal),
+                            "mesh": {"target_size_m": 0.005, "quadratic": True, "max_tets": 100000},
+                            "use_cad_material": False,
+                        },
+                    ],
+                    "ties": [{"name": "Bond", "main": tie_main, "secondary": tie_sec}],
+                    "mesh": {"target_size_m": 0.005, "quadratic": True, "max_tets": 100000},
+                    "analysis": {"kind": "thermal"},
+                    "constraints": constraints,
+                    "loads": [],
+                },
+            },
+            {"command": "sim.solve", "params": {"study_id": study_id, "wait": True}},
+        ]
+
+    hot_both = {
+        "kind": "temperature",
+        "name": "Hot",
+        "face_refs": [{"body": 0, "face": "F1:+y"}, {"body": 1, "face": "F2:-y"}],
+        "face_names": [],
+        "temperature_c": 100.0,
+    }
+    conflict_20 = {
+        "kind": "temperature",
+        "name": "Conflict20",
+        "face_refs": [{"body": 0, "face": "F1:+y"}],
+        "face_names": [],
+        "temperature_c": 20.0,
+    }
+    same_100 = {
+        "kind": "temperature",
+        "name": "HotSame",
+        "face_refs": [{"body": 0, "face": "F1:+y"}],
+        "face_names": [],
+        "temperature_c": 100.0,
+    }
+    sink_0 = {
+        "kind": "temperature",
+        "name": "Sink",
+        "face_refs": [{"body": 1, "face": "F2:+y"}],
+        "face_names": [],
+        "temperature_c": 0.0,
+    }
+
+    conflict_tokens = ("held at both", "conflict", "incompatible", "temperature", "373.15", "293.15", "100", "20")
+    conflict_outcomes: dict[str, dict[str, Any]] = {}
+
+    conflict_specs = [
+        ("conflict_secondary_06d", 1, [hot_both, conflict_20, sink_0]),
+        ("conflict_reversed_tie_06e", 0, [hot_both, conflict_20, sink_0]),
+        ("conflict_reversed_order", 1, [conflict_20, hot_both, sink_0]),
+    ]
+
+    for tag, main_body, cstrs in conflict_specs:
+        cdir = case_dir / f"scratch_{tag}"
+        cdir.mkdir(parents=True, exist_ok=True)
+        r = run_cli(
+            cli_path=cli_path,
+            solver_path=solver_path,
+            script_path=None,
+            cwd=case_dir,
+            cache_dir=cdir,
+            timeout_s=timeout_s,
+            stdin_payload=json.dumps(make_thermal_script(main_body=main_body, constraints=cstrs)),
+            json_out_name=f"{tag}.json",
+        )
+        err_txt = _cli_error_text(r)
+        heat_w = None
+        if r.ok and len(r.steps) >= 4:
+            heat_w = ((r.steps[3].get("summary") or {}).get("thermal") or {}).get("total_heat_in_w")
+            diagnostics.append(
+                f"{tag}: silently SOLVED conflicting 100 °C / 20 °C boundary conditions on tied face "
+                f"(rc=0, total_heat_in_w={heat_w!r} W); expected refusal"
+            )
+        else:
+            if not any(tok in err_txt.lower() for tok in conflict_tokens):
+                diagnostics.append(
+                    f"{tag}: failed (rc={r.returncode}) without clear conflicting-temperature diagnostic: {err_txt!r}"
+                )
+        conflict_outcomes[tag] = {"returncode": r.returncode, "ok": r.ok, "heat_w": heat_w, "error": err_txt}
+
+    # Control 1: Compatible dissimilar-mesh bond (1D conduction: Q = 50 * 2e-4 * 80 / 0.05 = 16.0 W) + warm cache
+    compat_cstrs = [
+        {
+            "kind": "temperature",
+            "name": "Hot",
+            "face_refs": [{"body": 0, "face": "F1:-x"}, {"body": 1, "face": "F2:-x"}],
+            "face_names": [],
+            "temperature_c": 100.0,
+        },
+        {
+            "kind": "temperature",
+            "name": "Cold",
+            "face_refs": [{"body": 0, "face": "F1:+x"}, {"body": 1, "face": "F2:+x"}],
+            "face_names": [],
+            "temperature_c": 20.0,
+        },
+    ]
+    compat_script = make_thermal_script(main_body=1, constraints=compat_cstrs, study_id="asm_th_compat")
+    compat_cache = case_dir / "scratch_compat"
+    compat_cache.mkdir(parents=True, exist_ok=True)
+    compat_fresh = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=compat_cache,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(compat_script),
+        json_out_name="compat_fresh.json",
+    )
+    compat_heat_w: float | None = None
+    compat_warm_hit: bool | None = None
+    if not compat_fresh.ok or len(compat_fresh.steps) < 4:
+        diagnostics.append(f"control_compatible_bond failed: {_cli_error_text(compat_fresh)}")
+    else:
+        fs = compat_fresh.steps[3]
+        fth = (fs.get("summary") or {}).get("thermal") or {}
+        compat_heat_w = fth.get("total_heat_in_w")
+        if fs.get("cached") is not False:
+            diagnostics.append(f"control_compatible_bond expected fresh solve, got cached={fs.get('cached')!r}")
+        if not isinstance(compat_heat_w, (int, float)) or not rel_close(compat_heat_w, 16.0, 0.02):
+            diagnostics.append(f"control_compatible_bond total_heat_in_w={compat_heat_w!r} W (expected ~16.0 W)")
+        if not isinstance(fth.get("min_temperature_c"), (int, float)) or abs(fth["min_temperature_c"] - 20.0) > 0.5:
+            diagnostics.append(f"control_compatible_bond min_temperature_c={fth.get('min_temperature_c')!r} (expected ~20 °C)")
+        if not isinstance(fth.get("max_temperature_c"), (int, float)) or abs(fth["max_temperature_c"] - 100.0) > 0.5:
+            diagnostics.append(f"control_compatible_bond max_temperature_c={fth.get('max_temperature_c')!r} (expected ~100 °C)")
+        if isinstance(fth.get("heat_balance_error_rel"), (int, float)) and fth["heat_balance_error_rel"] > 1e-6:
+            diagnostics.append(f"control_compatible_bond heat_balance_error_rel={fth['heat_balance_error_rel']:.3e} > 1e-6")
+
+        compat_cached = run_cli(
+            cli_path=cli_path,
+            solver_path=solver_path,
+            script_path=None,
+            cwd=case_dir,
+            cache_dir=compat_cache,
+            timeout_s=timeout_s,
+            stdin_payload=json.dumps(compat_script),
+            json_out_name="compat_cached.json",
+        )
+        if not compat_cached.ok or len(compat_cached.steps) < 4:
+            diagnostics.append(f"control_compatible_bond warm-cache replay failed: {_cli_error_text(compat_cached)}")
+        else:
+            cs = compat_cached.steps[3]
+            cth = (cs.get("summary") or {}).get("thermal") or {}
+            compat_warm_hit = cs.get("cached")
+            if compat_warm_hit is not True:
+                diagnostics.append(f"control_compatible_bond warm-cache replay expected cached=True, got {compat_warm_hit!r}")
+            if (fs.get("staleness") or {}).get("solve_hash") != (cs.get("staleness") or {}).get("solve_hash"):
+                diagnostics.append("control_compatible_bond fresh vs cached solve_hash mismatch")
+            if isinstance(compat_heat_w, (int, float)) and isinstance(cth.get("total_heat_in_w"), (int, float)):
+                if not rel_close(compat_heat_w, cth["total_heat_in_w"], 1e-9):
+                    diagnostics.append("control_compatible_bond fresh vs cached total_heat_in_w mismatch")
+
+    # Control 2: Compatible matching-temperature duplicate on tied face (100 °C + 100 °C -> 250 W)
+    match_cache = case_dir / "scratch_matching_dup"
+    match_cache.mkdir(parents=True, exist_ok=True)
+    match_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=match_cache,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(make_thermal_script(main_body=1, constraints=[hot_both, same_100, sink_0], study_id="s_match")),
+        json_out_name="matching_dup.json",
+    )
+    match_heat_w: float | None = None
+    if not match_res.ok or len(match_res.steps) < 4:
+        diagnostics.append(
+            f"control_matching_redundant_temp (both 100 °C) was wrongly refused: {_cli_error_text(match_res)}"
+        )
+    else:
+        mth = (match_res.steps[3].get("summary") or {}).get("thermal") or {}
+        match_heat_w = mth.get("total_heat_in_w")
+        if not isinstance(match_heat_w, (int, float)) or not rel_close(match_heat_w, 250.0, 0.02):
+            diagnostics.append(f"control_matching_redundant_temp total_heat_in_w={match_heat_w!r} W (expected ~250.0 W)")
+
+    passed = not diagnostics
+    summary = (
+        f"all 3 conflicting-temperature tie cases refused; compatible controls pass "
+        f"(bond={compat_heat_w:.2f} W, matching_dup={match_heat_w:.2f} W)"
+        if passed and isinstance(compat_heat_w, (int, float)) and isinstance(match_heat_w, (int, float))
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="v4_b3_thermal_tie_conflict",
+        issue_ref="v4/B3",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "conflicts": conflict_outcomes,
+            "control_compatible_heat_w": compat_heat_w,
+            "control_compatible_warm_cache_hit": compat_warm_hit,
+            "control_matching_dup_heat_w": match_heat_w,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def check_v4_a2_placement_identity(
+    cli_path: Path,
+    solver_path: Path,
+    run_dir: Path,
+    timeout_s: float,
+) -> CheckResult:
+    """v4/A2: Assembly collapse and single->multi expansion must preserve the chosen copy's material, supports and loads."""
+    t0 = time.monotonic()
+    case_dir = run_dir / "14_v4_a2_placement_identity"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics: list[str] = []
+
+    geom_copy_steps = [
+        {"command": "component.create", "params": {"name": "Part"}},
+        {
+            "command": "solid.box",
+            "params": {"length": 100.0, "width": 10.0, "height": 10.0, "corner": [0.0, 0.0, 0.0], "body_name": "Bar"},
+        },
+        {"command": "component.activate", "params": {"component": "root"}},
+        {"command": "occurrence.copy", "params": {"component": "Part", "translate": [0.0, 40.0, 0.0]}},
+    ]
+
+    al_body0 = {
+        "key": {"definition": "Bar", "occurrence_path": [2]},
+        "label": "Bar",
+        "use_cad_material": False,
+        "material": {
+            "name": "Aluminum 6061",
+            "young_pa": 70e9,
+            "poisson": 0.33,
+            "density_kg_m3": 2700.0,
+            "yield_pa": 95e6,
+        },
+        "mesh": {"target_size_m": 0.005, "quadratic": True, "max_tets": 15000},
+        "shell": {"thickness_m": 0.001, "offset": 0.5, "face_names": ["F3:+z"]},
+    }
+    ti_body1 = {
+        "key": {"definition": "Bar", "occurrence_path": [4]},
+        "label": "Bar (Part:2)",
+        "use_cad_material": False,
+        "material": {
+            "name": "Titanium Ti-6Al-4V",
+            "young_pa": 110e9,
+            "poisson": 0.34,
+            "density_kg_m3": 4430.0,
+            "yield_pa": 880e6,
+        },
+        "mesh": {"target_size_m": 0.008, "quadratic": True, "max_tets": 15000},
+    }
+
+    two_body_create = {
+        "command": "sim.study.create",
+        "params": {
+            "id": "asm",
+            "name": "asm",
+            "bodies": [al_body0, ti_body1],
+            "constraints": [
+                {"kind": "fixed", "name": "Clamp0", "face_refs": [{"body": 0, "face": "F3:-x"}]},
+                {"kind": "fixed", "name": "Clamp1", "face_refs": [{"body": 1, "face": "F3:-x"}]},
+            ],
+            "loads": [
+                {"kind": "pressure", "name": "Load0", "pressure_pa": 1000.0, "face_refs": [{"body": 0, "face": "F3:+z"}]},
+                {"kind": "pressure", "name": "Load1", "pressure_pa": 5000.0, "face_refs": [{"body": 1, "face": "F3:+z"}]},
+            ],
+        },
+    }
+
+    # --- Direction 1a: Two-step retain-then-collapse control ---
+    ctrl_cache = case_dir / "scratch_ctrl"
+    ctrl_cache.mkdir(parents=True, exist_ok=True)
+    ctrl_script = geom_copy_steps + [
+        two_body_create,
+        {"command": "sim.study.update", "params": {"id": "asm", "bodies": [ti_body1]}},
+        {"command": "sim.study.update", "params": {"id": "asm", "bodies": []}},
+        {"command": "sim.solve", "params": {"study_id": "asm", "wait": True}},
+    ]
+    ctrl_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=ctrl_cache,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(ctrl_script),
+        json_out_name="ctrl_result.json",
+    )
+    if not ctrl_res.ok or len(ctrl_res.steps) < 8:
+        msg = f"retain_selected control failed (rc={ctrl_res.returncode}, err={_cli_error_text(ctrl_res)})"
+        return CheckResult("v4_a2_placement_identity", "v4/A2", False, msg, [msg], elapsed_s=time.monotonic() - t0)
+
+    ctrl_solve = ctrl_res.steps[7]
+    ctrl_sum = ctrl_solve.get("summary") or {}
+    ctrl_disp = ctrl_sum.get("max_displacement_m")
+    ctrl_vm = ctrl_sum.get("max_von_mises_pa")
+    ctrl_fz = (ctrl_sum.get("applied_force_n") or [0.0, 0.0, 0.0])[2]
+    ctrl_geom_hash = (ctrl_solve.get("staleness") or {}).get("geometry_hash")
+
+    if ctrl_solve.get("body") != "Bar (Part:2)":
+        diagnostics.append(f"retain_selected control body={ctrl_solve.get('body')!r}, expected 'Bar (Part:2)'")
+    if not rel_close(float(ctrl_fz), -5.0, 0.02):
+        diagnostics.append(f"retain_selected control applied Fz={ctrl_fz!r} N, expected -5.0 N")
+    if not isinstance(ctrl_disp, (int, float)) or ctrl_disp >= 2e-5:
+        diagnostics.append(f"retain_selected control max_displacement_m={ctrl_disp!r} m (expected ~6.77e-6 m solid Titanium)")
+
+    # --- Direction 1b: Combined update `body: "Bar (Part:2)", bodies: []` ---
+    direct_cache = case_dir / "scratch_direct"
+    direct_cache.mkdir(parents=True, exist_ok=True)
+    direct_script = geom_copy_steps + [
+        two_body_create,
+        {"command": "sim.study.update", "params": {"id": "asm", "body": "Bar (Part:2)", "bodies": []}},
+        {"command": "sim.solve", "params": {"study_id": "asm", "wait": True}},
+        {"command": "sim.report.html", "params": {"study_id": "asm", "out_path": "./scratch_direct/direct.html", "wait": True}},
+    ]
+    direct_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=direct_cache,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(direct_script),
+        json_out_name="direct_result.json",
+    )
+
+    direct_mode = "unknown"
+    direct_disp: float | None = None
+    direct_fz: float | None = None
+    direct_warm_hit: bool | None = None
+
+    if not direct_res.ok and len(direct_res.steps) == 5 and (direct_res.error or {}).get("command") == "sim.study.update":
+        # Acceptable Path B: explicitly refuse contradictory `body` + `bodies: []` update
+        direct_mode = "refused_contradictory_update"
+        err_msg = _cli_error_text(direct_res).lower()
+        if not any(tok in err_msg for tok in ("body", "bodies", "collapse", "conflict", "ambiguous", "contradict", "cannot", "both")):
+            diagnostics.append(
+                f"direct combined collapse refused, but error lacks clear explanation: {_cli_error_text(direct_res)!r}"
+            )
+    elif direct_res.ok and len(direct_res.steps) >= 8:
+        # Acceptable Path A: preserve chosen copy `Bar (Part:2)` with its own Titanium solid, Clamp1, Load1
+        direct_mode = "preserved_selected_body"
+        upd_study = direct_res.steps[5].get("study") or {}
+        d_solve = direct_res.steps[6]
+        d_html = direct_res.steps[7]
+        d_sum = d_solve.get("summary") or {}
+        direct_disp = d_sum.get("max_displacement_m")
+        direct_vm = d_sum.get("max_von_mises_pa")
+        direct_fz = float((d_sum.get("applied_force_n") or [0.0, 0.0, 0.0])[2])
+        d_geom_hash = (d_solve.get("staleness") or {}).get("geometry_hash")
+
+        if upd_study.get("body") != "Bar (Part:2)":
+            diagnostics.append(f"direct collapse study.body={upd_study.get('body')!r}, expected 'Bar (Part:2)'")
+        if upd_study.get("shell") is not None:
+            diagnostics.append(
+                f"direct collapse carried Bar's shell idealization onto solid 'Bar (Part:2)': shell={upd_study.get('shell')!r}"
+            )
+        upd_young = (upd_study.get("material") or {}).get("young_pa")
+        if not isinstance(upd_young, (int, float)) or not rel_close(upd_young, 110e9, 1e-3):
+            diagnostics.append(
+                f"direct collapse kept wrong material (young_pa={upd_young!r}, name={(upd_study.get('material') or {}).get('name')!r}); "
+                f"expected Titanium (110 GPa)"
+            )
+        upd_load_names = [l.get("name") for l in (upd_study.get("loads") or [])]
+        upd_cstr_names = [c.get("name") for c in (upd_study.get("constraints") or [])]
+        if "Load1" not in upd_load_names or "Load0" in upd_load_names:
+            diagnostics.append(f"direct collapse kept wrong loads: {upd_load_names!r} (expected ['Load1'])")
+        if "Clamp1" not in upd_cstr_names or "Clamp0" in upd_cstr_names:
+            diagnostics.append(f"direct collapse kept wrong constraints: {upd_cstr_names!r} (expected ['Clamp1'])")
+
+        if d_geom_hash != ctrl_geom_hash:
+            diagnostics.append(f"direct collapse geometry_hash ({d_geom_hash!r}) != control ({ctrl_geom_hash!r})")
+        if not rel_close(direct_fz, float(ctrl_fz), 0.02):
+            diagnostics.append(
+                f"direct collapse applied Fz={direct_fz:.3f} N != retain_selected control {float(ctrl_fz):.3f} N "
+                f"(carried Bar's Load0 instead of Bar (Part:2)'s Load1!)"
+            )
+        if isinstance(direct_disp, (int, float)) and isinstance(ctrl_disp, (int, float)) and not rel_close(direct_disp, ctrl_disp, 0.02):
+            diagnostics.append(
+                f"direct collapse max_displacement_m={direct_disp*1e3:.4f} mm != retain_selected control {ctrl_disp*1e3:.4f} mm"
+            )
+        if isinstance(direct_vm, (int, float)) and isinstance(ctrl_vm, (int, float)) and not rel_close(direct_vm, ctrl_vm, 0.02):
+            diagnostics.append(
+                f"direct collapse max_von_mises_pa={direct_vm/1e6:.3f} MPa != retain_selected control {ctrl_vm/1e6:.3f} MPa"
+            )
+
+        # HTML report truthfulness for direct collapse
+        d_html_path = Path(d_html.get("path", str(direct_cache / "direct.html")))
+        if not d_html_path.is_absolute():
+            d_html_path = (case_dir / d_html_path).resolve()
+        d_parser, d_html_err = _parse_html_report(d_html_path)
+        if d_html_err or d_parser is None:
+            diagnostics.append(d_html_err or "Failed to parse direct.html")
+        else:
+            d_html_text = d_html_path.read_text(encoding="utf-8", errors="replace").lower()
+            if "titanium" not in d_html_text or "aluminum" in d_html_text:
+                diagnostics.append("direct.html does not truthfully report Titanium (or leaks Aluminum)")
+            af_cell = _html_results_row(d_parser, "applied force")
+            if af_cell is not None:
+                nums = re.findall(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", af_cell)
+                if len(nums) < 3 or not rel_close(float(nums[2]), -5.0, 0.02):
+                    diagnostics.append(f"direct.html Applied force cell is {af_cell!r}, expected Fz ~ -5 N")
+
+        # Warm-cache parity on direct collapse
+        d_cached = run_cli(
+            cli_path=cli_path,
+            solver_path=solver_path,
+            script_path=None,
+            cwd=case_dir,
+            cache_dir=direct_cache,
+            timeout_s=timeout_s,
+            stdin_payload=json.dumps(direct_script[:7]),
+            json_out_name="direct_cached.json",
+        )
+        if not d_cached.ok or len(d_cached.steps) < 7:
+            diagnostics.append(f"direct collapse warm-cache replay failed: {_cli_error_text(d_cached)}")
+        else:
+            dc_step = d_cached.steps[6]
+            direct_warm_hit = dc_step.get("cached")
+            if direct_warm_hit is not True:
+                diagnostics.append(f"direct collapse warm-cache replay expected cached=True, got {direct_warm_hit!r}")
+            if (dc_step.get("staleness") or {}).get("solve_hash") != (d_solve.get("staleness") or {}).get("solve_hash"):
+                diagnostics.append("direct collapse fresh vs cached solve_hash mismatch")
+    else:
+        diagnostics.append(
+            f"direct combined collapse ended unexpectedly (rc={direct_res.returncode}, steps={len(direct_res.steps)}, "
+            f"err={_cli_error_text(direct_res)})"
+        )
+
+    # --- Direction 2: Single (`Bar (Part:2)`) -> prepend `Bar` ahead of it -> retain `Bar (Part:2)` & collapse ---
+    expand_cache = case_dir / "scratch_expand"
+    expand_cache.mkdir(parents=True, exist_ok=True)
+    ti_plain = {
+        "name": "Titanium Ti-6Al-4V",
+        "young_pa": 110e9,
+        "poisson": 0.34,
+        "density_kg_m3": 4430.0,
+        "yield_pa": 880e6,
+    }
+    al_plain = {
+        "name": "Aluminum 6061",
+        "young_pa": 70e9,
+        "poisson": 0.33,
+        "density_kg_m3": 2700.0,
+        "yield_pa": 95e6,
+    }
+    occ2_entry = {"key": {"definition": "Bar", "occurrence_path": [2]}, "label": "Bar", "use_cad_material": False, "material": al_plain}
+    occ4_entry = {"key": {"definition": "Bar", "occurrence_path": [4]}, "label": "Bar (Part:2)", "use_cad_material": False, "material": ti_plain}
+
+    expand_script = geom_copy_steps + [
+        {
+            "command": "sim.study.create",
+            "params": {
+                "id": "s2",
+                "name": "s2",
+                "body": "Bar (Part:2)",
+                "use_cad_material": False,
+                "material": ti_plain,
+                "mesh": {"target_size_m": 0.006, "quadratic": True, "max_tets": 15000},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F3:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Force", "face_names": ["F3:+x"], "force_n": [0.0, 0.0, 10.0]}],
+            },
+        },
+        {"command": "sim.solve", "params": {"study_id": "s2", "wait": True}},
+        {"command": "sim.study.update", "params": {"id": "s2", "bodies": [occ2_entry, occ4_entry]}},
+        {"command": "sim.study.update", "params": {"id": "s2", "bodies": [occ4_entry]}},
+        {"command": "sim.study.update", "params": {"id": "s2", "bodies": []}},
+        {"command": "sim.solve", "params": {"study_id": "s2", "wait": True}},
+    ]
+    expand_res = run_cli(
+        cli_path=cli_path,
+        solver_path=solver_path,
+        script_path=None,
+        cwd=case_dir,
+        cache_dir=expand_cache,
+        timeout_s=timeout_s,
+        stdin_payload=json.dumps(expand_script),
+        json_out_name="expand_result.json",
+    )
+
+    expand_mode = "unknown"
+    if len(expand_res.steps) < 6:
+        diagnostics.append(f"expand baseline solve failed (rc={expand_res.returncode}, err={_cli_error_text(expand_res)})")
+    else:
+        orig_solve = expand_res.steps[5]
+        orig_geom_hash = (orig_solve.get("staleness") or {}).get("geometry_hash")
+        orig_disp = (orig_solve.get("summary") or {}).get("max_displacement_m")
+
+        if not expand_res.ok and len(expand_res.steps) == 6 and (expand_res.error or {}).get("command") == "sim.study.update":
+            # Acceptable Path B: explicitly refuse ambiguous prepend expansion
+            expand_mode = "refused_ambiguous_expand"
+            err_msg = _cli_error_text(expand_res).lower()
+            if not any(tok in err_msg for tok in ("body", "bodies", "constraint", "load", "remap", "placement", "ambiguous")):
+                diagnostics.append(
+                    f"expand_prepend refused, but error lacks clear explanation: {_cli_error_text(expand_res)!r}"
+                )
+        elif len(expand_res.steps) >= 7:
+            expand_mode = "preserved_placement_across_expand"
+            exp_study = expand_res.steps[6].get("study") or {}
+            for kind_lbl, items in (("constraint", exp_study.get("constraints") or []), ("load", exp_study.get("loads") or [])):
+                if not items:
+                    diagnostics.append(f"expand_prepend lost {kind_lbl}s after prepending Bar ahead of Bar (Part:2)")
+                for it in items:
+                    frefs = it.get("face_refs") or []
+                    fnames = it.get("face_names") or []
+                    # Body-qualified references take precedence. The flat field may
+                    # also mirror their face names for single-body readers.
+                    face = "F3:-x" if kind_lbl == "constraint" else "F3:+x"
+                    if frefs != [{"body": 1, "face": face}] or fnames not in ([], [face]):
+                        diagnostics.append(
+                            f"expand_prepend moved/left {kind_lbl} {it.get('name')!r} off body 1 (Bar (Part:2)): "
+                            f"face_refs={frefs!r}, face_names={fnames!r}"
+                        )
+            if not expand_res.ok or len(expand_res.steps) < 10:
+                diagnostics.append(
+                    f"expand_prepend round-trip retain/collapse/solve failed (rc={expand_res.returncode}, "
+                    f"steps={len(expand_res.steps)}, err={_cli_error_text(expand_res)})"
+                )
+            else:
+                after_solve = expand_res.steps[9]
+                after_sum = after_solve.get("summary") or {}
+                after_geom_hash = (after_solve.get("staleness") or {}).get("geometry_hash")
+                after_disp = after_sum.get("max_displacement_m")
+                after_fz = float((after_sum.get("applied_force_n") or [0.0, 0.0, 0.0])[2])
+                if after_solve.get("body") != "Bar (Part:2)":
+                    diagnostics.append(f"expand_prepend round-trip body={after_solve.get('body')!r}, expected 'Bar (Part:2)'")
+                if after_geom_hash != orig_geom_hash:
+                    diagnostics.append(
+                        f"expand_prepend round-trip moved to different placement geometry_hash: {orig_geom_hash!r} -> {after_geom_hash!r}"
+                    )
+                if not rel_close(after_fz, 10.0, 0.02):
+                    diagnostics.append(f"expand_prepend round-trip applied Fz={after_fz:.3f} N (expected 10.0 N)")
+                if isinstance(orig_disp, (int, float)) and isinstance(after_disp, (int, float)) and not rel_close(after_disp, orig_disp, 0.02):
+                    diagnostics.append(
+                        f"expand_prepend round-trip max_displacement_m={after_disp*1e3:.4f} mm != original {orig_disp*1e3:.4f} mm"
+                    )
+
+    passed = not diagnostics
+    summary = (
+        f"placement identity preserved in both directions (collapse={direct_mode}, expand={expand_mode})"
+        if passed
+        else diagnostics[0]
+    )
+    return CheckResult(
+        name="v4_a2_placement_identity",
+        issue_ref="v4/A2",
+        passed=passed,
+        summary=summary,
+        diagnostics=diagnostics,
+        details={
+            "control_disp_m": ctrl_disp,
+            "control_fz_n": ctrl_fz,
+            "direct_mode": direct_mode,
+            "direct_disp_m": direct_disp,
+            "direct_fz_n": direct_fz,
+            "direct_warm_cache_hit": direct_warm_hit,
+            "expand_mode": expand_mode,
+        },
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
 def build_arg_parser(repo_root: Path) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Repeatable local verification harness for SolidCraft FEA review fixes."
@@ -1795,7 +3449,8 @@ def build_arg_parser(repo_root: Path) -> argparse.ArgumentParser:
         default=None,
         help=(
             "Comma-separated subset of suites to run: "
-            "ping,assembly,probes,missing_yield,modal,vibration,volume_damaged,volume_substituted,same_name_exports"
+            "ping,assembly,probes,missing_yield,modal,vibration,volume_damaged,volume_substituted,same_name_exports,"
+            "drop_staggered,material_inheritance,shell_opposite_skin,thermal_tie_conflict,placement_identity"
         ),
     )
     p.add_argument(
@@ -1849,6 +3504,11 @@ def main(argv: list[str] | None = None) -> int:
         "volume_damaged",
         "volume_substituted",
         "same_name_exports",
+        "drop_staggered",
+        "material_inheritance",
+        "shell_opposite_skin",
+        "thermal_tie_conflict",
+        "placement_identity",
     ]
     if args.only:
         selected = [s.strip() for s in args.only.split(",") if s.strip()]
@@ -1917,6 +3577,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         if "same_name_exports" in selected:
             results.append(check_same_name_default_exports_e2(cli_path, solver_path, run_dir, args.timeout))
+        if "drop_staggered" in selected:
+            results.append(check_v4_b1_drop_staggered(cli_path, solver_path, run_dir, args.timeout))
+        if "material_inheritance" in selected:
+            results.append(check_v4_a1_material_inheritance(cli_path, solver_path, run_dir, args.timeout))
+        if "shell_opposite_skin" in selected:
+            results.append(check_v4_b2_shell_opposite_skin(cli_path, solver_path, run_dir, args.timeout))
+        if "thermal_tie_conflict" in selected:
+            results.append(check_v4_b3_thermal_tie_conflict(cli_path, solver_path, run_dir, args.timeout))
+        if "placement_identity" in selected:
+            results.append(check_v4_a2_placement_identity(cli_path, solver_path, run_dir, args.timeout))
 
         # Verify evidence immutability after all runs
         evidence_after = snapshot_directory(evidence_dir)

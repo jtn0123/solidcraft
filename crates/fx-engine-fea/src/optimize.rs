@@ -70,29 +70,35 @@ pub struct Merit {
     pub violation: f64,
     /// The objective metric, if known.
     pub objective: Option<f64>,
+    /// Every limit held only under provisional assumptions (fallback material, inferred faces,
+    /// unsettled airflow, or a decoupled fixed-thickness shell).
+    pub provisional: bool,
 }
 
 impl Merit {
     /// The merit of a scored point.
     #[must_use]
     pub fn of(point: &OptimizePoint) -> Self {
-        Self { feasible: point.feasible, violation: point.penalty, objective: point.objective_value }
+        Self { feasible: point.feasible, violation: point.penalty, objective: point.objective_value, provisional: point.provisional_feasibility }
     }
 
-    /// Whether this evaluation rebuilt and solved with a usable objective metric (not a failed
-    /// rebuild/solve or missing objective).
+    /// Whether this evaluation rebuilt and solved with a usable finite objective metric (not a
+    /// failed rebuild/solve or missing objective).
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.objective.is_some() && self.violation < FAILED_PENALTY
+        self.objective.is_some_and(f64::is_finite) && self.violation < FAILED_PENALTY
     }
 }
 
 /// `true` when `a` ranks strictly better than `b`: feasible beats infeasible; among feasible
-/// designs the better objective wins (lower, or higher when `maximize`); among infeasible ones
-/// the smaller violation wins, then the better objective.
+/// designs with valid objectives, verified passes beat provisional passes, then the better
+/// objective wins (lower, or higher when `maximize`); among infeasible ones the smaller
+/// violation wins, then the better objective.
 #[must_use]
 pub fn ranks_better(a: &Merit, b: &Merit, maximize: bool) -> bool {
-    let objective_better = || match (a.objective, b.objective) {
+    let a_obj = a.objective.filter(|v| v.is_finite());
+    let b_obj = b.objective.filter(|v| v.is_finite());
+    let objective_better = || match (a_obj, b_obj) {
         (Some(x), Some(y)) => {
             if maximize {
                 x > y
@@ -106,7 +112,15 @@ pub fn ranks_better(a: &Merit, b: &Merit, maximize: bool) -> bool {
     match (a.feasible, b.feasible) {
         (true, false) => true,
         (false, true) => false,
-        (true, true) => objective_better(),
+        (true, true) => match (a_obj.is_some(), b_obj.is_some()) {
+            (true, false) => true,
+            (false, true) | (false, false) => false,
+            (true, true) => match (a.provisional, b.provisional) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => objective_better(),
+            },
+        },
         (false, false) => a.violation < b.violation || (!(a.violation > b.violation) && objective_better()),
     }
 }
@@ -168,17 +182,36 @@ pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, cons
     point.feasible = violation <= 0.0;
 }
 
-/// Index of the best of `points`, if any.
+/// Index of the best valid design in `points` (one that rebuilt and solved with a finite
+/// objective), if any.
 #[must_use]
 pub fn best_index(points: &[OptimizePoint], maximize: bool) -> Option<usize> {
     let mut best: Option<(usize, Merit)> = None;
     for (i, p) in points.iter().enumerate() {
+        if p.error.is_some() {
+            continue;
+        }
         let m = Merit::of(p);
+        if !m.is_valid() {
+            continue;
+        }
         if best.as_ref().is_none_or(|(_, b)| ranks_better(&m, b, maximize)) {
             best = Some((i, m));
         }
     }
     best.map(|(i, _)| i)
+}
+
+/// The winning design of `report` when it qualifies as a verified, feasible optimum: no error,
+/// every limit met (`feasible`), a finite objective value, and not provisional (neither fallback
+/// material, inferred faces, unsettled airflow, nor a decoupled fixed-thickness shell).
+#[must_use]
+pub fn qualified_winner(report: &OptimizeReport) -> Option<&OptimizePoint> {
+    if report.provisional_feasibility {
+        return None;
+    }
+    let best = report.best()?;
+    (best.error.is_none() && best.feasible && !best.provisional_feasibility && best.objective_value.is_some_and(f64::is_finite)).then_some(best)
 }
 
 /// Why a search step stopped mid-run.
@@ -644,7 +677,8 @@ fn evaluate_design(
     let solve_provisional = point.provisional_feasibility;
     score_point(&mut point, plan.objective, &plan.constraints);
     // Provisional feasibility flags a candidate that passed all constraints while relying on
-    // fallback material, inferred faces, or unsettled airflow (distinguishing it from a verified pass).
+    // fallback material, inferred faces, unsettled airflow, or a decoupled fixed-thickness shell
+    // (distinguishing it from a verified pass).
     point.provisional_feasibility = point.feasible && solve_provisional;
     Ok(point)
 }
@@ -923,21 +957,26 @@ mod tests {
 
     #[test]
     fn feasible_always_ranks_above_infeasible() {
-        let feasible_heavy = Merit { feasible: true, violation: 0.0, objective: Some(100.0) };
-        let infeasible_light = Merit { feasible: false, violation: 0.01, objective: Some(0.1) };
-        let infeasible_worse = Merit { feasible: false, violation: 0.5, objective: Some(0.01) };
-        let feasible_light = Merit { feasible: true, violation: 0.0, objective: Some(1.0) };
+        let feasible_heavy = Merit { feasible: true, violation: 0.0, objective: Some(100.0), provisional: false };
+        let provisional_light = Merit { feasible: true, violation: 0.0, objective: Some(0.5), provisional: true };
+        let infeasible_light = Merit { feasible: false, violation: 0.01, objective: Some(0.1), provisional: false };
+        let infeasible_worse = Merit { feasible: false, violation: 0.5, objective: Some(0.01), provisional: false };
+        let feasible_light = Merit { feasible: true, violation: 0.0, objective: Some(1.0), provisional: false };
+        assert!(ranks_better(&feasible_heavy, &provisional_light, false), "verified feasible beats lighter provisional feasible");
+        assert!(!ranks_better(&provisional_light, &feasible_heavy, false));
+        assert!(ranks_better(&provisional_light, &infeasible_light, false), "provisional feasible still beats infeasible");
         assert!(ranks_better(&feasible_heavy, &infeasible_light, false));
         assert!(!ranks_better(&infeasible_light, &feasible_heavy, false));
         assert!(ranks_better(&feasible_light, &feasible_heavy, false));
         assert!(ranks_better(&feasible_heavy, &feasible_light, true), "maximizing prefers the larger objective");
         assert!(ranks_better(&infeasible_light, &infeasible_worse, false), "less violation wins among infeasible designs");
         assert!(!ranks_better(&feasible_light, &feasible_light, false), "ranking is strict");
-        let tie_a = Merit { feasible: false, violation: 0.2, objective: Some(1.0) };
-        let tie_b = Merit { feasible: false, violation: 0.2, objective: Some(2.0) };
+        let tie_a = Merit { feasible: false, violation: 0.2, objective: Some(1.0), provisional: false };
+        let tie_b = Merit { feasible: false, violation: 0.2, objective: Some(2.0), provisional: false };
         assert!(ranks_better(&tie_a, &tie_b, false));
-        let unknown = Merit { feasible: true, violation: 0.0, objective: None };
+        let unknown = Merit { feasible: true, violation: 0.0, objective: None, provisional: false };
         assert!(ranks_better(&feasible_heavy, &unknown, false) && !ranks_better(&unknown, &feasible_heavy, false));
+        assert!(ranks_better(&provisional_light, &unknown, false) && !ranks_better(&unknown, &provisional_light, false));
     }
 
     #[test]
@@ -1072,7 +1111,7 @@ mod tests {
         let mut keys: Vec<Vec<i64>> = Vec::new();
         let mut evaluate = |u: &[f64]| {
             keys.push(u.iter().map(|v| (v * KEY_SCALE).round() as i64).collect());
-            Ok(Merit { feasible: true, violation: 0.0, objective: Some(1.0) })
+            Ok(Merit { feasible: true, violation: 0.0, objective: Some(1.0), provisional: false })
         };
         // A flat function: every probe ties, so the step halves to convergence.
         assert!(search(&[0.5, 0.5], 60, false, &mut evaluate).unwrap());
@@ -1084,10 +1123,17 @@ mod tests {
         let mut calls = 0;
         let mut cancelled = |_: &[f64]| {
             calls += 1;
-            if calls > 2 { Err(SolveFailure::cancelled()) } else { Ok(Merit { feasible: false, violation: 1.0, objective: None }) }
+            if calls > 2 {
+                Err(SolveFailure::cancelled())
+            } else {
+                Ok(Merit { feasible: false, violation: 1.0, objective: None, provisional: false })
+            }
         };
         assert!(search(&[0.5], 24, false, &mut cancelled).unwrap_err().is_cancelled());
-        assert!(search(&[f64::NAN, f64::INFINITY], 5, false, &mut |_| Ok(Merit { feasible: true, violation: 0.0, objective: None })).is_ok());
+        assert!(
+            search(&[f64::NAN, f64::INFINITY], 5, false, &mut |_| Ok(Merit { feasible: true, violation: 0.0, objective: None, provisional: false }))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1430,5 +1476,156 @@ mod tests {
         let report_warnings = aggregate_optimize_warnings(&plan.study, &evals, best);
         assert!(report_warnings.iter().any(|w| w.contains("Body `Bar`") && w.contains("fallback")));
         assert!(report_warnings.iter().any(|w| w.contains("fixed-thickness shell")));
+    }
+
+    #[test]
+    fn b4_and_c1_decoupled_shell_is_provisional_and_never_qualifies_as_verified_winner() {
+        // Reproduce dist/fea-v4/metrics/exp2c_shell_false_feas:
+        // Verified material (no fallback), fixed 2 mm shell (modeled mass 15.7 g, f1 = 163.9 Hz)
+        // on a thinner 0.5 mm CAD wall (CAD mass 3.925 g), min_first_freq_hz = 150 Hz.
+        let s = bar_session();
+        let vars = [OptimizeVariable { name: "width".into(), min: 0.5, max: 16.0, initial: Some(10.0) }];
+        let mut plan = plan(&s.doc, "bar", &vars, OptimizeObjective::MinimizeMass, &OptimizeConstraints::default(), Some(15)).unwrap();
+        plan.study.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+        plan.study.shell = Some(fx_fea_types::WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.002, offset: 0.5 });
+
+        let Ok(mut bodies) = crate::load_study_bodies(&s.doc.to_json(), &plan.study, crate::default_exchange_tolerance()) else {
+            panic!("the bar did not load");
+        };
+        let mut primary = bodies.remove(0);
+        primary.material.density_kg_m3 = Some(7850.0);
+        primary.material_fallback = false;
+        let mut prepared = crate::PreparedStudy {
+            primary,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "fp".into(),
+            worker_info: None,
+            body_size_m: 0.1,
+        };
+        let modal_sum: fx_fea_types::WireResultSummary = serde_json::from_value(json!({
+            "protocol_version": 4, "job_id": "j", "study_id": "bar", "node_count": 4, "element_count": 1,
+            "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 2.0e-6,
+            "cad_volume_error_rel": null, "min_scaled_jacobian": 0.5, "straightened_edges": 0,
+            "unsnapped_vertices": 0, "max_displacement_m": 0.0, "max_von_mises_pa": 0.0,
+            "min_safety_factor": null, "applied_force_n": [0.0, 0.0, 0.0], "reaction_force_n": [0.0, 0.0, 0.0],
+            "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1,
+            "warnings": [],
+            "modal": {
+                "total_mass_kg": 0.0157, "total_mass_axis_kg": [0.0157, 0.0157, 0.0157],
+                "center_of_mass_m": [0.05, 0.005, 0.01], "cumulative_mass_ratio": [0.9, 0.9, 0.9],
+                "rigid_body_mode_count": 0,
+                "modes": [{
+                    "mode_number": 1, "frequency_hz": 163.90, "eigenvalue": 1.06e6, "is_rigid_body": false,
+                    "participation": [0.0, 0.0, 0.1], "effective_mass_kg": [0.0, 0.0, 0.01],
+                    "effective_mass_ratio": [0.0, 0.0, 0.6]
+                }]
+            }
+        }))
+        .unwrap();
+        let constraints = OptimizeConstraints { min_first_freq_hz: Some(150.0), ..Default::default() };
+
+        let score_at_volume = |prep: &mut crate::PreparedStudy, iter: u32, wall_mm: f64, vol_m3: f64| {
+            prep.primary.adapted.geometry.cad_volume_m3 = Some(vol_m3);
+            let completed = crate::worker::CompletedSolve {
+                volume_field: None,
+                study_id: "bar".into(),
+                body: "Bar".into(),
+                bodies: vec!["Bar".into()],
+                cached: false,
+                staleness: prep.staleness(&plan.study),
+                inferred_face_warnings: Vec::new(),
+                summary: modal_sum.clone(),
+                surface_field: None,
+            };
+            let mut metrics = SweepPoint::new(wall_mm, format!("{wall_mm} mm"));
+            record_metrics(&mut metrics, &plan.study, prep, &completed);
+            let mut pt = OptimizePoint::new(iter, vec![wall_mm], vec![format!("{wall_mm} mm")]);
+            pt.mass_kg = metrics.mass_kg;
+            pt.modeled_mass_kg = metrics.modeled_mass_kg;
+            pt.first_freq_hz = metrics.first_freq_hz;
+            pt.warnings = metrics.warnings;
+            let solve_provisional = metrics.provisional_feasibility;
+            score_point(&mut pt, OptimizeObjective::MinimizeMass, &constraints);
+            pt.provisional_feasibility = pt.feasible && solve_provisional;
+            pt
+        };
+
+        // 1. Decoupled 0.5 mm CAD wall (3.925 g) vs 2 mm fixed shell (15.7 g): provisional!
+        let thin_decoupled = score_at_volume(&mut prepared, 0, 0.5, 5.0e-7);
+        assert!(thin_decoupled.feasible, "idealized shell met 150 Hz");
+        assert!(thin_decoupled.provisional_feasibility, "B4: decoupled CAD/shell mass must be provisional");
+        assert!(thin_decoupled.warnings.iter().any(|w| w.contains("fixed-thickness shell")));
+
+        // 2. Consistent 2.0 mm CAD wall (15.7 g == 15.7 g fixed shell): verified feasible!
+        let consistent = score_at_volume(&mut prepared, 1, 2.0, 2.0e-6);
+        assert!(consistent.feasible);
+        assert!(!consistent.provisional_feasibility, "consistent 2 mm shell must remain verified");
+        assert!(consistent.warnings.is_empty(), "{:?}", consistent.warnings);
+
+        // 3. When both are evaluated, the consistent 2 mm design beats the lighter decoupled 0.5 mm design!
+        let mixed = vec![thin_decoupled.clone(), consistent.clone()];
+        assert_eq!(best_index(&mixed, false), Some(1), "decoupled thinner shell must not displace consistent shell");
+
+        let make_report = |evals: Vec<OptimizePoint>, best: Option<usize>| {
+            let provisional_feasibility = best.and_then(|i| evals.get(i)).is_some_and(|p| p.provisional_feasibility);
+            OptimizeReport {
+                study_id: "bar".into(),
+                study_name: "Bar".into(),
+                variables: vars.to_vec(),
+                units: vec!["mm".into()],
+                objective: OptimizeObjective::MinimizeMass,
+                constraints: constraints.clone(),
+                initial_objective: evals.first().and_then(|p| p.objective_value),
+                best_objective: best.and_then(|i| evals.get(i)).and_then(|p| p.objective_value),
+                best_index: best,
+                converged: true,
+                evaluations: evals,
+                warnings: Vec::new(),
+                provisional_feasibility,
+                valid_evaluations: 1,
+                termination_reason: None,
+            }
+        };
+
+        // Only decoupled candidates -> report.provisional_feasibility == true and qualified_winner == None!
+        let decoupled_only = make_report(vec![thin_decoupled], Some(0));
+        assert!(decoupled_only.provisional_feasibility);
+        assert!(qualified_winner(&decoupled_only).is_none(), "decoupled shell must not qualify as verified winner");
+
+        // Consistent winner -> qualified_winner == Some(consistent)!
+        let consistent_report = make_report(mixed, Some(1));
+        assert!(!consistent_report.provisional_feasibility);
+        assert_eq!(qualified_winner(&consistent_report).map(|p| p.iteration), Some(1));
+
+        // 4. C1 infeasible report (e.g. exp2b_unmet_and_budget, 0 met SF >= 500): best_index picks
+        // least-violating valid candidate, while qualified_winner returns None.
+        let mut infeas_a = OptimizePoint::new(0, vec![10.0], vec!["10 mm".into()]);
+        infeas_a.mass_kg = Some(0.0785);
+        infeas_a.min_safety_factor = Some(8.2);
+        score_point(&mut infeas_a, OptimizeObjective::MinimizeMass, &OptimizeConstraints { min_safety_factor: Some(500.0), ..Default::default() });
+        let mut infeas_b = OptimizePoint::new(1, vec![11.88], vec!["11.88 mm".into()]);
+        infeas_b.mass_kg = Some(0.0933);
+        infeas_b.min_safety_factor = Some(12.16);
+        score_point(&mut infeas_b, OptimizeObjective::MinimizeMass, &OptimizeConstraints { min_safety_factor: Some(500.0), ..Default::default() });
+        let infeas_evals = vec![infeas_a, infeas_b];
+        let infeas_best = best_index(&infeas_evals, false);
+        assert_eq!(infeas_best, Some(1), "least-violating infeasible candidate is still tracked as best_index");
+        let infeas_report = make_report(infeas_evals, infeas_best);
+        assert!(qualified_winner(&infeas_report).is_none(), "infeasible best_index must never qualify");
+
+        // 5. All-failed evaluations never produce a best_index or qualified_winner.
+        let mut failed = OptimizePoint::failed(0, vec![1.0], vec!["1 mm".into()], "rebuild failed");
+        score_point(&mut failed, OptimizeObjective::MinimizeMass, &constraints);
+        assert_eq!(best_index(std::slice::from_ref(&failed), false), None);
+        let forced_failed = make_report(vec![failed], Some(0));
+        assert!(qualified_winner(&forced_failed).is_none(), "failed point with forced best_index never qualifies");
+
+        // 6. Missing / non-finite objective never qualifies.
+        let mut nan_obj = consistent;
+        nan_obj.objective_value = Some(f64::NAN);
+        assert_eq!(best_index(std::slice::from_ref(&nan_obj), false), None);
+        let forced_nan = make_report(vec![nan_obj], Some(0));
+        assert!(qualified_winner(&forced_nan).is_none(), "non-finite objective never qualifies");
     }
 }

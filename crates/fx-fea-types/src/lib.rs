@@ -3098,7 +3098,8 @@ pub struct FeaStudyBody {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// Solve with the material assigned to the CAD body (falling back to `material`, then to the
-    /// study's own material).
+    /// study's own material). Persisted explicitly as a boolean; command inputs distinguish an
+    /// omitted field from an explicit `false` via [`Self::resolve_use_cad_material`].
     #[serde(default)]
     pub use_cad_material: bool,
     /// This body's material override (`None`: the study's material).
@@ -3110,6 +3111,24 @@ pub struct FeaStudyBody {
     /// Thin-wall shell idealization of this body (Phase 5C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<WireShellSection>,
+}
+
+impl FeaStudyBody {
+    /// Resolve whether a body entry follows its CAD material when `use_cad_material` may be
+    /// omitted from command input:
+    /// - an explicit `Some(flag)` is always honoured;
+    /// - when omitted and the entry gives its own `material` override, defaults to `false`
+    ///   (matching study-level creation, where an explicit material wins over CAD material);
+    /// - otherwise inherits `inherited_use_cad_material` (the study's policy for new entries, or
+    ///   the existing entry's setting on an update that preserves it).
+    #[must_use]
+    pub const fn resolve_use_cad_material(explicit: Option<bool>, has_material_override: bool, inherited_use_cad_material: bool) -> bool {
+        match explicit {
+            Some(flag) => flag,
+            None if has_material_override => false,
+            None => inherited_use_cad_material,
+        }
+    }
 }
 
 /// Top-level payload stored under `document.metadata["com.jtn0123.fea"]`.
@@ -4512,6 +4531,13 @@ mod tests {
         // A minimal study body needs only its key.
         let body: FeaStudyBody = serde_json::from_str(r#"{"key":{"definition":"Block"}}"#).unwrap();
         assert!(body.key.occurrence_path.is_empty() && body.label.is_empty() && !body.use_cad_material && body.material.is_none());
+        // Command-level inheritance distinguishes omitted `use_cad_material` from explicit overrides.
+        assert!(FeaStudyBody::resolve_use_cad_material(None, false, true));
+        assert!(!FeaStudyBody::resolve_use_cad_material(None, false, false));
+        assert!(!FeaStudyBody::resolve_use_cad_material(None, true, true));
+        assert!(!FeaStudyBody::resolve_use_cad_material(Some(false), false, true));
+        assert!(FeaStudyBody::resolve_use_cad_material(Some(true), true, false));
+        assert!(FeaStudyBody::resolve_use_cad_material(Some(true), false, false));
 
         // Summaries carry per-body results only when the worker sent them.
         let summary: WireBodySummary = serde_json::from_str(

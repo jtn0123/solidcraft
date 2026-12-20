@@ -409,44 +409,101 @@ pub fn with_bodies(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemoval {
 /// refinements that lost faces when bodies left the study.
 #[must_use]
 pub fn with_bodies_report(study: &FeaStudy, bodies: Vec<FeaStudyBody>) -> BodyRemovalReport {
+    with_bodies_report_for(study, bodies, None, None)
+}
+
+/// [`with_bodies_report`] with explicit placement context for single-body expansion and named
+/// multi-body collapse:
+/// - when `study` is single-body (`study.bodies.is_empty()`) and `bodies` is non-empty,
+///   `single_body_key` locates where the original single body lands in `bodies` so its face-bound
+///   constraints, loads, mesh refinements, airflow ports and shell idealization follow it by key
+///   (or are dropped if that body left the study);
+/// - when `study` is multi-body and `bodies` is empty, `collapse_index` chooses which body in
+///   `study.bodies` is retained (defaulting to `0`), transferring its material, shell, mesh and
+///   items onto the collapsed single-body study.
+#[must_use]
+pub fn with_bodies_report_for(
+    study: &FeaStudy,
+    bodies: Vec<FeaStudyBody>,
+    single_body_key: Option<&FeaBodyKey>,
+    collapse_index: Option<usize>,
+) -> BodyRemovalReport {
+    let expanding_single = study.bodies.is_empty() && !bodies.is_empty();
     let collapsing = !study.bodies.is_empty() && bodies.is_empty();
+    if study.bodies.is_empty() && bodies.is_empty() {
+        return BodyRemovalReport { study: study.clone(), dropped: Vec::new(), trimmed_loads: Vec::new(), trimmed_items: Vec::new() };
+    }
+    let retain_idx = collapse_index.filter(|&i| i < study.bodies.len()).unwrap_or(0);
     // The body a collapse keeps, named before `bodies` is cleared below, so surviving faces read
     // `BarA :: F1:+x` like they do when bodies stay.
-    let collapsed_to = collapsing.then(|| study_body_label(study, 0));
-    // An empty list makes the study single-body again, on its first body.
-    let map: Vec<Option<u32>> = study
-        .bodies
-        .iter()
-        .enumerate()
-        .map(
-            |(i, b)| {
-                if bodies.is_empty() && i == 0 { Some(0) } else { bodies.iter().position(|n| n.key == b.key).and_then(|i| u32::try_from(i).ok()) }
-            },
-        )
-        .collect();
+    let collapsed_to = collapsing.then(|| study_body_label(study, retain_idx));
+    // Map each old body index to its new index (`None` when that body left the study).
+    // For single-body expansion, treat the original single body as virtual index 0.
+    let map: Vec<Option<u32>> = if expanding_single {
+        let target = match single_body_key {
+            Some(key) => bodies.iter().position(|n| n.key == *key).and_then(|i| u32::try_from(i).ok()),
+            None => {
+                let trimmed = study.body.trim();
+                let mut matches = bodies.iter().enumerate().filter(|(_, b)| {
+                    let label = if b.label.trim().is_empty() { b.key.definition.as_str() } else { b.label.trim() };
+                    label == trimmed
+                });
+                match (matches.next(), matches.next()) {
+                    (Some((idx, _)), None) => u32::try_from(idx).ok(),
+                    _ => None,
+                }
+            }
+        };
+        vec![target]
+    } else {
+        study
+            .bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if collapsing {
+                    (i == retain_idx).then_some(0)
+                } else {
+                    bodies.iter().position(|n| n.key == b.key).and_then(|idx| u32::try_from(idx).ok())
+                }
+            })
+            .collect()
+    };
     let mut next = study.clone();
+    let mut dropped = Vec::new();
     // Transfer the retained body's effective material, shell and mesh overrides onto study-level
     // fields BEFORE clearing `bodies` so collapsing a 2-body assembly or a 1-element `bodies` list
     // to single-body preserves the exact physical model.
-    if let Some(first) = collapsing.then(|| study.bodies.first()).flatten() {
-        next.use_cad_material = first.use_cad_material;
-        if let Some(material) = &first.material {
+    if let Some(retained) = collapsing.then(|| study.bodies.get(retain_idx)).flatten() {
+        next.use_cad_material = retained.use_cad_material;
+        if let Some(material) = &retained.material {
             next.material = material.clone();
         }
-        if let Some(body_mesh) = &first.mesh {
+        if let Some(body_mesh) = &retained.mesh {
             let local_sizes = std::mem::take(&mut next.mesh.local_sizes);
             next.mesh = body_mesh.clone();
             next.mesh.local_sizes = local_sizes;
         }
-        next.shell = first.shell.clone().or_else(|| next.shell.clone());
-        next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
+        next.shell = retained.shell.clone().or_else(|| next.shell.clone());
+        next.body = if retained.label.trim().is_empty() { retained.key.definition.clone() } else { retained.label.trim().to_owned() };
     }
     next.bodies = bodies;
-    if study.bodies.is_empty() || (!collapsing && map.iter().enumerate().all(|(i, m)| u32::try_from(i).ok() == *m)) {
-        return BodyRemovalReport { study: next, dropped: Vec::new(), trimmed_loads: Vec::new(), trimmed_items: Vec::new() };
+    if expanding_single && let Some(shell) = next.shell.take() {
+        if let Some(slot) = map.first().copied().flatten().and_then(|b| usize::try_from(b).ok()).and_then(|i| next.bodies.get_mut(i)) {
+            if slot.shell.is_none() {
+                slot.shell = Some(shell);
+            }
+        } else {
+            dropped.push("shell idealization".to_owned());
+        }
+    }
+    if !collapsing && !expanding_single && map.iter().enumerate().all(|(i, m)| u32::try_from(i).ok() == *m) {
+        if let Some(first) = next.bodies.first() {
+            next.body = if first.label.trim().is_empty() { first.key.definition.clone() } else { first.label.trim().to_owned() };
+        }
+        return BodyRemovalReport { study: next, dropped, trimmed_loads: Vec::new(), trimmed_items: Vec::new() };
     }
     let next_labels: Vec<String> = (0..next.bodies.len()).map(|i| study_body_label(&next, i)).collect();
-    let mut dropped = Vec::new();
     let mut trimmed_loads = Vec::new();
     let mut trimmed_items = Vec::new();
     let to = |body: u32| usize::try_from(body).ok().and_then(|i| map.get(i).copied().flatten());

@@ -210,13 +210,21 @@ pub(crate) fn push_unique_warning(warnings: &mut Vec<String>, warning: String) {
 }
 
 /// Whether a completed solve relied on provisional assumptions (fallback material, inferred face
-/// bindings, or unsettled / indicative CFD airflow) rather than fully verified inputs.
-pub(crate) fn is_provisional_solve(prepared: &PreparedStudy, completed: &CompletedSolve) -> bool {
+/// bindings, unsettled / indicative CFD airflow, or a fixed-thickness shell whose modeled mass
+/// diverges from the CAD solid mass) rather than fully verified inputs.
+pub(crate) fn is_provisional_solve(
+    study: &FeaStudy,
+    prepared: &PreparedStudy,
+    completed: &CompletedSolve,
+    cad_mass: Option<f64>,
+    modeled_mass: Option<f64>,
+) -> bool {
     let fallback_material = prepared.bodies().any(|b| b.material_fallback)
         || completed.summary.warnings.iter().any(|w| w.contains("has no CAD material") || w.contains("solved with the fallback"));
     let inferred_faces = !prepared.inferred_face_warnings.is_empty() || !completed.inferred_face_warnings.is_empty();
     let unsettled_cfd = completed.summary.cfd.as_ref().is_some_and(|c| !c.steady_converged || c.solid_temperature_indicative());
-    fallback_material || inferred_faces || unsettled_cfd
+    let decoupled_shell = shell_mass_mismatch_rel(study, cad_mass, modeled_mass).is_some();
+    fallback_material || inferred_faces || unsettled_cfd || decoupled_shell
 }
 
 /// Relative mismatch between CAD solid mass and modeled shell mass when a shell idealization is
@@ -488,7 +496,7 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         point.error = Some(why);
     }
     point.warnings = collect_point_warnings(study, prepared, completed, point.mass_kg, point.modeled_mass_kg);
-    point.provisional_feasibility = point.error.is_none() && is_provisional_solve(prepared, completed);
+    point.provisional_feasibility = point.error.is_none() && is_provisional_solve(study, prepared, completed, point.mass_kg, point.modeled_mass_kg);
 }
 
 /// Why a nonlinear static result is not comparable with results at the requested load: the
@@ -1391,7 +1399,7 @@ mod tests {
         let mut primary = bodies.remove(0);
         primary.material.density_kg_m3 = Some(7850.0);
         primary.material_fallback = false;
-        let prepared = PreparedStudy {
+        let mut prepared = PreparedStudy {
             primary,
             rest: Vec::new(),
             inferred_face_warnings: Vec::new(),
@@ -1399,13 +1407,13 @@ mod tests {
             worker_info: None,
             body_size_m: 0.1,
         };
-        let make_completed = |sum: WireResultSummary| CompletedSolve {
+        let make_completed = |prep: &PreparedStudy, st: &FeaStudy, sum: WireResultSummary| CompletedSolve {
             volume_field: None,
             study_id: "bar".into(),
             body: "Bar".into(),
             bodies: vec!["Bar".into()],
             cached: false,
-            staleness: prepared.staleness(&study),
+            staleness: prep.staleness(st),
             inferred_face_warnings: Vec::new(),
             summary: sum,
             surface_field: None,
@@ -1415,7 +1423,7 @@ mod tests {
         let mut static_sum = summary();
         static_sum.mesh_volume_m3 = 2.0e-6;
         let mut pt1 = SweepPoint::new(100.0, "100 mm");
-        record_metrics(&mut pt1, &study, &prepared, &make_completed(static_sum));
+        record_metrics(&mut pt1, &study, &prepared, &make_completed(&prepared, &study, static_sum));
         assert!((pt1.mass_kg.unwrap() - 0.0785).abs() < 1e-6, "CAD solid mass: {:?}", pt1.mass_kg);
         assert!((pt1.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6, "modeled shell mass: {:?}", pt1.modeled_mass_kg);
         assert!(
@@ -1423,7 +1431,7 @@ mod tests {
             "expected shell mass mismatch warning, got {:?}",
             pt1.warnings
         );
-        assert!(!pt1.provisional_feasibility, "shell mismatch warns without marking verified material provisional");
+        assert!(pt1.provisional_feasibility, "B4: decoupled CAD/shell mass must mark point provisional");
 
         // 2. Modal shell study: modeled_mass_kg uses summary.modal.total_mass_kg directly.
         let mut modal_study = study.clone();
@@ -1440,15 +1448,42 @@ mod tests {
         }))
         .unwrap();
         let mut pt2 = SweepPoint::new(110.0, "110 mm");
-        record_metrics(&mut pt2, &modal_study, &prepared, &make_completed(modal_sum));
+        record_metrics(&mut pt2, &modal_study, &prepared, &make_completed(&prepared, &modal_study, modal_sum.clone()));
         assert!((pt2.mass_kg.unwrap() - 0.0785).abs() < 1e-6);
         assert!((pt2.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
         assert!(pt2.warnings.iter().any(|w| w.contains("fixed-thickness shell")));
+        assert!(pt2.provisional_feasibility, "B4: decoupled modal shell must mark point provisional");
+
+        // 3. B4 thinner-CAD case (exp2c_shell_false_feas): 0.5 mm CAD wall (3.925 g) vs fixed 2 mm shell (15.7 g).
+        prepared.primary.adapted.geometry.cad_volume_m3 = Some(5.0e-7);
+        let mut thin_pt = SweepPoint::new(0.5, "0.5 mm");
+        record_metrics(&mut thin_pt, &modal_study, &prepared, &make_completed(&prepared, &modal_study, modal_sum.clone()));
+        assert!((thin_pt.mass_kg.unwrap() - 0.003925).abs() < 1e-6);
+        assert!((thin_pt.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
+        assert!(thin_pt.provisional_feasibility, "B4: thinner CAD wall solved as fixed 2 mm shell must be provisional");
+
+        // 4. Consistent-thickness shell control (2 mm CAD = 15.7 g matching 2 mm fixed shell = 15.7 g): NOT provisional.
+        prepared.primary.adapted.geometry.cad_volume_m3 = Some(2.0e-6);
+        let mut consistent_pt = SweepPoint::new(2.0, "2 mm");
+        record_metrics(&mut consistent_pt, &modal_study, &prepared, &make_completed(&prepared, &modal_study, modal_sum.clone()));
+        assert!((consistent_pt.mass_kg.unwrap() - 0.0157).abs() < 1e-6);
+        assert!((consistent_pt.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
+        assert!(!consistent_pt.provisional_feasibility, "consistent CAD/shell thickness control must not be provisional");
+        assert!(consistent_pt.warnings.is_empty(), "{:?}", consistent_pt.warnings);
+
+        // 5. Solid modal control (no shell idealization): NOT provisional even if modal mass is reported.
+        let mut solid_modal = modal_study.clone();
+        solid_modal.shell = None;
+        prepared.primary.adapted.geometry.cad_volume_m3 = Some(1.0e-5);
+        let mut solid_pt = SweepPoint::new(10.0, "10 mm");
+        record_metrics(&mut solid_pt, &solid_modal, &prepared, &make_completed(&prepared, &solid_modal, modal_sum));
+        assert!(!solid_pt.provisional_feasibility, "solid modal control must not be provisional");
 
         // Aggregating two points with different CAD masses collapses into a single summary warning.
         let mut pt3 = pt2.clone();
         pt3.mass_kg = Some(0.1256);
-        pt3.warnings = collect_point_warnings(&modal_study, &prepared, &make_completed(summary()), pt3.mass_kg, pt3.modeled_mass_kg);
+        pt3.warnings =
+            collect_point_warnings(&modal_study, &prepared, &make_completed(&prepared, &modal_study, summary()), pt3.mass_kg, pt3.modeled_mass_kg);
         let agg = aggregate_sweep_warnings(&modal_study, &[pt2, pt3]);
         assert_eq!(agg.len(), 1, "multiple differing per-point shell warnings should collapse cleanly: {agg:?}");
         assert!(agg[0].contains("fixed-thickness shell") && agg[0].contains("modeled_mass_kg"), "{agg:?}");

@@ -540,7 +540,7 @@ pub struct State {
     /// The animation was reset: the next mode result shown takes its display defaults again.
     anim_was_reset: bool,
     job: Option<FeaSolveJob>,
-    check_job: Option<FeaCheckJob>,
+    check_job: Option<CheckJobHandle>,
     /// Only the latest hidden edit needs checking when the results become visible.
     check_deferred: bool,
     converge_job: Option<FeaConvergeJob>,
@@ -2383,8 +2383,15 @@ impl State {
     fn start_check_job(&mut self, session: &Session, study: FeaStudy) {
         self.check_deferred = false;
         let doc_json = session.doc.to_json();
-        self.check_job =
-            Some(FeaCheckJob::start(doc_json, study, session.doc_revision(), session.uid, fx_engine_fea::default_exchange_tolerance(), None, None));
+        self.check_job = Some(CheckJobHandle::from_real(FeaCheckJob::start(
+            doc_json,
+            study,
+            session.doc_revision(),
+            session.uid,
+            fx_engine_fea::default_exchange_tolerance(),
+            None,
+            None,
+        )));
         if !self.is_running() {
             self.status = ResultStatus::Checking;
         }
@@ -2668,6 +2675,47 @@ pub fn set_open(st: &mut State, visible: Option<bool>) {
         }
         // Glyph visibility follows the panel.
         st.bump_revision();
+    }
+}
+
+/// Wrapper around [`FeaCheckJob`] that lets unit tests hold an in-flight background check
+/// deterministically without relying on wall-clock timing.
+struct CheckJobHandle {
+    session_uid: u64,
+    doc_revision: u64,
+    study_id: String,
+    job: Option<FeaCheckJob>,
+    #[cfg(test)]
+    held_rx: Option<std::sync::mpsc::Receiver<CheckOutcome>>,
+}
+
+impl CheckJobHandle {
+    fn from_real(job: FeaCheckJob) -> Self {
+        Self {
+            session_uid: job.session_uid,
+            doc_revision: job.doc_revision,
+            study_id: job.study_id.clone(),
+            job: Some(job),
+            #[cfg(test)]
+            held_rx: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn held(session_uid: u64, doc_revision: u64, study_id: impl Into<String>, rx: std::sync::mpsc::Receiver<CheckOutcome>) -> Self {
+        Self { session_uid, doc_revision, study_id: study_id.into(), job: None, held_rx: Some(rx) }
+    }
+
+    fn try_poll(&mut self) -> Option<CheckOutcome> {
+        #[cfg(test)]
+        if let Some(rx) = self.held_rx.as_mut() {
+            return match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(CheckOutcome::Error("FEA check thread terminated unexpectedly".into())),
+            };
+        }
+        self.job.as_mut().and_then(FeaCheckJob::try_poll)
     }
 }
 
@@ -3666,7 +3714,20 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         st.reset_animation();
         st.drag_drafts.clear();
         let active_study = find_selected_study(st, session);
-        if st.result_study_id != st.selected_study_id {
+        let result_matches_current = st.last_result.is_some()
+            && st.result_session_uid == Some(cur_uid)
+            && st.result_doc_revision == Some(cur_rev)
+            && st.result_study_id == st.selected_study_id
+            && st.last_result.as_ref().is_some_and(|r| r.surface_field.is_none() || st.cached_overlay.is_some());
+        if result_matches_current {
+            // Returning to a study whose in-memory result is already valid for this exact
+            // (session, revision) restores UpToDate immediately instead of dropping B's check
+            // and stranding the panel in Checking.
+            if st.status != ResultStatus::UpToDate {
+                st.status = ResultStatus::UpToDate;
+                st.bump_revision();
+            }
+        } else {
             st.bump_revision();
             if let Some(study) = active_study {
                 if !st.is_running() {
@@ -3675,7 +3736,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     } else {
                         st.check_deferred = true;
-                        if st.status == ResultStatus::UpToDate {
+                        if st.status == ResultStatus::UpToDate || st.status == ResultStatus::Checking {
                             st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
                         }
                     }
@@ -3686,16 +3747,22 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
         }
     }
 
-    if st.check_deferred && (st.open || st.show_overlay) && !st.is_running() {
+    if (st.check_deferred || (st.status == ResultStatus::Checking && st.check_job.is_none())) && (st.open || st.show_overlay) && !st.is_running() {
         st.check_deferred = false;
         if let Some(study) = find_selected_study(st, session) {
             st.start_check_job(session, study);
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            st.clear_results();
         }
+    } else if st.status == ResultStatus::Checking && st.check_job.is_none() && !st.is_running() {
+        st.check_deferred = true;
+        st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
+        st.bump_revision();
     }
 
     // 4. Poll background staleness / cache-hit / broken-BC check job.
-    let check_done = st.check_job.as_mut().and_then(FeaCheckJob::try_poll);
+    let check_done = st.check_job.as_mut().and_then(CheckJobHandle::try_poll);
     if st.check_job.is_some() && check_done.is_none() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -3719,6 +3786,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 }
                 CheckOutcome::BrokenBc { missing_faces } => {
                     st.cached_overlay = None;
+                    st.result_doc_revision = None;
                     st.status = ResultStatus::BrokenBc { missing_faces };
                     st.bump_revision();
                 }
@@ -3739,17 +3807,18 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                         None => vec!["Body '<unknown>' missing".to_owned()],
                     };
                     st.cached_overlay = None;
+                    st.result_doc_revision = None;
                     st.status = ResultStatus::BrokenBc { missing_faces };
                     st.bump_revision();
                 }
                 CheckOutcome::Stale { .. } => {
                     st.cached_overlay = None;
+                    st.result_doc_revision = None;
                     if st.last_result.as_ref().is_some_and(|r| r.study_id == done_check.study_id) {
                         st.status = ResultStatus::Stale { reason: "Model or study changed".into() };
                     } else {
                         st.last_result = None;
                         st.result_session_uid = None;
-                        st.result_doc_revision = None;
                         st.result_study_id = None;
                         st.status = ResultStatus::Empty;
                     }
@@ -3757,6 +3826,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 }
                 CheckOutcome::Error(message) => {
                     st.cached_overlay = None;
+                    st.result_doc_revision = None;
                     st.status = ResultStatus::Failed { message, wire_error: None };
                     st.bump_revision();
                 }
@@ -3826,6 +3896,7 @@ fn tick_jobs(st: &mut State, session: &Session, ctx: &egui::Context) {
                 st.active_progress = None;
                 if !fail.is_cancelled() {
                     st.cached_overlay = None;
+                    st.result_doc_revision = None;
                     st.status = ResultStatus::Failed { message: fail.message, wire_error: fail.wire_error.map(|e| *e) };
                     st.bump_revision();
                 }
@@ -3966,6 +4037,7 @@ fn tick_command_job(st: &mut State, cur_uid: u64, cur_rev: u64, ctx: &egui::Cont
         }
         (None, Some(message)) => {
             st.cached_overlay = None;
+            st.result_doc_revision = None;
             st.status = ResultStatus::Failed { message, wire_error: None };
             st.bump_revision();
         }
@@ -5809,6 +5881,153 @@ mod tests {
         assert!(st.last_result.is_none());
         assert!(st.cached_overlay.is_none());
         assert!(!hides_body(&st, "Bar"));
+    }
+
+    #[test]
+    fn rapid_study_a_b_a_switch_never_leaves_checking_stuck_with_held_background_job() {
+        let mut s = Session::new(solidcraft_engine::doc::Document::new("PartAB"));
+        let make_study = |id: &str, name: &str| fx_fea_types::FeaStudy {
+            fatigue: None,
+            shell: None,
+            contacts: Vec::new(),
+            bodies: Vec::new(),
+            ties: Vec::new(),
+            id: id.into(),
+            name: name.into(),
+            body: "Bar".into(),
+            material: fx_fea_types::WireMaterial {
+                hardening_modulus_pa: None,
+                specific_heat_j_kg_k: None,
+                name: "Steel".into(),
+                young_pa: 200e9,
+                poisson: 0.3,
+                density_kg_m3: None,
+                yield_pa: None,
+                conductivity_w_m_k: None,
+                thermal_expansion_1_k: None,
+                reference_temp_c: None,
+            },
+            mesh: fx_fea_types::WireMeshSettings::default(),
+            constraints: Vec::new(),
+            loads: Vec::new(),
+            limits: fx_fea_types::WireLimits::default(),
+            use_cad_material: false,
+            analysis: fx_fea_types::WireAnalysisType::Static,
+        };
+        let payload = fx_fea_types::FeaDocumentData {
+            version: fx_fea_types::STUDY_SCHEMA_VERSION,
+            studies: vec![make_study("study-a", "Study A"), make_study("study-b", "Study B")],
+        };
+        s.doc_mut()
+            .metadata
+            .set(solidcraft_engine::doc::metadata::Owner::Design, fx_fea_types::FEA_METADATA_KEY, serde_json::to_value(&payload).unwrap())
+            .unwrap();
+
+        let ctx = egui::Context::default();
+
+        // 1. Rapid A (current UpToDate) -> B (held check job in flight) -> A (same doc_revision):
+        // must drop B's check and immediately restore A to UpToDate instead of getting stuck in Checking.
+        let mut st = armed_state(&s, "study-a", "Bar");
+        assert_eq!(st.status, ResultStatus::UpToDate);
+        assert!(hides_body(&st, "Bar"));
+
+        // Hold B's background check deterministically in flight.
+        let (_tx_b, rx_b) = std::sync::mpsc::channel();
+        st.selected_study_id = Some("study-b".into());
+        st.last_seen_study_id = Some("study-b".into());
+        st.check_job = Some(CheckJobHandle::held(s.uid, s.doc_revision(), "study-b", rx_b));
+        st.status = ResultStatus::Checking;
+        tick(&mut st, &s, &ctx);
+        assert_eq!(st.status, ResultStatus::Checking);
+        assert_eq!(st.check_job.as_ref().map(|j| j.study_id.as_str()), Some("study-b"));
+        assert!(!hides_body(&st, "Bar"));
+
+        // Switch back to A before B finishes.
+        st.selected_study_id = Some("study-a".into());
+        tick(&mut st, &s, &ctx);
+        assert_eq!(st.status, ResultStatus::UpToDate, "rapid A->B->A must restore current study A instead of sticking in Checking");
+        assert!(st.check_job.is_none(), "B's held check job must be dropped");
+        assert!(st.is_overlay_valid() && hides_body(&st, "Bar"));
+
+        // 2. Rapid A (edited revision, no longer current) -> B (held check) -> A:
+        // must drop B's check and start a fresh check job for A at the new doc_revision.
+        s.doc_mut().name = "Edited PartAB".into();
+        let rev2 = s.doc_revision();
+        st.last_seen_doc_revision = Some(rev2);
+        let (_tx_b2, rx_b2) = std::sync::mpsc::channel();
+        st.selected_study_id = Some("study-b".into());
+        st.last_seen_study_id = Some("study-b".into());
+        st.check_job = Some(CheckJobHandle::held(s.uid, rev2, "study-b", rx_b2));
+        st.status = ResultStatus::Checking;
+        tick(&mut st, &s, &ctx);
+        assert_eq!(st.check_job.as_ref().map(|j| j.study_id.as_str()), Some("study-b"));
+
+        st.selected_study_id = Some("study-a".into());
+        tick(&mut st, &s, &ctx);
+        if st.status == ResultStatus::Checking {
+            let job_a = st.check_job.as_ref().expect("stale A in Checking must have an active check_job");
+            assert_eq!((job_a.study_id.as_str(), job_a.doc_revision), ("study-a", rev2));
+        } else {
+            assert!(st.check_job.is_none());
+            assert_ne!(st.status, ResultStatus::UpToDate);
+        }
+
+        // 3. Hidden rapid A (edited) -> B -> A must preserve check_deferred so re-opening checks A.
+        let mut hidden = armed_state(&s, "study-a", "Bar");
+        hidden.open = false;
+        hidden.show_overlay = false;
+        s.doc_mut().name = "Hidden Edit".into();
+        let rev3 = s.doc_revision();
+        tick(&mut hidden, &s, &ctx);
+        assert!(hidden.check_job.is_none() && hidden.check_deferred);
+        hidden.selected_study_id = Some("study-b".into());
+        tick(&mut hidden, &s, &ctx);
+        assert!(hidden.check_job.is_none() && hidden.check_deferred);
+        hidden.selected_study_id = Some("study-a".into());
+        tick(&mut hidden, &s, &ctx);
+        assert!(hidden.check_job.is_none() && hidden.check_deferred, "returning to edited A while hidden must keep check_deferred");
+        hidden.open = true;
+        tick(&mut hidden, &s, &ctx);
+        assert!(!hidden.check_deferred);
+        if hidden.status == ResultStatus::Checking {
+            let job_a_open = hidden.check_job.as_ref().expect("opening panel after hidden A->B->A must check A");
+            assert_eq!((job_a_open.study_id.as_str(), job_a_open.doc_revision), ("study-a", rev3));
+        } else {
+            assert!(hidden.check_job.is_none());
+            assert_ne!(hidden.status, ResultStatus::UpToDate);
+        }
+
+        // 4. Failed / broken study A -> B (held) -> A must never falsely restore UpToDate.
+        let mut failed = armed_state(&s, "study-a", "Bar");
+        let (tx_fail, rx_fail) = std::sync::mpsc::channel();
+        failed.check_job = Some(CheckJobHandle::held(s.uid, s.doc_revision(), "study-a", rx_fail));
+        failed.status = ResultStatus::Checking;
+        tx_fail.send(CheckOutcome::BrokenBc { missing_faces: vec!["F1:-x".into()] }).unwrap();
+        tick(&mut failed, &s, &ctx);
+        assert!(matches!(failed.status, ResultStatus::BrokenBc { .. }));
+
+        let (_tx_b3, rx_b3) = std::sync::mpsc::channel();
+        failed.selected_study_id = Some("study-b".into());
+        failed.last_seen_study_id = Some("study-b".into());
+        failed.check_job = Some(CheckJobHandle::held(s.uid, s.doc_revision(), "study-b", rx_b3));
+        failed.status = ResultStatus::Checking;
+        failed.selected_study_id = Some("study-a".into());
+        tick(&mut failed, &s, &ctx);
+        assert_ne!(failed.status, ResultStatus::UpToDate, "broken study A must not falsely restore UpToDate");
+        if failed.status == ResultStatus::Checking {
+            assert_eq!(failed.check_job.as_ref().map(|j| j.study_id.as_str()), Some("study-a"));
+        }
+
+        // 5. Orphaned Checking with no active check_job (e.g. after cancelling an interrupting solve) self-heals.
+        let mut orphaned = armed_state(&s, "study-a", "Bar");
+        orphaned.status = ResultStatus::Checking;
+        orphaned.check_job = None;
+        tick(&mut orphaned, &s, &ctx);
+        if orphaned.status == ResultStatus::Checking {
+            assert_eq!(orphaned.check_job.as_ref().map(|j| j.study_id.as_str()), Some("study-a"));
+        } else {
+            assert!(orphaned.check_job.is_none());
+        }
     }
 
     #[test]

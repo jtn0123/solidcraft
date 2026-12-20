@@ -27,6 +27,11 @@ struct Entry {
     relative: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     absolute_mm: Option<f64>,
+    /// `true` for mesh-convergence refinement levels (Coarse / Medium / Fine) or pinned solves
+    /// remembered only so explicit `solve_hash` pins recover their chord tolerance after a
+    /// restart without displacing the study's last requested base solve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refinement: bool,
 }
 
 impl Entry {
@@ -50,12 +55,7 @@ fn read_entries(path: &Path) -> Vec<Entry> {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes).ok()).unwrap_or_default()
 }
 
-/// Remember that study `study_id` solved to `solve_hash` reading its geometry with `tolerance`.
-/// Best effort: a cache folder that cannot be written only loses the hint.
-///
-/// Keyed by `(study_id, solve_hash)` so two studies sharing one cached `solve_hash`, or two
-/// designs sharing one `study_id`, keep separate associations instead of evicting one another.
-pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance) {
+fn record_inner(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance, refinement: bool) {
     let (relative, absolute_mm) = match tolerance {
         Tolerance::Relative(rel) => (Some(rel), None),
         Tolerance::Absolute(mm) => (None, Some(mm)),
@@ -67,10 +67,15 @@ pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, toleran
     let Some(path) = record_path(cache_dir) else { return };
     let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut entries = read_entries(&path);
-    entries.retain(|e| !(e.study_id == study_id && e.solve_hash == solve_hash));
-    entries.push(Entry { solve_hash: solve_hash.to_owned(), study_id: study_id.to_owned(), relative, absolute_mm });
-    let excess = entries.len().saturating_sub(MAX_ENTRIES);
-    entries.drain(..excess);
+    entries.retain(|e| !(e.study_id == study_id && e.solve_hash == solve_hash && e.refinement == refinement));
+    entries.push(Entry { solve_hash: solve_hash.to_owned(), study_id: study_id.to_owned(), relative, absolute_mm, refinement });
+    while entries.len() > MAX_ENTRIES {
+        if let Some(idx) = entries.iter().position(|e| e.refinement) {
+            entries.remove(idx);
+        } else {
+            entries.remove(0);
+        }
+    }
     let Ok(json) = serde_json::to_vec(&entries) else { return };
     let Some(dir) = path.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
@@ -83,31 +88,68 @@ pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, toleran
     }
 }
 
-/// The tolerance solve `solve_hash` was recorded with.
+/// Remember that study `study_id` solved to `solve_hash` reading its geometry with `tolerance`.
+/// Best effort: a cache folder that cannot be written only loses the hint.
+///
+/// Keyed by `(study_id, solve_hash)` so two studies sharing one cached `solve_hash`, or two
+/// designs sharing one `study_id`, keep separate associations instead of evicting one another.
+pub fn record(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance) {
+    record_inner(cache_dir, study_id, solve_hash, tolerance, false);
+}
+
+/// Remember a convergence refinement level (Coarse / Medium / Fine) or pinned solve so an
+/// explicit `solve_hash` pin recovers its tolerance after a restart without displacing the
+/// study's last requested base solve.
+pub fn record_refinement(cache_dir: Option<&str>, study_id: &str, solve_hash: &str, tolerance: Tolerance) {
+    record_inner(cache_dir, study_id, solve_hash, tolerance, true);
+}
+
+/// The tolerance solve `solve_hash` was recorded with (base solves and refinement levels alike).
 #[must_use]
 pub fn for_solve(cache_dir: Option<&str>, solve_hash: &str) -> Option<Tolerance> {
     let path = record_path(cache_dir)?;
     read_entries(&path).iter().rev().find(|e| e.solve_hash == solve_hash).and_then(Entry::tolerance)
 }
 
-/// Study `study_id`'s most recently recorded solve: its tolerance and its hash. Study ids repeat
-/// across designs, so the caller checks that the study still keys that solve.
+/// The tolerance solve `solve_hash` was recorded with, preferring an entry recorded for
+/// `study_id` before falling back to any study sharing that content-addressed `solve_hash`.
+#[must_use]
+pub fn for_solve_in_study(cache_dir: Option<&str>, study_id: &str, solve_hash: &str) -> Option<Tolerance> {
+    let path = record_path(cache_dir)?;
+    let entries = read_entries(&path);
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.study_id == study_id && e.solve_hash == solve_hash)
+        .and_then(Entry::tolerance)
+        .or_else(|| entries.iter().rev().find(|e| e.solve_hash == solve_hash).and_then(Entry::tolerance))
+}
+
+/// Study `study_id`'s most recently recorded base solve: its tolerance and its hash. Study ids
+/// repeat across designs, so the caller checks that the study still keys that solve. Refinement
+/// history ([`record_refinement`]) never displaces this selection.
 #[must_use]
 pub fn latest_for_study(cache_dir: Option<&str>, study_id: &str) -> Option<(Tolerance, String)> {
     let path = record_path(cache_dir)?;
-    read_entries(&path).iter().rev().find(|e| e.study_id == study_id).and_then(|e| Some((e.tolerance()?, e.solve_hash.clone())))
+    read_entries(&path).iter().rev().find(|e| !e.refinement && e.study_id == study_id).and_then(|e| Some((e.tolerance()?, e.solve_hash.clone())))
 }
 
-/// Every remembered `(tolerance, solve_hash)` recorded for `study_id`, most recent first. Study
-/// ids repeat across designs and tolerances, so callers try candidates in order until one matches
-/// a cached result.
+/// Every remembered base `(tolerance, solve_hash)` recorded for `study_id`, most recent first.
+/// Study ids repeat across designs and tolerances, so callers try candidates in order until one
+/// matches a cached result. Refinement history ([`record_refinement`]) is kept separate.
 #[must_use]
 pub fn for_study(cache_dir: Option<&str>, study_id: &str) -> Vec<(Tolerance, String)> {
     let Some(path) = record_path(cache_dir) else { return Vec::new() };
-    read_entries(&path).iter().rev().filter(|e| e.study_id == study_id).filter_map(|e| Some((e.tolerance()?, e.solve_hash.clone()))).collect()
+    read_entries(&path)
+        .iter()
+        .rev()
+        .filter(|e| !e.refinement && e.study_id == study_id)
+        .filter_map(|e| Some((e.tolerance()?, e.solve_hash.clone())))
+        .collect()
 }
 
-/// Up to `limit` distinct valid tolerances recorded anywhere in this cache, most recent first.
+/// Up to `limit` distinct valid tolerances recorded for base solves anywhere in this cache, most
+/// recent first.
 #[must_use]
 pub fn distinct_tolerances(cache_dir: Option<&str>, limit: usize) -> Vec<Tolerance> {
     if limit == 0 {
@@ -116,7 +158,7 @@ pub fn distinct_tolerances(cache_dir: Option<&str>, limit: usize) -> Vec<Toleran
     let Some(path) = record_path(cache_dir) else { return Vec::new() };
     let mut seen: Vec<(u8, u64)> = Vec::new();
     let mut out = Vec::new();
-    for entry in read_entries(&path).iter().rev() {
+    for entry in read_entries(&path).iter().rev().filter(|e| !e.refinement) {
         let Some(tol) = entry.tolerance() else { continue };
         let key = match tol {
             Tolerance::Relative(rel) => (0, rel.to_bits()),
@@ -214,6 +256,44 @@ mod tests {
         );
         assert_eq!(distinct_tolerances(cd, 8), vec![Tolerance::Relative(0.02), Tolerance::Relative(0.002), Tolerance::Relative(0.01)]);
         assert_eq!(distinct_tolerances(cd, 2), vec![Tolerance::Relative(0.02), Tolerance::Relative(0.002)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e1_refinement_history_stays_separate_from_base_solves_and_supports_coarse_fine_pins() {
+        let root = temp_root("e1-refinement");
+        let cd = root.to_string_lossy().into_owned();
+        let cd = Some(cd.as_str());
+
+        // Base solve of `shaft` at relative 0.01.
+        record(cd, "shaft", "base_01", Tolerance::Relative(0.01));
+        // Convergence study at 0.002 records Coarse, Medium and Fine as refinement history.
+        record_refinement(cd, "shaft", "coarse_002", Tolerance::Relative(0.002));
+        record_refinement(cd, "shaft", "med_002", Tolerance::Relative(0.002));
+        record_refinement(cd, "shaft", "fine_002", Tolerance::Relative(0.002));
+        // Even recording a refinement entry with the same hash as the base solve keeps the base entry intact.
+        record_refinement(cd, "shaft", "base_01", Tolerance::Relative(0.01));
+        record_refinement(cd, "shaft", "coarse_01", Tolerance::Relative(0.01));
+        record_refinement(cd, "shaft", "fine_01", Tolerance::Relative(0.01));
+
+        // Base study selection still returns ONLY the base solve at 0.01.
+        assert_eq!(latest_for_study(cd, "shaft"), Some((Tolerance::Relative(0.01), "base_01".to_owned())));
+        assert_eq!(for_study(cd, "shaft"), vec![(Tolerance::Relative(0.01), "base_01".to_owned())]);
+        assert_eq!(distinct_tolerances(cd, 8), vec![Tolerance::Relative(0.01)]);
+
+        // Explicit pins recover every Coarse / Medium / Fine level at its exact tolerance.
+        assert_eq!(for_solve_in_study(cd, "shaft", "coarse_002"), Some(Tolerance::Relative(0.002)));
+        assert_eq!(for_solve_in_study(cd, "shaft", "med_002"), Some(Tolerance::Relative(0.002)));
+        assert_eq!(for_solve_in_study(cd, "shaft", "fine_002"), Some(Tolerance::Relative(0.002)));
+        assert_eq!(for_solve_in_study(cd, "shaft", "coarse_01"), Some(Tolerance::Relative(0.01)));
+        assert_eq!(for_solve_in_study(cd, "shaft", "fine_01"), Some(Tolerance::Relative(0.01)));
+        assert_eq!(for_solve(cd, "coarse_01"), Some(Tolerance::Relative(0.01)));
+
+        // Heavy refinement history evicts older refinement entries before base solves.
+        for i in 0..(MAX_ENTRIES + 16) {
+            record_refinement(cd, "shaft", &format!("ref_{i}"), Tolerance::Relative(0.002));
+        }
+        assert_eq!(latest_for_study(cd, "shaft"), Some((Tolerance::Relative(0.01), "base_01".to_owned())));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6,8 +6,12 @@
 //! assignment, or a material with no isotropic elastic data (wood, the plain "Default"), has
 //! none: the study's own `material` is used instead.
 
-use fx_fea_exchange::{AdaptedBody, isotropic_conductivity, isotropic_expansion, usable_specific_heat};
-use fx_fea_types::{FeaStudy, WireMaterial};
+use fx_fea_exchange::{
+    AdaptedBody, directional_conductivity, directional_expansion, extract_directional_thermal, isotropic_conductivity, isotropic_expansion,
+    usable_specific_heat,
+};
+pub use fx_fea_exchange::{AveragedDirectionalProperty, DirectionalThermalSummary};
+use fx_fea_types::{FeaStudy, WireAnalysisType, WireMaterial};
 use solidcraft_doc::physical_material::{Elasticity, PropertyData};
 use solidcraft_doc::{Document, ModelState};
 use solidcraft_engine::Session;
@@ -166,6 +170,147 @@ pub fn snapshot_cad_material(snapshot: &Snapshot, adapted: &AdaptedBody) -> Opti
         let density = snapshot.materials.iter().find(|m| m.name == *name).and_then(|m| m.density_kg_m3);
         builtin_elastic_material(&name.0, density)
     })
+}
+
+/// Directional (unequal-axis) thermal properties on `body`'s CAD material card in `doc` (straight
+/// from the design, no evaluation), when that card supplies usable isotropic elastic data.
+#[must_use]
+pub fn cad_directional_thermal(doc: &Document, body: &str) -> DirectionalThermalSummary {
+    assigned_directional_thermal(doc, doc.resolved_body_material(body))
+}
+
+/// Directional (unequal-axis) thermal properties of world body `world` in `doc` evaluated to
+/// `model`, resolved through its definition name as [`cad_material_info_world`] does.
+#[must_use]
+pub fn cad_directional_thermal_world(doc: &Document, model: &ModelState, world: &str) -> DirectionalThermalSummary {
+    let definition = crate::assembly::list_live_bodies(doc, model).into_iter().find(|e| e.world_name == world).map(|e| e.key.definition);
+    let assigned = definition.as_deref().and_then(|d| doc.resolved_body_material(d)).or_else(|| doc.resolved_body_material(world));
+    assigned_directional_thermal(doc, assigned)
+}
+
+fn assigned_directional_thermal(doc: &Document, assigned: Option<&str>) -> DirectionalThermalSummary {
+    let Some(name) = assigned.and_then(|m| doc.material_name(m)) else {
+        return DirectionalThermalSummary::default();
+    };
+    let Some(card) = doc.user_material(&name).and_then(|m| m.physical_card.as_ref()) else {
+        return DirectionalThermalSummary::default();
+    };
+    let mut has_isotropic_elastic = false;
+    let mut seen_conductivity = false;
+    let mut seen_expansion = false;
+    let mut out = DirectionalThermalSummary::default();
+    for prop in &card.card().properties {
+        match &prop.data {
+            PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa, poisson_ratio } }
+                if young_modulus_pa.is_finite()
+                    && *young_modulus_pa > 0.0
+                    && poisson_ratio.is_finite()
+                    && *poisson_ratio > -1.0
+                    && *poisson_ratio < 0.5 =>
+            {
+                has_isotropic_elastic = true;
+            }
+            PropertyData::ThermalConductivity { w_m_k, .. } if !seen_conductivity && isotropic_conductivity(w_m_k).is_some() => {
+                seen_conductivity = true;
+                out.conductivity_w_m_k = directional_conductivity(w_m_k);
+            }
+            PropertyData::ThermalExpansion { per_k, .. } if !seen_expansion && isotropic_expansion(per_k).is_some() => {
+                seen_expansion = true;
+                out.expansion_1_k = directional_expansion(per_k);
+            }
+            _ => {}
+        }
+    }
+    if has_isotropic_elastic { out } else { DirectionalThermalSummary::default() }
+}
+
+/// Directional (unequal-axis) thermal properties on an adapted snapshot body's CAD material card,
+/// when that body's solved material comes from its card rather than a built-in library preset.
+#[must_use]
+pub fn snapshot_directional_thermal(snapshot: &Snapshot, adapted: &AdaptedBody) -> DirectionalThermalSummary {
+    if adapted.snapshot_material.is_none() {
+        return DirectionalThermalSummary::default();
+    }
+    let Some(body) = snapshot.bodies.iter().find(|b| b.name.0 == adapted.body_name) else {
+        return DirectionalThermalSummary::default();
+    };
+    let Some(name) = body.material.as_ref() else {
+        return DirectionalThermalSummary::default();
+    };
+    let Some(mat) = snapshot.materials.iter().find(|m| m.name == *name) else {
+        return DirectionalThermalSummary::default();
+    };
+    extract_directional_thermal(mat)
+}
+
+fn fmt_thermal_scalar(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    let abs = v.abs();
+    if abs == 0.0 {
+        "0".to_owned()
+    } else if (1e-3..1e6).contains(&abs) {
+        let s = format!("{v:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        format!("{v:.4e}")
+    }
+}
+
+fn fmt_thermal_axes(axes: [f64; 3]) -> String {
+    format!("[{}, {}, {}]", fmt_thermal_scalar(axes[0]), fmt_thermal_scalar(axes[1]), fmt_thermal_scalar(axes[2]))
+}
+
+/// Disclosure warning when a CAD material card's directional thermal conductivity was collapsed
+/// to an isotropic scalar average.
+#[must_use]
+pub fn directional_conductivity_warning(body: &str, material_name: &str, prop: AveragedDirectionalProperty) -> String {
+    format!(
+        "Body `{body}` uses CAD material `{material_name}` with directional thermal conductivity {} W/(m·K), \
+         averaged to isotropic {} W/(m·K): the solver assumes isotropic heat conduction (set an explicit scalar material override to acknowledge or adjust)",
+        fmt_thermal_axes(prop.source_axes),
+        fmt_thermal_scalar(prop.average)
+    )
+}
+
+/// Disclosure warning when a CAD material card's directional thermal expansion coefficient was
+/// collapsed to an isotropic scalar average.
+#[must_use]
+pub fn directional_expansion_warning(body: &str, material_name: &str, prop: AveragedDirectionalProperty) -> String {
+    format!(
+        "Body `{body}` uses CAD material `{material_name}` with directional thermal expansion {} 1/K, \
+         averaged to isotropic {} 1/K: the solver assumes isotropic thermal expansion (set an explicit scalar material override to acknowledge or adjust)",
+        fmt_thermal_axes(prop.source_axes),
+        fmt_thermal_scalar(prop.average)
+    )
+}
+
+/// Disclosure warnings for directional thermal properties that affect `analysis` on `body`.
+///
+/// Thermal, transient-thermal, thermal-stress and conjugate-heat-transfer CFD studies disclose
+/// averaged directional conductivity; thermal-stress studies also disclose averaged directional
+/// thermal expansion. Non-thermal analyses emit no warning.
+#[must_use]
+pub fn directional_thermal_warnings(
+    body: &str,
+    material_name: &str,
+    analysis: &WireAnalysisType,
+    thermal: &DirectionalThermalSummary,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if (analysis.uses_thermal() || analysis.is_cfd_thermal())
+        && let Some(prop) = thermal.conductivity_w_m_k
+    {
+        warnings.push(directional_conductivity_warning(body, material_name, prop));
+    }
+    if analysis.is_thermal_stress()
+        && let Some(prop) = thermal.expansion_1_k
+    {
+        warnings.push(directional_expansion_warning(body, material_name, prop));
+    }
+    warnings
 }
 
 /// The material `study` solves with: the CAD body's (`cad`) when the study follows it and it has

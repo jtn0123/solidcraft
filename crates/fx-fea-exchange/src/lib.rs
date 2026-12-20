@@ -176,11 +176,54 @@ pub const MAX_CONDUCTIVITY_W_M_K: f64 = 1e6;
 pub const MAX_THERMAL_EXPANSION_1_K: f64 = 1e-2;
 /// Largest specific heat capacity a material may carry (J/(kg·K)).
 pub const MAX_SPECIFIC_HEAT_J_KG_K: f64 = 1e6;
+/// Relative tolerance below which three axis values are treated as isotropic (equal).
+pub const DIRECTIONAL_THERMAL_REL_TOL: f64 = 1e-9;
+
+/// A directional (anisotropic) 3-axis thermal property on a material card that was collapsed to
+/// its scalar arithmetic mean for the isotropic FEA solver.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AveragedDirectionalProperty {
+    /// Original three-axis values from the material card (`[axis1, axis2, axis3]`).
+    pub source_axes: [f64; 3],
+    /// Isotropic scalar arithmetic mean passed to the solver.
+    pub average: f64,
+}
+
+/// Directional thermal properties on a CAD material card that were collapsed to scalar averages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DirectionalThermalSummary {
+    /// Set when the card's thermal conductivity has unequal axis components (`W/(m·K)`).
+    pub conductivity_w_m_k: Option<AveragedDirectionalProperty>,
+    /// Set when the card's thermal expansion has unequal axis components (`1/K`).
+    pub expansion_1_k: Option<AveragedDirectionalProperty>,
+}
+
+impl DirectionalThermalSummary {
+    /// Whether any thermal property on the card had unequal directional components.
+    #[must_use]
+    pub fn has_anisotropy(&self) -> bool {
+        self.conductivity_w_m_k.is_some() || self.expansion_1_k.is_some()
+    }
+}
 
 /// A card's specific heat capacity, when finite and in `(0, 1e6]` J/(kg·K).
 #[must_use]
 pub fn usable_specific_heat(j_kg_k: f64) -> Option<f64> {
     (j_kg_k.is_finite() && j_kg_k > 0.0 && j_kg_k <= MAX_SPECIFIC_HEAT_J_KG_K).then_some(j_kg_k)
+}
+
+/// Whether three finite axis components differ beyond floating-point noise (relative to the
+/// largest component magnitude, or an absolute floor near zero).
+#[must_use]
+pub fn has_unequal_axes(v: &[f64; 3]) -> bool {
+    if !v.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let min = v[0].min(v[1]).min(v[2]);
+    let max = v[0].max(v[1]).max(v[2]);
+    let scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    let tol = (scale * DIRECTIONAL_THERMAL_REL_TOL).max(1e-18);
+    (max - min) > tol
 }
 
 /// The isotropic (axis-averaged) thermal conductivity of a card's three axis values, when every
@@ -190,6 +233,14 @@ pub fn isotropic_conductivity(w_m_k: &[f64; 3]) -> Option<f64> {
     axis_average(w_m_k).filter(|k| *k > 0.0 && *k <= MAX_CONDUCTIVITY_W_M_K)
 }
 
+/// Detect whether `w_m_k` is a usable thermal conductivity with unequal directional components,
+/// returning both the source axes and the scalar average sent to the solver.
+#[must_use]
+pub fn directional_conductivity(w_m_k: &[f64; 3]) -> Option<AveragedDirectionalProperty> {
+    let average = isotropic_conductivity(w_m_k)?;
+    has_unequal_axes(w_m_k).then_some(AveragedDirectionalProperty { source_axes: *w_m_k, average })
+}
+
 /// The isotropic (axis-averaged) coefficient of thermal expansion of a card's three axis values,
 /// when every value is finite and the average lies in `[-1e-2, 1e-2]` 1/K.
 #[must_use]
@@ -197,8 +248,47 @@ pub fn isotropic_expansion(per_k: &[f64; 3]) -> Option<f64> {
     axis_average(per_k).filter(|a| a.abs() <= MAX_THERMAL_EXPANSION_1_K)
 }
 
+/// Detect whether `per_k` is a usable coefficient of thermal expansion with unequal directional
+/// components, returning both the source axes and the scalar average sent to the solver.
+#[must_use]
+pub fn directional_expansion(per_k: &[f64; 3]) -> Option<AveragedDirectionalProperty> {
+    let average = isotropic_expansion(per_k)?;
+    has_unequal_axes(per_k).then_some(AveragedDirectionalProperty { source_axes: *per_k, average })
+}
+
 fn axis_average(v: &[f64; 3]) -> Option<f64> {
     v.iter().all(|c| c.is_finite()).then(|| v.iter().sum::<f64>() / 3.0).filter(|a| a.is_finite())
+}
+
+/// Extract directional (unequal-axis) thermal properties from an exchange [`Material`] card,
+/// following the exact first-valid property selection of [`extract_isotropic_material`].
+#[must_use]
+pub fn extract_directional_thermal(mat: &Material) -> DirectionalThermalSummary {
+    let mut seen_conductivity = false;
+    let mut seen_expansion = false;
+    let mut out = DirectionalThermalSummary::default();
+    for prop in &mat.properties {
+        match &prop.property {
+            Property::ThermalConductivity { w_m_k, .. } if !seen_conductivity => {
+                if let Some(average) = isotropic_conductivity(w_m_k) {
+                    seen_conductivity = true;
+                    if has_unequal_axes(w_m_k) {
+                        out.conductivity_w_m_k = Some(AveragedDirectionalProperty { source_axes: *w_m_k, average });
+                    }
+                }
+            }
+            Property::ThermalExpansion { per_k, .. } if !seen_expansion => {
+                if let Some(average) = isotropic_expansion(per_k) {
+                    seen_expansion = true;
+                    if has_unequal_axes(per_k) {
+                        out.expansion_1_k = Some(AveragedDirectionalProperty { source_axes: *per_k, average });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Extract an isotropic [`WireMaterial`] from a `solidcraft-exchange` [`Material`] card if it
@@ -481,5 +571,44 @@ mod tests {
         assert_eq!(isotropic_conductivity(&[2e6, 2e6, 2e6]), None);
         assert_eq!(isotropic_expansion(&[-5e-6, -5e-6, -5e-6]), Some(-5e-6));
         assert_eq!(isotropic_expansion(&[f64::INFINITY, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn directional_thermal_detection_reports_unequal_axes_and_skips_isotropic_cards() {
+        let elastic = Property::Elasticity { elasticity: Elasticity::Isotropic { young_modulus_pa: 70e9, poisson_ratio: 0.33 } };
+        let axes = solidcraft_exchange::MaterialAxes::default();
+
+        // Isotropic card: no directional disclosure.
+        let iso = extract_directional_thermal(&card(vec![
+            elastic.clone(),
+            Property::ThermalConductivity { w_m_k: [167.0, 167.0, 167.0], axes },
+            Property::ThermalExpansion { per_k: [23.1e-6, 23.1e-6, 23.1e-6], axes },
+        ]));
+        assert!(!iso.has_anisotropy());
+        assert_eq!(iso, DirectionalThermalSummary::default());
+
+        // Anisotropic card matching A3 replay: [400, 1, 1] -> 134 and [1e-6, 5e-5, 5e-5] -> 3.3667e-5.
+        let aniso = extract_directional_thermal(&card(vec![
+            elastic.clone(),
+            Property::ThermalConductivity { w_m_k: [400.0, 1.0, 1.0], axes },
+            Property::ThermalExpansion { per_k: [1e-6, 5e-5, 5e-5], axes },
+        ]));
+        assert!(aniso.has_anisotropy());
+        let k = aniso.conductivity_w_m_k.unwrap();
+        assert_eq!(k.source_axes, [400.0, 1.0, 1.0]);
+        assert!((k.average - 134.0).abs() < 1e-12);
+        let a = aniso.expansion_1_k.unwrap();
+        assert_eq!(a.source_axes, [1e-6, 5e-5, 5e-5]);
+        assert!((a.average - (1e-6 + 5e-5 + 5e-5) / 3.0).abs() < 1e-18);
+
+        // First invalid property is skipped just as in `extract_isotropic_material`.
+        let fallback_second = extract_directional_thermal(&card(vec![
+            elastic,
+            Property::ThermalConductivity { w_m_k: [f64::NAN, 1.0, 1.0], axes },
+            Property::ThermalConductivity { w_m_k: [10.0, 20.0, 30.0], axes },
+        ]));
+        assert_eq!(fallback_second.conductivity_w_m_k.unwrap().source_axes, [10.0, 20.0, 30.0]);
+        assert!(!has_unequal_axes(&[f64::NAN, 1.0, 2.0]));
+        assert!(!has_unequal_axes(&[0.0, 0.0, 0.0]));
     }
 }

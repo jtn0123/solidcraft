@@ -5,7 +5,7 @@
 //! to reproduce the numbers: SolidCraft and worker versions, the worker fingerprint and all four
 //! staleness hashes, the material and where it came from, every support and load, the results
 //! with their trust indicators, the convergence table and every warning. When a convergence study
-//! found a probable singularity the safety factor is withheld, prominently. A thermal result
+//! found a probable singularity the safety factor and fatigue verdicts are withheld, prominently. A thermal result
 //! adds a Thermal Results section (temperatures, heat flux and heat balance); a pure thermal
 //! study shows no stress or safety factor, a thermal-stress study shows both. A nonlinear static
 //! result (Phase 4A) adds a Nonlinear Static Results section: convergence, the load reached, the
@@ -530,7 +530,7 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
             nonlinear_results(&mut out, nl);
         }
         if let Some(fatigue) = sum.fatigue.as_ref() {
-            fatigue_results(&mut out, fatigue);
+            fatigue_results(&mut out, input, fatigue);
         }
     }
     body_tables(&mut out, input);
@@ -994,6 +994,11 @@ fn shell_label(shell: &fx_fea_types::WireShellSection) -> String {
 /// flag says a life is infinite (a finite life may sit at the cap).
 pub const INFINITE_LIFE_CYCLES: f64 = 1e9;
 
+/// Low-cycle anchor of the Basquin stress-life (S–N) curve (cycles): at or below this count the
+/// solver caps allowable alternating stress at `0.9 S_ut` and drops predicted life discontinuously
+/// to `1` cycle at `σ_eq ≥ 0.9 S_ut`.
+const FATIGUE_LOW_CYCLE_ANCHOR: f64 = 1e3;
+
 fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
     match m {
         WireMeanStressCorrection::None => "None",
@@ -1017,33 +1022,175 @@ fn cycles_label(cycles: f64, infinite: bool) -> String {
     }
 }
 
-fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
-    let (class, verdict) = if f.max_damage.is_finite() && f.max_damage > 1.0 {
-        ("warn", "Damage exceeds 1: the part is expected to fail before the design life")
-    } else {
-        ("ok", "The part reaches the design life")
+fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary) {
+    const YIELD_TOL: f64 = 1.0 + 1e-6;
+    let sf_withheld = safety_factor_withheld(input);
+    let sum = &input.completed.summary;
+    let yielded_bodies: Vec<&str> = f
+        .body_results
+        .iter()
+        .filter(|b| b.yield_pa.is_some_and(|y| y.is_finite() && y > 0.0 && b.max_von_mises_pa.is_finite() && b.max_von_mises_pa > y * YIELD_TOL))
+        .map(|b| b.body_name.as_str())
+        .collect();
+    let single_yield_exceeded = f.body_results.is_empty()
+        && (input
+            .material
+            .yield_pa
+            .is_some_and(|y| y.is_finite() && y > 0.0 && sum.max_von_mises_pa.is_finite() && sum.max_von_mises_pa > y * YIELD_TOL)
+            || (sum.body_summaries.is_empty() && sum.min_safety_factor.is_some_and(|sf| sf.is_finite() && sf > 0.0 && sf < 1.0 - 1e-6)));
+    let yield_exceeded = !yielded_bodies.is_empty() || single_yield_exceeded;
+    let endurance_mismatch_bodies: Vec<(&str, f64)> = match input.study.fatigue.as_ref() {
+        Some(cfg) if cfg.endurance_pa.is_finite() && cfg.endurance_pa > 0.0 && !f.body_results.is_empty() => f
+            .body_results
+            .iter()
+            .filter_map(|b| {
+                let y = b.yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
+                let stressed = !b.max_von_mises_pa.is_finite() || b.max_von_mises_pa > 0.0;
+                (stressed && cfg.endurance_pa > y * YIELD_TOL).then_some((b.body_name.as_str(), y))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
-    let _ = writeln!(
-        out,
-        "<div class=\"banner {class}\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> {verdict} of {} cycles.</div>",
-        html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
-        fmt_sig(f.design_cycles)
-    );
+
+    if sf_withheld {
+        let detail = if f.max_damage.is_finite() && f.max_damage > 1.0 {
+            format!(
+                "The underlying stress is unbounded at a probable singularity, so fatigue life, damage and safety-factor verdicts are \
+                 withheld for the design life of {} cycles (the unverified Fine-mesh diagnostic already indicates damage above 1). \
+                 Resolve the singularity (add a fillet or probe away from the corner) and re-run mesh convergence before relying on \
+                 fatigue margins.",
+                fmt_sig(f.design_cycles)
+            )
+        } else {
+            format!(
+                "The underlying stress is unbounded at a probable singularity, so positive fatigue life, damage and safety-factor verdicts \
+                 are withheld for the design life of {} cycles. Resolve the singularity (add a fillet or probe away from the corner) and \
+                 re-run mesh convergence before relying on fatigue margins.",
+                fmt_sig(f.design_cycles)
+            )
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"banner withheld\" id=\"fatigue-summary\"><strong>Fatigue verdict WITHHELD — probable stress singularity</strong>{}</div>",
+            html_escape(&detail)
+        );
+    } else if yield_exceeded {
+        let where_text = if !yielded_bodies.is_empty() { format!("on {}", yielded_bodies.join(", ")) } else { "on the part".to_owned() };
+        let detail = if !f.max_damage.is_finite() || f.max_damage > 1.0 {
+            format!(
+                "Damage exceeds 1 before the design life of {} cycles, and peak stress exceeds static yield ({where_text}): \
+                 high-cycle elastic S–N predictions do not apply above yield.",
+                fmt_sig(f.design_cycles)
+            )
+        } else {
+            format!(
+                "Peak stress exceeds static yield ({where_text}), so high-cycle elastic S–N predictions for the design life of {} cycles \
+                 do not qualify this part: verify static yield margins, shared S–N strength compatibility, or plastic/strain-life behaviour.",
+                fmt_sig(f.design_cycles)
+            )
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {} (static yield exceeded — S–N verdict unreliable)</strong> {}</div>",
+            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&detail)
+        );
+    } else if !f.max_damage.is_finite() {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> Fatigue damage could not be evaluated for the design life of {} cycles.</div>",
+            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            fmt_sig(f.design_cycles)
+        );
+    } else if f.max_damage > 1.0 {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> Damage exceeds 1: the part is expected to fail before the design life of {} cycles.</div>",
+            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            fmt_sig(f.design_cycles)
+        );
+    } else if !endurance_mismatch_bodies.is_empty() {
+        let names: Vec<&str> = endurance_mismatch_bodies.iter().map(|(n, _)| *n).collect();
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {} (shared S–N curve exceeds body yield strength)</strong> \
+             The shared S–N endurance limit exceeds the material yield strength of {}, so fatigue margins for the design life of {} cycles \
+             may overstate life on weaker bodies.</div>",
+            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&names.join(", ")),
+            fmt_sig(f.design_cycles)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner ok\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> The part reaches the design life of {} cycles.</div>",
+            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            fmt_sig(f.design_cycles)
+        );
+    }
+
     out.push_str("<h2>Fatigue (S–N) Life Results</h2>\n<table id=\"fatigue-results\">\n");
     row(out, "Load ratio R", &fmt_sig(f.load_ratio));
     row(out, "Mean stress correction", mean_stress_label(f.mean_stress));
-    row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
-    row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
-    row(out, "Max Damage D", &fmt_sig(f.max_damage));
-    row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
-    if let Some(endurance_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
-        row(out, "Infinite-life endurance SF", &fmt_sig(endurance_sf));
+    if let Some(cfg) = input.study.fatigue.as_ref() {
+        let curve_label = if !f.body_results.is_empty() { "S–N strength curve (shared across all bodies)" } else { "S–N strength curve" };
+        row(
+            out,
+            curve_label,
+            &format!("S_ut = {}, S_e = {} at {} cycles", mpa(cfg.ultimate_pa), mpa(cfg.endurance_pa), fmt_sig(cfg.endurance_cycles)),
+        );
+    }
+    if sf_withheld {
+        row(out, "Min Life Cycles", "WITHHELD — probable stress singularity");
+        row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
+        row(out, "Max Damage D", "WITHHELD — probable stress singularity");
+        row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), "WITHHELD — probable stress singularity");
+        if f.endurance_safety_factor.is_some_and(|v| v.is_finite()) {
+            row(out, "Infinite-life endurance SF", "WITHHELD — probable stress singularity");
+        }
+    } else {
+        row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
+        row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
+        row(out, "Max Damage D", &fmt_sig(f.max_damage));
+        row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
+        if let Some(endurance_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
+            row(out, "Infinite-life endurance SF", &fmt_sig(endurance_sf));
+        }
     }
     out.push_str("</table>\n");
+    if sf_withheld {
+        out.push_str(
+            "<p class=\"sub\" id=\"fatigue-withheld-note\">Fatigue life, damage and safety factors are withheld because they derive from \
+             the same suspect singular stress field whose Fine-mesh peak stresses are shown above as unverified diagnostics only.</p>\n",
+        );
+    }
+    if !endurance_mismatch_bodies.is_empty()
+        && let Some(cfg) = input.study.fatigue.as_ref()
+    {
+        let parts: Vec<String> = endurance_mismatch_bodies.iter().map(|(name, y)| format!("{name} (yield {})", mpa(*y))).collect();
+        let _ = writeln!(
+            out,
+            "<p class=\"sub warn\" id=\"fatigue-curve-mismatch\">Shared S–N curve mismatch: the study&#39;s shared endurance limit ({}) \
+             exceeds the material yield strength of {}. Because every body is evaluated against the same shared S_ut and S_e, weaker \
+             bodies can show zero damage even near or above static yield; evaluate weaker materials in separate studies with their own \
+             S–N curve.</p>",
+            html_escape(&mpa(cfg.endurance_pa)),
+            html_escape(&parts.join(", "))
+        );
+    }
+    let low_cycle = (f.design_cycles.is_finite() && f.design_cycles <= FATIGUE_LOW_CYCLE_ANCHOR)
+        || (!sf_withheld && !f.infinite_life && f.min_life_cycles.is_finite() && f.min_life_cycles <= FATIGUE_LOW_CYCLE_ANCHOR);
+    if low_cycle {
+        out.push_str(
+            "<p class=\"sub\" id=\"fatigue-low-cycle-note\">Low-cycle regime (≤ 10³ cycles): this Basquin stress-life model caps allowable \
+             alternating stress at 0.9 S_ut and drops predicted life discontinuously to 1 cycle at σ_eq ≥ 0.9 S_ut. Treat lives near or \
+             below 10³ cycles as outside high-cycle S–N scope and evaluate static yielding or plastic strain-life fatigue separately.</p>\n",
+        );
+    }
     if !f.body_results.is_empty() {
         out.push_str(
             "<h3>Per-body fatigue breakdown</h3>\n<table class=\"grid num\" id=\"fatigue-body-table\"><tr><th>Body</th><th>Peak Stress</th>\
-             <th>Stress Amp.</th><th>Yield / UTS</th><th>Min Life</th><th>Max Damage</th><th>Design-life SF</th><th>Endurance SF</th></tr>\n",
+             <th>Stress Amp.</th><th>Body Yield / Shared UTS</th><th>Min Life</th><th>Max Damage</th><th>Design-life SF</th><th>Endurance SF</th></tr>\n",
         );
         for b in &f.body_results {
             let yield_uts = format!(
@@ -1051,8 +1198,24 @@ fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
                 b.yield_pa.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), mpa),
                 b.uts_pa.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), mpa)
             );
-            let body_infinite = b.max_damage.is_finite() && b.max_damage == 0.0 && b.min_cycles.is_finite() && b.min_cycles >= INFINITE_LIFE_CYCLES;
-            let end_sf = b.endurance_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_sig);
+            let (life_cell, damage_cell, sf_cell, end_sf_cell) = if sf_withheld {
+                let end = if b.endurance_safety_factor.is_some_and(|v| v.is_finite()) {
+                    "WITHHELD (probable singularity)".to_owned()
+                } else {
+                    "—".to_owned()
+                };
+                (
+                    "WITHHELD (probable singularity)".to_owned(),
+                    "WITHHELD (probable singularity)".to_owned(),
+                    "WITHHELD (probable singularity)".to_owned(),
+                    end,
+                )
+            } else {
+                let body_infinite =
+                    b.max_damage.is_finite() && b.max_damage == 0.0 && b.min_cycles.is_finite() && b.min_cycles >= INFINITE_LIFE_CYCLES;
+                let end = b.endurance_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_sig);
+                (cycles_label(b.min_cycles, body_infinite), fmt_sig(b.max_damage), fmt_sig(b.min_safety_factor), end)
+            };
             let _ = writeln!(
                 out,
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -1060,14 +1223,31 @@ fn fatigue_results(out: &mut String, f: &WireFatigueSummary) {
                 mpa(b.max_von_mises_pa),
                 mpa(b.max_stress_amplitude_pa),
                 html_escape(&yield_uts),
-                html_escape(&cycles_label(b.min_cycles, body_infinite)),
-                fmt_sig(b.max_damage),
-                fmt_sig(b.min_safety_factor),
-                html_escape(&end_sf),
+                html_escape(&life_cell),
+                html_escape(&damage_cell),
+                html_escape(&sf_cell),
+                html_escape(&end_sf_cell),
             );
         }
         out.push_str("</table>\n");
+        if sf_withheld {
+            out.push_str(
+                "<p class=\"sub\" id=\"fatigue-body-withheld-note\">Per-body fatigue life, damage and safety factors are withheld because \
+                 the mesh convergence study flagged a probable stress singularity; peak stress and stress amplitude are shown as unverified \
+                 Fine-mesh diagnostics only.</p>\n",
+            );
+        }
+        out.push_str(
+            "<p class=\"sub\" id=\"fatigue-shared-curve-note\">Multi-body S–N scope: each body uses its own material yield strength (for \
+             Soderberg mean-stress correction and static yield checks), while the S–N strength curve (ultimate strength, endurance limit \
+             and endurance cycles) is shared from the study&#39;s fatigue settings across all bodies.</p>\n",
+        );
     }
+    out.push_str(
+        "<p class=\"sub\" id=\"fatigue-model-limits\">Model scope: high-cycle stress-life (Basquin S–N anchored at 10³ cycles / 0.9 S_ut \
+         to the endurance limit) using elastic stresses. It does not model static yielding or low-cycle plastic fatigue (N ≤ 10³ cycles, \
+         where σ_eq ≥ 0.9 S_ut cuts off discontinuously to 1 cycle): verify static yield margins separately.</p>\n",
+    );
 }
 
 /// Where a body's stress-free temperature in a thermal-stress study comes from.
@@ -2425,26 +2605,75 @@ fn face_ref_label(input: &HtmlReportInput<'_>, r: &fx_fea_types::WireFaceRef) ->
     format!("{body} :: {}", r.face)
 }
 
+/// Structural result columns available in the multi-body summary table for the active analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyStructuralColumns {
+    /// No per-body stress, displacement or safety factor (pure thermal, CFD, topology, modal, buckling).
+    None,
+    /// Standard static / thermal-stress / nonlinear / drop-test columns: Peak Stress, Max Disp, Min SF.
+    Standard,
+    /// Random vibration (PSD): 3σ Gaussian peak stress, displacement and safety factor.
+    Psd3Sigma,
+    /// Harmonic frequency response: peak displacement amplitude at resonance (plus stress amplitude /
+    /// safety factor only when a worker actually computes non-zero harmonic stress).
+    Harmonic { has_stress: bool, has_sf: bool },
+}
+
+/// Select the per-body structural columns from the active result type and computed field
+/// availability (never hiding PSD results behind an auxiliary modal basis, and never showing
+/// phantom zero stresses for harmonic response).
+fn body_structural_columns(study: &FeaStudy, sum: &fx_fea_types::WireResultSummary) -> BodyStructuralColumns {
+    if sum.cfd.is_some() || study.analysis.is_cfd() || sum.topology.is_some() || study.analysis.is_topology() {
+        return BodyStructuralColumns::None;
+    }
+    if sum.drop_test.is_some() || study.analysis.is_drop_test() {
+        return BodyStructuralColumns::Standard;
+    }
+    if sum.psd.is_some() || study.analysis.is_random_vibration() {
+        return BodyStructuralColumns::Psd3Sigma;
+    }
+    if sum.transient_thermal.is_some() || study.analysis.is_transient_thermal() || study.analysis.is_thermal() {
+        return BodyStructuralColumns::None;
+    }
+    if sum.harmonic.is_some() || study.analysis.is_harmonic() {
+        let has_stress = (sum.max_von_mises_pa.is_finite() && sum.max_von_mises_pa > 0.0)
+            || sum.body_summaries.iter().any(|b| b.max_von_mises_pa.is_finite() && b.max_von_mises_pa > 0.0);
+        let has_sf = has_stress && sum.body_summaries.iter().any(|b| b.min_safety_factor.is_some_and(|v| v.is_finite() && v > 0.0));
+        return BodyStructuralColumns::Harmonic { has_stress, has_sf };
+    }
+    if sum.buckling.is_some() || study.analysis.is_buckle() || sum.modal.is_some() || study.analysis.is_modal() {
+        // Modal and buckling studies compute normalized mode shapes, not per-body physical stress
+        // or displacement: omit those columns rather than printing misleading zeros.
+        return BodyStructuralColumns::None;
+    }
+    if study.analysis.uses_structural() { BodyStructuralColumns::Standard } else { BodyStructuralColumns::None }
+}
+
 /// The per-body summary and bonded-tie tables of a multi-body result (nothing for one body).
 fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
     let sum = &input.completed.summary;
     if !sum.body_summaries.is_empty() {
-        let is_modal_or_buckle =
-            (sum.modal.is_some() || input.study.analysis.is_modal() || sum.buckling.is_some() || input.study.analysis.is_buckle())
-                && !input.study.analysis.is_harmonic()
-                && sum.harmonic.is_none();
-        // Modal and buckling studies compute normalized mode shapes, not per-body physical stress
-        // or displacement: omit those columns rather than printing misleading zeros.
-        let structural = input.study.analysis.uses_structural() && !is_modal_or_buckle;
+        let cols = body_structural_columns(input.study, sum);
         let temperatures = input.study.analysis.uses_thermal() || sum.body_summaries.iter().any(|b| b.max_temperature_c.is_some());
-        let sf_withheld = structural && safety_factor_withheld(input);
+        let sf_withheld = matches!(cols, BodyStructuralColumns::Standard) && safety_factor_withheld(input);
         out.push_str("<h2>Bodies</h2>\n");
         out.push_str("<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>");
         if temperatures {
             out.push_str("<th>Min T</th><th>Max T</th>");
         }
-        if structural {
-            out.push_str("<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>");
+        match cols {
+            BodyStructuralColumns::None => {}
+            BodyStructuralColumns::Standard => out.push_str("<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>"),
+            BodyStructuralColumns::Psd3Sigma => out.push_str("<th>Peak Stress (3σ)</th><th>Max Disp (3σ)</th><th>Min SF (3σ)</th>"),
+            BodyStructuralColumns::Harmonic { has_stress, has_sf } => {
+                if has_stress {
+                    out.push_str("<th>Peak Stress Amplitude</th>");
+                }
+                out.push_str("<th>Max Disp Amplitude</th>");
+                if has_sf {
+                    out.push_str("<th>Min SF</th>");
+                }
+            }
         }
         out.push_str("</tr>\n");
         for body in &sum.body_summaries {
@@ -2481,8 +2710,21 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
                 let t = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), celsius);
                 let _ = write!(out, "<td>{}</td><td>{}</td>", t(body.min_temperature_c), t(body.max_temperature_c));
             }
-            if structural {
-                let _ = write!(out, "<td>{}</td><td>{}</td><td>{}</td>", mpa(body.max_von_mises_pa), mm(body.max_displacement_m), html_escape(&sf));
+            match cols {
+                BodyStructuralColumns::None => {}
+                BodyStructuralColumns::Standard | BodyStructuralColumns::Psd3Sigma => {
+                    let _ =
+                        write!(out, "<td>{}</td><td>{}</td><td>{}</td>", mpa(body.max_von_mises_pa), mm(body.max_displacement_m), html_escape(&sf));
+                }
+                BodyStructuralColumns::Harmonic { has_stress, has_sf } => {
+                    if has_stress {
+                        let _ = write!(out, "<td>{}</td>", mpa(body.max_von_mises_pa));
+                    }
+                    let _ = write!(out, "<td>{}</td>", mm(body.max_displacement_m));
+                    if has_sf {
+                        let _ = write!(out, "<td>{}</td>", html_escape(&sf));
+                    }
+                }
             }
             out.push_str("</tr>\n");
         }
@@ -2492,6 +2734,21 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
                 "<p class=\"sub\" id=\"body-sf-withheld-note\">Per-body safety factors are withheld because the mesh convergence study flagged a \
                  probable stress singularity: resolve the singularity or verify part margins with a converged local check.</p>\n",
             );
+        }
+        match cols {
+            BodyStructuralColumns::Psd3Sigma => {
+                out.push_str(
+                    "<p class=\"sub\" id=\"body-psd-note\">Per-body random-vibration stress, displacement and safety factor values are 3σ \
+                     (3 × RMS) Gaussian peak estimates from modal superposition (1σ RMS values are one third of 3σ).</p>\n",
+                );
+            }
+            BodyStructuralColumns::Harmonic { has_stress: false, .. } => {
+                out.push_str(
+                    "<p class=\"sub\" id=\"body-harmonic-note\">Harmonic response reports per-body displacement amplitude at the peak \
+                     frequency; stress and safety factor are not computed.</p>\n",
+                );
+            }
+            _ => {}
         }
     }
     let ties = &input.study.ties;
@@ -4870,6 +5127,368 @@ mod tests {
             "<tr><td>End+</td><td>-1 W</td><td>Out of solid (−)</td></tr>",
         ] {
             assert!(grad_html.contains(needle), "1 W control thermal report lacks `{needle}`");
+        }
+    }
+
+    #[test]
+    fn h1_singularity_withholds_fatigue_verdicts_while_converged_smooth_bar_keeps_them() {
+        use fx_fea_types::{WireFatigueBodySummary, WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection};
+        let info = info();
+        let mut st = study();
+        st.fatigue = Some(WireFatigueConfig {
+            load_ratio: -1.0,
+            ultimate_pa: 500e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 1e6,
+            mean_stress: WireMeanStressCorrection::Goodman,
+        });
+        let mut done = completed();
+        done.summary.fatigue = Some(WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: WireMeanStressCorrection::Goodman,
+            min_life_cycles: 1e9,
+            max_damage: 0.0,
+            min_fatigue_sf: 2.4728,
+            design_cycles: 1e6,
+            infinite_life: true,
+            endurance_safety_factor: Some(2.4728),
+            body_results: Vec::new(),
+        });
+
+        // 1. Singular L-bracket: must withhold positive fatigue verdict and all fatigue margins,
+        //    while keeping Fine-mesh peak stresses as diagnostics.
+        let singular = report(ConvergenceVerdict::ProbablySingular, true);
+        let singular_html = render_html_report(&input(&st, &done, Some(&singular), &info));
+        for needle in [
+            "banner withheld\" id=\"fatigue-summary\"",
+            "Fatigue verdict WITHHELD — probable stress singularity",
+            "<th>Min Life Cycles</th><td>WITHHELD — probable stress singularity</td>",
+            "<th>Max Damage D</th><td>WITHHELD — probable stress singularity</td>",
+            "<th>Safety factor (at 1.0000e6 cycles)</th><td>WITHHELD — probable stress singularity</td>",
+            "<th>Infinite-life endurance SF</th><td>WITHHELD — probable stress singularity</td>",
+            "id=\"fatigue-withheld-note\"",
+            "Peak von Mises (nodal averaged)</th><td>120 MPa",
+            "Peak von Mises (unaveraged, element)</th><td>150 MPa",
+        ] {
+            assert!(singular_html.contains(needle), "singular fatigue report lacks `{needle}`");
+        }
+        for forbidden in ["banner ok\" id=\"fatigue-summary\"", "Infinite (≥10⁹)", "The part reaches the design life", "2.4728"] {
+            assert!(!singular_html.contains(forbidden), "singular fatigue report leaked `{forbidden}`");
+        }
+
+        // 2. Multi-body singular bracket: per-body fatigue verdicts are withheld too while keeping
+        //    peak stress and stress amplitude as unverified diagnostics.
+        let mut mb_done = done.clone();
+        if let Some(f) = mb_done.summary.fatigue.as_mut() {
+            f.body_results = vec![
+                WireFatigueBodySummary {
+                    body_name: "LBracket".into(),
+                    max_von_mises_pa: 80.88e6,
+                    max_stress_amplitude_pa: 80.88e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 2.4728,
+                    endurance_safety_factor: Some(2.4728),
+                    yield_pa: Some(250e6),
+                    uts_pa: Some(500e6),
+                },
+                WireFatigueBodySummary {
+                    body_name: "TipBlock".into(),
+                    max_von_mises_pa: 39.0e6,
+                    max_stress_amplitude_pa: 39.0e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 5.12,
+                    endurance_safety_factor: Some(5.12),
+                    yield_pa: Some(150e6),
+                    uts_pa: Some(500e6),
+                },
+            ];
+        }
+        let mb_singular_html = render_html_report(&input(&st, &mb_done, Some(&singular), &info));
+        for needle in [
+            "id=\"fatigue-body-table\"",
+            "<th>Body Yield / Shared UTS</th>",
+            "<td>LBracket</td><td>80.88 MPa</td><td>80.88 MPa</td><td>250 MPa / 500 MPa</td>\
+             <td>WITHHELD (probable singularity)</td><td>WITHHELD (probable singularity)</td>\
+             <td>WITHHELD (probable singularity)</td><td>WITHHELD (probable singularity)</td>",
+            "id=\"fatigue-body-withheld-note\"",
+        ] {
+            assert!(mb_singular_html.contains(needle), "multi-body singular fatigue report lacks `{needle}`");
+        }
+        for forbidden in ["<td>2.4728</td>", "<td>5.12</td>", "Infinite (≥10⁹)"] {
+            assert!(!mb_singular_html.contains(forbidden), "multi-body singular fatigue report leaked `{forbidden}`");
+        }
+
+        // 3. Converged smooth bar control: keeps positive infinite-life verdict and margins.
+        let converged = report(ConvergenceVerdict::Converged, false);
+        let converged_html = render_html_report(&input(&st, &done, Some(&converged), &info));
+        for needle in [
+            "banner ok\" id=\"fatigue-summary\"",
+            "Shortest life Infinite (≥10⁹)",
+            "The part reaches the design life of 1.0000e6 cycles.",
+            "<th>Min Life Cycles</th><td>Infinite (≥10⁹)</td>",
+            "<th>Safety factor (at 1.0000e6 cycles)</th><td>2.4728</td>",
+            "<th>Infinite-life endurance SF</th><td>2.4728</td>",
+        ] {
+            assert!(converged_html.contains(needle), "converged fatigue control lacks `{needle}`");
+        }
+        assert!(!converged_html.contains("Fatigue verdict WITHHELD"));
+    }
+
+    #[test]
+    fn fatigue_report_flags_static_yield_shared_sn_mismatch_and_low_cycle_cutoff() {
+        use fx_fea_types::{WireFatigueBodySummary, WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection};
+        let info = info();
+        let mut st = study();
+        st.fatigue = Some(WireFatigueConfig {
+            load_ratio: 0.0,
+            ultimate_pa: 500e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 1e6,
+            mean_stress: WireMeanStressCorrection::Soderberg,
+        });
+
+        // 1. Multi-body yielded polymer under steel S–N curve (07_mb_fat_yielded_polymer):
+        //    must never show a green passing fatigue banner when SoftSpacer already yielded.
+        let mut done = completed();
+        done.summary.max_von_mises_pa = 150e6;
+        done.summary.min_safety_factor = Some(0.75);
+        done.summary.fatigue = Some(WireFatigueSummary {
+            load_ratio: 0.0,
+            mean_stress: WireMeanStressCorrection::Soderberg,
+            min_life_cycles: 1e9,
+            max_damage: 0.0,
+            min_fatigue_sf: 1.3043,
+            design_cycles: 1e6,
+            infinite_life: true,
+            endurance_safety_factor: Some(1.3043),
+            body_results: vec![
+                WireFatigueBodySummary {
+                    body_name: "SteelBar".into(),
+                    max_von_mises_pa: 150e6,
+                    max_stress_amplitude_pa: 75e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 1.4815,
+                    endurance_safety_factor: Some(1.4815),
+                    yield_pa: Some(250e6),
+                    uts_pa: Some(500e6),
+                },
+                WireFatigueBodySummary {
+                    body_name: "SoftSpacer".into(),
+                    max_von_mises_pa: 40e6,
+                    max_stress_amplitude_pa: 20e6,
+                    min_cycles: 1e9,
+                    max_damage: 0.0,
+                    min_safety_factor: 1.3043,
+                    endurance_safety_factor: Some(1.3043),
+                    yield_pa: Some(30e6),
+                    uts_pa: Some(500e6),
+                },
+            ],
+        });
+        let yielded_html = render_html_report(&input(&st, &done, None, &info));
+        assert!(!yielded_html.contains("banner ok\" id=\"fatigue-summary\""), "yielded assembly must not get green fatigue banner");
+        for needle in [
+            "banner warn\" id=\"fatigue-summary\"",
+            "static yield exceeded",
+            "SoftSpacer",
+            "S–N strength curve (shared across all bodies)",
+            "id=\"fatigue-curve-mismatch\"",
+            "SoftSpacer (yield 30 MPa)",
+            "id=\"fatigue-shared-curve-note\"",
+            "<th>Body Yield / Shared UTS</th>",
+            "id=\"fatigue-model-limits\"",
+        ] {
+            assert!(yielded_html.contains(needle), "yielded multi-body fatigue report lacks `{needle}`");
+        }
+
+        // 2. Stressed weaker body below static yield, still incompatible with shared endurance limit.
+        if let Some(f) = done.summary.fatigue.as_mut() {
+            f.body_results[1].max_von_mises_pa = 20e6;
+            f.body_results[1].max_stress_amplitude_pa = 10e6;
+        }
+        done.summary.min_safety_factor = Some(1.5);
+        let mismatch_html = render_html_report(&input(&st, &done, None, &info));
+        assert!(mismatch_html.contains("banner warn\" id=\"fatigue-summary\""));
+        assert!(mismatch_html.contains("shared S–N curve exceeds body yield strength"));
+        assert!(mismatch_html.contains("id=\"fatigue-curve-mismatch\""));
+
+        // 3. Unloaded weaker body (03_mb_soderberg_ctrl control): no false alarm.
+        if let Some(f) = done.summary.fatigue.as_mut() {
+            f.body_results[1].max_von_mises_pa = 0.0;
+            f.body_results[1].max_stress_amplitude_pa = 0.0;
+        }
+        let ctrl_html = render_html_report(&input(&st, &done, None, &info));
+        assert!(ctrl_html.contains("banner ok\" id=\"fatigue-summary\""));
+        assert!(!ctrl_html.contains("id=\"fatigue-curve-mismatch\""));
+        assert!(ctrl_html.contains("id=\"fatigue-shared-curve-note\""));
+
+        // 4. Low-cycle design life / hard cutoff at 0.9 S_ut (07_fat_lowcycle_500).
+        let mut lc_st = study();
+        lc_st.material.yield_pa = Some(500e6);
+        lc_st.fatigue = Some(WireFatigueConfig {
+            load_ratio: -1.0,
+            ultimate_pa: 500e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 500.0,
+            mean_stress: WireMeanStressCorrection::Goodman,
+        });
+        let mut lc_done = completed();
+        lc_done.summary.max_von_mises_pa = 450e6;
+        lc_done.summary.min_safety_factor = Some(500.0 / 450.0);
+        lc_done.summary.fatigue = Some(WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: WireMeanStressCorrection::Goodman,
+            min_life_cycles: 1.0,
+            max_damage: 500.0,
+            min_fatigue_sf: 1.0,
+            design_cycles: 500.0,
+            infinite_life: false,
+            endurance_safety_factor: Some(0.4444),
+            body_results: Vec::new(),
+        });
+        let lc_html = render_html_report(&input(&lc_st, &lc_done, None, &info));
+        assert!(lc_html.contains("id=\"fatigue-low-cycle-note\""));
+        assert!(lc_html.contains("0.9 S_ut"));
+        assert!(lc_html.contains("id=\"fatigue-model-limits\""));
+    }
+
+    #[test]
+    fn h2_multibody_vibration_body_tables_show_only_computed_fields() {
+        use fx_fea_types::{FeaBodyKey, FeaStudyBody, WireBodySummary};
+        let info = info();
+        let alu =
+            WireMaterial { name: "Al".into(), young_pa: 70e9, poisson: 0.33, density_kg_m3: Some(2700.0), yield_pa: Some(100e6), ..study().material };
+        let bodies = vec![
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "Beam1".into(), occurrence_path: Vec::new() },
+                label: "Beam1".into(),
+                use_cad_material: false,
+                material: Some(study().material),
+                mesh: None,
+                shell: None,
+            },
+            FeaStudyBody {
+                key: FeaBodyKey { definition: "Beam2".into(), occurrence_path: Vec::new() },
+                label: "Beam2".into(),
+                use_cad_material: false,
+                material: Some(alu.clone()),
+                mesh: None,
+                shell: None,
+            },
+        ];
+        let mats = vec![("Beam1".to_owned(), study().material, false), ("Beam2".to_owned(), alu, false)];
+
+        // 1. Multi-body Harmonic (05_mb_harmonic): worker computes displacement amplitude only,
+        //    so body table must show Max Disp Amplitude and omit phantom 0 MPa stress & Min SF.
+        let mut h_st = study();
+        h_st.bodies = bodies.clone();
+        h_st.analysis = WireAnalysisType::Harmonic { start_hz: 150.0, stop_hz: 450.0, points: 21, damping_ratio: 0.05, log_spacing: false };
+        let mut h_done = completed();
+        h_done.bodies = vec!["Beam1".into(), "Beam2".into()];
+        h_done.summary.max_von_mises_pa = 0.0;
+        h_done.summary.min_safety_factor = None;
+        h_done.summary.harmonic = Some(harmonic_summary());
+        h_done.summary.modal = modal_completed().summary.modal;
+        h_done.summary.body_summaries = vec![
+            WireBodySummary {
+                id: "Beam1".into(),
+                node_count: 1024,
+                element_count: 449,
+                max_displacement_m: 6.8e-6,
+                max_von_mises_pa: 0.0,
+                min_safety_factor: None,
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            WireBodySummary {
+                id: "Beam2".into(),
+                node_count: 784,
+                element_count: 339,
+                max_displacement_m: 1.742e-4,
+                max_von_mises_pa: 0.0,
+                min_safety_factor: None,
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        let h_html = render_html_report(&HtmlReportInput { body_materials: &mats, ..input(&h_st, &h_done, None, &info) });
+        for needle in [
+            "id=\"body-table\"",
+            "<th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th><th>Max Disp Amplitude</th></tr>",
+            "<tr><td>Beam1</td><td>Steel</td><td>1024</td><td>449</td><td>0.0068 mm</td></tr>",
+            "<tr><td>Beam2</td><td>Al</td><td>784</td><td>339</td><td>0.1742 mm</td></tr>",
+            "id=\"body-harmonic-note\"",
+        ] {
+            assert!(h_html.contains(needle), "harmonic multi-body report lacks `{needle}`");
+        }
+        for forbidden in ["<th>Peak Stress</th>", "<th>Min SF</th>", "<td>0 MPa</td>"] {
+            assert!(!h_html.contains(forbidden), "harmonic multi-body report leaked `{forbidden}`");
+        }
+
+        // 2. Multi-body Random Vibration / PSD (05_mb_psd) WITH auxiliary modal basis attached:
+        //    must NOT hide available 3σ stresses/displacements/SF, and must label the 3σ basis.
+        let mut p_st = study();
+        p_st.bodies = bodies;
+        p_st.analysis = WireAnalysisType::RandomVibration {
+            direction: [0.0, 1.0, 0.0],
+            damping_ratio: 0.02,
+            psd_table: vec![[20.0, 0.01], [2000.0, 0.01]],
+            log_log: true,
+            max_modes: 10,
+        };
+        let mut p_done = completed();
+        p_done.bodies = vec!["Beam1".into(), "Beam2".into()];
+        p_done.summary.max_von_mises_pa = 22.7366e6;
+        p_done.summary.min_safety_factor = Some(10.9955);
+        p_done.summary.modal = modal_completed().summary.modal;
+        p_done.summary.psd = Some(WirePsdSummary {
+            direction: [0.0, 1.0, 0.0],
+            modes_used: 10,
+            input_rms_g: 4.4497,
+            max_disp_1sigma_m: 8.34e-5,
+            max_disp_3sigma_m: 2.501e-4,
+            max_von_mises_1sigma_pa: 7.5789e6,
+            max_von_mises_3sigma_pa: 22.7366e6,
+            modal_frequencies_hz: vec![204.3, 366.9],
+            modal_rms: vec![1e-4, 2e-5],
+        });
+        p_done.summary.body_summaries = vec![
+            WireBodySummary {
+                id: "Beam1".into(),
+                node_count: 1024,
+                element_count: 449,
+                max_displacement_m: 2.501e-4,
+                max_von_mises_pa: 22.7366e6,
+                min_safety_factor: Some(10.9955),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+            WireBodySummary {
+                id: "Beam2".into(),
+                node_count: 784,
+                element_count: 339,
+                max_displacement_m: 1.039e-4,
+                max_von_mises_pa: 5.6378e6,
+                min_safety_factor: Some(17.7374),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            },
+        ];
+        let p_html = render_html_report(&HtmlReportInput { body_materials: &mats, ..input(&p_st, &p_done, None, &info) });
+        for needle in [
+            "id=\"body-table\"",
+            "<th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th><th>Peak Stress (3σ)</th><th>Max Disp (3σ)</th><th>Min SF (3σ)</th></tr>",
+            "<tr><td>Beam1</td><td>Steel</td><td>1024</td><td>449</td><td>22.7366 MPa</td><td>0.2501 mm</td><td>10.9955</td></tr>",
+            "<tr><td>Beam2</td><td>Al</td><td>784</td><td>339</td><td>5.6378 MPa</td><td>0.1039 mm</td><td>17.7374</td></tr>",
+            "id=\"body-psd-note\"",
+        ] {
+            assert!(p_html.contains(needle), "PSD multi-body report lacks `{needle}`");
         }
     }
 }

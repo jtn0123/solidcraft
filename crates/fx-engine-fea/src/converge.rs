@@ -597,17 +597,200 @@ fn level_reported_target_size_m(level: &FeaStudy, fallback_h: f64) -> f64 {
     level.mesh.target_size_m.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(fallback_h)
 }
 
+/// Requested vs. actual sampled exterior surface vertex for a point probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbeSnapInfo {
+    pub requested_point_m: [f64; 3],
+    pub sampled_point_m: [f64; 3],
+    pub snap_distance_m: f64,
+    pub max_level_snap_distance_m: f64,
+}
+
+/// Snap distance (metres) above which an exterior-vertex point probe emits an explicit offset
+/// notice (comparing requested and sampled coordinates).
+#[must_use]
+pub(crate) fn probe_snap_warn_threshold_m(fine_target_size_m: f64) -> f64 {
+    let from_mesh = if fine_target_size_m.is_finite() && fine_target_size_m > 0.0 { 0.5 * fine_target_size_m } else { 0.0 };
+    from_mesh.max(1e-4)
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add_scaled3(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dist_sq3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub3(a, b);
+    dot3(d, d)
+}
+
+/// Closest point on triangle `(a, b, c)` to `p`, and its squared distance.
+fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> ([f64; 3], f64) {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, dist_sq3(p, a));
+    }
+
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, dist_sq3(p, b));
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let q = if denom.abs() > 0.0 && denom.is_finite() { add_scaled3(a, ab, d1 / denom) } else { a };
+        return (q, dist_sq3(p, q));
+    }
+
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, dist_sq3(p, c));
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let q = if denom.abs() > 0.0 && denom.is_finite() { add_scaled3(a, ac, d2 / denom) } else { a };
+        return (q, dist_sq3(p, q));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        let q = if denom.abs() > 0.0 && denom.is_finite() { add_scaled3(b, sub3(c, b), (d4 - d3) / denom) } else { b };
+        return (q, dist_sq3(p, q));
+    }
+
+    let denom = va + vb + vc;
+    let q = if denom > 0.0 && denom.is_finite() {
+        let v = vb / denom;
+        let w = vc / denom;
+        [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+    } else {
+        a
+    };
+    (q, dist_sq3(p, q))
+}
+
+/// Nearest point on the prepared CAD surface geometry to `point_m`, returning
+/// `(nearest_surface_point_m, surface_dist_m, bbox_dist_m, bbox_diag_m)`.
+fn study_geometry_probe_distance(prepared: &crate::PreparedStudy, point_m: [f64; 3]) -> Option<([f64; 3], f64, f64, f64)> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut best: Option<([f64; 3], f64)> = None;
+
+    for body in prepared.bodies() {
+        let positions = &body.adapted.geometry.positions_m;
+        let tris = &body.adapted.geometry.tri_indices;
+        for &pos in positions {
+            if !pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            lo[0] = lo[0].min(pos[0]);
+            lo[1] = lo[1].min(pos[1]);
+            lo[2] = lo[2].min(pos[2]);
+            hi[0] = hi[0].max(pos[0]);
+            hi[1] = hi[1].max(pos[1]);
+            hi[2] = hi[2].max(pos[2]);
+            if tris.is_empty() {
+                let d2 = dist_sq3(point_m, pos);
+                if d2.is_finite() && best.is_none_or(|(_, bd2)| d2 < bd2) {
+                    best = Some((pos, d2));
+                }
+            }
+        }
+        for &[ia, ib, ic] in tris {
+            let (Some(&a), Some(&b), Some(&c)) = (positions.get(ia as usize), positions.get(ib as usize), positions.get(ic as usize)) else {
+                continue;
+            };
+            if !(a.iter().all(|x| x.is_finite()) && b.iter().all(|x| x.is_finite()) && c.iter().all(|x| x.is_finite())) {
+                continue;
+            }
+            let (q, d2) = closest_point_on_triangle(point_m, a, b, c);
+            if d2.is_finite() && best.is_none_or(|(_, bd2)| d2 < bd2) {
+                best = Some((q, d2));
+            }
+        }
+    }
+
+    let (nearest_m, best_d2) = best?;
+    if !(lo.iter().all(|c| c.is_finite()) && hi.iter().all(|c| c.is_finite())) {
+        return None;
+    }
+    let bbox_diag_m = dist_sq3(hi, lo).sqrt();
+    let clamped = [point_m[0].clamp(lo[0], hi[0]), point_m[1].clamp(lo[1], hi[1]), point_m[2].clamp(lo[2], hi[2])];
+    let bbox_dist_m = dist_sq3(point_m, clamped).sqrt();
+    let surface_dist_m = best_d2.max(0.0).sqrt();
+    if !(bbox_diag_m.is_finite() && bbox_dist_m.is_finite() && surface_dist_m.is_finite()) {
+        return None;
+    }
+    Some((nearest_m, surface_dist_m, bbox_dist_m, bbox_diag_m))
+}
+
+/// Reject far off-body probe locations (such as mm-vs-m unit mistakes) before launching solves,
+/// reporting both the requested position and the nearest surface position on the part.
+fn check_probe_location(prepared: &crate::PreparedStudy, study: &FeaStudy, h_med: f64, point_m: [f64; 3]) -> Result<(), SolveFailure> {
+    let Some((nearest_m, surface_dist_m, bbox_dist_m, bbox_diag_m)) = study_geometry_probe_distance(prepared, point_m) else {
+        return Ok(());
+    };
+    let max_off_body_m = (2.0 * h_med).max(0.05 * bbox_diag_m).max(1e-3);
+    let max_surface_dist_m = (4.0 * h_med).max(0.5 * bbox_diag_m).max(1e-3);
+    if bbox_dist_m > max_off_body_m || surface_dist_m > max_surface_dist_m {
+        let limit_m = if bbox_dist_m > max_off_body_m { max_off_body_m } else { max_surface_dist_m };
+        return Err(crate::invalid_input(
+            format!(
+                "probe point ({:.3}, {:.3}, {:.3}) mm is {:.3} mm ({:.4} m) from the nearest surface point ({:.3}, {:.3}, {:.3}) mm of study `{}` (limit {:.3} mm)",
+                point_m[0] * 1e3,
+                point_m[1] * 1e3,
+                point_m[2] * 1e3,
+                surface_dist_m * 1e3,
+                surface_dist_m,
+                nearest_m[0] * 1e3,
+                nearest_m[1] * 1e3,
+                nearest_m[2] * 1e3,
+                study.id,
+                limit_m * 1e3,
+            ),
+            Some(&study.name),
+            "`probe_point_m` is in metres (not millimetres): pass a point on or near the part's surface, or omit `probe_point_m` to track the global peak",
+        ));
+    }
+    Ok(())
+}
+
+/// Nearest exterior node to `point_m`, its coordinates (metres), and Euclidean distance (metres).
+fn nearest_vertex_with_position(field: &WireSurfaceField, point_m: [f64; 3]) -> Option<(usize, [f64; 3], f64)> {
+    let mut best: Option<(usize, [f64; 3], f64)> = None;
+    for (i, p) in field.positions_m.iter().enumerate() {
+        let pos = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq3(pos, point_m);
+        if d2.is_finite() && best.is_none_or(|(_, _, bd)| d2 < bd) {
+            best = Some((i, pos, d2));
+        }
+    }
+    best.map(|(i, pos, d2)| (i, pos, d2.max(0.0).sqrt()))
+}
+
 /// Index of the exterior node nearest `point_m` (squared distance, no roots).
 #[must_use]
 pub fn nearest_vertex(field: &WireSurfaceField, point_m: [f64; 3]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (i, p) in field.positions_m.iter().enumerate() {
-        let d2: f64 = p.iter().zip(point_m.iter()).map(|(a, b)| (f64::from(*a) - b) * (f64::from(*a) - b)).sum();
-        if d2.is_finite() && best.is_none_or(|(_, bd)| d2 < bd) {
-            best = Some((i, d2));
-        }
-    }
-    best.map(|(i, _)| i)
+    nearest_vertex_with_position(field, point_m).map(|(i, _, _)| i)
 }
 
 /// Whether a stored surface face name matches a requested target name, accepting both canonical
@@ -816,15 +999,37 @@ pub(crate) fn converge_prepared(
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve), SolveFailure> {
+    converge_prepared_with_probe(prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
+        .map(|(report, fine, _)| (report, fine))
+}
+
+/// [`converge_prepared`], also returning requested-vs-sampled exterior vertex diagnostics when a
+/// point probe was requested.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn converge_prepared_with_probe(
+    prepared: &crate::PreparedStudy,
+    study: &FeaStudy,
+    worker_bin: Option<&str>,
+    cache_dir: Option<&str>,
+    face_name: Option<&str>,
+    probe_point_m: Option<[f64; 3]>,
+    cancel: Option<&CancelHandle>,
+    progress: Option<&ProgressSlot>,
+) -> Result<(ConvergenceReport, CompletedSolve, Option<ProbeSnapInfo>), SolveFailure> {
     refuse_modal(study)?;
     let h_med = prepared_base_mesh_size(study, prepared)
         .ok_or_else(|| SolveFailure::plain(format!("body `{}` has no size to base the mesh study on", study.body)))?;
+    if let Some(point) = probe_point_m {
+        check_probe_location(prepared, study, h_med, point)?;
+    }
 
     let mut levels = Vec::with_capacity(LEVELS.len());
     let mut prev_solve: Option<CompletedSolve> = None;
     let mut coarse_medium_unchanged = false;
     let mut medium_fine_unchanged = false;
     let mut target_missing = false;
+    let mut max_level_snap_dist_m = 0.0_f64;
+    let mut fine_snap: Option<([f64; 3], f64)> = None;
     for (i, (name, factor)) in LEVELS.iter().enumerate() {
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             return Err(SolveFailure::cancelled());
@@ -849,6 +1054,13 @@ pub(crate) fn converge_prepared(
             }
         }
         let (tracked, found) = tracked_stress(&done.summary, done.surface_field.as_ref(), face_name, probe_point_m);
+        if found
+            && let (Some(point), Some(sf)) = (probe_point_m, done.surface_field.as_ref())
+            && let Some((_, sampled_pos, dist_m)) = nearest_vertex_with_position(sf, point)
+        {
+            max_level_snap_dist_m = max_level_snap_dist_m.max(dist_m);
+            fine_snap = Some((sampled_pos, dist_m));
+        }
         target_missing |= !found;
         levels.push(level_from(name, reported_h, &done, tracked));
         prev_solve = Some(done);
@@ -872,10 +1084,53 @@ pub(crate) fn converge_prepared(
 
     let (disp_change_rel, stress_change_rel, verdict, safety_factor_withheld, safety_factor, mut explanation) =
         classify_convergence_with_context(&levels, fine_global_sf, scope, refinement);
-    let mut target = tracked_target(face_name, probe_point_m);
+    let probe_info = if !target_missing && let (Some(requested_point_m), Some((sampled_point_m, snap_distance_m))) = (probe_point_m, fine_snap) {
+        Some(ProbeSnapInfo {
+            requested_point_m,
+            sampled_point_m,
+            snap_distance_m,
+            max_level_snap_distance_m: max_level_snap_dist_m.max(snap_distance_m),
+        })
+    } else {
+        None
+    };
+    let mut target = if let Some(info) = probe_info {
+        Some(format!(
+            "probe at ({:.3}, {:.3}, {:.3}) mm (sampled ({:.3}, {:.3}, {:.3}) mm, distance {:.3} mm)",
+            info.requested_point_m[0] * 1e3,
+            info.requested_point_m[1] * 1e3,
+            info.requested_point_m[2] * 1e3,
+            info.sampled_point_m[0] * 1e3,
+            info.sampled_point_m[1] * 1e3,
+            info.sampled_point_m[2] * 1e3,
+            info.snap_distance_m * 1e3,
+        ))
+    } else {
+        tracked_target(face_name, probe_point_m)
+    };
     if target_missing && target.is_some() {
         explanation.push_str(" The tracked target was not found on every mesh; the global peak stress stood in.");
         target = target.map(|t| format!("{t} (global peak used)"));
+    }
+    if let Some(info) = probe_info {
+        let fine_h = levels.last().map_or(h_med * 0.65, |l| l.target_size_m);
+        if info.snap_distance_m > probe_snap_warn_threshold_m(fine_h) {
+            explanation.push_str(&format!(
+                " Probe ({:.3}, {:.3}, {:.3}) mm snapped {:.3} mm to nearest exterior surface vertex ({:.3}, {:.3}, {:.3}) mm.",
+                info.requested_point_m[0] * 1e3,
+                info.requested_point_m[1] * 1e3,
+                info.requested_point_m[2] * 1e3,
+                info.snap_distance_m * 1e3,
+                info.sampled_point_m[0] * 1e3,
+                info.sampled_point_m[1] * 1e3,
+                info.sampled_point_m[2] * 1e3,
+            ));
+        }
+    }
+    if safety_factor_withheld && fine.summary.fatigue.is_some() {
+        explanation.push_str(
+            " Derived fatigue verdicts (life cycles, damage and fatigue safety factors) are also withheld because they rely on the suspect peak stress.",
+        );
     }
     let report = ConvergenceReport {
         study_id: study.id.clone(),
@@ -889,7 +1144,7 @@ pub(crate) fn converge_prepared(
         safety_factor,
         explanation,
     };
-    Ok((report, fine))
+    Ok((report, fine, probe_info))
 }
 
 #[cfg(test)]
@@ -1151,6 +1406,7 @@ mod tests {
             material,
             material_from_cad: false,
             material_fallback: false,
+            directional_warnings: Vec::new(),
             size_m,
             label: name.into(),
             mesh,
@@ -1597,5 +1853,75 @@ mod tests {
         // A genuinely missing face still falls back to global peak with found == false.
         let (missing_val, missing_found) = tracked_stress(&done.summary, done.surface_field.as_ref(), Some("Block (Widget:2)::F99:missing"), None);
         assert!(!missing_found && (missing_val - 12e6).abs() < 1.0);
+    }
+
+    #[test]
+    fn probe_location_check_accepts_on_and_inside_body_and_refuses_far_offbody_unit_mistakes() {
+        // 100 x 10 x 20 mm beam [0..0.1, 0..0.01, 0..0.02] m (matching exp1b_offbody_converged).
+        let st = study();
+        let mat = st.material.clone();
+        let mut body = prepared_body("Beam", 0.102_469_5, mat, None);
+        body.adapted.geometry.positions_m = vec![
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.1, 0.01, 0.0],
+            [0.0, 0.01, 0.0],
+            [0.0, 0.0, 0.02],
+            [0.1, 0.0, 0.02],
+            [0.1, 0.01, 0.02],
+            [0.0, 0.01, 0.02],
+        ];
+        body.adapted.geometry.tri_indices = vec![
+            [0, 1, 2],
+            [0, 2, 3], // -z
+            [4, 6, 5],
+            [4, 7, 6], // +z
+            [0, 4, 5],
+            [0, 5, 1], // -y
+            [3, 2, 6],
+            [3, 6, 7], // +y
+            [0, 3, 7],
+            [0, 7, 4], // -x
+            [1, 5, 6],
+            [1, 6, 2], // +x
+        ];
+        let prepared = crate::PreparedStudy {
+            primary: body,
+            rest: Vec::new(),
+            inferred_face_warnings: Vec::new(),
+            solver_fingerprint: "p4:test".into(),
+            worker_info: None,
+            body_size_m: 0.102_469_5,
+        };
+        let h_med = 0.005;
+
+        // On-surface, slightly off-surface (1 mm), and interior center points are accepted.
+        assert!(check_probe_location(&prepared, &st, h_med, [0.05, 0.01, 0.01]).is_ok());
+        assert!(check_probe_location(&prepared, &st, h_med, [0.05, 0.011, 0.01]).is_ok());
+        assert!(check_probe_location(&prepared, &st, h_med, [0.05, 0.005, 0.01]).is_ok());
+
+        // Unit-mistake far off-body probe (exp1b: [0.05, 50.0, 0.01] = 49.99 m away) is refused
+        // with both requested and nearest surface positions, distance, and metres-vs-mm hint.
+        let err = check_probe_location(&prepared, &st, h_med, [0.05, 50.0, 0.01]).unwrap_err();
+        assert_eq!(err.wire_error.as_deref().map(|e| e.code), Some(fx_fea_types::WireErrorCode::InvalidInput));
+        assert!(err.message.contains("50000.000"), "must report requested coords: {}", err.message);
+        assert!(err.message.contains("10.000"), "must report nearest surface coords: {}", err.message);
+        assert!(err.message.contains("49990.000 mm") && err.message.contains("49.9900 m"), "must report distance: {}", err.message);
+        assert!(
+            err.wire_error.as_deref().and_then(|e| e.hint.as_deref()).is_some_and(|h| h.contains("metres") && h.contains("millimetres")),
+            "{:?}",
+            err.wire_error
+        );
+
+        // Also refused for [50, 50, 50] and for 25 mm off a 10 mm thick beam.
+        assert!(check_probe_location(&prepared, &st, h_med, [50.0, 50.0, 50.0]).is_err());
+        assert!(check_probe_location(&prepared, &st, h_med, [0.05, 0.035, 0.01]).is_err());
+
+        // Nearest surface vertex reports exact sampled coordinates and Euclidean snap distance.
+        let f = field();
+        let (idx, pos, dist) = nearest_vertex_with_position(&f, [0.09, 0.003, 0.004]).unwrap();
+        assert_eq!(idx, 1);
+        assert!((pos[0] - 0.1).abs() < 1e-6 && pos[1].abs() < 1e-6 && pos[2].abs() < 1e-6);
+        assert!((dist - (0.01_f64 * 0.01 + 0.003 * 0.003 + 0.004 * 0.004).sqrt()).abs() < 1e-6);
     }
 }

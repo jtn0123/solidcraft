@@ -37,6 +37,17 @@ static WINDOW: AtomicBool = AtomicBool::new(false);
 
 static JOBS: Mutex<Registry> = Mutex::new(Registry::new());
 
+thread_local! {
+    /// Whether the current thread already holds one of the [`MAX_RUNNING`] execution slots
+    /// (either a background command job thread started by [`start`], or an outer synchronous
+    /// [`SyncPermit`] guard).
+    static THREAD_HOLDS_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn busy_message() -> String {
+    format!("{MAX_RUNNING} simulation jobs are already running: wait for one (`{STATUS_CMD}`) or stop one (`{CANCEL_CMD}`)")
+}
+
 /// Tell the engine whether a window is drawing the app: there, a long `sim.*` command given no
 /// `wait` starts a background job rather than holding the window thread.
 pub fn set_window_present(present: bool) {
@@ -91,9 +102,39 @@ struct ActiveThreadGuard {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl ActiveThreadGuard {
+    fn enter(alive: Arc<AtomicBool>) -> Self {
+        THREAD_HOLDS_SLOT.with(|held| held.set(true));
+        Self { alive }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ActiveThreadGuard {
     fn drop(&mut self) {
+        THREAD_HOLDS_SLOT.with(|held| held.set(false));
         self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Drop guard reserving one of the shared [`MAX_RUNNING`] solver execution slots for synchronous
+/// solver work. Re-entrant on threads that already hold a slot (background job threads or outer
+/// synchronous callers): only the outermost owner releases the slot on drop (including on unwind).
+///
+/// Bound to the acquiring thread (`!Send`, `!Sync`) so [`THREAD_HOLDS_SLOT`] is always cleared on
+/// the same thread that set it.
+#[must_use]
+pub(crate) struct SyncPermit {
+    owns_slot: bool,
+    _not_send_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for SyncPermit {
+    fn drop(&mut self) {
+        if self.owns_slot {
+            THREAD_HOLDS_SLOT.with(|held| held.set(false));
+            registry().release_sync();
+        }
     }
 }
 
@@ -181,6 +222,8 @@ struct Registry {
     #[cfg(not(target_arch = "wasm32"))]
     next: u64,
     entries: Vec<Entry>,
+    /// Number of synchronous solver commands currently holding an execution slot.
+    sync_active: usize,
 }
 
 impl Registry {
@@ -189,6 +232,7 @@ impl Registry {
             #[cfg(not(target_arch = "wasm32"))]
             next: 1,
             entries: Vec::new(),
+            sync_active: 0,
         }
     }
 
@@ -203,14 +247,26 @@ impl Registry {
         for e in &mut self.entries {
             e.poll();
         }
-        self.entries.iter().filter(|e| e.occupies_slot()).count()
+        self.entries.iter().filter(|e| e.occupies_slot()).count().saturating_add(self.sync_active)
+    }
+
+    fn reserve_sync(&mut self) -> Result<(), String> {
+        if self.running() >= MAX_RUNNING {
+            return Err(busy_message());
+        }
+        self.sync_active = self.sync_active.saturating_add(1);
+        Ok(())
+    }
+
+    fn release_sync(&mut self) {
+        self.sync_active = self.sync_active.saturating_sub(1);
     }
 
     /// Room for one more job, or why there is none.
     #[cfg(not(target_arch = "wasm32"))]
     fn make_room(&mut self) -> Result<(), String> {
         if self.running() >= MAX_RUNNING {
-            return Err(format!("{MAX_RUNNING} simulation jobs are already running: wait for one (`{STATUS_CMD}`) or stop one (`{CANCEL_CMD}`)"));
+            return Err(busy_message());
         }
         while self.entries.len() >= MAX_KEPT {
             let Some(oldest) = self.entries.iter().position(|e| !e.occupies_slot() && e.finished()) else { break };
@@ -253,11 +309,43 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Number of background jobs currently occupying an active execution slot (including jobs that
-/// were cancelled whose background thread has not yet finished exiting).
+/// Number of solver jobs (background and synchronous) currently occupying an active execution
+/// slot, including cancelled background jobs whose thread has not yet finished exiting.
 #[must_use]
 pub fn active_slots() -> usize {
     registry().running()
+}
+
+/// Unit tests that launch jobs share one process-wide registry. Serialize the
+/// test cases at their boundaries, leaving the real scheduler and all threads
+/// within each case untouched (including cancellation and concurrent writers).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_exclusive_slot_budget() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while active_slots() > 0 {
+        assert!(std::time::Instant::now() < deadline, "previous test left a simulation job running");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    guard
+}
+
+/// Reserve one of the shared [`MAX_RUNNING`] execution slots for synchronous solver work.
+///
+/// If the calling thread already holds a slot (a background command job thread started by
+/// [`start`], or an outer synchronous [`SyncPermit`]), returns an inherited permit without
+/// consuming a second slot.
+///
+/// # Errors
+/// [`MAX_RUNNING`] solver jobs (background and/or synchronous) are already active.
+pub(crate) fn try_acquire_sync_slot() -> Result<SyncPermit, String> {
+    if THREAD_HOLDS_SLOT.with(std::cell::Cell::get) {
+        return Ok(SyncPermit { owns_slot: false, _not_send_sync: std::marker::PhantomData });
+    }
+    registry().reserve_sync()?;
+    THREAD_HOLDS_SLOT.with(|held| held.set(true));
+    Ok(SyncPermit { owns_slot: true, _not_send_sync: std::marker::PhantomData })
 }
 
 /// Start `run` on a thread of its own as a job of `command` on `study_id`, returning its id at once.
@@ -289,7 +377,7 @@ pub(crate) fn start(
             .spawn(move || {
                 // Declared first so `_guard` drops LAST — after `run` finishes (or unwinds) and
                 // `tx` has sent its outcome or disconnected.
-                let _guard = ActiveThreadGuard { alive: alive_bg };
+                let _guard = ActiveThreadGuard::enter(alive_bg);
                 let tx = tx;
                 let outcome = run(&cancel_bg, &progress_bg);
                 let _ = tx.send(outcome);
@@ -377,6 +465,7 @@ mod tests {
     /// Starting returns at once while the work runs on; status reports its progress, then its result.
     #[test]
     fn a_started_job_returns_at_once_and_reports_progress_then_its_result() {
+        let _budget = test_exclusive_slot_budget();
         let (open, gate) = std::sync::mpsc::channel();
         let t0 = Instant::now();
         let id = start("sim.solve", "bar", gated(gate)).expect("starts");
@@ -406,6 +495,7 @@ mod tests {
     /// Cancel stops a running job's work and reports it cancelled.
     #[test]
     fn cancel_stops_a_running_job() {
+        let _budget = test_exclusive_slot_budget();
         let (_open, gate) = std::sync::mpsc::channel();
         let id = start("sim.converge", "bar", gated(gate)).expect("starts");
         assert_eq!(snapshot(Some(&id)).map(|s| s.state), Some(SimJobState::Running));
@@ -419,6 +509,7 @@ mod tests {
     /// A job whose work fails reports why; a panicking one reports that its thread ended.
     #[test]
     fn failed_and_lost_jobs_say_why() {
+        let _budget = test_exclusive_slot_budget();
         let id = start("sim.sweep", "bar", |_, _| Err("no worker".into())).expect("starts");
         let snap = settle(&id);
         assert_eq!((snap.state, snap.error.as_deref()), (SimJobState::Failed, Some("no worker")));
@@ -528,6 +619,7 @@ mod tests {
     /// published cleanly).
     #[test]
     fn cancel_before_and_during_commit_matches_file_publication() {
+        let _budget = test_exclusive_slot_budget();
         let dir = std::env::temp_dir().join(format!("fx-jobs-e2-commit-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -605,5 +697,105 @@ mod tests {
             .collect();
         assert!(leftover.is_empty(), "zero leftover staging files: {leftover:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G1: synchronous and asynchronous solver work share the exact same `MAX_RUNNING` budget,
+    /// including cancelled background jobs whose cleanup thread has not yet exited.
+    #[test]
+    fn g1_sync_and_async_jobs_share_the_same_slot_budget_including_cancel_cleanup() {
+        let mut local = Registry::new();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let allow_exit = Arc::new(std::sync::Barrier::new(2));
+        let cancel_handle = CancelHandle::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let handle = {
+            let entered = Arc::clone(&entered);
+            let allow_exit = Arc::clone(&allow_exit);
+            let alive_bg = Arc::clone(&alive);
+            std::thread::spawn(move || {
+                let _guard = ActiveThreadGuard::enter(alive_bg);
+                let tx = tx;
+                entered.wait();
+                allow_exit.wait();
+                let _ = tx.send(Err("simulation cancelled".into()));
+                drop(tx);
+            })
+        };
+
+        let async_id = local.add("sim.solve", "slow", cancel_handle, ProgressSlot::new(), Some(rx), Some(alive));
+        for _ in 1..MAX_RUNNING {
+            local.add("sim.solve", "slow", CancelHandle::new(), ProgressSlot::new(), None, None);
+        }
+        entered.wait();
+        assert_eq!(local.running(), MAX_RUNNING);
+        // With 4 background jobs running, a 5th synchronous solve is refused.
+        assert!(local.reserve_sync().is_err_and(|e| e.contains("already running")));
+
+        // Cancelling one background job while its thread is still running cleanup still refuses
+        // the synchronous solve until the thread actually exits.
+        let entry = local.find(Some(&async_id)).expect("known");
+        assert!(entry.cancel.try_cancel());
+        entry.cancelled = true;
+        assert_eq!(local.running(), MAX_RUNNING);
+        assert!(local.reserve_sync().is_err_and(|e| e.contains("already running")));
+
+        // Once the cancelled thread exits, a synchronous solve takes the freed slot and blocks
+        // both another synchronous solve and another background job until released.
+        allow_exit.wait();
+        handle.join().expect("clean thread exit");
+        assert_eq!(local.running(), MAX_RUNNING - 1);
+        assert!(local.reserve_sync().is_ok());
+        assert_eq!(local.running(), MAX_RUNNING);
+        assert!(local.make_room().is_err_and(|e| e.contains("already running")));
+        assert!(local.reserve_sync().is_err_and(|e| e.contains("already running")));
+
+        // Releasing the synchronous slot frees room for another background or synchronous job.
+        local.release_sync();
+        assert_eq!(local.running(), MAX_RUNNING - 1);
+        assert!(local.make_room().is_ok());
+        assert!(local.reserve_sync().is_ok());
+        local.release_sync();
+    }
+
+    /// G1: `SyncPermit` is re-entrant on the same thread, releases cleanly on drop or unwind, and
+    /// is inherited without consuming a second slot inside a background job started by `start`.
+    #[test]
+    fn g1_sync_permit_is_reentrant_releases_on_unwind_and_inherits_in_background_jobs() {
+        let _exclusive = test_exclusive_slot_budget();
+        {
+            let outer = try_acquire_sync_slot().expect("outer sync slot");
+            assert!(outer.owns_slot);
+            assert!(THREAD_HOLDS_SLOT.with(std::cell::Cell::get));
+            let inner = try_acquire_sync_slot().expect("nested sync slot on same thread");
+            assert!(!inner.owns_slot, "nested call on same thread must not consume a second slot");
+            drop(inner);
+            assert!(THREAD_HOLDS_SLOT.with(std::cell::Cell::get), "dropping inner permit must keep outer slot held");
+            drop(outer);
+            assert!(!THREAD_HOLDS_SLOT.with(std::cell::Cell::get), "dropping outer permit clears thread marker");
+        }
+
+        // Unwinding while holding a SyncPermit must still release the slot and thread marker.
+        let res = std::panic::catch_unwind(|| {
+            let _permit = try_acquire_sync_slot().expect("permit before unwind");
+            assert!(THREAD_HOLDS_SLOT.with(std::cell::Cell::get));
+            panic!("simulated failure");
+        });
+        assert!(res.is_err());
+        assert!(!THREAD_HOLDS_SLOT.with(std::cell::Cell::get), "unwind must release thread slot marker");
+
+        // Inside a background job started by `start`, `try_acquire_sync_slot` inherits the job's
+        // existing slot rather than consuming a second one.
+        let id = start("sim.solve", "bar", |_, _| {
+            let inherited = try_acquire_sync_slot()?;
+            if inherited.owns_slot {
+                return Err("background job unexpectedly consumed a second slot".into());
+            }
+            Ok(JobDone { reply: serde_json::json!({"inherited": true}), completed: None })
+        })
+        .expect("starts");
+        let done = settle(&id);
+        assert_eq!(done.state, SimJobState::Done, "error: {:?}", done.error);
     }
 }
