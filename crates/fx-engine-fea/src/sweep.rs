@@ -6,7 +6,7 @@
 //! sweep has nothing to restore. [`sweep_from_json`] runs the same sweep from a document's JSON,
 //! so the panel can run it off the window thread.
 
-use fx_fea_types::{FeaStudy, MAX_SWEEP_POINTS, MIN_SWEEP_POINTS, SweepPoint, SweepReport, WireAnalysisType, WireResultSummary};
+use fx_fea_types::{FeaStudy, MAX_SWEEP_POINTS, MIN_SWEEP_POINTS, SafetyStatus, SweepPoint, SweepReport, WireAnalysisType, WireResultSummary};
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_engine::params::bad;
@@ -446,17 +446,25 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         | WireAnalysisType::TopologyOpt { .. } => {
             point.max_displacement_m = non_negative(summary.max_displacement_m);
             point.max_von_mises_pa = non_negative(summary.max_von_mises_pa);
-            point.min_safety_factor = crate::converge::complete_fine_safety_factor(summary);
+            // Keep complete static estimates available for screening. The assessment records
+            // that this point has no independent refinement evidence.
+            let assessment = crate::safety_assessment(summary, None);
+            point.min_safety_factor = assessment.diagnostic_safety_factor.filter(|_| assessment.status == SafetyStatus::Diagnostic);
+            point.safety_assessment = Some(assessment);
         }
         WireAnalysisType::Harmonic { .. } => {
             point.max_displacement_m = summary.harmonic.as_ref().and_then(|h| non_negative(h.peak_amplitude_m));
         }
         WireAnalysisType::DropTest { .. } => {
+            // A single impact run can never supply a decision metric, even on a cache hit.
+            point.min_safety_factor = None;
+            point.safety_assessment = Some(crate::safety_assessment(summary, None));
             point.max_displacement_m = summary.drop_test.as_ref().and_then(|d| non_negative(d.peak_displacement_m));
             point.max_von_mises_pa = summary.drop_test.as_ref().and_then(|d| non_negative(d.peak_von_mises_pa));
         }
         WireAnalysisType::RandomVibration { .. } => {
             // The conservative 3σ peak response.
+            point.safety_assessment = Some(crate::safety_assessment(summary, None));
             point.max_displacement_m = summary.psd.as_ref().and_then(|p| non_negative(p.max_disp_3sigma_m));
             point.max_von_mises_pa = summary.psd.as_ref().and_then(|p| non_negative(p.max_von_mises_3sigma_pa));
         }
@@ -487,16 +495,47 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
             .or_else(|| summary.cfd.as_ref().and_then(|c| c.max_solid_temperature_c))
             .and_then(finite),
     };
-    if let Some(why) = load_factor_mismatch(study, summary) {
+    if study.analysis.is_drop_test() != summary.drop_test.is_some() {
+        let reason = "The drop test data does not match the requested analysis.".to_owned();
+        point.min_safety_factor = None;
+        point.safety_assessment =
+            Some(fx_fea_types::SafetyAssessment { status: SafetyStatus::Unavailable, reason: reason.clone(), diagnostic_safety_factor: None });
+        point.error = Some(reason);
+    } else if let Some(why) = load_factor_mismatch(study, summary) {
         // The load-dependent results are at another load than the other points': never rank
         // them as the full load. The mass does not depend on the load, so it stays.
         point.max_displacement_m = None;
         point.max_von_mises_pa = None;
         point.min_safety_factor = None;
+        if let Some(assessment) = &mut point.safety_assessment {
+            assessment.status = SafetyStatus::Unavailable;
+            assessment.reason.clone_from(&why);
+        }
         point.error = Some(why);
     }
     point.warnings = collect_point_warnings(study, prepared, completed, point.mass_kg, point.modeled_mass_kg);
     point.provisional_feasibility = point.error.is_none() && is_provisional_solve(study, prepared, completed, point.mass_kg, point.modeled_mass_kg);
+}
+
+/// A sweep exposes every structural metric. Optimization instead checks only the metrics
+/// selected by its objective and constraints.
+fn record_sweep_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedStudy, completed: &CompletedSolve) {
+    record_metrics(point, study, prepared, completed);
+    if point.error.is_none()
+        && let Some(assessment) = &point.safety_assessment
+        && assessment.status != SafetyStatus::Converged
+    {
+        point.provisional_feasibility = true;
+        push_unique_warning(&mut point.warnings, assessment.reason.clone());
+    }
+}
+
+/// Whether a nonlinear solve reached its positive target within the worker's tolerances.
+/// The allowed undershoot is 1e-4 and overshoot is 1e-3 of the larger of one and the target.
+#[must_use]
+pub fn load_factor_matches(reached: f64, target: f64) -> bool {
+    let scale = target.max(1.0);
+    reached.is_finite() && target.is_finite() && target > 0.0 && reached >= target - 1e-4 * scale && reached <= target + 1e-3 * scale
 }
 
 /// Why a nonlinear static result is not comparable with results at the requested load: the
@@ -512,17 +551,14 @@ pub(crate) fn load_factor_mismatch(study: &FeaStudy, summary: &WireResultSummary
     let Some(reached) = summary.nonlinear.as_ref().map(|n| n.final_load_factor) else {
         return Some("the nonlinear result does not report the load factor it reached, so it cannot be compared with the other designs".into());
     };
-    let scale = target.abs().max(1.0);
-    let short = reached < target - 1e-4 * scale;
-    let past = reached > target + 1e-3 * scale;
-    if reached.is_finite() && !short && !past {
+    if load_factor_matches(reached, target) {
         return None;
     }
-    let how = if past { "went past" } else { "stopped short of" };
+    let how = if reached > target { "went past" } else { "stopped short of" };
     let mut why = format!(
         "the nonlinear solve {how} the requested load: it reached load factor λ = {reached:.4} of λ = {target:.4}, so its displacement, stress and safety factor are not comparable with full-load designs"
     );
-    if let Some(warning) = summary.warnings.iter().find(|w| w.contains("load factor")) {
+    if let Some(warning) = summary.warnings.iter().find(|w| w.contains("load factor") && !w.starts_with("the nonlinear solve ")) {
         why = format!("{why} (worker: {warning})");
     }
     Some(why)
@@ -568,7 +604,7 @@ fn sweep_point(
     match solved {
         Ok((solve_study, prepared, completed)) => {
             let mut point = SweepPoint::new(value, expression);
-            record_metrics(&mut point, &solve_study, &prepared, &completed);
+            record_sweep_metrics(&mut point, &solve_study, &prepared, &completed);
             Ok(point)
         }
         Err(fail) if fail.is_cancelled() => Err(fail),
@@ -704,6 +740,21 @@ mod tests {
         s.execute("parameters.add", &json!({"name": "label", "expression": "ABC", "unit": "text"})).unwrap();
         s.execute("sim.study.create", &json!({"id": "bar", "name": "Bar", "body": "Bar"})).unwrap();
         s
+    }
+
+    #[test]
+    fn load_targets_accept_worker_tolerances_and_reject_invalid_or_partial_results() {
+        for target in [0.5_f64, 1.0, 2.0] {
+            let scale = target.max(1.0);
+            assert!(load_factor_matches(target - 1e-4 * scale, target));
+            assert!(load_factor_matches(target + 1e-3 * scale, target));
+            assert!(!load_factor_matches(target - 1.01e-4 * scale, target));
+            assert!(!load_factor_matches(target + 1.01e-3 * scale, target));
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(!load_factor_matches(invalid, 1.0));
+            assert!(!load_factor_matches(1.0, invalid));
+        }
     }
 
     #[test]
@@ -895,11 +946,50 @@ mod tests {
         // Static: displacement, stress and safety factor; mass = 1e-5 m³ × 7850 kg/m³.
         let mut point = SweepPoint::new(100.0, "100 mm");
         let solved = completed(summary(), &study);
-        record_metrics(&mut point, &study, &prepared, &solved);
+        record_sweep_metrics(&mut point, &study, &prepared, &solved);
+        assert_eq!(point.safety_assessment.as_ref().unwrap().status, SafetyStatus::Diagnostic);
+        assert!(point.provisional_feasibility);
         assert!((point.mass_kg.unwrap() - 0.0785).abs() < 1e-9, "{point:?}");
         assert_eq!((point.max_displacement_m, point.max_von_mises_pa, point.min_safety_factor), (Some(2e-5), Some(3e7), Some(8.3)));
         assert_eq!((point.first_freq_hz, point.critical_blf, point.max_temperature_c), (None, None, None));
         assert_eq!(point.solve_hash.as_deref(), Some(solved.staleness.solve_hash.as_str()));
+
+        // Good energy balance does not qualify either side of the impact yield threshold.
+        // Even a stale positive factor cannot create an impact verdict before contact.
+        study.analysis = WireAnalysisType::drop_test_default();
+        let mut missing = SweepPoint::new(100.0, "100 mm");
+        record_sweep_metrics(&mut missing, &study, &prepared, &solved);
+        assert!(missing.error.is_some() && missing.min_safety_factor.is_none());
+        assert_eq!(missing.safety_assessment.unwrap().status, SafetyStatus::Unavailable);
+        for (contact, sf, expected) in
+            [(true, 1.1, SafetyStatus::Diagnostic), (true, 0.9, SafetyStatus::Diagnostic), (false, 1.1, SafetyStatus::NoContact)]
+        {
+            let mut sum = summary();
+            sum.min_safety_factor = Some(sf);
+            sum.drop_test = serde_json::from_value(json!({
+                "impact_velocity_m_s": 1.0, "duration_s": 0.001, "increments": 1000, "min_dt_s": 1e-6,
+                "peak_von_mises_pa": 3e7, "peak_displacement_m": 2e-5, "peak_contact_force_n": if contact { 50.0 } else { 0.0 },
+                "peak_deceleration_g": 1.0, "energy_balance_rel": 0.0001, "floor_contact_detected": contact,
+                "observed_impact_speed_m_s": contact.then_some(1.0)
+            }))
+            .unwrap();
+            let mut solve = completed(sum, &study);
+            for cached in [false, true] {
+                solve.cached = cached;
+                let mut pt = SweepPoint::new(100.0, "100 mm");
+                record_sweep_metrics(&mut pt, &study, &prepared, &solve);
+                let assessment = pt.safety_assessment.as_ref().unwrap();
+                assert_eq!(assessment.status, expected);
+                assert!(pt.provisional_feasibility && pt.min_safety_factor.is_none());
+                assert!(!assessment.reason.is_empty() && pt.warnings.contains(&assessment.reason));
+                if contact {
+                    assert_eq!(assessment.diagnostic_safety_factor, Some(sf));
+                    assert_eq!(pt.max_von_mises_pa, Some(3e7));
+                } else {
+                    assert_eq!(assessment.diagnostic_safety_factor, None);
+                }
+            }
+        }
 
         // Modal: the first non-rigid mode; no stresses (mode shapes are normalised).
         study.analysis = WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None };
@@ -914,6 +1004,7 @@ mod tests {
         let mut point = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut point, &study, &prepared, &completed(modal.clone(), &study));
         assert_eq!((point.first_freq_hz, point.max_von_mises_pa, point.max_displacement_m), (Some(812.5), None, None));
+        assert!(point.safety_assessment.is_none());
 
         // Any modal frequency filter (positive, +0.0, -0.0, max_hz, or non-finite) is normalized
         // to `None` on the cloned metric study so all filter variants share the exact same metric
@@ -998,6 +1089,7 @@ mod tests {
         let mut point = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut point, &study, &prepared, &completed(partial.clone(), &study));
         assert_eq!(point.min_safety_factor, None);
+        assert_eq!(point.safety_assessment.as_ref().unwrap().status, SafetyStatus::Unavailable);
         for bad_sf in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
             let mut bad_body = partial.clone();
             bad_body.body_summaries[1].min_safety_factor = bad_sf;
@@ -1091,6 +1183,10 @@ mod tests {
         let why = partial.error.clone().expect("a partial-load design is not comparable");
         assert!(why.contains("stopped short of") && why.contains("λ = 0.6500 of λ = 1.0000") && why.contains(worker_note), "{why}");
         assert_eq!((partial.max_displacement_m, partial.max_von_mises_pa, partial.min_safety_factor), (None, None, None));
+        let assessment = partial.safety_assessment.as_ref().unwrap();
+        assert_eq!(assessment.status, SafetyStatus::Unavailable);
+        assert_eq!(assessment.reason, why);
+        assert_eq!(assessment.diagnostic_safety_factor, Some(8.3));
         assert_eq!(partial.mass_kg, full.mass_kg, "the mass does not depend on the load");
         assert!(partial.solve_hash.is_some());
         let mut past = SweepPoint::new(120.0, "120 mm");

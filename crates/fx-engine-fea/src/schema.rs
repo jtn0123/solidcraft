@@ -1,9 +1,9 @@
 //! Typed command contracts and result types for the `sim.*` FEA command family.
 
 use fx_fea_types::{
-    ConvergenceReport, FeaBodyKey, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, StalenessKeys,
-    SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
-    WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
+    ConvergenceReport, FeaBodyKey, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable,
+    SafetyAssessment, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad,
+    WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,9 @@ pub struct SimSolveResult {
     pub cached: bool,
     pub staleness: StalenessKeys,
     pub inferred_face_warnings: Vec<String>,
+    /// Interpretation of the raw safety factors in `summary`. A single drop test cannot establish
+    /// stress convergence, even when energy balances.
+    pub safety_assessment: SafetyAssessment,
     pub summary: WireResultSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -306,7 +309,8 @@ pub struct SimSolveResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SimConvergeParams {
-    /// Identifier of the study to run the 3-level mesh study on.
+    /// Study to refine on three meshes. Drop tests use three time step scales per mesh
+    /// at fixed duration, for nine runs.
     pub study_id: String,
     /// Track the peak von Mises stress on this persistent face (else the global peak).
     #[serde(default)]
@@ -354,8 +358,17 @@ pub struct SimConvergeProbe {
 pub struct SimConvergeResult {
     pub study_id: String,
     pub body: String,
-    /// The three levels, the verdict and whether the safety factor is withheld.
+    /// A multi-body study's solved bodies (world names, in study order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<String>,
+    /// Whether the Fine result came from the solve cache.
+    pub cached: bool,
+    /// Inferred face bindings for the Fine result.
+    pub inferred_face_warnings: Vec<String>,
+    /// The three mesh levels, verdict and, for drop tests, all nine refinement runs.
     pub report: ConvergenceReport,
+    /// Interpretation of the Fine result after refinement and uncertainty checks.
+    pub safety_assessment: SafetyAssessment,
     /// The Fine level's result summary. When peak stress is suspect (`safety_factor_withheld`),
     /// derived fatigue verdicts are withheld from `fine_summary.fatigue` (moved to
     /// `diagnostic_fatigue`) and `fine_summary.min_safety_factor` is diagnostic only.
@@ -369,7 +382,7 @@ pub struct SimConvergeResult {
     /// Point-probe snap diagnostics when `probe_point_m` was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<SimConvergeProbe>,
-    /// `true` when the convergence study withheld the headline safety factor (probable singularity).
+    /// `true` when the study withheld the headline safety factor. See `safety_assessment.reason`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safety_factor_withheld: bool,
     /// `true` when derived fatigue verdicts (life cycles, damage, fatigue safety factors) were
@@ -543,7 +556,8 @@ pub struct SimReportHtmlParams {
     /// Where to write the `.html` file (default: `<cache>/exports/<study>.html`).
     #[serde(default)]
     pub out_path: Option<String>,
-    /// Run the 3-level mesh study first and include it (the report then shows the Fine mesh).
+    /// Run the three-level mesh study first and include it (the report then shows the Fine mesh).
+    /// For drop tests this includes three time step scales on each mesh.
     /// Cannot be combined with `solve_hash`, which pins a single solve.
     #[serde(default)]
     pub include_convergence: bool,
@@ -594,7 +608,9 @@ pub struct SimReportHtmlResult {
     /// a 3-level convergence study; absent for single-mesh reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fine_solve_hash: Option<String>,
-    /// The mesh study found a probable singularity, so the report withholds the safety factor.
+    /// Interpretation of the reported result's safety factor.
+    pub safety_assessment: SafetyAssessment,
+    /// `true` when the report withheld the headline safety factor. See `safety_assessment.reason`.
     pub safety_factor_withheld: bool,
     /// `true` when no cached solve matched and this report triggered a fresh solve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

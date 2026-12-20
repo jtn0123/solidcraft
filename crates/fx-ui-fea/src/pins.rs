@@ -242,7 +242,13 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
         return None;
     }
     let yields = effective_probe_yields(st);
-    let readout = readout_in_frame_with(sf, overlay.frame, vertex, corner, &yields);
+    let mut readout = readout_in_frame_with(sf, overlay.frame, vertex, corner, &yields);
+    if !st.allows_strength_fields() {
+        readout.safety_factor = None;
+        readout.fatigue_log_life = None;
+        readout.fatigue_damage = None;
+        readout.fatigue_sf = None;
+    }
     let exact = corner.and_then(|(t, c)| overlay.tri_values.get(t as usize).and_then(|v| v.get(usize::from(c))).copied());
     let value = if overlay.quantity == ResultQuantity::SafetyFactor && probe_yield_mpa(sf, vertex, corner, &yields).is_none() {
         f32::NAN
@@ -505,6 +511,8 @@ pub struct LegendSpec<'a> {
     pub palette: ScalarPalette,
     /// The shader's band count (0: smooth).
     pub bands: u32,
+    /// Keep the qualification visible even with the panel closed.
+    pub diagnostic: bool,
 }
 
 /// Width of the viewport colour bar's card.
@@ -561,6 +569,12 @@ pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Optio
     painter.galley(Pos2::new(card.left() + pad, y), unit_g, t.text_dim);
     y += unit_h + 4.0;
 
+    if spec.diagnostic {
+        let note = solidcraft_ui_text_macros::tr!("ui.fx_fea.diagnostic");
+        let text = painter.layout_no_wrap(note.to_owned(), small.clone(), t.warning);
+        y += text.size().y;
+        painter.galley(Pos2::new(card.left() + pad, y - text.size().y), text, t.warning);
+    }
     let swatch_h = 8.0;
     let tags = spec.scale.tags();
     let tag_h = if tags.is_empty() { 0.0 } else { 14.0 };
@@ -774,7 +788,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut got = None;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let spec = LegendSpec { overlay: &overlay, scale: &scale, palette: ScalarPalette::Turbo, bands: 0 };
+            let spec = LegendSpec { overlay: &overlay, scale: &scale, palette: ScalarPalette::Turbo, bands: 0, diagnostic: false };
             got = draw_viewport_legend(ui.painter(), viewport, Some(880.0), &spec);
         });
         out.textures_delta.clear();

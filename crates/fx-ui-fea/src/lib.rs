@@ -4,8 +4,8 @@
 //! `FeaSolveJob` & `FeaCheckJob` polling, strict result identity invalidation, the 3D result
 //! contour overlay (per-pixel scientific palettes, isolines, safety factor, scale modes, the
 //! undeformed ghost, result vectors and a viewport colour bar), support/load glyphs, and `MAX` / `MIN` pins with a click probe, plus the
-//! trust tools: the 3-level mesh study (`FeaConvergeJob`), the withheld safety factor for a probable
-//! singularity, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
+//! trust tools: the 3-level mesh study (`FeaConvergeJob`), the safety assessment for each
+//! stress result, and `.vtu` / HTML report exports of the results on screen. Modal and linear buckling
 //! results show one mode shape at a time, animated harmonically with a sine lookup table. Tied
 //! multi-body studies bind bodies by stable occurrence-path keys, draw every body's glyphs and
 //! bonded ties, and suggest ties off the window thread (`FeaSuggestJob`). Steady thermal and
@@ -1702,11 +1702,34 @@ impl State {
         (self.active_frame().idx == target).then_some(volume)
     }
 
+    /// A drop frame is a sample, even if the event peaks are time and mesh resolved.
+    /// For other studies keep diagnostic fields only while strength coverage is complete.
+    fn allows_strength_fields(&self) -> bool {
+        self.last_result.as_ref().is_some_and(|r| {
+            r.summary.drop_test.is_none()
+                && matches!(
+                    fx_engine_fea::safety_assessment(&r.summary, self.current_convergence()).status,
+                    fx_fea_types::SafetyStatus::Converged | fx_fea_types::SafetyStatus::Diagnostic
+                )
+        })
+    }
+
+    fn diagnostic_legend(&self, quantity: ResultQuantity) -> bool {
+        (quantity == ResultQuantity::SafetyFactor || quantity.is_fatigue() || quantity.is_stress())
+            && self.last_result.as_ref().is_some_and(|r| {
+                r.summary.drop_test.is_some()
+                    || fx_engine_fea::safety_assessment(&r.summary, self.current_convergence()).status != fx_fea_types::SafetyStatus::Converged
+            })
+    }
+
     /// The quantity actually drawn: the chosen one, or von Mises when it is a nonlinear or
     /// fatigue quantity the shown frame does not carry (the temperature for a heat flux a
     /// transient frame does not carry).
     #[must_use]
     pub fn drawn_quantity(&self) -> ResultQuantity {
+        if (self.quantity == ResultQuantity::SafetyFactor || self.quantity.is_fatigue()) && !self.allows_strength_fields() {
+            return ResultQuantity::VonMisesAvgMpa;
+        }
         let fallback = if self.quantity.is_cfd() {
             ResultQuantity::Velocity
         } else if self.quantity.is_field_gated() {
@@ -2757,7 +2780,14 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     if adopt_command_job(st, session, reply, false) {
         return;
     }
-    let Ok(summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get("summary").cloned().unwrap_or(Value::Null)) else {
+    load_completed_command(st, session, reply, None);
+}
+
+/// Preserve the solver's body order, cache state and warnings. Install the matching report
+/// before building contours so a withheld field never reaches the viewport.
+fn load_completed_command(st: &mut State, session: &Session, reply: &Value, report: Option<ConvergenceReport>) {
+    let key = if report.is_some() { "fine_summary" } else { "summary" };
+    let Ok(summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get(key).cloned().unwrap_or(Value::Null)) else {
         return;
     };
     let Ok(staleness) = serde_json::from_value::<fx_fea_types::StalenessKeys>(reply.get("staleness").cloned().unwrap_or(Value::Null)) else {
@@ -2769,14 +2799,19 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     let Some(body) = reply.get("body").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
+    if report.as_ref().is_some_and(|r| r.study_id != study_id || r.levels.last().is_some_and(|l| l.solve_hash != staleness.solve_hash)) {
+        return;
+    }
     let cached = reply.get("cached").and_then(Value::as_bool).unwrap_or(false);
     let inferred_face_warnings = reply
         .get("inferred_face_warnings")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
-    let surface_field = fx_engine_fea::worker::load_cached_surface_field(&staleness.solve_hash, None);
-    let volume_field = summary.volume_field_file.as_ref().and_then(|_| fx_engine_fea::worker::load_cached_volume_field(&staleness.solve_hash, None));
+    let cache = fx_engine_fea::command_cache_dir(session.uid, &study_id, &staleness.solve_hash);
+    let surface_field = fx_engine_fea::worker::load_cached_surface_field(&staleness.solve_hash, cache.as_deref());
+    let volume_field =
+        summary.volume_field_file.as_ref().and_then(|_| fx_engine_fea::worker::load_cached_volume_field(&staleness.solve_hash, cache.as_deref()));
 
     st.cancel_job();
     st.check_job = None;
@@ -2803,6 +2838,10 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
     st.last_result = None;
     st.adopt_display_defaults(&completed, true);
     st.last_result = Some(Arc::new(completed));
+    if let Some(report) = report {
+        st.last_converge_error = None;
+        st.last_convergence = Some(report);
+    }
     st.show_overlay = true;
     st.open = true;
     st.rebuild_overlay();
@@ -2816,17 +2855,7 @@ pub fn load_converge_result(st: &mut State, session: &Session, reply: &Value) {
     let Ok(report) = serde_json::from_value::<ConvergenceReport>(reply.get("report").cloned().unwrap_or(Value::Null)) else {
         return;
     };
-    let mut solve = reply.clone();
-    if let Some(obj) = solve.as_object_mut() {
-        obj.insert("summary".to_owned(), reply.get("fine_summary").cloned().unwrap_or(Value::Null));
-        obj.insert("cached".to_owned(), Value::Bool(true));
-    }
-    load_command_result(st, session, &solve);
-    if st.result_study_id.as_deref() == Some(report.study_id.as_str()) && st.result_doc_revision == Some(session.doc_revision()) {
-        st.last_converge_error = None;
-        st.last_convergence = Some(report);
-        st.bump_revision();
-    }
+    load_completed_command(st, session, reply, Some(report));
 }
 
 /// The whole-model safety factor for the displayed result.
@@ -2836,10 +2865,10 @@ pub fn headline_safety_factor(st: &State) -> HeadlineSafetyFactor {
 }
 
 /// The ribbon's and panel's Mesh Study: run the selected study on Coarse, Medium and Fine meshes
-/// in the background, tracking the probe when one is placed, else the global peak.
+/// in the background. A drop always tracks the full event across all bodies.
 ///
 /// # Errors
-/// Why nothing started: no study yet, or the study lacks a support or a load.
+/// Why nothing started: no study yet, unsupported analysis or incomplete setup.
 pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String> {
     set_open(st, Some(true));
     if st.is_converging() {
@@ -2849,14 +2878,15 @@ pub fn converge_selected(st: &mut State, session: &Session) -> Result<(), String
     if let Some(refusal) = fx_engine_fea::converge_refusal(&study.analysis) {
         return Err(refusal.to_owned());
     }
-    if study.analysis.is_thermal_stress() {
-        study_readiness(&study, None)?;
-    } else if !has_structural_setup(&study) {
-        return Err(format!("Study `{}` needs at least one support and one load", study.name));
-    }
-    let request = ConvergeRequest { probe_point_m: st.probe_point_m(), ..ConvergeRequest::default() };
+    session_readiness(session, &study)?;
+    let request = convergence_request(st, &study);
     st.start_converge(session, study, request);
     Ok(())
+}
+
+fn convergence_request(st: &State, study: &FeaStudy) -> ConvergeRequest {
+    let probe_point_m = if study.analysis.is_drop_test() { None } else { st.probe_point_m() };
+    ConvergeRequest { probe_point_m, ..ConvergeRequest::default() }
 }
 
 /// Start a design sweep of the selected study over `sweep_steps` evenly spaced values of
@@ -4208,7 +4238,13 @@ pub fn show(
         && overlay.field_available
     {
         let panel_left = st.open.then(|| st.panel_rect.map_or_else(|| panel::card_left(rect), |r| r.left()));
-        let legend = pins::LegendSpec { overlay, scale: &scale, palette: st.palette(), bands: st.style.bands() };
+        let legend = pins::LegendSpec {
+            overlay,
+            scale: &scale,
+            palette: st.palette(),
+            bands: st.style.bands(),
+            diagnostic: st.diagnostic_legend(overlay.quantity),
+        };
         st.legend_rect = draw_viewport_legend(&ui.painter_at(rect), rect, panel_left, &legend);
     }
     if !st.open {
@@ -6057,13 +6093,83 @@ mod tests {
             study_id: study_id.into(),
             body: "Bar".into(),
             tracked_target: None,
-            levels: Vec::new(),
+            impact: None,
+            levels: [("Coarse", 0.02, 1), ("Medium", 0.01, 2), ("Fine", 0.005, 4)]
+                .into_iter()
+                .map(|(label, target_size_m, element_count)| fx_fea_types::ConvergenceLevel {
+                    label: label.into(),
+                    target_size_m,
+                    element_count,
+                    node_count: element_count * 2 + 2,
+                    dof_count: (element_count * 2 + 2) * 3,
+                    max_displacement_m: 5e-6,
+                    tracked_von_mises_pa: 12e6,
+                    global_max_von_mises_pa: 12e6,
+                    max_unaveraged_von_mises_pa: 13e6,
+                    stress_jump_rel: 0.01,
+                    min_scaled_jacobian: 0.8,
+                    solve_hash: if label == "Fine" { String::new() } else { label.into() },
+                    elapsed_ms: 1,
+                })
+                .collect(),
             disp_change_rel: 0.001,
             stress_change_rel: if withheld { 0.3 } else { 0.01 },
             verdict,
             safety_factor_withheld: withheld,
             safety_factor: (!withheld).then_some(19.5),
             explanation: "test".into(),
+        }
+    }
+
+    #[test]
+    fn unresolved_and_unavailable_strength_remove_existing_fatigue_and_safety_overlays() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "s", "Bar");
+        st.body_yields.fallback_mpa = Some(250.0);
+        st.last_result = Some(Arc::new(fatigue_solve("s", "Bar")));
+        st.set_quantity(ResultQuantity::FatigueLogLife);
+        st.probe = probe_vertex(&st, 1, None);
+        assert!(st.probe.as_ref().unwrap().readout.fatigue_log_life.is_some());
+        st.last_convergence = Some(report("s", fx_fea_types::ConvergenceVerdict::Refining, true));
+        st.rebuild_overlay();
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
+        assert!(st.probe.as_ref().unwrap().readout.fatigue_log_life.is_none());
+        assert!(st.probe.as_ref().unwrap().readout.safety_factor.is_none());
+        assert_eq!(st.cached_overlay.as_ref().unwrap().quantity, ResultQuantity::VonMisesAvgMpa);
+        assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue() || *q == ResultQuantity::SafetyFactor));
+
+        st.last_convergence = Some(report("s", fx_fea_types::ConvergenceVerdict::Converged, false));
+        st.set_quantity(ResultQuantity::SafetyFactor);
+        assert_eq!(st.cached_overlay.as_ref().unwrap().quantity, ResultQuantity::SafetyFactor);
+        assert!(!st.diagnostic_legend(ResultQuantity::SafetyFactor));
+        Arc::make_mut(st.last_result.as_mut().unwrap()).summary.min_safety_factor = None;
+        st.rebuild_overlay();
+        assert_eq!(st.cached_overlay.as_ref().unwrap().quantity, ResultQuantity::VonMisesAvgMpa);
+        assert!(st.diagnostic_legend(ResultQuantity::VonMisesAvgMpa));
+        assert!(!panel::offered_quantities(&st).iter().any(|q| q.is_fatigue() || *q == ResultQuantity::SafetyFactor));
+    }
+
+    #[test]
+    fn impact_refines_the_whole_event_without_a_probe_or_local_factor() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = crate::tests_support::armed_drop_state(&session, "s", "Bar");
+        st.body_yields.fallback_mpa = Some(250.0);
+        st.probe = probe_vertex(&st, 1, None);
+        assert!(st.probe_point_m().is_some());
+        let study = study_of(WireAnalysisType::drop_test_default());
+        assert!(session_readiness(&session, &study).is_ok());
+        let request = convergence_request(&st, &study);
+        assert!(request.probe_point_m.is_none() && request.face_name.is_none());
+        assert_eq!(convergence_request(&st, &study_of(WireAnalysisType::Static)).probe_point_m, st.probe_point_m());
+        for cached in [false, true] {
+            Arc::make_mut(st.last_result.as_mut().unwrap()).cached = cached;
+            st.set_quantity(ResultQuantity::SafetyFactor);
+            assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
+            assert_eq!(st.cached_overlay.as_ref().unwrap().quantity, ResultQuantity::VonMisesAvgMpa);
+            assert!(st.diagnostic_legend(st.drawn_quantity()));
+            assert!(!panel::offered_quantities(&st).contains(&ResultQuantity::SafetyFactor));
+            let probe = &st.probe.as_ref().unwrap().readout;
+            assert!(probe.safety_factor.is_none() && probe.von_mises_avg_mpa.is_some());
         }
     }
 
@@ -6144,6 +6250,47 @@ mod tests {
         let mut st = State::default();
         assert!(converge_selected(&mut st, &session).is_err());
         assert!(!st.is_converging());
+    }
+
+    #[test]
+    fn synchronous_convergence_preserves_both_materials_warnings_and_real_cache_state_for_export() {
+        let mut session = solidcraft_engine_app::session();
+        for (name, x) in [("Bar", 0), ("Pin", 20)] {
+            session.execute("solid.box", &serde_json::json!({"length":10, "width":10, "height":10, "corner":[x,0,0], "body_name":name})).unwrap();
+        }
+        let body = |name: &str, strength: f64| {
+            serde_json::json!({
+                "key":{"definition":name, "occurrence_path":[]}, "label":name, "use_cad_material":false,
+                "material":{"name":name,"young_pa":70e9,"poisson":0.33,"density_kg_m3":2700.0,"yield_pa":strength}
+            })
+        };
+        session
+            .execute(
+                "sim.study.create",
+                &serde_json::json!({
+                    "id":"s","name":"Drop","analysis":{"kind":"drop_test"},"bodies":[body("Bar",250e6),body("Pin",58e6)]
+                }),
+            )
+            .unwrap();
+        let done = crate::tests_support::sample_completed_drop("s", "Bar");
+        for cached in [false, true] {
+            let mut st = State::default();
+            let reply = serde_json::json!({
+                "study_id": "s", "body": "Bar", "bodies": ["Bar", "Pin"], "cached": cached,
+                "inferred_face_warnings": ["Check the binding"],
+                "report": report("s", fx_fea_types::ConvergenceVerdict::Refining, true),
+                "fine_summary": done.summary, "staleness": done.staleness,
+            });
+            load_converge_result(&mut st, &session, &reply);
+            let ExportTask::Html(task) = build_report_export_task(&st, &session, None).unwrap() else { panic!("expected HTML task") };
+            assert_eq!(task.completed.cached, cached);
+            assert_eq!(task.completed.bodies, ["Bar", "Pin"]);
+            assert_eq!(task.completed.inferred_face_warnings, ["Check the binding"]);
+            assert_eq!(task.body_materials.len(), 2);
+            assert_eq!(task.body_materials[0].1.yield_pa, Some(250e6));
+            assert_eq!(task.body_materials[1].1.yield_pa, Some(58e6));
+            assert!(task.convergence.is_some());
+        }
     }
 
     #[test]

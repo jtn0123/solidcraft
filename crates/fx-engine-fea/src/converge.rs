@@ -8,6 +8,11 @@
 //! or a probable singularity (displacement settles while stress keeps climbing), for which the
 //! headline safety factor is withheld. The headline safety factor always reflects the Fine solve's
 //! complete whole-model minimum, never a lower local probe or single-body reading.
+//! Drop tests refine time on each mesh and remain diagnostic even if both trends settle.
+
+mod impact;
+
+pub use impact::DROP_ENERGY_BALANCE_WARN;
 
 use fx_fea_types::{
     ConvergenceLevel, ConvergenceReport, ConvergenceVerdict, FIELD_VON_MISES_AVG, FIELD_VON_MISES_UNAVG, FeaStudy, FieldLocation, WireMeshQuality,
@@ -199,12 +204,18 @@ fn refinement_from_levels(levels: &[ConvergenceLevel]) -> MeshRefinement {
 /// positive minimum safety factor or if any stressed body lacks one.
 #[must_use]
 pub fn complete_fine_safety_factor(summary: &WireResultSummary) -> Option<f64> {
+    if !summary.max_von_mises_pa.is_finite() || summary.max_von_mises_pa <= 0.0 {
+        return None;
+    }
     let overall = summary.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0)?;
     if summary.body_summaries.is_empty() {
         return Some(overall);
     }
     let mut minimum: Option<f64> = None;
     for body in &summary.body_summaries {
+        if !body.max_von_mises_pa.is_finite() || body.max_von_mises_pa < 0.0 {
+            return None;
+        }
         if body.max_von_mises_pa == 0.0 {
             continue;
         }
@@ -251,8 +262,77 @@ fn is_unavg_singular(coarse: &ConvergenceLevel, med: &ConvergenceLevel, fine: &C
     (singular, unavg_change_rel)
 }
 
+pub(crate) fn growing_meshes(levels: &[ConvergenceLevel]) -> bool {
+    matches!(levels, [a, b, c] if a.element_count > 0 && a.element_count < b.element_count && b.element_count < c.element_count)
+}
+
+pub(crate) fn global_stress_change(levels: &[ConvergenceLevel]) -> f64 {
+    let [_, med, fine] = levels else { return 1.0 };
+    let peak = fine.global_max_von_mises_pa;
+    finite_or((peak - med.global_max_von_mises_pa).abs() / peak.max(1e-12), 1.0)
+}
+
+pub(crate) fn global_singularity(levels: &[ConvergenceLevel], disp_change_rel: f64) -> bool {
+    let [coarse, med, fine] = levels else { return false };
+    disp_change_rel <= SINGULAR_DISP_REL
+        && (is_avg_singular(coarse.global_max_von_mises_pa, med.global_max_von_mises_pa, fine.global_max_von_mises_pa, fine.stress_jump_rel)
+            || is_unavg_singular(coarse, med, fine).0)
+}
+
+// A weaker material can govern the minimum even when another body's higher peak is stable.
+fn assembly_refinement_issue(levels: &[Vec<fx_fea_types::WireBodySummary>], ids: &[String]) -> Option<String> {
+    if ids.len() < 2 {
+        return None;
+    }
+    let [coarse, medium, fine] = levels else {
+        return Some("The assembly needs three levels of per-body results.".into());
+    };
+    if levels.iter().any(|bodies| !bodies.iter().map(|b| &b.id).eq(ids)) {
+        return Some("The assembly is missing matching per-body results across all meshes.".into());
+    }
+    for ((a, b), c) in coarse.iter().zip(medium).zip(fine) {
+        if [a, b, c].iter().all(|body| body.max_von_mises_pa == 0.0) {
+            continue;
+        }
+        if a.element_count == 0 || b.element_count <= a.element_count || c.element_count <= b.element_count {
+            return Some(format!("Element counts for stressed body `{}` did not increase on both refinements.", c.id));
+        }
+        let change = (c.max_von_mises_pa - b.max_von_mises_pa).abs() / c.max_von_mises_pa;
+        if !change.is_finite() || change > CONVERGED_STRESS_REL {
+            return Some(format!("Peak stress for body `{}` did not settle within {:.0}% from Medium to Fine.", c.id, pct(CONVERGED_STRESS_REL)));
+        }
+    }
+    None
+}
+
+// Use each solve's actual whole-model minimum: the governing material may change between meshes.
+fn check_safety_range(mut classification: Classification, factors: impl Iterator<Item = Option<f64>>) -> Classification {
+    let (_, _, _, withheld, sf, explanation) = &mut classification;
+    if !*withheld {
+        let mut range = (f64::INFINITY, 0.0_f64);
+        for factor in factors {
+            let Some(value) = crate::valid_safety_factor(factor) else {
+                *withheld = true;
+                *sf = None;
+                explanation.push_str(" The safety factor is withheld because strength coverage is incomplete on at least one mesh.");
+                return classification;
+            };
+            range = (range.0.min(value), range.1.max(value));
+        }
+        if range.0 <= 1.0 && range.1 >= 1.0 {
+            *withheld = true;
+            *sf = None;
+            explanation.push_str(&format!(
+                " The safety factor is withheld because the observed range ({:.4} to {:.4}) includes the yield threshold of 1.",
+                range.0, range.1
+            ));
+        }
+    }
+    classification
+}
+
 /// Classify a convergence study's levels (Coarse, Medium, Fine in order) against a single
-/// material's yield strength. Fewer than two levels is never converged.
+/// material's yield strength. Require all three levels to assess convergence.
 ///
 /// The returned safety factor uses the Fine level's global peak stress
 /// (`global_max_von_mises_pa`), never a lower local tracked reading. Multi-body studies and full
@@ -260,17 +340,18 @@ fn is_unavg_singular(coarse: &ConvergenceLevel, med: &ConvergenceLevel, fine: &C
 /// [`complete_fine_safety_factor`] and [`same_solve_mesh`].
 #[must_use]
 pub fn classify_convergence(levels: &[ConvergenceLevel], yield_pa: Option<f64>) -> Classification {
-    let fine_global_sf = levels.last().and_then(|fine| {
-        let g = fine.global_max_von_mises_pa;
+    let factor = |level: &ConvergenceLevel| {
+        let g = level.global_max_von_mises_pa;
         yield_pa.filter(|y| y.is_finite() && *y > 0.0).filter(|_| g.is_finite() && g > 0.0).map(|y| y / g)
-    });
+    };
+    let fine_global_sf = levels.last().and_then(factor);
     let scope = if levels.iter().any(|l| (l.tracked_von_mises_pa - l.global_max_von_mises_pa).abs() > 1e-6 * l.global_max_von_mises_pa.max(1.0)) {
         TrackingScope::Local
     } else {
         TrackingScope::Global
     };
     let refinement = refinement_from_levels(levels);
-    classify_convergence_with_context(levels, fine_global_sf, scope, refinement)
+    check_safety_range(classify_convergence_with_context(levels, fine_global_sf, scope, refinement), levels.iter().map(factor))
 }
 
 /// Classify a convergence study's levels (Coarse, Medium, Fine in order) using the Fine solve's
@@ -284,18 +365,11 @@ pub fn classify_convergence_with_context(
     refinement: MeshRefinement,
 ) -> Classification {
     let Some(fine) = levels.last() else {
-        return (1.0, 1.0, ConvergenceVerdict::Refining, false, None, "No mesh levels were solved.".to_owned());
+        return (1.0, 1.0, ConvergenceVerdict::Refining, true, None, "No mesh levels were solved.".to_owned());
     };
     let global_sf = fine_global_safety_factor.filter(|v| v.is_finite() && *v > 0.0);
     let Some(med) = levels.len().checked_sub(2).and_then(|i| levels.get(i)) else {
-        return (
-            1.0,
-            1.0,
-            ConvergenceVerdict::Refining,
-            false,
-            global_sf,
-            "Only one mesh level was solved: convergence cannot be judged.".to_owned(),
-        );
+        return (1.0, 1.0, ConvergenceVerdict::Refining, true, None, "Only one mesh level was solved: convergence cannot be judged.".to_owned());
     };
 
     let u_fine = fine.max_displacement_m;
@@ -311,20 +385,31 @@ pub fn classify_convergence_with_context(
             let explanation = "Insufficient mesh refinement: Coarse, Medium and Fine produced the same mesh. Convergence cannot be judged until \
                  the mesh actually refines; check element size, per-body mesh overrides, or the element count limit (try a coarser base mesh size)."
                 .to_owned();
-            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, false, global_sf, explanation);
+            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, true, None, explanation);
         }
         MeshRefinement::MediumFineUnchanged { coarse_medium_unchanged: false } => {
             let explanation = "Insufficient mesh refinement: Medium and Fine produced the same mesh. Convergence cannot be judged until the Fine \
                  level refines the mesh; check the element size or the element count limit (try a coarser base mesh size)."
                 .to_owned();
-            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, false, global_sf, explanation);
+            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, true, None, explanation);
         }
         MeshRefinement::CoarseMediumUnchanged => {
             let explanation = "Insufficient mesh refinement: Coarse and Medium produced the same mesh, so the 3-level convergence trend cannot be \
                  judged. Lower the base element size and run the mesh study again."
                 .to_owned();
-            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, false, global_sf, explanation);
+            return (disp_change_rel, stress_change_rel, ConvergenceVerdict::Refining, true, None, explanation);
         }
+    }
+
+    if !growing_meshes(levels) {
+        return (
+            disp_change_rel,
+            stress_change_rel,
+            ConvergenceVerdict::Refining,
+            true,
+            None,
+            "Insufficient mesh refinement. Element counts must increase from Coarse to Medium and again to Fine.".to_owned(),
+        );
     }
 
     let mut global_singular = false;
@@ -391,21 +476,22 @@ pub fn classify_convergence_with_context(
                     );
                     return (disp_change_rel, stress_change_rel, ConvergenceVerdict::ProbablySingular, true, None, explanation);
                 }
-                let global_avg_singular =
-                    is_avg_singular(coarse.global_max_von_mises_pa, med.global_max_von_mises_pa, fine.global_max_von_mises_pa, fine.stress_jump_rel);
-                global_singular = disp_change_rel <= SINGULAR_DISP_REL && (global_avg_singular || unavg_singular);
+                global_singular = global_singularity(levels, disp_change_rel);
             }
         }
     }
 
-    let (safety_factor_withheld, safety_factor) = if global_singular { (true, None) } else { (false, global_sf) };
     let converged = disp_change_rel <= CONVERGED_DISP_REL && stress_change_rel <= CONVERGED_STRESS_REL;
     let verdict = if converged { ConvergenceVerdict::Converged } else { ConvergenceVerdict::Refining };
 
-    let explanation = match (scope, converged, global_singular) {
+    let global_change = global_stress_change(levels);
+    let safety_factor = global_sf.filter(|_| converged && !global_singular && global_change <= CONVERGED_STRESS_REL);
+    let safety_factor_withheld = safety_factor.is_none();
+
+    let mut explanation = match (scope, converged, global_singular) {
         (TrackingScope::Global, true, _) => format!(
             "From Medium to Fine the displacement changed {:.1}% and the tracked stress {:.1}% (limits {:.0}% and {:.0}%): \
-             the results are mesh-converged.",
+             these two readings are mesh-converged.",
             pct(disp_change_rel),
             pct(stress_change_rel),
             pct(CONVERGED_DISP_REL),
@@ -433,7 +519,7 @@ pub fn classify_convergence_with_context(
             let sf_note = if safety_factor.is_some() {
                 " The overall safety factor reflects the whole-model Fine minimum, separate from this local reading."
             } else {
-                " This verdict applies to the local tracked stress; no complete whole-model safety factor is available."
+                ""
             };
             format!(
                 "From Medium to Fine the displacement changed {:.1}% and the local tracked stress {:.1}% (limits {:.0}% and {:.0}%): \
@@ -454,15 +540,10 @@ pub fn classify_convergence_with_context(
             pct(CONVERGED_STRESS_REL)
         ),
         (TrackingScope::Local, false, false) => {
-            let sf_note = if safety_factor.is_some() {
-                " The overall safety factor reflects the whole-model Fine minimum, separate from this local reading."
-            } else {
-                ""
-            };
             format!(
                 "The local reading still changes with the mesh: from Medium to Fine the displacement changed {:.1}% and the local tracked \
                  stress {:.1}% (converged needs at most {:.0}% and {:.0}%). Refine the mesh (a smaller element size, or a local refinement \
-                 at the peak) and run the mesh study again before trusting the stress.{sf_note}",
+                 at the peak) and run the mesh study again before trusting the stress.",
                 pct(disp_change_rel),
                 pct(stress_change_rel),
                 pct(CONVERGED_DISP_REL),
@@ -470,6 +551,15 @@ pub fn classify_convergence_with_context(
             )
         }
     };
+    if !global_singular && global_sf.is_none() {
+        explanation.push_str(" There is no complete whole-model safety factor. Check yield strength for each stressed body.");
+    }
+    if !global_singular && scope == TrackingScope::Local && global_change > CONVERGED_STRESS_REL {
+        explanation.push_str(&format!(
+            " Global peak stress still changed by {:.1}% from Medium to Fine. The whole-model safety factor is withheld.",
+            pct(global_change)
+        ));
+    }
     (disp_change_rel, stress_change_rel, verdict, safety_factor_withheld, safety_factor, explanation)
 }
 
@@ -555,6 +645,47 @@ pub fn level_study(study: &FeaStudy, target_size_m: f64, factor: f64) -> FeaStud
 pub(crate) fn level_study_for_prepared(study: &FeaStudy, prepared: &crate::PreparedStudy, target_size_m: f64, factor: f64) -> FeaStudy {
     let body_auto_bases: Vec<Option<f64>> = if study.is_multibody() { prepared.bodies().map(auto_mesh_size_for_body).collect() } else { Vec::new() };
     level_study_with_body_bases(study, target_size_m, &body_auto_bases, factor)
+}
+
+/// Use the identical mesh and integration settings when running and later pinning a drop.
+pub(crate) fn impact_level_study(study: &FeaStudy, prepared: &crate::PreparedStudy, h_med: f64, factor: f64, dt_scale: f64) -> FeaStudy {
+    let mut level = level_study_for_prepared(study, prepared, h_med * factor, factor);
+    if let fx_fea_types::WireAnalysisType::DropTest { dt_scale: scale, .. } = &mut level.analysis {
+        *scale = dt_scale;
+    }
+    level
+}
+
+pub(crate) fn validate_drop_target(study: &FeaStudy, face: Option<&str>, probe: Option<[f64; 3]>) -> Result<(), SolveFailure> {
+    if study.analysis.is_drop_test() {
+        if face.is_some() || probe.is_some() {
+            return Err(crate::invalid_input(crate::CONVERGE_DROP_TARGET_REFUSAL, Some(&study.name), "Use whole-body peak tracking"));
+        }
+        impact::time_scales(study)?;
+    }
+    Ok(())
+}
+
+/// Reconstruct every convergence job from the study and prepared geometry.
+pub(crate) fn pinned_level(study: &FeaStudy, prepared: &crate::PreparedStudy, expected: &str) -> Option<FeaStudy> {
+    let h_med = prepared_base_mesh_size(study, prepared)?;
+    let scales = if study.analysis.is_drop_test() { Some(impact::time_scales(study).ok()?) } else { None };
+    for (_, factor) in LEVELS {
+        if let Some(scales) = scales {
+            for scale in scales {
+                let level = impact_level_study(study, prepared, h_med, factor, scale);
+                if prepared.staleness(&level).solve_hash == expected {
+                    return Some(level);
+                }
+            }
+        } else {
+            let level = level_study_for_prepared(study, prepared, h_med * factor, factor);
+            if prepared.staleness(&level).solve_hash == expected {
+                return Some(level);
+            }
+        }
+    }
+    None
 }
 
 fn level_study_with_body_bases(study: &FeaStudy, target_size_m: f64, body_auto_bases_m: &[Option<f64>], factor: f64) -> FeaStudy {
@@ -951,6 +1082,7 @@ pub fn run_convergence_study(
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve), SolveFailure> {
     refuse_modal(study)?;
+    validate_drop_target(study, face_name, probe_point_m)?;
     let prepared = crate::prepare_study(doc_json, study, tolerance, worker_bin, cancel)?;
     converge_prepared(&prepared, study, worker_bin, cache_dir, face_name, probe_point_m, cancel, progress)
 }
@@ -1017,6 +1149,10 @@ pub(crate) fn converge_prepared_with_probe(
     progress: Option<&ProgressSlot>,
 ) -> Result<(ConvergenceReport, CompletedSolve, Option<ProbeSnapInfo>), SolveFailure> {
     refuse_modal(study)?;
+    validate_drop_target(study, face_name, probe_point_m)?;
+    if study.analysis.is_drop_test() {
+        return impact::run(prepared, study, worker_bin, cache_dir, cancel, progress).map(|(report, fine)| (report, fine, None));
+    }
     let h_med = prepared_base_mesh_size(study, prepared)
         .ok_or_else(|| SolveFailure::plain(format!("body `{}` has no size to base the mesh study on", study.body)))?;
     if let Some(point) = probe_point_m {
@@ -1024,6 +1160,8 @@ pub(crate) fn converge_prepared_with_probe(
     }
 
     let mut levels = Vec::with_capacity(LEVELS.len());
+    let mut factors = Vec::with_capacity(LEVELS.len());
+    let mut body_levels = Vec::with_capacity(LEVELS.len());
     let mut prev_solve: Option<CompletedSolve> = None;
     let mut coarse_medium_unchanged = false;
     let mut medium_fine_unchanged = false;
@@ -1062,6 +1200,8 @@ pub(crate) fn converge_prepared_with_probe(
             fine_snap = Some((sampled_pos, dist_m));
         }
         target_missing |= !found;
+        factors.push(complete_fine_safety_factor(&done.summary));
+        body_levels.push(done.summary.body_summaries.clone());
         levels.push(level_from(name, reported_h, &done, tracked));
         prev_solve = Some(done);
     }
@@ -1082,8 +1222,8 @@ pub(crate) fn converge_prepared_with_probe(
     let scope = if (face_name.is_some() || probe_point_m.is_some()) && !target_missing { TrackingScope::Local } else { TrackingScope::Global };
     let fine_global_sf = complete_fine_safety_factor(&fine.summary);
 
-    let (disp_change_rel, stress_change_rel, verdict, safety_factor_withheld, safety_factor, mut explanation) =
-        classify_convergence_with_context(&levels, fine_global_sf, scope, refinement);
+    let (disp_change_rel, stress_change_rel, verdict, mut safety_factor_withheld, mut safety_factor, mut explanation) =
+        check_safety_range(classify_convergence_with_context(&levels, fine_global_sf, scope, refinement), factors.into_iter());
     let probe_info = if !target_missing && let (Some(requested_point_m), Some((sampled_point_m, snap_distance_m))) = (probe_point_m, fine_snap) {
         Some(ProbeSnapInfo {
             requested_point_m,
@@ -1109,7 +1249,9 @@ pub(crate) fn converge_prepared_with_probe(
         tracked_target(face_name, probe_point_m)
     };
     if target_missing && target.is_some() {
-        explanation.push_str(" The tracked target was not found on every mesh; the global peak stress stood in.");
+        safety_factor_withheld = true;
+        safety_factor = None;
+        explanation.push_str(" The tracked target was not found on every mesh. The global peak stress stood in and the safety factor is withheld.");
         target = target.map(|t| format!("{t} (global peak used)"));
     }
     if let Some(info) = probe_info {
@@ -1127,12 +1269,28 @@ pub(crate) fn converge_prepared_with_probe(
             ));
         }
     }
+    if let Some(issue) = assembly_refinement_issue(&body_levels, &fine.bodies) {
+        safety_factor_withheld = true;
+        safety_factor = None;
+        explanation.push_str(&format!(" The whole-model safety factor is withheld. {issue}"));
+    }
+    if prepared.bodies().any(|body| body.material_fallback) {
+        safety_factor_withheld = true;
+        safety_factor = None;
+        explanation.push_str(" The safety factor is withheld because the solve used a fallback material. Assign a material to each body.");
+    }
+    if !fine.inferred_face_warnings.is_empty() {
+        safety_factor_withheld = true;
+        safety_factor = None;
+        explanation.push_str(" The safety factor is withheld until inferred face bindings are confirmed.");
+    }
     if safety_factor_withheld && fine.summary.fatigue.is_some() {
         explanation.push_str(
-            " Derived fatigue verdicts (life cycles, damage and fatigue safety factors) are also withheld because they rely on the suspect peak stress.",
+            " Derived fatigue verdicts (life cycles, damage and fatigue safety factors) are also withheld pending verification of the stress and strength data.",
         );
     }
     let report = ConvergenceReport {
+        impact: None,
         study_id: study.id.clone(),
         body: fine.body.clone(),
         tracked_target: target,
@@ -1193,16 +1351,40 @@ mod tests {
     }
 
     #[test]
-    fn still_changing_levels_are_refining_and_keep_the_safety_factor() {
+    fn still_changing_levels_are_refining_and_withhold_the_safety_factor() {
         let levels = [level("Coarse", 0.80e-4, 60e6, 0.1), level("Medium", 0.90e-4, 80e6, 0.1), level("Fine", 1.00e-4, 100e6, 0.1)];
         let (d, _s, verdict, withheld, sf, why) = classify_convergence(&levels, Some(200e6));
         assert_eq!(verdict, ConvergenceVerdict::Refining, "{why}");
         assert!(d > SINGULAR_DISP_REL, "displacement still moving rules out a singularity");
-        assert!(!withheld);
-        assert!((sf.unwrap() - 2.0).abs() < 1e-12);
-        // No yield strength: no safety factor, still not withheld.
+        assert!(withheld && sf.is_none());
+        // Missing yield strength also precludes a safety factor.
         let (_, _, _, withheld, sf, _) = classify_convergence(&levels, None);
-        assert!(!withheld && sf.is_none());
+        assert!(withheld && sf.is_none());
+    }
+
+    #[test]
+    fn small_changes_that_cross_yield_or_hide_global_drift_do_not_qualify_a_margin() {
+        let mut levels = [level("Coarse", 1e-4, 99e6, 0.0), level("Medium", 1e-4, 101e6, 0.0), level("Fine", 1e-4, 99e6, 0.0)];
+        let (_, _, verdict, withheld, sf, reason) = classify_convergence(&levels, Some(100e6));
+        assert_eq!(verdict, ConvergenceVerdict::Converged);
+        assert!(withheld && sf.is_none() && reason.contains("yield threshold"), "{reason}");
+        let (_, _, _, withheld, sf, _) = classify_convergence(&levels, Some(250e6));
+        assert!(!withheld && sf.is_some());
+
+        // A probe settles while the global peak drops over 10%, without a singularity.
+        levels[1].global_max_von_mises_pa = 112e6;
+        let (_, _, verdict, withheld, sf, reason) = classify_convergence(&levels, Some(250e6));
+        assert_eq!(verdict, ConvergenceVerdict::Converged);
+        assert!(withheld && sf.is_none() && reason.contains("Global peak"), "{reason}");
+
+        // Geometry or node counts can change without the element count increasing.
+        levels[1].global_max_von_mises_pa = 101e6;
+        for count in [99, 100, 600, 601] {
+            levels[1].element_count = count;
+            let (_, _, verdict, withheld, sf, reason) = classify_convergence(&levels, Some(250e6));
+            assert_eq!(verdict, ConvergenceVerdict::Refining);
+            assert!(withheld && sf.is_none() && reason.contains("Element counts"), "{reason}");
+        }
     }
 
     #[test]
@@ -1219,7 +1401,7 @@ mod tests {
         let fading = [level("Coarse", 1.000e-4, 100e6, 0.3), level("Medium", 1.010e-4, 130e6, 0.3), level("Fine", 1.012e-4, 147e6, 0.3)];
         let (_, _, verdict, withheld, _, _) = classify_convergence(&fading, Some(250e6));
         assert_eq!(verdict, ConvergenceVerdict::Refining);
-        assert!(!withheld);
+        assert!(withheld);
 
         // Falling stress is never a singularity.
         let falling = [level("Coarse", 1.0e-4, 182e6, 0.5), level("Medium", 1.0e-4, 140e6, 0.5), level("Fine", 1.0e-4, 100e6, 0.5)];
@@ -1235,8 +1417,8 @@ mod tests {
         assert_eq!(classify_convergence(&[], Some(1.0)).2, ConvergenceVerdict::Refining);
         let one = [level("Fine", 1e-4, 1e6, 0.0)];
         let (d, s, verdict, withheld, sf, _) = classify_convergence(&one, Some(2e6));
-        assert_eq!((d, s, verdict, withheld), (1.0, 1.0, ConvergenceVerdict::Refining, false));
-        assert_eq!(sf, Some(2.0));
+        assert_eq!((d, s, verdict, withheld), (1.0, 1.0, ConvergenceVerdict::Refining, true));
+        assert!(sf.is_none());
         let nan = [level("Coarse", f64::NAN, f64::NAN, f64::NAN), level("Medium", 0.0, 0.0, 0.0), level("Fine", 0.0, 0.0, 0.0)];
         let (d, s, verdict, _, sf, _) = classify_convergence(&nan, Some(1.0));
         assert!(d.is_finite() && s.is_finite());
@@ -1363,6 +1545,58 @@ mod tests {
             "max_von_mises_pa":peak,"min_safety_factor":null,"applied_force_n":[0.0,0.0,0.0],"reaction_force_n":[0.0,0.0,0.0],
             "equilibrium_error_rel":0.0,"strain_energy_j":0.0,"mesh_elapsed_ms":1,"solve_elapsed_ms":1,"warnings":[]}))
         .unwrap()
+    }
+
+    #[test]
+    fn single_impacts_retain_raw_factors_but_never_supply_a_headline() {
+        use crate::{HeadlineSafetyFactor, SafetyStatus, headline_safety_factor, safety_assessment};
+        let mut sum = summary(58e6);
+        sum.drop_test = Some(
+            serde_json::from_value(serde_json::json!({
+                "impact_velocity_m_s": 2.0, "duration_s": 0.002, "increments": 100, "min_dt_s": 2e-5,
+                "peak_von_mises_pa": 58e6, "peak_displacement_m": 0.001, "peak_contact_force_n": 2000.0,
+                "peak_deceleration_g": 100.0, "energy_balance_rel": 0.0001, "floor_contact_detected": true
+            }))
+            .unwrap(),
+        );
+        assert_eq!(safety_assessment(&sum, None).status, SafetyStatus::Unavailable);
+        for sf in [1.088, 0.922] {
+            sum.min_safety_factor = Some(sf);
+            let assessed = safety_assessment(&sum, None);
+            assert_eq!(assessed.status, SafetyStatus::Diagnostic);
+            assert_eq!(assessed.diagnostic_safety_factor, Some(sf));
+            assert_eq!(headline_safety_factor(&sum, None), HeadlineSafetyFactor::Withheld);
+        }
+        sum.drop_test.as_mut().unwrap().peak_contact_force_n = 0.0;
+        assert_eq!(safety_assessment(&sum, None).status, SafetyStatus::Unavailable);
+        sum.drop_test.as_mut().unwrap().floor_contact_detected = false;
+        let assessed = safety_assessment(&sum, None);
+        assert_eq!(assessed.status, SafetyStatus::NoContact);
+        assert_eq!(assessed.diagnostic_safety_factor, None);
+        assert_eq!(headline_safety_factor(&sum, None), HeadlineSafetyFactor::Withheld);
+    }
+
+    #[test]
+    fn partial_nonlinear_load_removes_the_headline_even_for_a_cached_factor() {
+        use crate::{HeadlineSafetyFactor, SafetyStatus};
+        let mut st = study();
+        st.analysis = fx_fea_types::WireAnalysisType::nonlinear_default();
+        let mut sum = summary(50e6);
+        sum.min_safety_factor = Some(5.0);
+        sum.nonlinear = Some(
+            serde_json::from_value(serde_json::json!({
+                "nonlinear_geometry": true, "converged_increments": 2, "total_iterations": 6, "cutbacks": 1,
+                "final_load_factor": 0.8, "max_plastic_strain": 0.0, "history": []
+            }))
+            .unwrap(),
+        );
+        let prepared = prepared_body("Bar", 0.1, st.material.clone(), None);
+        crate::require_complete_strength(&mut sum, &st, std::iter::once(&prepared));
+        let assessed = crate::study_safety_assessment(&st, &sum, None);
+        assert_eq!(assessed.status, SafetyStatus::Unavailable);
+        assert!(assessed.reason.contains("stopped short"));
+        assert_eq!(crate::headline_safety_factor(&sum, None), HeadlineSafetyFactor::None);
+        assert_eq!(sum.max_von_mises_pa, 50e6);
     }
 
     #[test]
@@ -1646,8 +1880,7 @@ mod tests {
         ] {
             let (_, _, verdict, withheld, sf, why) = classify_convergence_with_context(&levels, Some(0.4761), TrackingScope::Global, refinement);
             assert_eq!(verdict, ConvergenceVerdict::Refining, "{refinement:?}: {why}");
-            assert!(!withheld);
-            assert!((sf.unwrap() - 0.4761).abs() < 1e-12);
+            assert!(withheld && sf.is_none());
             assert!(why.contains("Insufficient mesh refinement"), "{why}");
         }
 
@@ -1661,11 +1894,29 @@ mod tests {
         }
         let (_, _, verdict, withheld, _, why) = classify_convergence(&flat, Some(250e6));
         assert_eq!(verdict, ConvergenceVerdict::Refining, "{why}");
-        assert!(!withheld);
+        assert!(withheld);
         assert!(why.contains("Insufficient mesh refinement"), "{why}");
         let (_, _, verdict2, _, _, why2) = classify_convergence(&flat[1..], Some(250e6));
         assert_eq!(verdict2, ConvergenceVerdict::Refining, "{why2}");
         assert!(why2.contains("Insufficient mesh refinement"), "{why2}");
+    }
+
+    #[test]
+    fn a_steady_global_peak_cannot_mask_drift_or_a_stalled_mesh_on_a_weaker_body() {
+        let ids = ["Steel".into(), "Weak".into()];
+        let row = |count, stress| {
+            vec![body_summary("Steel", count * 2, count, 100e6, Some(4.0)), body_summary("Weak", count * 2, count, stress, Some(60e6 / stress))]
+        };
+        let mut levels = [row(100, 20e6), row(200, 30e6), row(400, 50e6)];
+        let issue = assembly_refinement_issue(&levels, &ids).unwrap();
+        assert!(issue.contains("Weak") && issue.contains("stress"));
+        levels[1] = row(200, 49e6);
+        assert_eq!(assembly_refinement_issue(&levels, &ids), None);
+        levels[2][1].element_count = 200;
+        let issue = assembly_refinement_issue(&levels, &ids).unwrap();
+        assert!(issue.contains("Weak") && issue.contains("counts"));
+        levels[2].pop();
+        assert!(assembly_refinement_issue(&levels, &ids).is_some());
     }
 
     #[test]
@@ -1770,10 +2021,10 @@ mod tests {
         assert!(withheld && sf.is_none(), "global singularity must withhold SF even when local reading is still refining");
         assert!(why.contains("withheld"), "{why}");
 
-        // Local probe converged when assembly strength is incomplete (None): verdict Converged, SF None, not withheld.
+        // Local probe converged when assembly strength is incomplete (None): verdict Converged, SF withheld.
         let (_, _, verdict, withheld, sf, why) = classify_convergence_with_context(&beam, None, TrackingScope::Local, MeshRefinement::Refined);
         assert_eq!(verdict, ConvergenceVerdict::Converged, "{why}");
-        assert!(!withheld && sf.is_none());
+        assert!(withheld && sf.is_none());
         assert!(why.contains("no complete whole-model safety factor"), "{why}");
 
         // Partial target_missing fallback resets every level's tracked stress to global peak consistently.

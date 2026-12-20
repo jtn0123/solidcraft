@@ -71,7 +71,7 @@ class CliRunResult:
 
 
 class HtmlReportParser(html.parser.HTMLParser):
-    """Minimal stdlib HTML parser extracting h2-scoped tables and rows."""
+    """Minimal stdlib HTML parser extracting banners, h2-scoped tables and rows."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -88,12 +88,18 @@ class HtmlReportParser(html.parser.HTMLParser):
         self._cell_buf: list[str] = []
         self._in_li = False
         self._li_buf: list[str] = []
+        self._banner: tuple[str, str] | None = None
+        self._banner_buf: list[str] = []
+        self.banners: list[tuple[str, str, str]] = []
         self.tables: list[dict[str, Any]] = []
         self.list_items: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
-        if tag == "h2":
+        if tag == "div" and "banner" in (attr_map.get("class") or "").split():
+            self._banner = (attr_map.get("id") or "", attr_map.get("class") or "")
+            self._banner_buf = []
+        elif tag == "h2":
             self._in_h2 = True
             self._h2_buf = []
         elif tag == "li":
@@ -112,7 +118,10 @@ class HtmlReportParser(html.parser.HTMLParser):
             self._cell_buf = []
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "h2" and self._in_h2:
+        if tag == "div" and self._banner is not None:
+            self.banners.append((*self._banner, " ".join("".join(self._banner_buf).split())))
+            self._banner = None
+        elif tag == "h2" and self._in_h2:
             self._in_h2 = False
             self.current_h2 = " ".join("".join(self._h2_buf).split())
         elif tag == "li" and self._in_li:
@@ -139,6 +148,8 @@ class HtmlReportParser(html.parser.HTMLParser):
             )
 
     def handle_data(self, data: str) -> None:
+        if self._banner is not None:
+            self._banner_buf.append(data)
         if self._in_h2:
             self._h2_buf.append(data)
         if self._in_li:
@@ -847,6 +858,34 @@ def run_assembly_checks(
     return [b1_result, b2_result]
 
 
+def _positive_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _check_assessment(
+    label: str, step: dict[str, Any], status: str, raw_sf: Any, diagnostics: list[str]
+) -> None:
+    assessment = step.get("safety_assessment")
+    if not isinstance(assessment, dict):
+        diagnostics.append(f"{label}: missing safety_assessment")
+        return
+    if assessment.get("status") != status:
+        diagnostics.append(f"{label}: expected {status} safety assessment, got {assessment!r}")
+    reason = assessment.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        diagnostics.append(f"{label}: missing safety assessment reason")
+    diagnostic_sf = assessment.get("diagnostic_safety_factor")
+    if status == "converged":
+        if "diagnostic_safety_factor" not in assessment or diagnostic_sf is not None:
+            diagnostics.append(f"{label}: converged result must have a null diagnostic_safety_factor")
+    elif not (_positive_number(raw_sf) and _positive_number(diagnostic_sf) and rel_close(diagnostic_sf, raw_sf, 1e-9)):
+        diagnostics.append(f"{label}: diagnostic_safety_factor={diagnostic_sf!r}, expected whole-model SF={raw_sf!r}")
+    if step.get("safety_factor") is not None:
+        diagnostics.append(f"{label}: unexpected top-level safety factor outside the assessment/report")
+    if status == "diagnostic" and step.get("safety_factor_withheld", True) is not True:
+        diagnostics.append(f"{label}: diagnostic impact must withhold the headline safety factor")
+
+
 def check_probes_b1(
     cli_path: Path,
     solver_path: Path,
@@ -858,21 +897,35 @@ def check_probes_b1(
     diagnostics: list[str] = []
     probe_outputs: dict[str, dict[str, Any]] = {}
 
-    for label, fname in (("probe0.05", "probe0.05.input.json"), ("probe0.075", "probe0.075.input.json")):
+    # The original beam probes have a settled local stress and adverse global SF.
+    # A yield strength between the Coarse and Fine peaks forces an unresolved
+    # whole-model margin without changing the linear elastic stress field.
+    for label, fname, yield_pa in (
+        ("probe0.05", "probe0.05.input.json", 250e6),
+        ("probe0.075", "probe0.075.input.json", 250e6),
+        ("probe_threshold", "probe0.05.input.json", 295e6),
+    ):
         case_dir = run_dir / f"03_{label}"
         cache_dir = case_dir / "scratch"
         cache_dir.mkdir(parents=True, exist_ok=True)
+        script_path = evidence_dir / fname
+        payload = None
+        if label == "probe_threshold":
+            script = json.loads(script_path.read_text(encoding="utf-8"))
+            script[1]["params"]["material"]["yield_pa"] = yield_pa
+            payload = json.dumps(script)
         res = run_cli(
             cli_path=cli_path,
             solver_path=solver_path,
-            script_path=evidence_dir / fname,
+            script_path=script_path if payload is None else None,
+            stdin_payload=payload,
             cwd=case_dir,
             cache_dir=cache_dir,
             timeout_s=timeout_s,
         )
         if not res.ok or len(res.steps) < 3:
             diagnostics.append(
-                f"{fname} failed (rc={res.returncode}, error={res.error}, stderr={res.stderr.strip()!r})"
+                f"{label} failed (rc={res.returncode}, error={res.error}, stderr={res.stderr.strip()!r})"
             )
             continue
 
@@ -882,29 +935,46 @@ def check_probes_b1(
         levels = report.get("levels") or []
         fine_min_sf = fine_summary.get("min_safety_factor")
         rep_sf = report.get("safety_factor")
-        rep_withheld = bool(report.get("safety_factor_withheld"))
+        rep_withheld = report.get("safety_factor_withheld")
         fine_tracked = levels[-1].get("tracked_von_mises_pa") if levels else None
-        yield_pa = 250_000_000.0
-        local_probe_sf = (
-            yield_pa / fine_tracked
-            if isinstance(fine_tracked, (int, float)) and fine_tracked > 0
-            else None
-        )
+        local_probe_sf = yield_pa / fine_tracked if _positive_number(fine_tracked) else None
 
         # Verify beam mesh actually refined
         elems = [lvl.get("element_count") for lvl in levels]
-        if len(elems) < 3 or not (
-            all(isinstance(x, int) for x in elems) and elems[0] < elems[1] < elems[2]
+        if len(elems) != 3 or not (
+            all(type(x) is int for x in elems) and 0 < elems[0] < elems[1] < elems[2]
         ):
             diagnostics.append(f"{label}: expected strictly refining beam mesh levels, got elements={elems}")
+            continue
 
-        if not isinstance(fine_min_sf, (int, float)) or fine_min_sf >= 1.0:
+        peaks = [level.get("global_max_von_mises_pa") for level in levels]
+        if not all(_positive_number(peak) for peak in peaks):
+            diagnostics.append(f"{label}: invalid global stresses {peaks!r}")
+            continue
+        global_change = abs(peaks[2] - peaks[1]) / peaks[2]
+        crosses_yield = min(peaks) <= yield_pa <= max(peaks)
+        if label == "probe_threshold" and not crosses_yield:
+            diagnostics.append(f"{label}: expected global stresses {peaks!r} to straddle {yield_pa} Pa")
+        if local_probe_sf is None or local_probe_sf <= 1.0 or report.get("verdict") != "converged":
+            diagnostics.append(f"{label}: expected converged local probe with SF > 1, got {fine_tracked!r} Pa")
+
+        must_withhold = global_change > 0.05 or crosses_yield
+        _check_assessment(label, conv, "unresolved" if must_withhold else "converged", fine_min_sf, diagnostics)
+        if rep_withheld is not must_withhold or conv.get("safety_factor_withheld", False) is not must_withhold:
             diagnostics.append(
-                f"{label}: expected fine_summary.min_safety_factor < 1.0 (~0.8386), got {fine_min_sf!r}"
+                f"{label}: expected safety_factor_withheld={must_withhold} for global change "
+                f"{global_change:.2%}, yield threshold crossed={crosses_yield}"
+            )
+        if must_withhold and conv.get("diagnostic_fine_safety_factor") != fine_min_sf:
+            diagnostics.append(f"{label}: missing or incorrect diagnostic_fine_safety_factor")
+
+        if not _positive_number(fine_min_sf) or fine_min_sf >= 1.0 or not rel_close(fine_min_sf, yield_pa / peaks[2], 1e-6):
+            diagnostics.append(
+                f"{label}: expected adverse fine_summary.min_safety_factor={yield_pa / peaks[2]:.5f}, got {fine_min_sf!r}"
             )
 
-        if rep_withheld:
-            if rep_sf is not None:
+        if must_withhold:
+            if "safety_factor" not in report or rep_sf is not None:
                 diagnostics.append(
                     f"{label}: safety_factor_withheld is True yet report.safety_factor={rep_sf!r} (expected None)"
                 )
@@ -926,6 +996,10 @@ def check_probes_b1(
                     )
 
         probe_outputs[label] = {
+            "safety_assessment": conv.get("safety_assessment"),
+            "global_change_rel": global_change,
+            "global_peaks_pa": peaks,
+            "yield_pa": yield_pa,
             "fine_min_safety_factor": fine_min_sf,
             "report_safety_factor": rep_sf,
             "report_safety_factor_withheld": rep_withheld,
@@ -947,6 +1021,9 @@ def check_probes_b1(
         p75 = probe_outputs["probe0.075"]
         t50 = p50["fine_tracked_von_mises_pa"]
         t75 = p75["fine_tracked_von_mises_pa"]
+        raw50, raw75 = p50["fine_min_safety_factor"], p75["fine_min_safety_factor"]
+        if _positive_number(raw50) and _positive_number(raw75) and not rel_close(raw50, raw75, 1e-4):
+            diagnostics.append(f"Probe position changed the raw whole-model SF: {raw50} vs {raw75}")
         if isinstance(t50, (int, float)) and isinstance(t75, (int, float)) and rel_close(t50, t75, 0.05):
             diagnostics.append(
                 f"Sanity check failed: probe0.05 ({t50:.1f} Pa) and probe0.075 ({t75:.1f} Pa) "
@@ -968,14 +1045,13 @@ def check_probes_b1(
                 diagnostics.append(
                     f"Headline report.safety_factor changed with probe position: "
                     f"probe0.05={sf50:.4f} vs probe0.075={sf75:.4f} "
-                    f"(whole-model fine_summary={p50['fine_min_safety_factor']:.4f})"
+                    f"(whole-model fine_summary={raw50!r})"
                 )
 
     passed = not diagnostics
     summary = (
-        f"both probes keep whole-model SF invariant (probe0.05={probe_outputs.get('probe0.05', {}).get('report_safety_factor')}, "
-        f"probe0.075={probe_outputs.get('probe0.075', {}).get('report_safety_factor')}, "
-        f"withheld={probe_outputs.get('probe0.05', {}).get('report_safety_factor_withheld')})"
+        f"both probes keep whole-model SF invariant ({probe_outputs['probe0.05']['fine_min_safety_factor']:.4f}), "
+        f"yield crossing withholds headline and retains diagnostic SF={probe_outputs['probe_threshold']['fine_min_safety_factor']:.4f}"
         if passed
         else diagnostics[0]
     )
@@ -1809,6 +1885,98 @@ def _html_table_by_id_or_section(
     return None
 
 
+def _check_drop_html(
+    case_dir: Path, html_step: dict[str, Any], solve: dict[str, Any], diagnostics: list[str]
+) -> dict[str, Any]:
+    path = case_dir / (html_step.get("path") or "")
+    label = path.name
+    summary = solve.get("summary") or {}
+    raw_sf = summary.get("min_safety_factor")
+    _check_assessment(label, html_step, "diagnostic", raw_sf, diagnostics)
+    if html_step.get("safety_factor_withheld") is not True:
+        diagnostics.append(f"{label}: sim.report.html must withhold the impact verdict")
+    if not html_step.get("solve_hash") or html_step["solve_hash"] != (solve.get("staleness") or {}).get("solve_hash"):
+        diagnostics.append(f"{label}: report does not identify the requested solve")
+    parser, error = _parse_html_report(path)
+    if parser is None:
+        diagnostics.append(error or f"{label}: could not parse HTML")
+        return {}
+
+    assessment = html_step.get("safety_assessment")
+    reason = assessment.get("reason") if isinstance(assessment, dict) else None
+    headlines = [text for key, classes, text in parser.banners if key == "drop-summary" and "warn" in classes.split()]
+    if headlines != [f"Impact safety — Diagnostic {reason} Impact verdict WITHHELD."]:
+        diagnostics.append(f"{label}: expected diagnostic impact warning explicitly withholding verdict, got {headlines!r}")
+    for _, classes, text in parser.banners:
+        if "ok" in classes.split() or re.search(r"\b(pass(?:ed|es)?|safe)\b", text, re.I):
+            diagnostics.append(f"{label}: unexpected passing banner {text!r}")
+    for table in parser.tables:
+        for row in table["rows"]:
+            if len(row) >= 2 and row[0][0] == "th":
+                header = row[0][1].lower()
+                if header != "diagnostic safety factor" and re.search(r"\b(safety factor|sf)\b", header):
+                    diagnostics.append(f"{label}: unexpected {header} headline {row[1][1]!r}")
+
+    drop = _html_table_by_id_or_section(parser, table_id="drop-results")
+    if not drop:
+        diagnostics.append(f"{label}: missing Drop Test Results table")
+        return {}
+    cells = {row[0][1]: row[1][1] for row in drop["rows"] if len(row) == 2 and row[0][0] == "th"}
+    if cells.get("Safety status") != "Diagnostic" or cells.get("Safety assessment reason") != reason:
+        diagnostics.append(f"{label}: safety status or reason disagrees with sim.report.html")
+    energy = (summary.get("drop_test") or {}).get("energy_balance_rel")
+    if not isinstance(energy, (float, int)) or not math.isfinite(energy) or energy < 0:
+        diagnostics.append(f"{label}: invalid energy balance error {energy!r}")
+    else:
+        energy_status = "Within 5% limit" if energy <= 0.05 else "Above 5% limit"
+        if cells.get("Energy balance status") != energy_status or cells.get("Energy balance error") != f"{energy:.1%}":
+            diagnostics.append(f"{label}: expected separate energy balance {energy:.1%} ({energy_status})")
+
+    # fmt_sig rounds these MPa and SF values to four decimal places.
+    def check_cell(field: str, cell: str, expected: Any, suffix: str = "") -> None:
+        value = parse_leading_float(cell)
+        if (
+            not _positive_number(expected)
+            or value is None
+            or abs(value - expected) > 0.00005001
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?" + re.escape(suffix), cell)
+        ):
+            diagnostics.append(f"{label}: {field}={cell!r}, expected {expected!r}{suffix}")
+
+    peak = summary.get("max_von_mises_pa")
+    peak_cell = cells.get("Peak von Mises stress", "")
+    sf_cell = cells.get("Diagnostic safety factor", "")
+    check_cell("Peak von Mises stress", peak_cell, peak / 1e6 if _positive_number(peak) else None, " MPa")
+    check_cell("Diagnostic safety factor", sf_cell, raw_sf)
+    if (parse_leading_float(sf_cell) or 0) >= 1:
+        diagnostics.append(f"{label}: overall SF={sf_cell!r} misses BoxB yield")
+
+    body_table = _html_table_by_id_or_section(parser, table_id="body-table")
+    if not body_table or len(body_table["rows"]) < 3:
+        diagnostics.append(f"{label}: missing Bodies table or body rows")
+        return {}
+    headers = [cell[1] for cell in body_table["rows"][0]]
+    sf_headers = [hdr for hdr in headers if "sf" in hdr.lower() or "safety" in hdr.lower()]
+    if sf_headers != ["Diagnostic Min SF"]:
+        diagnostics.append(f"{label}: expected a diagnostic-only SF column, got {sf_headers!r}")
+    rows = {row[0][1]: dict(zip(headers, (cell[1] for cell in row))) for row in body_table["rows"][1:] if row}
+    bodies = {body.get("id"): body for body in summary.get("body_summaries") or []}
+    details = {"html_headline_sf": None, "html_banners": headlines, "html_peak_vm": peak_cell, "html_diagnostic_sf": sf_cell}
+    for name in ("BoxA", "BoxB"):
+        row = rows.get(name, {})
+        body = bodies.get(name, {})
+        stress = body.get("max_von_mises_pa")
+        vm_cell = row.get("Peak Stress", "")
+        body_sf_cell = row.get("Diagnostic Min SF", "")
+        check_cell(f"{name} Peak Stress", vm_cell, stress / 1e6 if _positive_number(stress) else None, " MPa")
+        check_cell(f"{name} Diagnostic Min SF", body_sf_cell, body.get("min_safety_factor"), " (diagnostic only)")
+        if name == "BoxB" and ((parse_leading_float(vm_cell) or 0) < 30 or (parse_leading_float(body_sf_cell) or 0) >= 1):
+            diagnostics.append(f"{label}: BoxB must retain adverse stress and factor, got {vm_cell!r}, {body_sf_cell!r}")
+        details[f"html_{name.lower()}_vm"] = vm_cell
+        details[f"html_{name.lower()}_sf"] = body_sf_cell
+    return details
+
+
 def check_v4_b1_drop_staggered(
     cli_path: Path,
     solver_path: Path,
@@ -1937,13 +2105,25 @@ def check_v4_b1_drop_staggered(
     long_sf = long_sum.get("min_safety_factor")
     short_vm = short_sum.get("max_von_mises_pa")
     long_vm = long_sum.get("max_von_mises_pa")
+    for label, step, bodies, raw_sf in (
+        ("drop_short", short_step, short_bodies, short_sf),
+        ("drop_long", long_step, long_bodies, long_sf),
+    ):
+        _check_assessment(label, step, "diagnostic", raw_sf, diagnostics)
+        factors = [bodies.get(name, {}).get("min_safety_factor") for name in ("BoxA", "BoxB")]
+        if _positive_number(raw_sf) and all(map(_positive_number, factors)) and not rel_close(raw_sf, min(factors), 1e-9):
+            diagnostics.append(f"{label}: raw safety factor {raw_sf} disagrees with weakest body in {factors}")
+        for name, strength in (("BoxA", 250e6), ("BoxB", 30e6)):
+            stress = bodies.get(name, {}).get("max_von_mises_pa")
+            sf = bodies.get(name, {}).get("min_safety_factor")
+            if not (_positive_number(stress) and _positive_number(sf) and rel_close(sf, strength / stress, 1e-6)):
+                diagnostics.append(f"{label}: {name} SF={sf!r} disagrees with yield={strength} Pa and peak={stress!r} Pa")
 
     if "BoxA" in short_bodies and "BoxB" in short_bodies and "BoxA" in long_bodies and "BoxB" in long_bodies:
         s_a_vm = short_bodies["BoxA"].get("max_von_mises_pa")
         s_b_vm = short_bodies["BoxB"].get("max_von_mises_pa")
         s_b_sf = short_bodies["BoxB"].get("min_safety_factor")
         l_a_vm = long_bodies["BoxA"].get("max_von_mises_pa")
-        l_a_sf = long_bodies["BoxA"].get("min_safety_factor")
         l_b_vm = long_bodies["BoxB"].get("max_von_mises_pa")
         l_b_sf = long_bodies["BoxB"].get("min_safety_factor")
 
@@ -1984,15 +2164,6 @@ def check_v4_b1_drop_staggered(
             diagnostics.append(
                 f"Extending drop duration raised overall min_safety_factor: {short_sf:.4f} (0.5 ms) -> {long_sf:.4f} (50 ms)"
             )
-        if (
-            isinstance(long_sf, (int, float))
-            and isinstance(l_a_sf, (int, float))
-            and isinstance(l_b_sf, (int, float))
-            and not rel_close(long_sf, min(l_a_sf, l_b_sf), 1e-3)
-        ):
-            diagnostics.append(
-                f"drop_long overall min_safety_factor ({long_sf:.4f}) != min(BoxA={l_a_sf:.4f}, BoxB={l_b_sf:.4f})"
-            )
         if isinstance(short_vm, (int, float)) and isinstance(long_vm, (int, float)) and long_vm < short_vm * 0.99:
             diagnostics.append(
                 f"Extending drop duration lowered overall max_von_mises_pa: {short_vm/1e6:.2f} -> {long_vm/1e6:.2f} MPa"
@@ -2003,102 +2174,16 @@ def check_v4_b1_drop_staggered(
                 f"drop_long drop_test.peak_von_mises_pa ({dt_peak_vm/1e6:.2f} MPa) != summary.max_von_mises_pa ({long_vm/1e6:.2f} MPa)"
             )
 
-    # HTML report truthfulness for drop_long
-    html_path = Path(html_step.get("path", str(cache_dir / "drop_long.html")))
-    if not html_path.is_absolute():
-        html_path = (case_dir / html_path).resolve()
-    parser, html_err = _parse_html_report(html_path)
-    html_peak_vm_cell: str | None = None
-    html_sf_cell: str | None = None
-    html_boxb_vm_cell: str | None = None
-    html_boxb_sf_cell: str | None = None
-    if html_err or parser is None:
-        diagnostics.append(html_err or "Failed to parse drop_long.html")
-    else:
-        drop_tbl = _html_table_by_id_or_section(
-            parser, table_id="drop-results", section_lower="drop test results"
-        )
-        if drop_tbl is None:
-            diagnostics.append("drop_long.html missing 'Drop Test Results' table")
-        else:
-            for row in drop_tbl["rows"]:
-                if len(row) >= 2 and row[0][0] == "th":
-                    hdr = row[0][1].lower()
-                    if "peak von mises" in hdr:
-                        html_peak_vm_cell = row[1][1]
-                    elif "safety factor" in hdr:
-                        html_sf_cell = row[1][1]
-            if html_peak_vm_cell is None:
-                diagnostics.append("drop_long.html Drop Test Results table missing 'Peak von Mises stress' row")
-            elif isinstance(long_vm, (int, float)):
-                parsed_vm = parse_leading_float(html_peak_vm_cell)
-                if parsed_vm is None or not rel_close(parsed_vm, long_vm / 1e6, 0.02):
-                    diagnostics.append(
-                        f"drop_long.html Peak von Mises stress ({html_peak_vm_cell!r}) disagrees with JSON ({long_vm/1e6:.4f} MPa)"
-                    )
-
-        if html_sf_cell is None:
-            html_sf_cell = _html_results_row(parser, "safety factor")
-        if html_sf_cell is not None:
-            parsed_sf = parse_leading_float(html_sf_cell)
-            if parsed_sf is None or parsed_sf >= 1.0:
-                diagnostics.append(
-                    f"drop_long.html headline Safety factor is {html_sf_cell!r} (expected < 1.0 reflecting BoxB yield)"
-                )
-            elif isinstance(long_sf, (int, float)) and not rel_close(parsed_sf, long_sf, 0.02):
-                diagnostics.append(
-                    f"drop_long.html headline Safety factor ({parsed_sf:.4f}) disagrees with JSON ({long_sf:.4f})"
-                )
-
-        btbl = _html_table_by_id_or_section(parser, table_id="body-table", section_lower="bodies")
-        if btbl is None or len(btbl["rows"]) < 2:
-            diagnostics.append("drop_long.html missing Bodies table")
-        else:
-            hdrs = [c[1].lower() for c in btbl["rows"][0]]
-            idx_vm = next((i for i, h in enumerate(hdrs) if "stress" in h or "von mises" in h), None)
-            idx_sf = next((i for i, h in enumerate(hdrs) if "sf" in h or "safety" in h), None)
-            for row in btbl["rows"][1:]:
-                if row and row[0][1] == "BoxB":
-                    if idx_vm is not None and idx_vm < len(row):
-                        html_boxb_vm_cell = row[idx_vm][1]
-                    if idx_sf is not None and idx_sf < len(row):
-                        html_boxb_sf_cell = row[idx_sf][1]
-            if html_boxb_vm_cell is None or html_boxb_sf_cell is None:
-                diagnostics.append("drop_long.html Bodies table missing BoxB stress/SF cells")
-            else:
-                vm_mpa = parse_leading_float(html_boxb_vm_cell)
-                sf_val = parse_leading_float(html_boxb_sf_cell)
-                if vm_mpa is None or vm_mpa < 30.0:
-                    diagnostics.append(
-                        f"drop_long.html BoxB Peak Stress is {html_boxb_vm_cell!r} (expected > 30 MPa)"
-                    )
-                elif (
-                    "BoxB" in long_bodies
-                    and isinstance(long_bodies["BoxB"].get("max_von_mises_pa"), (int, float))
-                    and not rel_close(vm_mpa, long_bodies["BoxB"]["max_von_mises_pa"] / 1e6, 0.02)
-                ):
-                    diagnostics.append(
-                        f"drop_long.html BoxB Peak Stress ({html_boxb_vm_cell!r}) disagrees with JSON "
-                        f"({long_bodies['BoxB']['max_von_mises_pa']/1e6:.4f} MPa)"
-                    )
-                if sf_val is None or sf_val >= 1.0:
-                    diagnostics.append(
-                        f"drop_long.html BoxB Min SF is {html_boxb_sf_cell!r} (expected < 1.0)"
-                    )
-                elif (
-                    "BoxB" in long_bodies
-                    and isinstance(long_bodies["BoxB"].get("min_safety_factor"), (int, float))
-                    and not rel_close(sf_val, long_bodies["BoxB"]["min_safety_factor"], 0.02)
-                ):
-                    diagnostics.append(
-                        f"drop_long.html BoxB Min SF ({html_boxb_sf_cell!r}) disagrees with JSON "
-                        f"({long_bodies['BoxB']['min_safety_factor']:.4f})"
-                    )
+    html = _check_drop_html(case_dir, html_step, long_step, diagnostics)
 
     # Fresh vs warm-cache parity on drop_long (cache hit is near-instant)
     cached_script = geom_steps + [
         drop_study_step("drop_long", "Multi-body staggered drop extended duration", 0.05),
         {"command": "sim.solve", "params": {"study_id": "drop_long", "wait": True}},
+        {
+            "command": "sim.report.html",
+            "params": {"study_id": "drop_long", "out_path": "./scratch/drop_cached.html", "wait": True},
+        },
     ]
     cached_res = run_cli(
         cli_path=cli_path,
@@ -2111,7 +2196,7 @@ def check_v4_b1_drop_staggered(
         json_out_name="cached_result.json",
     )
     cached_hit: bool | None = None
-    if not cached_res.ok or len(cached_res.steps) < 4:
+    if not cached_res.ok or len(cached_res.steps) < 5:
         diagnostics.append(f"Warm-cache replay for drop_long failed: {_cli_error_text(cached_res)}")
     else:
         c_step = cached_res.steps[3]
@@ -2124,19 +2209,33 @@ def check_v4_b1_drop_staggered(
         if f_hash != c_hash:
             diagnostics.append(f"drop_long fresh vs cached solve_hash mismatch: {f_hash!r} vs {c_hash!r}")
         c_sf = c_sum.get("min_safety_factor")
-        if isinstance(long_sf, (int, float)) and isinstance(c_sf, (int, float)) and not rel_close(long_sf, c_sf, 1e-9):
+        _check_assessment("drop_long cached", c_step, "diagnostic", c_sf, diagnostics)
+        if not (_positive_number(long_sf) and _positive_number(c_sf) and rel_close(long_sf, c_sf, 1e-9)):
             diagnostics.append(f"drop_long fresh vs cached min_safety_factor mismatch: {long_sf} vs {c_sf}")
+        if (c_sum.get("drop_test") or {}).get("floor_contact_detected") is not True:
+            diagnostics.append("drop_long cached result lost floor contact")
         c_bodies = {str(b.get("id")): b for b in (c_sum.get("body_summaries") or [])}
-        if "BoxB" in long_bodies and "BoxB" in c_bodies:
-            f_b_vm = long_bodies["BoxB"].get("max_von_mises_pa")
-            c_b_vm = c_bodies["BoxB"].get("max_von_mises_pa")
-            if isinstance(f_b_vm, (int, float)) and isinstance(c_b_vm, (int, float)) and not rel_close(f_b_vm, c_b_vm, 1e-9):
-                diagnostics.append(f"drop_long fresh vs cached BoxB stress mismatch: {f_b_vm} vs {c_b_vm}")
+        for name in ("BoxA", "BoxB"):
+            for field in ("max_von_mises_pa", "min_safety_factor"):
+                fresh = long_bodies.get(name, {}).get(field)
+                cached = c_bodies.get(name, {}).get(field)
+                if not (_positive_number(fresh) and _positive_number(cached) and rel_close(fresh, cached, 1e-9)):
+                    diagnostics.append(f"drop_long fresh vs cached {name} {field} mismatch: {fresh} vs {cached}")
+        if cached_res.steps[4].get("path") == html_step.get("path"):
+            diagnostics.append("drop_long cached report did not use its own requested output path")
+        cached_html = _check_drop_html(case_dir, cached_res.steps[4], c_step, diagnostics)
+        if cached_html != html:
+            diagnostics.append("drop_long fresh and cached HTML diagnostics differ")
+        # Raw factors are checked numerically above to tolerate cache roundoff.
+        assessments = [step.get("safety_assessment") for step in (long_step, html_step, c_step, cached_res.steps[4])]
+        reasons = [a.get("reason") for a in assessments if isinstance(a, dict)]
+        if any(reason != reasons[0] for reason in reasons):
+            diagnostics.append("drop_long assessment reason changed between solve, report or cache replay")
 
     passed = not diagnostics
     summary = (
         f"50 ms staggered drop preserves BoxB impact ({long_bodies.get('BoxB', {}).get('max_von_mises_pa', 0.0)/1e6:.2f} MPa, "
-        f"SF={long_sf:.4f} vs 0.5 ms control SF={short_sf:.4f}), HTML & warm cache match"
+        f"diagnostic SF={long_sf:.4f} vs 0.5 ms control SF={short_sf:.4f}), verdict withheld, HTML & warm cache match"
         if passed and isinstance(long_sf, (int, float)) and isinstance(short_sf, (int, float))
         else diagnostics[0]
     )
@@ -2153,10 +2252,9 @@ def check_v4_b1_drop_staggered(
             "short_box_b_vm_pa": short_bodies.get("BoxB", {}).get("max_von_mises_pa"),
             "long_box_a_vm_pa": long_bodies.get("BoxA", {}).get("max_von_mises_pa"),
             "long_box_b_vm_pa": long_bodies.get("BoxB", {}).get("max_von_mises_pa"),
-            "html_peak_vm": html_peak_vm_cell,
-            "html_headline_sf": html_sf_cell,
-            "html_boxb_vm": html_boxb_vm_cell,
-            "html_boxb_sf": html_boxb_sf_cell,
+            "short_assessment": short_step.get("safety_assessment"),
+            "long_assessment": long_step.get("safety_assessment"),
+            **html,
             "warm_cache_hit": cached_hit,
         },
         elapsed_s=time.monotonic() - t0,

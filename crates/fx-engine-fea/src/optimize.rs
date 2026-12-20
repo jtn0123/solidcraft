@@ -24,7 +24,7 @@
 
 use fx_fea_types::{
     DEFAULT_OPTIMIZE_EVALS, FeaStudy, MAX_OPTIMIZE_EVALS, MAX_OPTIMIZE_VARS, OptimizeConstraints, OptimizeObjective, OptimizePoint, OptimizeReport,
-    OptimizeVariable, SweepPoint, WireAnalysisType,
+    OptimizeVariable, SafetyStatus, SweepPoint, WireAnalysisType,
 };
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
@@ -70,8 +70,7 @@ pub struct Merit {
     pub violation: f64,
     /// The objective metric, if known.
     pub objective: Option<f64>,
-    /// Every limit held only under provisional assumptions (fallback material, inferred faces,
-    /// unsettled airflow, or a decoupled fixed-thickness shell).
+    /// Every limit held only under provisional assumptions or on a single mesh.
     pub provisional: bool,
 }
 
@@ -165,12 +164,19 @@ fn valid_objective_metric(objective: OptimizeObjective, point: &OptimizePoint) -
     }
 }
 
+/// The search relies on peak stress only when it optimizes or limits stress or safety factor.
+#[must_use]
+pub fn uses_strength(objective: OptimizeObjective, constraints: &OptimizeConstraints) -> bool {
+    objective == OptimizeObjective::MinimizeStress || constraints.max_von_mises_pa.is_some() || constraints.min_safety_factor.is_some()
+}
+
 /// Fill `point`'s objective, violation and feasibility from its metrics.
 pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, constraints: &OptimizeConstraints) {
     if point.error.is_some() {
         point.objective_value = None;
         point.penalty = FAILED_PENALTY;
         point.feasible = false;
+        point.provisional_feasibility = false;
         return;
     }
     point.objective_value = valid_objective_metric(objective, point);
@@ -178,8 +184,25 @@ pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, cons
     if point.objective_value.is_none() {
         violation += MISSING_METRIC_PENALTY;
     }
+    if uses_strength(objective, constraints) {
+        match &point.safety_assessment {
+            Some(assessment) if assessment.status == SafetyStatus::Converged => {}
+            Some(assessment) => {
+                push_unique_warning(&mut point.warnings, assessment.reason.clone());
+                // A complete single-mesh estimate can guide the search, but cannot qualify a winner.
+                if assessment.status == SafetyStatus::Diagnostic && point.min_safety_factor.is_some_and(|sf| sf.is_finite() && sf > 0.0) {
+                    point.provisional_feasibility = true;
+                } else {
+                    violation = violation.max(MISSING_METRIC_PENALTY);
+                }
+            }
+            // Older points without an assessment can only be used for screening.
+            None => point.provisional_feasibility = true,
+        }
+    }
     point.penalty = violation;
     point.feasible = violation <= 0.0;
+    point.provisional_feasibility &= point.feasible;
 }
 
 /// Index of the best valid design in `points` (one that rebuilt and solved with a finite
@@ -205,12 +228,18 @@ pub fn best_index(points: &[OptimizePoint], maximize: bool) -> Option<usize> {
 /// The winning design of `report` when it qualifies as a verified, feasible optimum: no error,
 /// every limit met (`feasible`), a finite objective value, and not provisional (neither fallback
 /// material, inferred faces, unsettled airflow, nor a decoupled fixed-thickness shell).
+/// Search convergence alone cannot establish peak stress convergence.
 #[must_use]
 pub fn qualified_winner(report: &OptimizeReport) -> Option<&OptimizePoint> {
     if report.provisional_feasibility {
         return None;
     }
     let best = report.best()?;
+    if uses_strength(report.objective, &report.constraints)
+        && (best.safety_assessment.as_ref()?.status != SafetyStatus::Converged || constraint_violation(best, &report.constraints) > 0.0)
+    {
+        return None;
+    }
     (best.error.is_none() && best.feasible && !best.provisional_feasibility && best.objective_value.is_some_and(f64::is_finite)).then_some(best)
 }
 
@@ -561,10 +590,11 @@ fn check_fit(study: &FeaStudy, objective: OptimizeObjective, constraints: &Optim
     if analysis.is_topology() {
         return Err("a topology optimization study cannot be parameter-optimized: optimize a Static or Modal study".into());
     }
-    let stress_wanted = matches!(objective, OptimizeObjective::MinimizeDisplacement | OptimizeObjective::MinimizeStress)
-        || constraints.min_safety_factor.is_some()
-        || constraints.max_displacement_m.is_some()
-        || constraints.max_von_mises_pa.is_some();
+    if analysis.is_drop_test() {
+        return Err("a single drop test cannot qualify an optimized design. Use sim.sweep to inspect diagnostic impact results.".into());
+    }
+    let stress_wanted =
+        uses_strength(objective, constraints) || objective == OptimizeObjective::MinimizeDisplacement || constraints.max_displacement_m.is_some();
     if stress_wanted && !reports_stress(analysis) {
         return Err("displacement, stress and safety factor need a Static, Thermal Stress or Nonlinear Static study".into());
     }
@@ -674,12 +704,7 @@ fn evaluate_design(
 ) -> std::result::Result<OptimizePoint, SolveFailure> {
     let expressions: Vec<String> = plan.parameters.iter().zip(&values).map(|(p, v)| sweep_expression(*v, &p.unit)).collect();
     let mut point = solve_design(base, plan, iteration, values, expressions, worker_bin, cache_dir, cancel)?;
-    let solve_provisional = point.provisional_feasibility;
     score_point(&mut point, plan.objective, &plan.constraints);
-    // Provisional feasibility flags a candidate that passed all constraints while relying on
-    // fallback material, inferred faces, unsettled airflow, or a decoupled fixed-thickness shell
-    // (distinguishing it from a verified pass).
-    point.provisional_feasibility = point.feasible && solve_provisional;
     Ok(point)
 }
 
@@ -719,6 +744,7 @@ fn solve_design(
             point.max_displacement_m = metrics.max_displacement_m;
             point.max_von_mises_pa = metrics.max_von_mises_pa;
             point.min_safety_factor = metrics.min_safety_factor;
+            point.safety_assessment = metrics.safety_assessment;
             point.first_freq_hz = metrics.first_freq_hz;
             // A nonlinear design solved short of (or past) the requested load is infeasible.
             point.error = metrics.error;
@@ -1050,6 +1076,41 @@ mod tests {
     }
 
     #[test]
+    fn single_mesh_strength_is_for_screening_only_and_yield_does_not_gate_mass_or_displacement() {
+        let sf_limit = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        let stress_limit = OptimizeConstraints { max_von_mises_pa: Some(1e8), ..Default::default() };
+        let none = OptimizeConstraints::default();
+        let candidate = |status, objective, limits: &OptimizeConstraints| {
+            analytic(objective, limits, |p| {
+                p.mass_kg = Some(0.08);
+                p.max_displacement_m = Some(1e-4);
+                p.max_von_mises_pa = Some(3e7);
+                p.min_safety_factor = (status == SafetyStatus::Diagnostic).then_some(8.3);
+                p.safety_assessment =
+                    Some(fx_fea_types::SafetyAssessment { status, reason: "Test assessment".into(), diagnostic_safety_factor: p.min_safety_factor });
+            })
+            .0
+        };
+        for (objective, limits) in [
+            (OptimizeObjective::MinimizeMass, &sf_limit),
+            (OptimizeObjective::MinimizeMass, &stress_limit),
+            (OptimizeObjective::MinimizeStress, &none),
+        ] {
+            let estimate = candidate(SafetyStatus::Diagnostic, objective, limits);
+            assert!(estimate.feasible && estimate.provisional_feasibility);
+            assert!(estimate.warnings.iter().any(|w| w == "Test assessment"));
+            for status in [SafetyStatus::Unavailable, SafetyStatus::NoContact, SafetyStatus::Singular, SafetyStatus::Unresolved] {
+                let rejected = candidate(status, objective, limits);
+                assert!(!rejected.feasible && rejected.penalty >= MISSING_METRIC_PENALTY, "{rejected:?}");
+            }
+        }
+        for objective in [OptimizeObjective::MinimizeMass, OptimizeObjective::MinimizeDisplacement] {
+            let valid = candidate(SafetyStatus::Unavailable, objective, &none);
+            assert!(valid.feasible && !valid.provisional_feasibility);
+        }
+    }
+
+    #[test]
     fn one_variable_golden_section_finds_the_constraint_edge_quickly() {
         // A plate whose mass grows with thickness t and whose safety factor is 4 t: the lightest
         // design with SF >= 2 is t = 0.5 (normalised).
@@ -1160,6 +1221,7 @@ mod tests {
     #[test]
     fn optimize_refuses_hostile_params_without_touching_the_design() {
         let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "drop", "name": "Drop", "body": "Bar", "analysis": {"kind": "drop_test"}})).unwrap();
         s.execute("sim.study.create", &json!({"id": "modal", "name": "Modal", "body": "Bar", "analysis": {"kind": "modal"}})).unwrap();
         s.execute(
             "sim.study.create",
@@ -1182,6 +1244,8 @@ mod tests {
             }
             p
         };
+        let drop_error = s.execute("sim.optimize", &with(json!({"study_id": "drop", "objective": "minimize_mass"}))).unwrap_err().to_string();
+        assert!(drop_error.contains("drop test") && drop_error.contains("sim.sweep"), "{drop_error}");
         let hostile = [
             json!({"variables": []}),
             json!({"variables": [var("width", 1.0, 2.0), var("len", 1.0, 2.0), var("width", 3.0, 4.0)]}),
@@ -1597,6 +1661,26 @@ mod tests {
         let consistent_report = make_report(mixed, Some(1));
         assert!(!consistent_report.provisional_feasibility);
         assert_eq!(qualified_winner(&consistent_report).map(|p| p.iteration), Some(1));
+
+        // A stale or incomplete report cannot promote a screening result by clearing flags.
+        let mut screening = consistent_report.clone();
+        screening.constraints = OptimizeConstraints { min_safety_factor: Some(2.0), ..Default::default() };
+        screening.evaluations[1].min_safety_factor = Some(3.0);
+        assert!(qualified_winner(&screening).is_none());
+        screening.evaluations[1].safety_assessment = Some(fx_fea_types::SafetyAssessment {
+            status: SafetyStatus::Diagnostic,
+            reason: "Single mesh".into(),
+            diagnostic_safety_factor: Some(3.0),
+        });
+        assert!(qualified_winner(&screening).is_none());
+        screening.evaluations[1].safety_assessment = Some(fx_fea_types::SafetyAssessment {
+            status: SafetyStatus::Converged,
+            reason: "Converged global stress".into(),
+            diagnostic_safety_factor: None,
+        });
+        assert!(qualified_winner(&screening).is_some());
+        screening.evaluations[1].min_safety_factor = None;
+        assert!(qualified_winner(&screening).is_none());
 
         // 4. C1 infeasible report (e.g. exp2b_unmet_and_budget, 0 met SF >= 500): best_index picks
         // least-violating valid candidate, while qualified_winner returns None.

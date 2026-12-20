@@ -12,6 +12,7 @@ use fx_fea_types::{
     WireMeshSettings, WireModalSummary, WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion,
     default_reference_temp_c,
 };
+use fx_fea_types::{ImpactConvergence, SafetyAssessment, SafetyStatus};
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
 use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode, WireSymmetryAxis};
 use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
@@ -21,6 +22,7 @@ use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
+use solidcraft_ui_text_macros::tr;
 
 use crate::export_job::ExportKind;
 use crate::overlay::{
@@ -261,7 +263,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
                                 show_solve_bar(st, active, &readiness, fix, ui, &mut actions, &mut start_solve_study, &mut cancel_solve);
                                 show_fallback_material_note(session, active, ui, &mut actions);
                                 show_results_section(st, Some(active), ui, &mut rebuild_overlay_needed);
-                                show_trust_section(st, active, ui, &mut trust);
+                                show_trust_section(st, active, readiness.is_ok(), ui, &mut trust);
                                 show_sweep_section(st, session, active, ui, &mut actions, &mut sweep);
                                 show_optimizer_section(st, session, active, ui, &mut actions, &mut optimize);
                                 ui.add_space(t.space_4);
@@ -2044,8 +2046,34 @@ pub fn add_thermal_item(study: &FeaStudy, picks: &Picks, item: ThermalItem, kind
     }
 }
 
+fn safety_label(status: SafetyStatus) -> &'static str {
+    match status {
+        SafetyStatus::Diagnostic => tr!("ui.fx_fea.diagnostic"),
+        SafetyStatus::NoContact => tr!("ui.fx_fea.no_contact"),
+        SafetyStatus::Unavailable => tr!("ui.fx_fea.unavailable"),
+        SafetyStatus::Converged => tr!("ui.fx_fea.numerical_convergence"),
+        SafetyStatus::Unresolved => tr!("ui.fx_fea.unresolved"),
+        SafetyStatus::Singular => tr!("ui.fx_fea.singular"),
+    }
+}
+
+fn show_safety_assessment(ui: &mut egui::Ui, assessment: &SafetyAssessment, impact: bool) {
+    let t = Tokens::get();
+    let color = if assessment.status == SafetyStatus::Converged { t.text } else { t.warning };
+    ui.label(RichText::new(safety_label(assessment.status)).strong().size(t.font_small).color(color));
+    ui.add(egui::Label::new(RichText::new(&assessment.reason).size(t.font_small).color(color)).wrap());
+    // Event-wide diagnostic only. A stored frame or a body peak cannot establish a margin.
+    if impact
+        && matches!(assessment.status, SafetyStatus::Diagnostic | SafetyStatus::Unresolved | SafetyStatus::Converged)
+        && let Some(sf) = assessment.diagnostic_safety_factor.filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let text = tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.3}"));
+        ui.label(RichText::new(text).size(t.font_small).color(t.warning));
+    }
+}
+
 /// The per-body results table of a multi-body solve (nothing for one body).
-fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, value_color: Color32) {
+fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, value_color: Color32, allow_sf: bool) {
     if sum.body_summaries.is_empty() {
         return;
     }
@@ -2055,7 +2083,10 @@ fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, v
     let structural = sum.thermal.as_ref().is_none_or(|th| th.reference_temp_c.is_some()) || sum.max_von_mises_pa > 0.0;
     let mut heads: Vec<&str> = vec!["Body"];
     if structural {
-        heads.extend(["Peak σ (MPa)", "|u| (mm)", "SF"]);
+        heads.extend(["Peak σ (MPa)", "|u| (mm)"]);
+        if allow_sf {
+            heads.push("SF");
+        }
     }
     if temperatures {
         heads.extend(["Min T (°C)", "Max T (°C)"]);
@@ -2072,8 +2103,10 @@ fn show_body_results(ui: &mut egui::Ui, sum: &fx_fea_types::WireResultSummary, v
             if structural {
                 ui.label(RichText::new(format!("{:.3}", body.max_von_mises_pa * 1e-6)).size(t.font_small).color(value_color));
                 ui.label(RichText::new(format!("{:.5}", body.max_displacement_m * 1e3)).size(t.font_small).color(value_color));
-                let sf = body.min_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
-                ui.label(RichText::new(sf).size(t.font_small).color(value_color));
+                if allow_sf {
+                    let sf = body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
+                    ui.label(RichText::new(sf).size(t.font_small).color(value_color));
+                }
             }
             if temperatures {
                 ui.label(RichText::new(temp(body.min_temperature_c)).size(t.font_small).color(value_color));
@@ -4745,6 +4778,9 @@ fn draw_status_badge(st: &State, ui: &mut egui::Ui) {
     } else {
         match &st.status {
             ResultStatus::Empty => None,
+            ResultStatus::UpToDate if st.is_drop_result() || st.current_convergence().is_some_and(|r| r.safety_factor_withheld) => {
+                Some(("Up to date", t.text, t.panel_header))
+            }
             ResultStatus::UpToDate => Some(("Up to date", t.form_success, t.form_success_fill)),
             ResultStatus::Checking => Some(("Checking…", t.accent, t.accent_soft)),
             ResultStatus::Stale { .. } => Some(("Stale", t.warning, t.warning.gamma_multiply(0.18))),
@@ -5170,13 +5206,15 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         return;
     }
     if sum.drop_test.is_some() || sum.psd.is_some() {
+        let assessment = fx_engine_fea::safety_assessment(sum, st.current_convergence());
+        show_safety_assessment(ui, &assessment, sum.drop_test.is_some());
         if let Some(d) = &sum.drop_test {
             show_drop_results(st, ui, d, value_color, scrub_field);
         } else if let Some(p) = &sum.psd {
             show_psd_results(st, ui, p, value_color, scrub_field.is_some());
         }
         ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
-        show_body_results(ui, sum, value_color);
+        show_body_results(ui, sum, value_color, st.allows_strength_fields());
         if let Some(sf) = scrub_field {
             let tip = if sum.drop_test.is_some() {
                 "True scale: the fall and the squash as they are"
@@ -5190,7 +5228,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     if let Some(h) = &sum.harmonic {
         show_harmonic_results(st, ui, h, value_color, scrub_field);
         ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
-        show_body_results(ui, sum, value_color);
+        show_body_results(ui, sum, value_color, st.allows_strength_fields());
         if let Some(sf) = scrub_field {
             show_series_view(st, ui, sf, "The resonance peak's amplitude at the automatic scale", rebuild_overlay_needed);
         }
@@ -5219,7 +5257,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     }
     if thermal_only {
         ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
-        show_body_results(ui, sum, value_color);
+        show_body_results(ui, sum, value_color, st.allows_strength_fields());
         if is_up_to_date && let Some(sf) = &res.surface_field {
             ui.add_space(t.space_4);
             show_view_toggles(st, ui);
@@ -5235,20 +5273,29 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
         return;
     }
     if let Some(nl) = &sum.nonlinear {
-        show_nonlinear_results(st, ui, nl, value_color, is_up_to_date && res.surface_field.is_some());
+        let target = match study.map(|s| &s.analysis) {
+            Some(WireAnalysisType::NonlinearStatic { arc_length: Some(arc), .. }) => arc.max_load_factor,
+            _ => 1.0,
+        };
+        show_nonlinear_results(st, ui, nl, target, value_color, is_up_to_date && res.surface_field.is_some());
     }
-    let headline_sf = headline_safety_factor(st);
-    let sf_text = match headline_sf {
-        HeadlineSafetyFactor::Value(sf) => format!("  (SF {sf:.2})"),
-        HeadlineSafetyFactor::None | HeadlineSafetyFactor::Withheld => String::new(),
+    let assessment = match study {
+        Some(study) => fx_engine_fea::study_safety_assessment(study, sum, st.current_convergence()),
+        None => fx_engine_fea::safety_assessment(sum, st.current_convergence()),
+    };
+    let allow_strength = matches!(assessment.status, SafetyStatus::Converged | SafetyStatus::Diagnostic);
+    let sf_text = match headline_safety_factor(st) {
+        HeadlineSafetyFactor::Value(sf) if assessment.status == SafetyStatus::Converged => format!("  (SF {sf:.2})"),
+        HeadlineSafetyFactor::Value(sf) if assessment.status == SafetyStatus::Diagnostic => {
+            let text = tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.2}"));
+            format!("  ({text})")
+        }
+        _ => String::new(),
     };
     ui.label(
         RichText::new(format!("Peak von Mises (nodal avg): {:.3} MPa{sf_text}", sum.max_von_mises_pa * 1e-6)).size(t.font_small).color(value_color),
     );
-    if headline_sf == HeadlineSafetyFactor::Withheld {
-        draw_pill(ui, "SF withheld (probable singularity)", t.form_error, t.form_error_fill)
-            .backing_on_hover_text("The mesh study's stress keeps rising as the mesh refines: the peak is a singularity, not a real stress");
-    }
+    show_safety_assessment(ui, &assessment, false);
     if sum.max_von_mises_pa > sum.surface_max_von_mises_pa * 1.05 && sum.surface_max_von_mises_pa > 0.0 {
         ui.label(
             RichText::new(format!(
@@ -5264,9 +5311,16 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
     if let Some(f) = &sum.fatigue {
-        show_fatigue_results(ui, f, value_color);
+        if allow_strength {
+            if assessment.status == SafetyStatus::Diagnostic {
+                ui.label(RichText::new(tr!("ui.fx_fea.fatigue_diagnostic")).size(t.font_small).color(t.warning));
+            }
+            show_fatigue_results(ui, f, value_color);
+        } else {
+            ui.label(RichText::new(tr!("ui.fx_fea.fatigue_withheld")).size(t.font_small).color(t.warning));
+        }
     }
-    show_body_results(ui, sum, value_color);
+    show_body_results(ui, sum, value_color, allow_strength);
 
     if is_up_to_date && let Some(sf) = &res.surface_field {
         ui.add_space(t.space_4);
@@ -5490,10 +5544,14 @@ pub fn offered_quantities(st: &State) -> Vec<ResultQuantity> {
     let frame = st.active_frame();
     let (thermal_only, thermal) = (st.is_thermal_only_result(), st.has_thermal_result());
     let field = st.last_result.as_ref().and_then(|r| r.surface_field.as_ref());
+    let strength = st.allows_strength_fields();
     ResultQuantity::ALL
         .iter()
         .copied()
         .filter(|q| {
+            if !strength && (*q == ResultQuantity::SafetyFactor || q.is_fatigue()) {
+                return false;
+            }
             if frame.is_mode || st.is_harmonic_result() {
                 // Mode shapes and harmonic responses carry displacements only.
                 q.is_displacement()
@@ -5767,11 +5825,11 @@ fn show_load_ramp_bar(st: &mut State, ui: &mut egui::Ui) {
 
 /// The nonlinear static results card: convergence, the largest plastic strain, the contact
 /// pairs' table, the load–displacement curve and (when `scrub`) the increment scrubber.
-fn show_nonlinear_results(st: &mut State, ui: &mut egui::Ui, nl: &WireNonlinearSummary, value_color: Color32, scrub: bool) {
+fn show_nonlinear_results(st: &mut State, ui: &mut egui::Ui, nl: &WireNonlinearSummary, target: f64, value_color: Color32, scrub: bool) {
     let t = Tokens::get();
     ui.add_space(t.space_2);
     ui.label(RichText::new("Nonlinear Static").strong().size(t.font_small).color(t.text));
-    for (text, warn) in nonlinear_result_lines(nl) {
+    for (text, warn) in nonlinear_result_lines_at(nl, target) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
     }
     if !nl.contacts.is_empty() {
@@ -5802,10 +5860,25 @@ fn show_nonlinear_results(st: &mut State, ui: &mut egui::Ui, nl: &WireNonlinearS
 /// reached when short of the full load) and the largest plastic strain.
 #[must_use]
 pub fn nonlinear_result_lines(nl: &WireNonlinearSummary) -> Vec<(String, bool)> {
-    let mut lines =
-        vec![(format!("Converged: {} increments ({} iters, {} cutbacks)", nl.converged_increments, nl.total_iterations, nl.cutbacks), false)];
-    if nl.final_load_factor.is_finite() && nl.final_load_factor < 1.0 - 1e-9 {
-        lines.push((format!("Stopped at {:.0}% of the full load (λ = {:.3})", nl.final_load_factor * 100.0, nl.final_load_factor), true));
+    nonlinear_result_lines_at(nl, 1.0)
+}
+
+fn nonlinear_result_lines_at(nl: &WireNonlinearSummary, target: f64) -> Vec<(String, bool)> {
+    let reached = nl.final_load_factor;
+    let matched = fx_engine_fea::sweep::load_factor_matches(reached, target);
+    let summary = if matched {
+        format!("Converged: {} increments ({} iters, {} cutbacks)", nl.converged_increments, nl.total_iterations, nl.cutbacks)
+    } else {
+        tr!("ui.fx_fea.partial_load", count = &nl.converged_increments.to_string())
+    };
+    let mut lines = vec![(summary, !matched)];
+    if !matched && reached.is_finite() {
+        let line = if target == 1.0 && reached < target {
+            format!("Stopped at {:.0}% of the full load (λ = {:.3})", reached * 100.0, reached)
+        } else {
+            tr!("ui.fx_fea.load_target", reached = &fmt_num(reached), target = &fmt_num(target))
+        };
+        lines.push((line, true));
     }
     let peeq = if nl.max_plastic_strain.is_finite() { nl.max_plastic_strain.max(0.0) } else { 0.0 };
     let elastic = if peeq > 0.0 { "" } else { " (elastic)" };
@@ -6182,7 +6255,7 @@ fn show_harmonic_results(st: &mut State, ui: &mut egui::Ui, h: &WireHarmonicSumm
 }
 
 /// Energy balance error above which the drop test card warns (5%, as the report).
-pub const DROP_ENERGY_WARN_REL: f64 = 0.05;
+pub const DROP_ENERGY_WARN_REL: f64 = fx_engine_fea::converge::DROP_ENERGY_BALANCE_WARN;
 
 /// The drop test card's lines and whether each is a warning: the peak stress (and when), the
 /// peak deceleration, contact force and displacement, the energy balance, the launch speed, the
@@ -6193,28 +6266,27 @@ pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
     let at = d.peak_stress_index().and_then(|i| d.history.get(i)).map_or_else(String::new, |p| format!(" at t = {} ms", num(p.time_s * 1e3)));
     let balance = d.energy_balance_rel;
-    let off = !balance.is_finite() || balance > DROP_ENERGY_WARN_REL;
-    let pct = if balance.is_finite() { format!("{:.1}%", balance * 100.0) } else { "—".to_owned() };
+    let valid_balance = balance.is_finite() && balance >= 0.0;
+    let off = !valid_balance || balance > DROP_ENERGY_WARN_REL;
+    let pct = if valid_balance { format!("{:.1}%", balance * 100.0) } else { "—".to_owned() };
     let mut lines = vec![
         (format!("Peak Stress: {} MPa{at}", num(d.peak_von_mises_pa * 1e-6)), false),
         (format!("Peak Decel: {} g", num(d.peak_deceleration_g)), false),
-        (format!("Peak Contact Force: {} N", num(d.peak_contact_force_n)), false),
+        (tr!("ui.fx_fea.impact_force", force = &num(d.peak_contact_force_n)), false),
         (format!("Peak Displacement: {} mm", num(d.peak_displacement_m * 1e3)), false),
         (format!("Energy Balance: {pct}"), off),
     ];
-    if off {
+    if off && valid_balance {
         lines.push(("Energy drifted by more than 5%: refine the mesh or lower the time-step fraction".to_owned(), true));
     }
     let launch = d.launch_speed_m_s.unwrap_or(d.impact_velocity_m_s);
     lines.push((format!("Launch speed: {} m/s", num(launch)), false));
-    let contact_line = if d.floor_contact_detected {
-        let obs = d.observed_impact_speed_m_s.unwrap_or(d.impact_velocity_m_s);
-        (format!("Observed impact speed: {} m/s", num(obs)), false)
-    } else if d.launch_speed_m_s.is_some() || !d.peak_contact_force_n.is_finite() || d.peak_contact_force_n <= 0.0 {
+    let contact_line = if !d.floor_contact_detected {
         ("Observed impact speed: No floor contact".to_owned(), true)
+    } else if let Some(obs) = d.observed_impact_speed_m_s.filter(|v| v.is_finite()) {
+        (format!("Observed impact speed: {} m/s", num(obs)), false)
     } else {
-        // Legacy protocol v3 summary without `floor_contact_detected` but with measured floor contact force.
-        (format!("Observed impact speed: {} m/s", num(d.impact_velocity_m_s)), false)
+        (tr!("ui.fx_fea.no_speed").to_owned(), true)
     };
     lines.push(contact_line);
     lines.push((format!("Simulated: {} ms in {} steps", num(d.duration_s * 1e3), d.increments), false));
@@ -6405,7 +6477,10 @@ fn show_psd_results(st: &mut State, ui: &mut egui::Ui, p: &fx_fea_types::WirePsd
     let t = Tokens::get();
     ui.add_space(t.space_2);
     ui.label(RichText::new("Random Vibration (PSD)").strong().size(t.font_small).color(t.text));
-    let factor = st.last_result.as_ref().and_then(|r| r.summary.min_safety_factor);
+    let factor = match headline_safety_factor(st) {
+        HeadlineSafetyFactor::Value(sf) => Some(sf),
+        _ => None,
+    };
     for (text, warn) in psd_result_lines(p, factor) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
     }
@@ -6827,10 +6902,89 @@ fn show_mesh_quality(ui: &mut egui::Ui, quality: Option<&WireMeshQuality>, min_s
     ));
 }
 
+/// Keep the event peak and actual integration count in view on every row. The details
+/// compare bodies over the full duration, independent of the viewport's sampled frame.
+fn show_impact_convergence(ui: &mut egui::Ui, impact: &ImpactConvergence) {
+    let t = Tokens::get();
+    let heading = tr!("ui.fx_fea.impact_heading", count = &impact.runs.len().to_string());
+    ui.label(RichText::new(heading).strong().size(t.font_small).color(t.text));
+    let verdict = |ok| if ok { tr!("ui.fx_fea.refined") } else { tr!("ui.fx_fea.unresolved") };
+    let time =
+        tr!("ui.fx_fea.impact_time", verdict = verdict(impact.time_converged), change = &format!("{:.2}", 100.0 * impact.time_peak_change_rel),);
+    let mesh =
+        tr!("ui.fx_fea.impact_mesh", verdict = verdict(impact.mesh_converged), change = &format!("{:.2}", 100.0 * impact.mesh_peak_change_rel),);
+    for (text, resolved) in [(time, impact.time_converged), (mesh, impact.mesh_converged)] {
+        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if resolved { t.text } else { t.warning })).wrap());
+    }
+    if !impact.runs.is_empty() && impact.runs.iter().all(|run| run.floor_contact_detected) {
+        if let Some([low, high]) = impact.safety_factor_range {
+            let range = tr!("ui.fx_fea.impact_range", low = &format!("{low:.3}"), high = &format!("{high:.3}"));
+            ui.add(egui::Label::new(RichText::new(range).size(t.font_small).color(t.text_dim)).wrap());
+        }
+        let notice = if impact.safety_factor_range.is_none() {
+            Some(tr!("ui.fx_fea.unavailable"))
+        } else if impact.threshold_ambiguous {
+            Some(tr!("ui.fx_fea.impact_threshold"))
+        } else if !impact.time_converged || !impact.mesh_converged {
+            Some(tr!("ui.fx_fea.impact_undetermined"))
+        } else {
+            None
+        };
+        if let Some(text) = notice {
+            ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.warning)).wrap());
+        }
+    }
+    for (i, run) in impact.runs.iter().enumerate() {
+        let heading = tr!(
+            "ui.fx_fea.impact_run",
+            mesh = &run.mesh_label,
+            size = &fmt_num(run.target_size_m * 1e3),
+            scale = &fmt_num(run.dt_scale),
+            peak = &fmt_num(run.peak_von_mises_pa * 1e-6),
+        );
+        egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.text)).id_salt(("fx_fea_impact_run", i, &run.solve_hash)).show(
+            ui,
+            |ui| {
+                let details = tr!(
+                    "ui.fx_fea.impact_details",
+                    count = &run.element_count.to_string(),
+                    duration = &fmt_num(run.duration_s * 1e3),
+                    error = &fmt_num(run.energy_balance_rel * 100.0),
+                );
+                ui.add(egui::Label::new(RichText::new(details).size(t.font_small).color(t.text_dim)).wrap());
+                let force = tr!("ui.fx_fea.impact_force", force = &fmt_num(run.peak_contact_force_n));
+                ui.add(egui::Label::new(RichText::new(force).size(t.font_small).color(t.text_dim)).wrap());
+                for body in &run.bodies {
+                    let line = tr!(
+                        "ui.fx_fea.impact_body",
+                        body = &body.id,
+                        peak = &fmt_num(body.max_von_mises_pa * 1e-6),
+                        displacement = &fmt_num(body.max_displacement_m * 1e3),
+                    );
+                    ui.add(egui::Label::new(RichText::new(line).size(t.font_small).color(t.text)).wrap());
+                }
+                for warning in &run.warnings {
+                    ui.add(egui::Label::new(RichText::new(warning).size(t.font_small).color(t.warning)).wrap());
+                }
+            },
+        );
+        let steps = tr!("ui.fx_fea.impact_steps", count = &run.increments.to_string(), step = &format!("{:.3e}", run.min_dt_s));
+        ui.label(RichText::new(steps).size(t.font_small).color(t.text_dim));
+        if !run.floor_contact_detected {
+            ui.label(RichText::new(tr!("ui.fx_fea.no_contact")).size(t.font_small).color(t.warning));
+        }
+    }
+}
+
 fn show_convergence(ui: &mut egui::Ui, report: &ConvergenceReport) {
     let t = Tokens::get();
+    if let Some(impact) = &report.impact {
+        show_impact_convergence(ui, impact);
+        ui.add(egui::Label::new(RichText::new(&report.explanation).size(t.font_small).color(t.text_dim)).wrap());
+        return;
+    }
     let (label, level) = verdict_badge(report.verdict);
-    let (fg, bg) = trust_colors(level);
+    let (fg, bg) = trust_colors(if report.safety_factor_withheld { level.max(1) } else { level });
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Mesh study").strong().size(t.font_small).color(t.text));
         draw_pill(ui, label, fg, bg);
@@ -7036,7 +7190,11 @@ fn show_report_warnings(ui: &mut egui::Ui, id: &str, warnings: &[String]) {
 fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_shell: bool, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let has_modeled_mass = report.points.iter().any(|p| p.modeled_mass_kg.is_some_and(f64::is_finite));
-    let provisional = report.provisional_feasibility || report.points.iter().any(|p| p.provisional_feasibility);
+    let provisional = report.provisional_feasibility
+        || report
+            .points
+            .iter()
+            .any(|p| p.provisional_feasibility || p.safety_assessment.as_ref().is_some_and(|a| a.status != SafetyStatus::Converged));
     if stale || provisional {
         ui.horizontal_wrapped(|ui| {
             if stale {
@@ -7103,24 +7261,34 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_sh
                 Some(v) => ui.label(cell(fmt_num(v))),
                 None => ui.label(dash()),
             };
-            match point.min_safety_factor.filter(|v| v.is_finite()) {
-                Some(sf) if point.provisional_feasibility || !point.warnings.is_empty() => {
-                    let tip = if point.warnings.is_empty() {
-                        "Provisional: relies on unverified assumptions".to_owned()
-                    } else {
-                        point.warnings.join("\n")
-                    };
-                    ui.label(RichText::new(format!("{sf:.2} *")).size(t.font_small).color(t.warning)).backing_on_hover_text(tip);
-                }
-                Some(sf) => {
-                    ui.label(cell(format!("{sf:.2}")));
-                }
-                None => {
-                    ui.label(dash());
+            if let Some(a) = point.safety_assessment.as_ref().filter(|a| a.status != SafetyStatus::Converged) {
+                let text = match (a.status, a.diagnostic_safety_factor.filter(|sf| sf.is_finite() && *sf > 0.0)) {
+                    (SafetyStatus::Diagnostic, Some(sf)) => tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.3}")),
+                    _ => safety_label(a.status).to_owned(),
+                };
+                ui.label(cell(text).color(t.warning)).backing_on_hover_text(&a.reason);
+            } else {
+                match point.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0) {
+                    Some(sf) if point.provisional_feasibility || !point.warnings.is_empty() => {
+                        let tip = if point.warnings.is_empty() {
+                            "Provisional: relies on unverified assumptions".to_owned()
+                        } else {
+                            point.warnings.join("\n")
+                        };
+                        ui.label(RichText::new(format!("{sf:.2} *")).size(t.font_small).color(t.warning)).backing_on_hover_text(tip);
+                    }
+                    Some(sf) => {
+                        ui.label(cell(format!("{sf:.2}")));
+                    }
+                    None => {
+                        ui.label(dash());
+                    }
                 }
             }
             let tip = if stale {
                 "Study or model changed since this sweep ran — run Sweep again before applying".to_owned()
+            } else if provisional {
+                tr!("ui.fx_fea.explore_tip", parameter = &report.parameter, value = &point.expression)
             } else {
                 format!("Set `{}` to {}", report.parameter, point.expression)
             };
@@ -7303,7 +7471,7 @@ pub fn optimize_summary_lines(report: &OptimizeReport) -> Vec<(String, bool)> {
         Some(best) if !best.objective_value.is_some_and(f64::is_finite) => {
             lines.push(("Best design has no valid objective value".to_owned(), true));
         }
-        Some(best) if best.feasible && (report.provisional_feasibility || best.provisional_feasibility) => {
+        Some(best) if best.feasible && fx_engine_fea::optimize::qualified_winner(report).is_none() => {
             lines.push(("Provisional feasibility: winner relies on unverified assumptions (check warnings)".to_owned(), true));
         }
         Some(best) if best.feasible => {}
@@ -7397,10 +7565,15 @@ fn optimize_apply_state(report: &OptimizeReport, best: &OptimizePoint, stale: bo
     if best.error.is_some() || !best.objective_value.is_some_and(f64::is_finite) {
         return OptimizeApplyState::Invalid;
     }
+    if fx_engine_fea::optimize::uses_strength(report.objective, &report.constraints)
+        && best.safety_assessment.as_ref().is_none_or(|a| a.status != SafetyStatus::Converged)
+    {
+        return OptimizeApplyState::Provisional;
+    }
     if !best.feasible {
         return OptimizeApplyState::Infeasible;
     }
-    if report.provisional_feasibility || best.provisional_feasibility {
+    if fx_engine_fea::optimize::qualified_winner(report).is_none() {
         return OptimizeApplyState::Provisional;
     }
     OptimizeApplyState::Qualified
@@ -7412,7 +7585,8 @@ fn optimize_apply_state(report: &OptimizeReport, best: &OptimizePoint, stale: bo
 fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool, is_shell: bool, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let has_modeled_mass = report.evaluations.iter().any(|p| p.modeled_mass_kg.is_some_and(f64::is_finite));
-    let provisional = report.provisional_feasibility || report.best().is_some_and(|b| b.provisional_feasibility);
+    let provisional = report.provisional_feasibility
+        || report.best().is_some_and(|b| b.provisional_feasibility || optimize_apply_state(report, b, false) == OptimizeApplyState::Provisional);
     if stale || provisional {
         ui.horizontal_wrapped(|ui| {
             if stale {
@@ -7420,9 +7594,8 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
                     .backing_on_hover_text("Study inputs or non-varied model geometry changed after this optimization started");
             }
             if provisional {
-                draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18)).backing_on_hover_text(
-                    "The winning design passed limits under provisional assumptions (e.g. assumed steel, inferred faces, unsettled airflow, or decoupled shell thickness)",
-                );
+                draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18))
+                    .backing_on_hover_text(tr!("ui.fx_fea.provisional"));
             }
         });
     }
@@ -7452,12 +7625,17 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
             );
         }
         let state = optimize_apply_state(report, best, stale);
+        if state == OptimizeApplyState::Provisional
+            && let Some(assessment) = best.safety_assessment.as_ref().filter(|a| a.status != SafetyStatus::Converged)
+        {
+            show_safety_assessment(ui, assessment, false);
+        }
         let can_apply_optimal = state == OptimizeApplyState::Qualified;
         let tip = match state {
             OptimizeApplyState::Qualified => "Set the parameters to the best design (one undoable change each)",
             OptimizeApplyState::Stale => "Study or model changed since this optimization ran — run Optimize again before applying",
             OptimizeApplyState::Provisional => {
-                "Winner relies on provisional assumptions (check warnings) — verify material, face bindings, airflow, or shell thickness before applying as optimal"
+                tr!("ui.fx_fea.provisional")
             }
             OptimizeApplyState::Infeasible => "No design met every limit — Apply Optimal requires a feasible winner with a valid objective",
             OptimizeApplyState::Invalid => "Best design has no valid objective value — run Optimize again before applying",
@@ -7517,7 +7695,7 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
                         }
                         let (text, colour) = if !point.feasible {
                             ("broken", t.warning)
-                        } else if point.provisional_feasibility {
+                        } else if point.provisional_feasibility || (provisional && report.best().is_some_and(|b| b.iteration == point.iteration)) {
                             ("provisional", t.warning)
                         } else {
                             ("met", t.text_dim)
@@ -7695,7 +7873,7 @@ fn optimizer_body(
 
 /// Trust & Diagnostics: the stress-jump indicator, mesh quality, the 3-level mesh study, and the
 /// `.vtu` / HTML report exports.
-fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut TrustActions) {
+fn show_trust_section(st: &State, study: &FeaStudy, study_ready: bool, ui: &mut egui::Ui, out: &mut TrustActions) {
     let t = Tokens::get();
     let current =
         st.last_result.as_ref().filter(|r| st.status == ResultStatus::UpToDate && st.selected_study_id.as_deref() == Some(r.study_id.as_str()));
@@ -7710,6 +7888,7 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
             && res.summary.harmonic.is_none()
             && res.summary.cfd.is_none()
             && res.summary.topology.is_none()
+            && res.summary.drop_test.is_none()
             && !st.is_thermal_only_result()
         {
             show_stress_jump(ui, res.summary.stress_jump.as_ref());
@@ -7717,18 +7896,23 @@ fn show_trust_section(st: &State, study: &FeaStudy, ui: &mut egui::Ui, out: &mut
         show_mesh_quality(ui, res.summary.mesh_quality.as_ref(), res.summary.min_scaled_jacobian);
     }
 
-    // Static and thermal stress studies converge on stress; the others are refused.
+    #[cfg(target_arch = "wasm32")]
+    let _ = study_ready;
     let convergible = fx_engine_fea::converge_refusal(&study.analysis).is_none();
     #[cfg(not(target_arch = "wasm32"))]
     if convergible {
-        let ready = crate::study_readiness(study, None).is_ok() && !st.is_running();
-        let tip = if st.probe.is_some() && st.is_overlay_valid() {
+        let ready = study_ready && !st.is_running();
+        let drop = study.analysis.is_drop_test();
+        let label = if drop { tr!("ui.fx_fea.impact_study") } else { "Mesh Study (3-level)" };
+        let tip = if drop {
+            tr!("ui.fx_fea.impact_tip")
+        } else if st.probe.is_some() && st.is_overlay_valid() {
             "Solve on Coarse, Medium and Fine meshes and track the stress at the probe"
         } else {
             "Solve on Coarse, Medium and Fine meshes and track the peak stress"
         };
         ui.add_space(t.space_2);
-        if ui.add_enabled(ready, egui::Button::new("Mesh Study (3-level)")).backing_on_hover_text(tip).clicked() {
+        if ui.add_enabled(ready, egui::Button::new(label)).backing_on_hover_text(tip).clicked() {
             out.converge = true;
         }
     }
@@ -7875,6 +8059,9 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     ui.add_space(t.space_2);
     let title = if unit.is_empty() { overlay.quantity_label().to_owned() } else { format!("{} ({unit})", overlay.quantity_label()) };
     ui.label(RichText::new(title).size(t.font_small).color(t.text));
+    if st.diagnostic_legend(overlay.quantity) {
+        ui.label(RichText::new(tr!("ui.fx_fea.diagnostic")).size(t.font_small).color(t.warning));
+    }
     if !overlay.field_available {
         ui.label(RichText::new("This field is not in these results.").size(t.font_small).color(t.warning));
         return;
@@ -7929,7 +8116,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
         let tip = if overlay.quantity == ResultQuantity::Density {
             "Dim the material lighter than the solid threshold so only the solid layout stays coloured"
         } else {
-            "Dim the safe region so only the critical one stays coloured"
+            tr!("ui.fx_fea.isolate")
         };
         changed |= ui.toggle_value(&mut st.iso_clip, RichText::new("Isolate").size(t.font_small)).backing_on_hover_text(tip).changed();
     });
@@ -8255,11 +8442,7 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
         line(ui, "|u|", opt(r.disp_mag_mm, "mm"));
         line(ui, "σ1", opt(r.principal_max_mpa, "MPa"));
         line(ui, "σ3", opt(r.principal_min_mpa, "MPa"));
-        let sf = if headline_safety_factor(st) == HeadlineSafetyFactor::Withheld {
-            "withheld".to_owned()
-        } else {
-            r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value)
-        };
+        let sf = if !st.allows_strength_fields() { "withheld".to_owned() } else { r.safety_factor.map_or_else(|| "—".to_owned(), fmt_value) };
         line(ui, "Safety factor", sf);
         if let Some(peeq) = r.plastic_strain_pct {
             line(ui, "Plastic strain (PEEQ)", fmt_quantity(ResultQuantity::PlasticStrain, false, peeq));
@@ -9733,6 +9916,37 @@ mod tests {
     }
 
     #[test]
+    fn arc_length_card_uses_the_requested_load_and_shared_worker_tolerances() {
+        let mut session = bar_session();
+        session
+            .execute(
+                "sim.study.create",
+                &json!({
+                    "id": "arc", "name": "Arc", "body": "Bar",
+                    "analysis":{"kind":"nonlinear_static","arc_length":{"max_load_factor":1.5}}
+                }),
+            )
+            .unwrap();
+        let study = first_study(&session);
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "arc", "Bar");
+        let summary = &mut std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).summary;
+        summary.nonlinear.as_mut().unwrap().final_load_factor = 1.2;
+        summary.min_safety_factor = None;
+        let (_, texts) = body_frame(|ui, _| show_results_section(&mut st, Some(&study), ui, &mut false));
+        assert!(texts.iter().any(|t| t.contains("λ = 1.2000") && t.contains("λ = 1.5000")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("Converged:") || t.contains("yield strength")));
+        let mut nl = crate::tests_support::sample_nonlinear_summary();
+        for reached in [0.6, 0.59995, 0.6005] {
+            nl.final_load_factor = reached;
+            assert!(nonlinear_result_lines_at(&nl, 0.6).iter().all(|(_, warn)| !warn));
+        }
+        for reached in [0.599, 0.602, f64::NAN] {
+            nl.final_load_factor = reached;
+            assert!(nonlinear_result_lines_at(&nl, 0.6)[0].1);
+        }
+    }
+
+    #[test]
     fn nonlinear_result_text_table_curve_and_scrubber_label() {
         let nl = crate::tests_support::sample_nonlinear_summary();
         let lines = nonlinear_result_lines(&nl);
@@ -10462,6 +10676,11 @@ mod tests {
             let mut p = OptimizePoint::new(i, vec![len], vec![format!("{len} mm")]);
             p.mass_kg = Some(mass);
             p.min_safety_factor = Some(sf);
+            p.safety_assessment = Some(SafetyAssessment {
+                status: SafetyStatus::Converged,
+                reason: "Whole-model stress converged".into(),
+                diagnostic_safety_factor: None,
+            });
             p.objective_value = Some(mass);
             p.feasible = feasible;
             p.penalty = if feasible { 0.0 } else { 0.5 };
@@ -10751,6 +10970,106 @@ mod tests {
         assert_eq!((preload_loads.as_slice(), arc_length), (["load0".to_owned()].as_slice(), &None));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn impact_study_uses_the_existing_cancellable_job_without_supports_or_loads() {
+        let mut session = bar_session();
+        session
+            .execute(
+                "sim.study.create",
+                &json!({
+                    "id": "drop", "name": "Drop", "body": "Bar",
+                    "analysis": {"kind": "drop_test"}, "material": preset_material(0)
+                }),
+            )
+            .unwrap();
+        let mut st = crate::tests_support::armed_drop_state(&session, "drop", "Bar");
+        let study = first_study(&session);
+        assert!(study.constraints.is_empty() && study.loads.is_empty());
+        let ready = crate::session_readiness(&session, &study).is_ok();
+        assert!(ready);
+        let mut actions = TrustActions::default();
+        let (_, texts) = body_frame(|ui, _| show_trust_section(&st, &study, ready, ui, &mut actions));
+        assert!(texts.iter().any(|t| t == tr!("ui.fx_fea.impact_study")), "{texts:?}");
+        assert!(!actions.converge);
+        crate::converge_selected(&mut st, &session).unwrap();
+        assert!(st.is_converging() && st.is_running());
+        assert!(crate::cancel(&mut st));
+        assert!(!st.is_running() && st.current_convergence().is_none());
+    }
+
+    #[test]
+    fn impact_card_shows_event_diagnostics_without_body_margins_or_no_contact_verdicts() {
+        let session = bar_session();
+        let mut st = crate::tests_support::armed_drop_state(&session, "drop", "Bar");
+        st.show_overlay = false;
+        let done = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap());
+        done.summary.body_summaries = vec![fx_fea_types::WireBodySummary {
+            id: "Bar".into(),
+            node_count: 10,
+            element_count: 4,
+            max_displacement_m: 0.0004,
+            max_von_mises_pa: 125e6,
+            min_safety_factor: Some(1.088),
+            min_temperature_c: None,
+            max_temperature_c: None,
+        }];
+        let (_, texts) = body_frame(|ui, _| show_results_section(&mut st, None, ui, &mut false));
+        assert!(texts.iter().any(|t| t == safety_label(SafetyStatus::Diagnostic)), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("125 MPa")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "SF" || t == "1.09"));
+        let done = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap());
+        done.summary.drop_test.as_mut().unwrap().floor_contact_detected = false;
+        let (_, texts) = body_frame(|ui, _| show_results_section(&mut st, None, ui, &mut false));
+        assert!(texts.iter().any(|t| t == safety_label(SafetyStatus::NoContact)), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("1.088") || t == "1.09" || t == "SF"));
+    }
+
+    #[test]
+    fn impact_refinement_displays_every_run_and_an_undetermined_threshold() {
+        let mut runs = Vec::new();
+        for (mesh_label, target_size_m) in [("Coarse", 0.02), ("Medium", 0.01), ("Fine", 0.005)] {
+            for (dt_scale, increments) in [(0.8, 200), (0.4, 400), (0.2, 800)] {
+                runs.push(fx_fea_types::ImpactRun {
+                    mesh_label: mesh_label.into(),
+                    target_size_m,
+                    element_count: 4,
+                    node_count: 10,
+                    dt_scale,
+                    increments,
+                    min_dt_s: 0.002 / increments as f64,
+                    duration_s: 0.002,
+                    energy_balance_rel: 0.001,
+                    peak_von_mises_pa: 125e6,
+                    min_safety_factor: Some(1.088),
+                    floor_contact_detected: true,
+                    peak_contact_force_n: 5000.0,
+                    bodies: Vec::new(),
+                    solve_hash: format!("{mesh_label}-{dt_scale}"),
+                    warnings: Vec::new(),
+                });
+            }
+        }
+        let impact = ImpactConvergence {
+            runs,
+            time_converged: true,
+            mesh_converged: false,
+            threshold_ambiguous: false,
+            time_peak_change_rel: 0.01,
+            mesh_peak_change_rel: 0.12,
+            safety_factor_range: Some([1.08, 1.10]),
+        };
+        let (_, texts) = body_frame(|ui, _| show_impact_convergence(ui, &impact));
+        assert!(texts.iter().any(|t| t == tr!("ui.fx_fea.impact_undetermined")), "{texts:?}");
+        let expected: Vec<_> = impact
+            .runs
+            .iter()
+            .map(|run| tr!("ui.fx_fea.impact_steps", count = &run.increments.to_string(), step = &format!("{:.3e}", run.min_dt_s)))
+            .collect();
+        let painted: Vec<_> = texts.into_iter().filter(|t| expected.contains(t)).collect();
+        assert_eq!(painted, expected);
+    }
+
     #[test]
     fn drop_and_psd_card_lines_charts_and_labels() {
         let d = crate::tests_support::sample_drop_summary();
@@ -10761,7 +11080,7 @@ mod tests {
             [
                 "Peak Stress: 125 MPa at t = 1.5 ms",
                 "Peak Decel: 870 g",
-                "Peak Contact Force: 5400 N",
+                &tr!("ui.fx_fea.impact_force", force = "5400"),
                 "Peak Displacement: 0.4 mm",
                 "Energy Balance: 1.2%",
                 "Launch speed: 4.43 m/s",
@@ -11587,7 +11906,7 @@ mod tests {
             for evs in [Vec::new(), events] {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: evs, ..Default::default() }, |ui| {
                     ui.set_width(PANEL_WIDTH - 40.0);
-                    show_trust_section(&st, &study, ui, &mut asked);
+                    show_trust_section(&st, &study, true, ui, &mut asked);
                 });
                 out.textures_delta.clear();
                 texts = painted_texts(&out);
@@ -11631,7 +11950,7 @@ mod tests {
             for evs in [Vec::new(), events] {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: evs, ..Default::default() }, |ui| {
                     ui.set_width(PANEL_WIDTH - 40.0);
-                    show_trust_section(st, &study, ui, &mut asked);
+                    show_trust_section(st, &study, true, ui, &mut asked);
                 });
                 out.textures_delta.clear();
                 texts = painted_texts(&out);
@@ -12084,6 +12403,17 @@ mod tests {
         assert!(shell_modal_texts.iter().any(|t| t.starts_with("Modeled Shell Mass:")), "{shell_modal_texts:?}");
         let (_, solid_modal_texts) = body_frame(|ui, _| show_modal_results(&mut st, ui, &modal, false, Color32::WHITE));
         assert!(solid_modal_texts.iter().any(|t| t.starts_with("Total Mass:")), "{solid_modal_texts:?}");
+    }
+
+    #[test]
+    fn provisional_strength_blocks_apply_optimal_only_when_strength_is_requested() {
+        let mut report = optimize_report();
+        report.evaluations[1].safety_assessment.as_mut().unwrap().status = SafetyStatus::Diagnostic;
+        assert_eq!(optimize_apply_state(&report, report.best().unwrap(), false), OptimizeApplyState::Provisional);
+        report.evaluations[1].safety_assessment = None;
+        assert_eq!(optimize_apply_state(&report, report.best().unwrap(), false), OptimizeApplyState::Provisional);
+        report.constraints.min_safety_factor = None;
+        assert_eq!(optimize_apply_state(&report, report.best().unwrap(), false), OptimizeApplyState::Qualified);
     }
 
     #[test]

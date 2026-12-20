@@ -1,0 +1,33 @@
+{
+  "en": {
+    "ui.fx_fea.diagnostic": "Diagnostic",
+    "ui.fx_fea.diagnostic_sf": "Diagnostic SF {factor}",
+    "ui.fx_fea.explore_tip": "Set {parameter} to {value} for exploration. The result is provisional.",
+    "ui.fx_fea.fatigue_diagnostic": "Fatigue estimates are diagnostic only.",
+    "ui.fx_fea.fatigue_withheld": "Fatigue estimates withheld.",
+    "ui.fx_fea.impact_body": "{body} · {peak} MPa · {displacement} mm",
+    "ui.fx_fea.impact_details": "{count} elements · {duration} ms · energy error {error}%",
+    "ui.fx_fea.impact_force": "Peak window-averaged contact force {force} N",
+    "ui.fx_fea.impact_heading": "Impact refinement · {count} runs",
+    "ui.fx_fea.impact_mesh": "Mesh refinement · {verdict} · max change {change}%",
+    "ui.fx_fea.impact_range": "Observed diagnostic SF {low}–{high} across sampled runs only.",
+    "ui.fx_fea.impact_run": "{mesh} {size} mm · Δt ×{scale} · {peak} MPa",
+    "ui.fx_fea.impact_steps": "{count} steps · min Δt {step} s",
+    "ui.fx_fea.impact_study": "Mesh and time study (9 runs)",
+    "ui.fx_fea.impact_threshold": "Uncertainty reaches the yield threshold.",
+    "ui.fx_fea.impact_time": "Time refinement · {verdict} · max change {change}%",
+    "ui.fx_fea.impact_tip": "Check every body's peaks at three time steps on each of three meshes over the same duration.",
+    "ui.fx_fea.impact_undetermined": "Yield threshold undetermined while refinement remains unresolved.",
+    "ui.fx_fea.isolate": "Dim values outside the selected range.",
+    "ui.fx_fea.load_target": "Reached λ = {reached} of the requested λ = {target}.",
+    "ui.fx_fea.no_contact": "No floor contact",
+    "ui.fx_fea.no_speed": "Observed impact speed unavailable",
+    "ui.fx_fea.numerical_convergence": "Numerically converged",
+    "ui.fx_fea.partial_load": "Load target missed after {count} converged increments.",
+    "ui.fx_fea.provisional": "Verify the assumptions and convergence before applying this design.",
+    "ui.fx_fea.refined": "Converged",
+    "ui.fx_fea.singular": "Probable singularity",
+    "ui.fx_fea.unavailable": "Safety factor unavailable",
+    "ui.fx_fea.unresolved": "Unresolved"
+  }
+}

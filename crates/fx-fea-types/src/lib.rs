@@ -2265,11 +2265,86 @@ pub struct WireStressJumpStats {
     pub max_unaveraged_von_mises_pa: f64,
 }
 
+/// What the available numerical evidence says about the reported safety factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyStatus {
+    /// A raw result for inspection only.
+    Diagnostic,
+    /// No floor contact was observed during the simulated interval.
+    NoContact,
+    /// The study lacks data needed to assess the margin.
+    Unavailable,
+    /// The result met the numerical convergence criteria for the study.
+    Converged,
+    /// Refinement or uncertainty checks left the margin unresolved.
+    Unresolved,
+    /// A probable stress singularity prevents a meaningful margin.
+    Singular,
+}
+
+/// The application's interpretation of a safety factor. Numerical convergence alone
+/// does not establish physical validity or design safety.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SafetyAssessment {
+    pub status: SafetyStatus,
+    /// Why the application assigned this status.
+    pub reason: String,
+    /// Raw factor for diagnosis only, when available.
+    pub diagnostic_safety_factor: Option<f64>,
+}
+
+/// One drop-test solve in the mesh and time refinement study.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImpactRun {
+    /// Corresponding mesh level (`Coarse`, `Medium` or `Fine`).
+    pub mesh_label: String,
+    /// Effective mesh target used for this run, in metres.
+    pub target_size_m: f64,
+    pub element_count: usize,
+    pub node_count: usize,
+    /// Time step scale supplied to the explicit integrator.
+    pub dt_scale: f64,
+    /// Actual integration steps, independent of the number of saved frames.
+    pub increments: u64,
+    pub min_dt_s: f64,
+    pub duration_s: f64,
+    /// Relative energy balance error, independent of the peak stress checks.
+    pub energy_balance_rel: f64,
+    pub peak_von_mises_pa: f64,
+    /// Raw minimum over the model for this run, for diagnosis only.
+    pub min_safety_factor: Option<f64>,
+    pub floor_contact_detected: bool,
+    pub peak_contact_force_n: f64,
+    /// Per-body peaks and mesh counts for comparison across runs.
+    pub bodies: Vec<WireBodySummary>,
+    pub solve_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Independent time and mesh refinement checks for a drop test at fixed duration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImpactConvergence {
+    /// Three time step scales on each of three meshes.
+    pub runs: Vec<ImpactRun>,
+    pub time_converged: bool,
+    pub mesh_converged: bool,
+    /// Largest relative change in peak stress or displacement across time refinements.
+    pub time_peak_change_rel: f64,
+    /// Largest relative change in peak stress or displacement across mesh refinements.
+    pub mesh_peak_change_rel: f64,
+    /// Observed minimum and maximum of the runs' whole-model safety factors before uncertainty.
+    pub safety_factor_range: Option<[f64; 2]>,
+    /// The estimated uncertainty reaches the decision threshold.
+    pub threshold_ambiguous: bool,
+}
+
 /// Outcome of a 3-level mesh convergence study.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConvergenceVerdict {
-    /// Displacement and tracked stress settled between the Medium and Fine meshes.
+    /// Displacement and tracked stress met the study's refinement criteria.
     Converged,
     /// Still changing: refine further before trusting the stress.
     Refining,
@@ -2306,12 +2381,15 @@ pub struct ConvergenceReport {
     /// What was tracked: a probe point, a face, or `None` for the global peak.
     pub tracked_target: Option<String>,
     pub levels: Vec<ConvergenceLevel>,
+    /// Per-run evidence for a drop test with independent time and mesh refinement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactConvergence>,
     /// `|u_fine - u_medium| / u_fine`.
     pub disp_change_rel: f64,
     /// `|s_fine - s_medium| / s_fine` for the tracked stress.
     pub stress_change_rel: f64,
     pub verdict: ConvergenceVerdict,
-    /// The headline safety factor is withheld (a probable singularity makes it meaningless).
+    /// The study withheld the headline safety factor. See `explanation` for the reason.
     pub safety_factor_withheld: bool,
     /// `yield / s_fine` when not withheld and the material has a yield strength.
     pub safety_factor: Option<f64>,
@@ -3309,6 +3387,9 @@ pub struct SweepPoint {
     pub max_von_mises_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_safety_factor: Option<f64>,
+    /// Interpretation of the safety factor for this point, when assessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_assessment: Option<SafetyAssessment>,
     /// First non-rigid natural frequency (modal studies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_freq_hz: Option<f64>,
@@ -3352,6 +3433,7 @@ impl SweepPoint {
             max_displacement_m: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
+            safety_assessment: None,
             first_freq_hz: None,
             critical_blf: None,
             max_temperature_c: None,
@@ -3499,6 +3581,9 @@ pub struct OptimizePoint {
     pub max_von_mises_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_safety_factor: Option<f64>,
+    /// Interpretation of the safety factor for this candidate, when assessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_assessment: Option<SafetyAssessment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_freq_hz: Option<f64>,
     /// The objective metric of this design (kg, m, Pa or Hz).
@@ -3537,6 +3622,7 @@ impl OptimizePoint {
             max_displacement_m: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
+            safety_assessment: None,
             first_freq_hz: None,
             objective_value: None,
             feasible: false,
@@ -3609,6 +3695,23 @@ mod sweep_type_tests {
     use super::*;
 
     #[test]
+    fn safety_assessment_roundtrips_with_snake_case_statuses() {
+        for (status, tag) in [
+            (SafetyStatus::Diagnostic, "diagnostic"),
+            (SafetyStatus::NoContact, "no_contact"),
+            (SafetyStatus::Unavailable, "unavailable"),
+            (SafetyStatus::Converged, "converged"),
+            (SafetyStatus::Unresolved, "unresolved"),
+            (SafetyStatus::Singular, "singular"),
+        ] {
+            let assessment = SafetyAssessment { status, reason: "Evidence".into(), diagnostic_safety_factor: None };
+            let json = serde_json::to_value(&assessment).unwrap();
+            assert_eq!(json["status"], tag);
+            assert_eq!(serde_json::from_value::<SafetyAssessment>(json).unwrap(), assessment);
+        }
+    }
+
+    #[test]
     fn sweep_report_roundtrips_and_omits_empty_metrics() {
         let mut solved = SweepPoint::new(10.0, "10 mm");
         solved.mass_kg = Some(0.785);
@@ -3616,6 +3719,11 @@ mod sweep_type_tests {
         solved.max_displacement_m = Some(1.5e-5);
         solved.max_von_mises_pa = Some(4.2e7);
         solved.min_safety_factor = Some(5.9);
+        solved.safety_assessment = Some(SafetyAssessment {
+            status: SafetyStatus::Diagnostic,
+            reason: "Assumed structural steel".into(),
+            diagnostic_safety_factor: solved.min_safety_factor,
+        });
         solved.first_freq_hz = Some(812.5);
         solved.critical_blf = Some(14.0);
         solved.max_temperature_c = Some(85.0);
@@ -4208,6 +4316,7 @@ mod tests {
                 body: "Bar".into(),
                 tracked_target: None,
                 levels: vec![level("Coarse", 0.003, 1e6), level("Medium", 0.002, 1.1e6), level("Fine", 0.0013, 1.2e6)],
+                impact: None,
                 disp_change_rel: 0.01,
                 stress_change_rel: 0.08,
                 verdict,
@@ -4217,6 +4326,7 @@ mod tests {
             };
             let text = serde_json::to_string(&report).unwrap();
             assert!(text.contains(&format!(r#""verdict":"{tag}""#)), "{text}");
+            assert!(!text.contains(r#""impact":"#));
             assert_eq!(serde_json::from_str::<ConvergenceReport>(&text).unwrap(), report);
         }
     }
@@ -5883,6 +5993,11 @@ mod phase5d_tests {
         good.mass_kg = Some(0.05);
         good.modeled_mass_kg = Some(0.01);
         good.min_safety_factor = Some(2.1);
+        good.safety_assessment = Some(SafetyAssessment {
+            status: SafetyStatus::Diagnostic,
+            reason: "Assumed structural steel".into(),
+            diagnostic_safety_factor: good.min_safety_factor,
+        });
         good.objective_value = Some(0.05);
         good.feasible = true;
         good.warnings = vec!["Assumed structural steel".into()];

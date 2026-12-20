@@ -29,9 +29,9 @@ use std::collections::BTreeMap;
 use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
-    PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact, WireDropVelocityMode, WireError,
-    WireErrorCode, WireFaceRef, WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireShellSection,
-    WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact,
+    WireDropVelocityMode, WireError, WireErrorCode, WireFaceRef, WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
+    WireShellSection, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -196,9 +196,8 @@ pub const TOPOLOGY_NEEDS_LOADS: &str =
 pub const TOPOLOGY_NEEDS_SUPPORTS: &str =
     "topology optimization needs at least one support (fixed, displacement, frictionless, symmetry or cylindrical)";
 
-/// Message `sim.converge` returns for an explicit-dynamics drop test.
-pub const CONVERGE_DROP_REFUSAL: &str =
-    "3-level stress convergence applies to static studies. Repeat the drop test with a finer mesh and compare peak stresses.";
+/// Drop convergence compares whole-body peaks over the simulated event.
+pub const CONVERGE_DROP_TARGET_REFUSAL: &str = "Drop convergence tracks each body's peak stress. Omit face_name and probe_point_m.";
 /// Message `sim.converge` returns for a random vibration (PSD) study.
 pub const CONVERGE_PSD_REFUSAL: &str =
     "3-level stress convergence applies to static studies; a random vibration study computes RMS responses (check its mesh with a Static study)";
@@ -240,12 +239,11 @@ pub const MAX_CFD_INLET_TEMP_C: f64 = 5000.0;
 /// Message a CFD study on a shell-idealized study returns.
 pub const CFD_NEEDS_SOLID: &str = "a CFD study needs a solid body for the fluid to flow around: remove the shell idealization";
 
-/// The `sim.converge` refusal for a study whose result is not a static stress, if any. A
-/// thermal-stress study ends in a static stress solve, so it converges like a static one.
+/// Unsupported analyses for `sim.converge`. Drop tests refine time as well as the mesh.
 #[must_use]
 pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
     match analysis {
-        WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } => None,
+        WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::DropTest { .. } => None,
         WireAnalysisType::Modal { .. } => Some(CONVERGE_MODAL_REFUSAL),
         WireAnalysisType::Buckle { .. } => Some(CONVERGE_BUCKLE_REFUSAL),
         WireAnalysisType::Thermal => Some(CONVERGE_THERMAL_REFUSAL),
@@ -253,7 +251,6 @@ pub fn converge_refusal(analysis: &WireAnalysisType) -> Option<&'static str> {
         WireAnalysisType::TransientThermal { .. } => Some(CONVERGE_TRANSIENT_REFUSAL),
         WireAnalysisType::Harmonic { .. } => Some(CONVERGE_HARMONIC_REFUSAL),
         WireAnalysisType::TopologyOpt { .. } => Some(CONVERGE_TOPOLOGY_REFUSAL),
-        WireAnalysisType::DropTest { .. } => Some(CONVERGE_DROP_REFUSAL),
         WireAnalysisType::RandomVibration { .. } => Some(CONVERGE_PSD_REFUSAL),
         WireAnalysisType::CfdFlow { .. } => Some(CONVERGE_CFD_REFUSAL),
     }
@@ -317,14 +314,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SOLVE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimSolveResult>>)
-        .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads?, wait? (default false in the desktop app: returns {job_id, status: running} at once; poll sim.status) -> study_id, body, cached, staleness, inferred_face_warnings, summary"),
+        .params("study_id, worker_bin?, cache_dir?, bypass_cache?, tolerance_relative?, tolerance_absolute_mm?, max_threads?, wait? (default false in the desktop app: returns {job_id, status: running} at once; poll sim.status) -> study_id, body, bodies?, cached, staleness, inferred_face_warnings, summary, safety_assessment"),
     CommandSpec::new(CONVERGE_CMD, "Mesh Convergence Study", solidcraft_engine::checked!("sim.converge", run_study_converge))
         .icon("graph")
         .read_only()
         .noundo()
         .contract(&CONVERGE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimConvergeResult>>)
-        .params("study_id, face_name?, probe_point_m? ([x, y, z] m), worker_bin?, cache_dir?, wait? (as sim.solve) -> study_id, body, report, fine_summary, staleness"),
+        .params("study_id, face_name?, probe_point_m? ([x, y, z] m, static studies only), worker_bin?, cache_dir?, wait? (as sim.solve) -> study_id, body, bodies?, cached, inferred_face_warnings, report, fine_summary, staleness, safety_assessment (cached describes the Fine result. Drops use 3 time step scales on each of 3 meshes, with no face or probe target)"),
     CommandSpec::new(EXPORT_VTU_CMD, "Export Simulation VTU", solidcraft_engine::checked!("sim.export.vtu", run_export_vtu))
         .icon("mesh_export")
         .read_only()
@@ -345,7 +342,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&REPORT_HTML_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimReportHtmlResult>>)
-        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence? (not with solve_hash), screenshot_path? (PNG), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, bytes, solve_hash, base_solve_hash?, fine_solve_hash?, safety_factor_withheld, fresh_solve?, geometry_tolerance?"),
+        .params("study_id, out_path? (default <cache>/exports/<study>.html), include_convergence? (not with solve_hash), screenshot_path? (PNG), worker_bin?, cache_dir?, tolerance_relative? | tolerance_absolute_mm?, solve_hash?, wait? (as sim.export.vtu) -> path, bytes, solve_hash, base_solve_hash?, fine_solve_hash?, safety_factor_withheld, safety_assessment, fresh_solve?, geometry_tolerance?"),
     CommandSpec::new(SUGGEST_TIES_CMD, "Suggest Bonded Ties", solidcraft_engine::checked!("sim.ties.suggest", run_suggest_ties))
         .icon("contact_sets")
         .read_only()
@@ -359,14 +356,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SWEEP_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimSweepResult>>)
-        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, points: [{value, expression, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c? (a transient's over all saved times), final_temperature_c? (a transient's at the end time), solve_hash?, error?}]} (each value is rebuilt and solved in a copy of the design; the design itself is never changed)"),
+        .params("study_id, parameter (a numeric user parameter), values? ([number] in the parameter's unit, 2 to 25) | min, max, steps (2 to 25 evenly spaced values), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, parameter, unit, original_expression, provisional_feasibility, points: [{value, expression, safety_assessment?, provisional_feasibility, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, critical_blf?, max_temperature_c? (a transient's over all saved times), final_temperature_c? (a transient's at the end time), solve_hash?, error?}]} (each value is solved in a copy of the design. Drop margins are diagnostic only)"),
     CommandSpec::new(optimize::OPTIMIZE_CMD, "Design Optimizer", solidcraft_engine::checked!("sim.optimize", optimize::run_optimize))
         .icon("draft_analysis")
         .read_only()
         .noundo()
         .contract(&OPTIMIZE_CONTRACT)
         .output(output_schema_for::<SimOrJob<SimOptimizeResult>>)
-        .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, study_name, variables, units, objective, constraints, evaluations: [{iteration, values, expressions, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is rebuilt and solved in a copy of the design; the design itself is never changed: apply the best values with parameters.change)"),
+        .params("study_id, variables ([{name (a numeric user parameter), min, max, initial?}], 1 to 4), objective? (minimize_mass | minimize_displacement | minimize_stress | maximize_first_frequency), constraints? ({min_safety_factor?, max_displacement_m?, max_von_mises_pa?, min_first_freq_hz?}), max_evaluations? (2 to 60, default 24), worker_bin?, cache_dir?, wait? (as sim.solve) -> report {study_id, study_name, variables, units, objective, constraints, provisional_feasibility, evaluations: [{iteration, values, expressions, safety_assessment?, provisional_feasibility, mass_kg?, max_displacement_m?, max_von_mises_pa?, min_safety_factor?, first_freq_hz?, objective_value?, feasible, penalty, error?, cached}], best_index?, converged, initial_objective?, best_objective?} (each design is solved in a copy. Drop studies are unsupported. Verify provisional designs before applying changes)"),
     CommandSpec::new(jobs::STATUS_CMD, "Simulation Job Status", solidcraft_engine::checked!("sim.status", run_status))
         .icon("inspect")
         .read_only()
@@ -2146,26 +2143,112 @@ pub fn missing_strength_bodies(summary: &fx_fea_types::WireResultSummary) -> Vec
     summary.body_summaries.iter().filter(|body| body_missing_safety_factor(body)).map(|body| body.id.as_str()).collect()
 }
 
+/// Interpret the whole-model margin without changing the raw worker evidence.
+/// A settled impact calculation still lacks physical validation.
+#[must_use]
+pub fn safety_assessment(summary: &fx_fea_types::WireResultSummary, convergence: Option<&fx_fea_types::ConvergenceReport>) -> SafetyAssessment {
+    use fx_fea_types::ConvergenceVerdict;
+
+    let factor = converge::complete_fine_safety_factor(summary);
+    let assess = |status, reason: &str| SafetyAssessment {
+        status,
+        reason: reason.to_owned(),
+        diagnostic_safety_factor: match status {
+            SafetyStatus::Converged | SafetyStatus::NoContact | SafetyStatus::Unavailable => None,
+            _ => factor,
+        },
+    };
+    if let Some(drop) = &summary.drop_test {
+        if !drop.floor_contact_detected {
+            return assess(SafetyStatus::NoContact, "No floor contact occurred during the simulated interval. There is no impact margin.");
+        }
+        if !drop.peak_contact_force_n.is_finite() || drop.peak_contact_force_n <= 0.0 {
+            return assess(SafetyStatus::Unavailable, "The reported contact lacks a positive peak floor force.");
+        }
+    }
+    if let Some(report) = convergence
+        && (report.verdict == ConvergenceVerdict::ProbablySingular
+            || (summary.drop_test.is_none()
+                && converge::growing_meshes(&report.levels)
+                && converge::global_singularity(&report.levels, report.disp_change_rel)))
+    {
+        return assess(SafetyStatus::Singular, &report.explanation);
+    }
+    if factor.is_none() {
+        return assess(
+            SafetyStatus::Unavailable,
+            "No complete safety factor is available. A stress result and yield strength for every stressed body are required.",
+        );
+    }
+    if summary.drop_test.is_some() {
+        if let Some(report) = convergence {
+            if report.verdict != ConvergenceVerdict::Converged
+                || !report.impact.as_ref().is_some_and(|evidence| evidence.time_converged && evidence.mesh_converged && !evidence.threshold_ambiguous)
+            {
+                return assess(SafetyStatus::Unresolved, &report.explanation);
+            }
+            return assess(
+                SafetyStatus::Diagnostic,
+                "Impact peaks met numerical refinement checks. The impact margin remains diagnostic pending physical validation.",
+            );
+        }
+        return assess(SafetyStatus::Diagnostic, "Impact stress depends on mesh and time step. A single drop provides a diagnostic estimate only.");
+    }
+    let Some(report) = convergence else {
+        return assess(SafetyStatus::Diagnostic, "Single-solve estimate. Mesh convergence has not been verified.");
+    };
+    if report.safety_factor_withheld || report.verdict != ConvergenceVerdict::Converged {
+        return assess(SafetyStatus::Unresolved, &report.explanation);
+    }
+    if report.impact.is_some()
+        || !(0.0..=converge::CONVERGED_DISP_REL).contains(&report.disp_change_rel)
+        || !(0.0..=converge::CONVERGED_STRESS_REL).contains(&report.stress_change_rel)
+        || valid_safety_factor(report.safety_factor).is_none()
+        || !converge::growing_meshes(&report.levels)
+        || converge::global_stress_change(&report.levels) > converge::CONVERGED_STRESS_REL
+    {
+        return assess(
+            SafetyStatus::Unresolved,
+            "A whole-model margin requires increasing element counts, settled displacement and converged global stress.",
+        );
+    }
+    assess(SafetyStatus::Converged, "Displacement and stress met the mesh refinement limits. The factor uses the whole-model Fine minimum.")
+}
+
+/// Check study-specific evidence such as the requested arc-length load before assessing the result.
+#[must_use]
+pub fn study_safety_assessment(
+    study: &FeaStudy,
+    summary: &fx_fea_types::WireResultSummary,
+    convergence: Option<&fx_fea_types::ConvergenceReport>,
+) -> SafetyAssessment {
+    if study.analysis.is_drop_test() && summary.drop_test.is_none() {
+        return SafetyAssessment {
+            status: SafetyStatus::Unavailable,
+            reason: "The drop result is missing the floor contact and impact summary.".into(),
+            diagnostic_safety_factor: None,
+        };
+    }
+    if let Some(reason) = sweep::load_factor_mismatch(study, summary) {
+        return SafetyAssessment { status: SafetyStatus::Unavailable, reason, diagnostic_safety_factor: None };
+    }
+    safety_assessment(summary, convergence)
+}
+
 #[must_use]
 pub fn headline_safety_factor(
     summary: &fx_fea_types::WireResultSummary,
     convergence: Option<&fx_fea_types::ConvergenceReport>,
 ) -> HeadlineSafetyFactor {
-    if convergence.is_some_and(|c| c.safety_factor_withheld) {
-        return HeadlineSafetyFactor::Withheld;
-    }
-    if summary.body_summaries.iter().any(body_missing_safety_factor) {
-        return HeadlineSafetyFactor::None;
-    }
-    let Some(mut sf) = valid_safety_factor(summary.min_safety_factor) else {
-        return HeadlineSafetyFactor::None;
-    };
-    for body in &summary.body_summaries {
-        if let Some(body_sf) = valid_safety_factor(body.min_safety_factor) {
-            sf = sf.min(body_sf);
+    let assessment = safety_assessment(summary, convergence);
+    match assessment.status {
+        SafetyStatus::Converged => converge::complete_fine_safety_factor(summary).map_or(HeadlineSafetyFactor::Withheld, HeadlineSafetyFactor::Value),
+        SafetyStatus::Diagnostic if summary.drop_test.is_none() => {
+            assessment.diagnostic_safety_factor.map_or(HeadlineSafetyFactor::None, HeadlineSafetyFactor::Value)
         }
+        SafetyStatus::Unavailable if convergence.is_none() && summary.drop_test.is_none() => HeadlineSafetyFactor::None,
+        _ => HeadlineSafetyFactor::Withheld,
     }
-    HeadlineSafetyFactor::Value(sf)
 }
 
 fn push_missing_strength_warning(warnings: &mut Vec<String>, body_id: &str) {
@@ -2184,6 +2267,13 @@ fn push_missing_strength_warning(warnings: &mut Vec<String>, body_id: &str) {
 fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
     let body_specs: Vec<(&str, &str, Option<f64>)> = bodies.map(|b| (b.adapted.body_name.as_str(), b.label.as_str(), b.material.yield_pa)).collect();
     normalize_safety_summary(summary, &study.analysis, &body_specs);
+    if let Some(reason) = sweep::load_factor_mismatch(study, summary) {
+        summary.min_safety_factor = None;
+        for body in &mut summary.body_summaries {
+            body.min_safety_factor = None;
+        }
+        add_warnings(&mut summary.warnings, vec![reason]);
+    }
 }
 
 /// Normalize `summary.min_safety_factor` and `summary.body_summaries` against each solved body's
@@ -2270,6 +2360,9 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
     if fingerprint.is_some()
         && let Some((mut summary, mut surface_field)) = worker::load_cached_result(&staleness.solve_hash, cache_dir)
     {
+        if study.analysis.is_drop_test() && summary.drop_test.is_none() {
+            return CheckOutcome::Stale { keys: staleness };
+        }
         let names: Vec<String> = bodies.iter().map(|b| b.adapted.body_name.clone()).collect();
         // Per-body summaries exist only for multi-body jobs, whose wire body ids are these names.
         let body_ids: &[String] = if study.is_multibody() { &names } else { &[] };
@@ -2731,6 +2824,9 @@ fn solve_prepared_inner(
         progress,
     )?;
     let mut summary = executed.summary;
+    if study.analysis.is_drop_test() && summary.drop_test.is_none() {
+        return Err(SolveFailure::plain("The drop result is missing the floor contact and impact summary."));
+    }
     require_complete_strength(&mut summary, study, prepared.bodies());
     add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
     add_drop_warnings(&mut summary, study);
@@ -2815,7 +2911,7 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .map_err(|fail| fail.to_string())?;
             remember_solve_tolerance(session_uid, &study.id, tolerance, cache_dir.as_deref(), &completed.staleness.solve_hash);
-            let reply = serde_json::to_value(solve_result(&completed)).map_err(|e| e.to_string())?;
+            let reply = serde_json::to_value(solve_result(&study, &completed)).map_err(|e| e.to_string())?;
             Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(completed)) })
         });
     }
@@ -2823,11 +2919,13 @@ fn run_study_solve(s: &mut Session, p: &Value) -> Result<Value> {
         run_study_pipeline(&doc_json, &study, tolerance, params.worker_bin.as_deref(), params.cache_dir.as_deref(), params.bypass_cache, None, None)
             .map_err(|fail| solve_error(SOLVE_CMD, &fail))?;
     remember_solve_tolerance(s.uid, &study.id, tolerance, params.cache_dir.as_deref(), &completed.staleness.solve_hash);
-    reply(SOLVE_CMD, solve_result(&completed))
+    let result = reply(SOLVE_CMD, solve_result(&study, &completed))?;
+    remember_command_cache_dir(s.uid, &study.id, &completed.staleness.solve_hash, params.cache_dir.as_deref());
+    Ok(result)
 }
 
 /// The reply of `sim.solve` for `completed`.
-fn solve_result(completed: &CompletedSolve) -> SimSolveResult {
+fn solve_result(study: &FeaStudy, completed: &CompletedSolve) -> SimSolveResult {
     SimSolveResult {
         study_id: completed.study_id.clone(),
         body: completed.body.clone(),
@@ -2836,6 +2934,7 @@ fn solve_result(completed: &CompletedSolve) -> SimSolveResult {
         staleness: completed.staleness.clone(),
         inferred_face_warnings: completed.inferred_face_warnings.clone(),
         summary: completed.summary.clone(),
+        safety_assessment: study_safety_assessment(study, &completed.summary, None),
         param_warnings: Vec::new(),
     }
 }
@@ -2937,6 +3036,7 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(refusal) = converge_refusal(&study.analysis) {
         return Err(bad(CONVERGE_CMD, refusal));
     }
+    converge::validate_drop_target(&study, params.face_name.as_deref(), params.probe_point_m).map_err(|fail| bad(CONVERGE_CMD, fail.message))?;
     let read = ResultRead::new(CONVERGE_CMD, s, &study.id, params.tolerance_relative, params.tolerance_absolute_mm, None)?;
     let doc_json = s.doc.to_json();
     if !jobs::resolve_wait(params.wait) {
@@ -2976,7 +3076,9 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     )
     .map_err(|fail| solve_error(CONVERGE_CMD, &fail))?;
     record_convergence_tolerances(cache_dir, &study.id, &report, &fine, effective_tolerance);
-    reply(CONVERGE_CMD, converge_result(report, &fine, effective_tolerance, probe))
+    let result = reply(CONVERGE_CMD, converge_result(report, &fine, effective_tolerance, probe))?;
+    remember_command_cache_dir(s.uid, &study.id, &fine.staleness.solve_hash, cache_dir);
+    Ok(result)
 }
 
 /// Record every convergence level's solve hash (Coarse, Medium and Fine) as refinement history
@@ -2989,35 +3091,45 @@ fn record_convergence_tolerances(
     fine: &CompletedSolve,
     tolerance: Tolerance,
 ) {
-    for level in &report.levels {
-        solve_tolerances::record_refinement(cache_dir, study_id, &level.solve_hash, tolerance);
+    let mut hashes = std::collections::BTreeSet::new();
+    for hash in report
+        .levels
+        .iter()
+        .map(|level| &level.solve_hash)
+        .chain(report.impact.iter().flat_map(|impact| impact.runs.iter().map(|run| &run.solve_hash)))
+        .chain(std::iter::once(&fine.staleness.solve_hash))
+    {
+        if hashes.insert(hash) {
+            solve_tolerances::record_refinement(cache_dir, study_id, hash, tolerance);
+        }
     }
-    solve_tolerances::record_refinement(cache_dir, study_id, &fine.staleness.solve_hash, tolerance);
 }
 
 /// The reply of `sim.converge`: the report, its Fine level, effective geometry tolerance, probe
 /// snap diagnostics, and explicit withholding of derived safety/fatigue claims when peak stress
 /// is suspect.
 fn converge_result(
-    report: fx_fea_types::ConvergenceReport,
+    mut report: fx_fea_types::ConvergenceReport,
     fine: &CompletedSolve,
     effective_tolerance: Tolerance,
     probe: Option<converge::ProbeSnapInfo>,
 ) -> SimConvergeResult {
-    let safety_factor_withheld = report.safety_factor_withheld;
+    let safety_assessment = safety_assessment(&fine.summary, Some(&report));
+    let safety_factor_withheld = safety_assessment.status != SafetyStatus::Converged;
+    if safety_factor_withheld {
+        report.safety_factor_withheld = true;
+        report.safety_factor = None;
+    }
     let mut fine_summary = fine.summary.clone();
     let mut param_warnings = Vec::new();
     let (fatigue_withheld, diagnostic_fatigue, diagnostic_fine_safety_factor) = if safety_factor_withheld {
         let raw_fatigue = fine_summary.fatigue.take();
         let has_fatigue = raw_fatigue.is_some();
-        let notice = if has_fatigue {
-            "Headline safety factor and derived fatigue verdicts (life cycles, damage, fatigue safety factors) are withheld because peak stress is a probable singularity; raw Fine-mesh numbers are diagnostic only."
-        } else {
-            "Headline safety factor is withheld because peak stress is a probable singularity; raw Fine-mesh min_safety_factor is diagnostic only."
-        };
-        add_warnings(&mut fine_summary.warnings, vec![notice.to_owned()]);
-        param_warnings.push(notice.to_owned());
-        (has_fatigue, raw_fatigue, fine_summary.min_safety_factor)
+        let claim = if has_fatigue { "Headline safety factor and derived fatigue verdicts are" } else { "Headline safety factor is" };
+        let notice = format!("{claim} withheld. {} Raw Fine-mesh values are diagnostic only.", safety_assessment.reason);
+        add_warnings(&mut fine_summary.warnings, vec![notice.clone()]);
+        param_warnings.push(notice);
+        (has_fatigue, raw_fatigue, safety_assessment.diagnostic_safety_factor)
     } else {
         (false, None, None)
     };
@@ -3045,11 +3157,15 @@ fn converge_result(
     SimConvergeResult {
         study_id: fine.study_id.clone(),
         body: fine.body.clone(),
+        bodies: if fine.bodies.len() > 1 { fine.bodies.clone() } else { Vec::new() },
+        cached: fine.cached,
+        inferred_face_warnings: fine.inferred_face_warnings.clone(),
         report,
         fine_summary,
         staleness: fine.staleness.clone(),
         geometry_tolerance: effective_geometry_tolerance(effective_tolerance),
         probe: probe_schema,
+        safety_assessment,
         safety_factor_withheld,
         fatigue_withheld,
         diagnostic_fatigue,
@@ -3114,6 +3230,30 @@ fn run_suggest_ties(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// How many (document, study) solve tolerances are remembered; the oldest go first.
 const MAX_REMEMBERED_SOLVES: usize = 256;
+
+// The desktop receives the JSON reply for synchronous commands. Keep the custom root private
+// and scoped to the exact returned solve. Async jobs hand off the completed fields directly.
+type CommandCacheDir = ((u64, String, String), String);
+static COMMAND_CACHE_DIRS: std::sync::Mutex<Vec<CommandCacheDir>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_command_cache_dir(session_uid: u64, study_id: &str, solve_hash: &str, cache_dir: Option<&str>) {
+    let mut dirs = COMMAND_CACHE_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    dirs.retain(|((uid, id, hash), _)| *uid != session_uid || id != study_id || hash != solve_hash);
+    if let Some(dir) = cache_dir.map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATH_LEN) {
+        if dirs.len() >= MAX_REMEMBERED_SOLVES {
+            dirs.remove(0);
+        }
+        dirs.push(((session_uid, study_id.to_owned(), solve_hash.to_owned()), dir.to_owned()));
+    }
+}
+
+/// Custom cache root for a synchronous `sim.solve` or `sim.converge` result in this document.
+/// Returns `None` for the default cache or when no matching handoff remains.
+#[must_use]
+pub fn command_cache_dir(session_uid: u64, study_id: &str, solve_hash: &str) -> Option<String> {
+    let dirs = COMMAND_CACHE_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    dirs.iter().find(|((uid, id, hash), _)| *uid == session_uid && id == study_id && hash == solve_hash).map(|(_, dir)| dir.clone())
+}
 
 /// The chord tolerance each study was last solved with, per open document ([`Session::uid`]). The
 /// tolerance keys a result (it changes the geometry the worker meshes) but is not part of the
@@ -3226,74 +3366,15 @@ fn select_recorded_tolerance<P, E>(
     Ok((prepared, default_tolerance))
 }
 
-fn max_axis_extent_m(positions_m: &[[f64; 3]]) -> f64 {
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for p in positions_m {
-        for k in 0..3 {
-            if let (Some(c), Some(l), Some(h)) = (p.get(k), lo.get_mut(k), hi.get_mut(k)) {
-                *l = l.min(*c);
-                *h = h.max(*c);
-            }
-        }
-    }
-    (0..3).filter_map(|k| Some(hi.get(k)? - lo.get(k)?)).filter(|e| e.is_finite()).fold(0.0, f64::max)
-}
-
-fn auto_mesh_size_for_prepared_body(body: &PreparedBody) -> Option<f64> {
-    let diag = if body.size_m.is_finite() && body.size_m > 0.0 { body.size_m } else { max_axis_extent_m(&body.adapted.geometry.positions_m) };
-    let h = converge::AUTO_SIZE_FRACTION * diag;
-    (h.is_finite() && h > 0.0).then_some(h)
-}
-
-/// Base (Medium) study-level element size matching `converge::prepared_base_mesh_size`.
-fn prepared_convergence_base_mesh_size(study: &FeaStudy, prepared: &PreparedStudy) -> Option<f64> {
-    if let Some(h) = study.mesh.target_size_m.filter(|h| h.is_finite() && *h > 0.0) {
-        return Some(h);
-    }
-    if study.is_multibody() {
-        let mut inherited_max = 0.0_f64;
-        for (i, body) in prepared.bodies().enumerate() {
-            if study.bodies.get(i).is_some_and(|b| b.mesh.is_none())
-                && let Some(h) = auto_mesh_size_for_prepared_body(body)
-            {
-                inherited_max = inherited_max.max(h);
-            }
-        }
-        if inherited_max > 0.0 && inherited_max.is_finite() {
-            return Some(inherited_max);
-        }
-        let min_override =
-            study.bodies.iter().filter_map(|b| b.mesh.as_ref()?.target_size_m).filter(|h| h.is_finite() && *h > 0.0).fold(f64::INFINITY, f64::min);
-        if min_override.is_finite() {
-            return Some(min_override);
-        }
-        let any_body_max = prepared.bodies().filter_map(auto_mesh_size_for_prepared_body).fold(0.0_f64, f64::max);
-        if any_body_max > 0.0 && any_body_max.is_finite() {
-            return Some(any_body_max);
-        }
-    }
-    converge::base_mesh_size(study, prepared.body_size_m, &prepared.primary.adapted.geometry.positions_m)
-}
-
-/// Match a pinned `expected` `solve_hash` against `study` itself or any 3-level convergence mesh
-/// level (Coarse / Medium / Fine) of `study` on `prepared`, returning the exact `FeaStudy` whose
-/// mesh settings key `expected`.
+/// Match the base study or any convergence job, including every mesh and time scale of a drop.
 fn resolve_pinned_study(study: &FeaStudy, prepared: &PreparedStudy, expected: &str) -> Option<FeaStudy> {
     if prepared.staleness(study).solve_hash == expected {
         return Some(study.clone());
     }
-    if converge_refusal(&study.analysis).is_none()
-        && let Some(h_med) = prepared_convergence_base_mesh_size(study, prepared)
-    {
-        for &(_label, factor) in &converge::LEVELS {
-            let level = converge::level_study_for_prepared(study, prepared, h_med * factor, factor);
-            if prepared.staleness(&level).solve_hash == expected {
-                return Some(level);
-            }
-        }
+    if converge_refusal(&study.analysis).is_some() {
+        return None;
     }
-    None
+    converge::pinned_level(study, prepared, expected)
 }
 
 impl ResultRead {
@@ -3632,6 +3713,9 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(REPORT_HTML_CMD, format!("`include_convergence`: {refusal}")));
     }
+    if params.include_convergence {
+        converge::validate_drop_target(&study, None, None).map_err(|fail| bad(REPORT_HTML_CMD, fail.message))?;
+    }
     let screenshot = params.screenshot_path.as_deref().map(|path| read_screenshot(REPORT_HTML_CMD, path)).transpose()?;
     let read = ResultRead::new(REPORT_HTML_CMD, s, &study.id, params.tolerance_relative, params.tolerance_absolute_mm, params.solve_hash.clone())?;
     let pinned = read.solve_hash.is_some();
@@ -3645,8 +3729,12 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         let mut param_warnings = Vec::new();
         let (completed, convergence, base_solve_hash, fine_solve_hash) = if params.include_convergence {
             let (report, fine) = converge::converge_prepared(&prepared, &study, worker_bin, cache_dir, None, None, cancel, progress)?;
-            let base_hash =
-                report.levels.iter().find(|l| l.label == "Medium").map_or_else(|| prepared.staleness(&study).solve_hash, |l| l.solve_hash.clone());
+            let base_hash = if let Some(impact) = report.impact.as_ref() {
+                impact.runs.iter().find(|r| r.mesh_label == "Medium").map(|r| r.solve_hash.clone())
+            } else {
+                report.levels.iter().find(|l| l.label == "Medium").map(|l| l.solve_hash.clone())
+            }
+            .unwrap_or_else(|| prepared.staleness(&study).solve_hash);
             let fine_hash = fine.staleness.solve_hash.clone();
             record_convergence_tolerances(cache_dir, &study.id, &report, &fine, effective_tolerance);
             if !fine.cached {
@@ -3688,6 +3776,7 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(base_hash) = &base_solve_hash {
             report_meta = report_meta.with_base_solve_hash(base_hash.clone());
         }
+        let safety_assessment = study_safety_assessment(report_study, &completed.summary, convergence.as_ref());
         let safety_factor_withheld = report_html::safety_factor_withheld(&input);
         let html = report_html::render_html_report_with_meta(&input, &report_meta);
         let bytes = html.len();
@@ -3707,6 +3796,7 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
             solve_hash: completed.staleness.solve_hash,
             base_solve_hash,
             fine_solve_hash,
+            safety_assessment,
             safety_factor_withheld,
             fresh_solve,
             geometry_tolerance,
@@ -5613,9 +5703,14 @@ mod tests {
         st.material.density_kg_m3 = None;
         assert!(check_analysis_ready(&st, &st.material).unwrap_err().message.contains("a drop test needs a positive mass density"));
 
-        assert_eq!(converge_refusal(&WireAnalysisType::drop_test_default()), Some(CONVERGE_DROP_REFUSAL));
-        let err = s.execute("sim.converge", &json!({"study_id": "drop", "worker_bin": NO_WORKER})).unwrap_err().to_string();
-        assert!(err.contains(CONVERGE_DROP_REFUSAL), "{err}");
+        assert_eq!(converge_refusal(&WireAnalysisType::drop_test_default()), None);
+        for (target, value) in [("face_name", json!("F1:start")), ("probe_point_m", json!([0.0, 0.0, 0.0]))] {
+            let err = s
+                .execute("sim.converge", &json!({"study_id": "drop", "worker_bin": NO_WORKER, (target): value, "wait": false}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(CONVERGE_DROP_TARGET_REFUSAL), "{err}");
+        }
     }
 
     #[test]
@@ -7067,6 +7162,21 @@ mod tests {
         assert!((pinned_fine.mesh.local_sizes[0].target_size_m - 0.00195).abs() < 1e-12);
         assert_eq!(resolve_pinned_study(&study, &prepared, "deadbeef"), None);
 
+        // Each drop pin must recover the matching mesh and time scale, including the
+        // intermediate time steps omitted from the three mesh rows.
+        let mut drop = study.clone();
+        drop.analysis = WireAnalysisType::drop_test_default();
+        let mut pins = std::collections::BTreeSet::new();
+        for (_, factor) in converge::LEVELS {
+            for dt_scale in [0.85, 0.425, 0.2125] {
+                let job = converge::impact_level_study(&drop, &prepared, 0.005, factor, dt_scale);
+                let hash = prepared.staleness(&job).solve_hash;
+                assert_eq!(resolve_pinned_study(&drop, &prepared, &hash).as_ref(), Some(&job));
+                assert!(pins.insert(hash));
+            }
+        }
+        assert_eq!(pins.len(), 9);
+
         // H5: effective geometry tolerance captures exact kind (relative vs absolute) and value.
         assert_eq!(effective_geometry_tolerance(Tolerance::Relative(0.01)), Some(EffectiveGeometryTolerance::Relative { value: 0.01 }));
         assert_eq!(effective_geometry_tolerance(Tolerance::Absolute(0.05)), Some(EffectiveGeometryTolerance::AbsoluteMm { value_mm: 0.05 }));
@@ -7390,10 +7500,29 @@ mod tests {
             volume_field: None,
         };
         let report_with = |withheld: bool, verdict: fx_fea_types::ConvergenceVerdict| fx_fea_types::ConvergenceReport {
+            impact: None,
             study_id: "sharp-l".into(),
             body: "LBracket".into(),
             tracked_target: None,
-            levels: Vec::new(),
+            levels: converge::LEVELS
+                .iter()
+                .enumerate()
+                .map(|(i, (label, scale))| fx_fea_types::ConvergenceLevel {
+                    label: (*label).into(),
+                    target_size_m: 0.002 * scale,
+                    element_count: 400 * (i + 1),
+                    node_count: 600 * (i + 1),
+                    dof_count: 1800 * (i + 1),
+                    max_displacement_m: 8.2e-5,
+                    tracked_von_mises_pa: 80.88e6,
+                    global_max_von_mises_pa: 80.88e6,
+                    max_unaveraged_von_mises_pa: 82.0e6,
+                    stress_jump_rel: 0.02,
+                    min_scaled_jacobian: 0.35,
+                    solve_hash: (*label).into(),
+                    elapsed_ms: 10,
+                })
+                .collect(),
             disp_change_rel: 0.007,
             stress_change_rel: if withheld { 0.17 } else { 0.01 },
             verdict,
@@ -7412,6 +7541,7 @@ mod tests {
         });
         let singular =
             converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::ProbablySingular), &fine, Tolerance::Relative(0.01), probe);
+        assert_eq!(singular.safety_assessment.status, SafetyStatus::Singular);
         assert!(singular.safety_factor_withheld);
         assert!(singular.fatigue_withheld);
         assert!(singular.fine_summary.fatigue.is_none(), "derived fatigue claims must be withheld from fine_summary");
@@ -7423,8 +7553,15 @@ mod tests {
         assert!(singular.param_warnings.iter().any(|w| w.contains("snapped 5.000 mm")), "{:?}", singular.param_warnings);
         assert!(singular.fine_summary.warnings.iter().any(|w| w.contains("fatigue") && w.contains("withheld")));
 
+        let refining = converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Refining), &fine, Tolerance::Relative(0.002), None);
+        assert_eq!(refining.safety_assessment.status, SafetyStatus::Unresolved);
+        assert!(refining.safety_factor_withheld && refining.report.safety_factor.is_none());
+        assert!(refining.param_warnings.iter().all(|w| !w.contains("singularity")));
+        assert_eq!(refining.diagnostic_fine_safety_factor, Some(3.091));
+
         // Smooth converged peak: fatigue stays intact and no withholding flags are emitted.
         let smooth = converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Converged), &fine, Tolerance::Relative(0.002), None);
+        assert_eq!(smooth.safety_assessment.status, SafetyStatus::Converged);
         assert!(!smooth.safety_factor_withheld);
         assert!(!smooth.fatigue_withheld);
         assert_eq!(smooth.fine_summary.fatigue.as_ref(), Some(&raw_fatigue));
@@ -7434,6 +7571,33 @@ mod tests {
         let smooth_json = serde_json::to_value(&smooth).unwrap();
         assert!(smooth_json.get("fatigue_withheld").is_none());
         assert!(smooth_json.get("diagnostic_fatigue").is_none());
+        assert!(smooth_json.get("bodies").is_none());
+        assert_eq!(smooth_json["cached"], false);
+        let mut cached = fine;
+        cached.cached = true;
+        cached.bodies.push("Plate".into());
+        cached.inferred_face_warnings.push("Confirm the plate face".into());
+        let reply = converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::Refining), &cached, Tolerance::Relative(0.002), None);
+        assert!(reply.cached);
+        assert_eq!(reply.bodies, cached.bodies);
+        assert_eq!(reply.inferred_face_warnings, cached.inferred_face_warnings);
+    }
+
+    #[test]
+    fn command_cache_handoff_is_exact_and_clears_on_default() {
+        let uid = u64::MAX;
+        remember_command_cache_dir(uid, "a", "hash", Some(" private/cache "));
+        assert_eq!(command_cache_dir(uid, "a", "hash").as_deref(), Some("private/cache"));
+        assert_eq!(command_cache_dir(uid - 1, "a", "hash"), None);
+        assert_eq!(command_cache_dir(uid, "b", "hash"), None);
+        assert_eq!(command_cache_dir(uid, "a", "other"), None);
+        remember_command_cache_dir(uid, "a", "hash", Some("replacement"));
+        assert_eq!(command_cache_dir(uid, "a", "hash").as_deref(), Some("replacement"));
+        remember_command_cache_dir(uid, "a", "hash", None);
+        assert_eq!(command_cache_dir(uid, "a", "hash"), None);
+        remember_command_cache_dir(uid, "a", "hash", Some("replacement"));
+        remember_command_cache_dir(uid, "a", "hash", Some("  "));
+        assert_eq!(command_cache_dir(uid, "a", "hash"), None);
     }
 
     /// G1: `sim.solve` with `wait: true` serves verified cache hits even when 4 async jobs occupy
@@ -7509,6 +7673,9 @@ exit 1\n",
         assert_eq!(jobs::active_slots(), 0);
         let solve_hash = cold["staleness"]["solve_hash"].as_str().unwrap().to_owned();
 
+        assert_eq!(command_cache_dir(s.uid, "bar", &solve_hash).as_deref(), Some(cache.as_str()));
+        assert!(!cold.to_string().contains(&cache));
+
         // Fill all 4 global slots with running async jobs.
         let entered = std::sync::Arc::new(std::sync::Barrier::new(jobs::MAX_RUNNING + 1));
         let mut gates = Vec::new();
@@ -7565,6 +7732,7 @@ exit 1\n",
         }
         assert_eq!(jobs::active_slots(), jobs::MAX_RUNNING - 1);
 
+        remember_command_cache_dir(s.uid, "bar", &solve_hash, None);
         let started =
             run_study_solve(&mut s, &json!({"study_id": "bar", "wait": false, "bypass_cache": true, "worker_bin": wb, "cache_dir": cache})).unwrap();
         assert_eq!(started["status"], "running");
@@ -7580,6 +7748,7 @@ exit 1\n",
         assert_eq!(status["status"], "done", "{status}");
         assert_eq!(status["result"]["cached"], false);
         assert_eq!(run_count(), 2);
+        assert_eq!(command_cache_dir(s.uid, "bar", &solve_hash), None);
 
         gates.clear();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -7587,6 +7756,11 @@ exit 1\n",
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(jobs::active_slots(), 0);
+        let conv = run_study_converge(&mut s, &json!({"study_id": "bar", "wait": true, "worker_bin": wb, "cache_dir": cache})).unwrap();
+        let fine_hash = conv["staleness"]["solve_hash"].as_str().unwrap();
+        assert_ne!(fine_hash, solve_hash);
+        assert_eq!(command_cache_dir(s.uid, "bar", fine_hash).as_deref(), Some(cache.as_str()));
+        assert!(!conv.to_string().contains(&cache));
         let _ = std::fs::remove_dir_all(&cache);
         let _ = std::fs::remove_dir_all(&worker_dir);
     }

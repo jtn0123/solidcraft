@@ -4,8 +4,8 @@
 //! and the convergence trend) and an optional base64 PNG screenshot. It carries everything needed
 //! to reproduce the numbers: SolidCraft and worker versions, the worker fingerprint and all four
 //! staleness hashes, the material and where it came from, every support and load, the results
-//! with their trust indicators, the convergence table and every warning. When a convergence study
-//! found a probable singularity the safety factor and fatigue verdicts are withheld, prominently. A thermal result
+//! with their trust indicators, the convergence table and every warning. The safety assessment
+//! distinguishes diagnostic estimates from withheld margins and converged results. A thermal result
 //! adds a Thermal Results section (temperatures, heat flux and heat balance); a pure thermal
 //! study shows no stress or safety factor, a thermal-stress study shows both. A nonlinear static
 //! result (Phase 4A) adds a Nonlinear Static Results section: convergence, the load reached, the
@@ -36,11 +36,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary,
-    WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint,
-    WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
-    WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary,
-    WireTransientThermalSummary, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, WireAnalysisType,
+    WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueSummary,
+    WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial,
+    WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline,
+    WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -403,7 +403,46 @@ fn verdict_label(v: ConvergenceVerdict) -> &'static str {
 /// Whether the report withholds the safety factor.
 #[must_use]
 pub fn safety_factor_withheld(input: &HtmlReportInput<'_>) -> bool {
-    input.convergence.is_some_and(|c| c.safety_factor_withheld)
+    matches!(report_factor(input), crate::HeadlineSafetyFactor::Withheld)
+}
+
+fn report_factor(input: &HtmlReportInput<'_>) -> crate::HeadlineSafetyFactor {
+    let summary = &input.completed.summary;
+    if crate::sweep::load_factor_mismatch(input.study, summary).is_some() || input.study.analysis.is_drop_test() {
+        return crate::HeadlineSafetyFactor::Withheld;
+    }
+    crate::headline_safety_factor(summary, input.convergence)
+}
+
+fn safety_status(status: SafetyStatus) -> &'static str {
+    match status {
+        SafetyStatus::Diagnostic => "Diagnostic",
+        SafetyStatus::NoContact => "No contact",
+        SafetyStatus::Unavailable => "Unavailable",
+        SafetyStatus::Converged => "Converged",
+        SafetyStatus::Unresolved => "Unresolved",
+        SafetyStatus::Singular => "Singular",
+    }
+}
+
+fn safety_rows(out: &mut String, assessment: &SafetyAssessment) {
+    row(out, "Safety status", safety_status(assessment.status));
+    row(out, "Safety assessment reason", &assessment.reason);
+}
+
+fn withheld_label(status: SafetyStatus) -> &'static str {
+    match status {
+        SafetyStatus::Singular => "WITHHELD — probable stress singularity",
+        SafetyStatus::Unresolved => "WITHHELD — unresolved",
+        SafetyStatus::Unavailable => "WITHHELD — unavailable",
+        SafetyStatus::NoContact => "WITHHELD — no contact",
+        SafetyStatus::Diagnostic => "WITHHELD — diagnostic only",
+        SafetyStatus::Converged => "WITHHELD",
+    }
+}
+
+fn body_withheld_label(status: SafetyStatus) -> &'static str {
+    if status == SafetyStatus::Singular { "WITHHELD (probable singularity)" } else { withheld_label(status) }
 }
 
 /// The report as one self-contained HTML document.
@@ -419,6 +458,7 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
     let study = input.study;
     let done = input.completed;
     let sum = &done.summary;
+    let assessment = crate::study_safety_assessment(study, sum, input.convergence);
     let modal = sum.modal.as_ref();
     let buckling = sum.buckling.as_ref();
     let thermal = sum.thermal.as_ref();
@@ -489,12 +529,12 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
         }
     } else if is_drop {
         match drop_test {
-            Some(d) => drop_results(&mut out, sum, d),
+            Some(d) => drop_results(&mut out, sum, d, &assessment),
             None => out.push_str("<h2>Drop Test Results</h2>\n<p class=\"sub\">The worker reported no drop test results.</p>\n"),
         }
     } else if is_psd {
         match psd {
-            Some(p) => psd_results(&mut out, study, sum, p),
+            Some(p) => psd_results(&mut out, study, sum, p, &assessment),
             None => out.push_str("<h2>Random Vibration (PSD) Results</h2>\n<p class=\"sub\">The worker reported no random vibration results.</p>\n"),
         }
     } else if is_topology {
@@ -524,16 +564,16 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
             out.push_str("<h2>Thermal Results</h2>\n<p class=\"sub\">The worker reported no thermal results.</p>\n");
         }
         if !pure_thermal {
-            static_results(&mut out, input);
+            static_results(&mut out, input, &assessment);
         }
         if let Some(nl) = nonlinear {
-            nonlinear_results(&mut out, nl);
+            nonlinear_results(&mut out, input, nl);
         }
         if let Some(fatigue) = sum.fatigue.as_ref() {
-            fatigue_results(&mut out, input, fatigue);
+            fatigue_results(&mut out, input, fatigue, &assessment);
         }
     }
-    body_tables(&mut out, input);
+    body_tables(&mut out, input, &assessment);
 
     // Trust indicators.
     out.push_str("<h2>Trust &amp; diagnostics</h2>\n");
@@ -564,8 +604,10 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
         let _ = writeln!(out, "<p class=\"sub\">Minimum scaled Jacobian {:.3}.</p>", sum.min_scaled_jacobian);
     }
 
-    // Convergence.
-    if let Some(c) = input.convergence {
+    // Impact evidence compares independent time and mesh refinements, not a static stress field.
+    if let Some(impact) = input.convergence.and_then(|c| c.impact.as_ref()) {
+        impact_results(&mut out, impact, &assessment);
+    } else if let Some(c) = input.convergence {
         out.push_str("<h2>Mesh convergence study</h2>\n");
         let _ = writeln!(
             out,
@@ -930,11 +972,23 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
     row(&mut out, "Geometry hash", &done.staleness.geometry_hash);
     row(&mut out, "Mesh hash", &done.staleness.mesh_hash);
     row(&mut out, "Stiffness hash", &done.staleness.stiffness_hash);
-    if input.convergence.is_some() {
-        row(&mut out, "Headline solve level", "Fine (mesh convergence study)");
+    if let Some(convergence) = input.convergence {
+        let level = if convergence.impact.is_some() { "Fine mesh, smallest time-step fraction" } else { "Fine (mesh convergence study)" };
+        row(&mut out, "Headline solve level", level);
         row(&mut out, "Solve hash (Fine headline)", &done.staleness.solve_hash);
-        if let Some(base_hash) = meta.base_solve_hash.as_deref().or_else(|| med_level.map(|l| l.solve_hash.as_str())) {
-            row(&mut out, "Base / Medium solve hash", base_hash);
+        // The first Medium run uses the authored time step. The Medium level
+        // records the smallest step, which is a different solve.
+        let impact_base = convergence.impact.as_ref().and_then(|impact| impact.runs.iter().find(|r| r.mesh_label == "Medium"));
+        let base_hash = meta
+            .base_solve_hash
+            .as_deref()
+            .or_else(|| impact_base.map(|run| run.solve_hash.as_str()))
+            .or_else(|| med_level.map(|l| l.solve_hash.as_str()));
+        if let Some(hash) = base_hash {
+            row(&mut out, "Base / Medium solve hash", hash);
+            if let Some(run) = impact_base.filter(|run| run.solve_hash == hash) {
+                row(&mut out, "Base / Medium time-step fraction", &fmt_sig(run.dt_scale));
+            }
         }
     } else {
         row(&mut out, "Solve hash", &done.staleness.solve_hash);
@@ -1022,9 +1076,9 @@ fn cycles_label(cycles: f64, infinite: bool) -> String {
     }
 }
 
-fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary) {
+fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary, assessment: &SafetyAssessment) {
     const YIELD_TOL: f64 = 1.0 + 1e-6;
-    let sf_withheld = safety_factor_withheld(input);
+    let sf_withheld = !matches!(assessment.status, SafetyStatus::Converged | SafetyStatus::Diagnostic);
     let sum = &input.completed.summary;
     let yielded_bodies: Vec<&str> = f
         .body_results
@@ -1053,27 +1107,15 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     };
 
     if sf_withheld {
-        let detail = if f.max_damage.is_finite() && f.max_damage > 1.0 {
-            format!(
-                "The underlying stress is unbounded at a probable singularity, so fatigue life, damage and safety-factor verdicts are \
-                 withheld for the design life of {} cycles (the unverified Fine-mesh diagnostic already indicates damage above 1). \
-                 Resolve the singularity (add a fillet or probe away from the corner) and re-run mesh convergence before relying on \
-                 fatigue margins.",
-                fmt_sig(f.design_cycles)
-            )
-        } else {
-            format!(
-                "The underlying stress is unbounded at a probable singularity, so positive fatigue life, damage and safety-factor verdicts \
-                 are withheld for the design life of {} cycles. Resolve the singularity (add a fillet or probe away from the corner) and \
-                 re-run mesh convergence before relying on fatigue margins.",
-                fmt_sig(f.design_cycles)
-            )
-        };
         let _ = writeln!(
             out,
-            "<div class=\"banner withheld\" id=\"fatigue-summary\"><strong>Fatigue verdict WITHHELD — probable stress singularity</strong>{}</div>",
-            html_escape(&detail)
+            "<div class=\"banner withheld\" id=\"fatigue-summary\"><strong>Fatigue verdict {}</strong>{}</div>",
+            withheld_label(assessment.status),
+            html_escape(&assessment.reason)
         );
+        if f.max_damage.is_finite() && f.max_damage > 1.0 {
+            out.push_str("<p class=\"sub warn\">The diagnostic estimate of fatigue damage already exceeds 1.</p>\n");
+        }
     } else if yield_exceeded {
         let where_text = if !yielded_bodies.is_empty() { format!("on {}", yielded_bodies.join(", ")) } else { "on the part".to_owned() };
         let detail = if !f.max_damage.is_finite() || f.max_damage > 1.0 {
@@ -1120,6 +1162,8 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             html_escape(&names.join(", ")),
             fmt_sig(f.design_cycles)
         );
+    } else if assessment.status == SafetyStatus::Diagnostic {
+        out.push_str("<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Diagnostic fatigue estimate</strong> Verify stress convergence before assessing design life.</div>\n");
     } else {
         let _ = writeln!(
             out,
@@ -1130,6 +1174,9 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     }
 
     out.push_str("<h2>Fatigue (S–N) Life Results</h2>\n<table id=\"fatigue-results\">\n");
+    if assessment.status == SafetyStatus::Diagnostic {
+        row(out, "Fatigue results", "Diagnostic only. Stress convergence has not been verified.");
+    }
     row(out, "Load ratio R", &fmt_sig(f.load_ratio));
     row(out, "Mean stress correction", mean_stress_label(f.mean_stress));
     if let Some(cfg) = input.study.fatigue.as_ref() {
@@ -1141,12 +1188,12 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         );
     }
     if sf_withheld {
-        row(out, "Min Life Cycles", "WITHHELD — probable stress singularity");
+        row(out, "Min Life Cycles", withheld_label(assessment.status));
         row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
-        row(out, "Max Damage D", "WITHHELD — probable stress singularity");
-        row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), "WITHHELD — probable stress singularity");
+        row(out, "Max Damage D", withheld_label(assessment.status));
+        row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), withheld_label(assessment.status));
         if f.endurance_safety_factor.is_some_and(|v| v.is_finite()) {
-            row(out, "Infinite-life endurance SF", "WITHHELD — probable stress singularity");
+            row(out, "Infinite-life endurance SF", withheld_label(assessment.status));
         }
     } else {
         row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
@@ -1161,7 +1208,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     if sf_withheld {
         out.push_str(
             "<p class=\"sub\" id=\"fatigue-withheld-note\">Fatigue life, damage and safety factors are withheld because they derive from \
-             the same suspect singular stress field whose Fine-mesh peak stresses are shown above as unverified diagnostics only.</p>\n",
+             unverified stress results.</p>\n",
         );
     }
     if !endurance_mismatch_bodies.is_empty()
@@ -1200,14 +1247,14 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             );
             let (life_cell, damage_cell, sf_cell, end_sf_cell) = if sf_withheld {
                 let end = if b.endurance_safety_factor.is_some_and(|v| v.is_finite()) {
-                    "WITHHELD (probable singularity)".to_owned()
+                    body_withheld_label(assessment.status).to_owned()
                 } else {
                     "—".to_owned()
                 };
                 (
-                    "WITHHELD (probable singularity)".to_owned(),
-                    "WITHHELD (probable singularity)".to_owned(),
-                    "WITHHELD (probable singularity)".to_owned(),
+                    body_withheld_label(assessment.status).to_owned(),
+                    body_withheld_label(assessment.status).to_owned(),
+                    body_withheld_label(assessment.status).to_owned(),
                     end,
                 )
             } else {
@@ -1233,8 +1280,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         if sf_withheld {
             out.push_str(
                 "<p class=\"sub\" id=\"fatigue-body-withheld-note\">Per-body fatigue life, damage and safety factors are withheld because \
-                 the mesh convergence study flagged a probable stress singularity; peak stress and stress amplitude are shown as unverified \
-                 Fine-mesh diagnostics only.</p>\n",
+                 the underlying stress results are unverified. Peak stress and stress amplitude are diagnostic estimates only.</p>\n",
             );
         }
         out.push_str(
@@ -1652,7 +1698,12 @@ fn drop_setup(out: &mut String, input: &HtmlReportInput<'_>) {
         row(out, "Floor friction μ", &fmt_sig(*floor_friction));
         row(out, "Simulated time", &ms(*duration_s));
         row(out, "Output frames", &frames.to_string());
-        row(out, "Time-step fraction (of critical)", &fmt_sig(*dt_scale));
+        let effective_dt_scale = input
+            .convergence
+            .and_then(|c| c.impact.as_ref())
+            .and_then(|impact| impact.runs.iter().find(|r| r.solve_hash == input.completed.staleness.solve_hash))
+            .map_or(*dt_scale, |r| r.dt_scale);
+        row(out, "Time-step fraction (of critical)", &fmt_sig(effective_dt_scale));
         row(out, "Large deformation", if *nonlinear_geometry { "On (total Lagrangian)" } else { "Off (small displacement)" });
         out.push_str("</table>\n");
     }
@@ -1934,57 +1985,53 @@ fn ms(t: f64) -> String {
     format!("{} ms", fmt_sig(t * 1e3))
 }
 
-/// The Drop Test Results section: launch speed separate from observed impact speed, duration,
-/// peak stress, deceleration and contact force, the energy balance and time charts.
-fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &WireDropSummary) {
-    let balance_ok = d.energy_balance_rel.is_finite() && d.energy_balance_rel <= DROP_ENERGY_BALANCE_WARN;
-    let has_v4_speed_fields = d.launch_speed_m_s.is_some() || d.observed_impact_speed_m_s.is_some() || d.floor_contact_detected;
+/// Keep energy conservation separate from stress accuracy and the impact margin.
+fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &WireDropSummary, assessment: &SafetyAssessment) {
     let launch_speed = d.launch_speed_m_s.unwrap_or(d.impact_velocity_m_s);
-    let contact_detected =
-        if has_v4_speed_fields { d.floor_contact_detected } else { d.peak_contact_force_n.is_finite() && d.peak_contact_force_n > 0.0 };
-    let observed_impact = if contact_detected { d.observed_impact_speed_m_s.or(Some(d.impact_velocity_m_s)) } else { None };
-    if let Some(impact_speed) = observed_impact {
-        let _ = writeln!(
-            out,
-            "<div class=\"banner {}\" id=\"drop-summary\"><strong>Peak von Mises {}</strong> at observed floor impact of {} m/s (launch speed {} m/s): \
-             peak deceleration {} g, peak floor force {} N, energy balance {}.</div>",
-            if balance_ok { "ok" } else { "warn" },
-            mpa(d.peak_von_mises_pa),
-            fmt_sig(impact_speed),
-            fmt_sig(launch_speed),
-            fmt_sig(d.peak_deceleration_g),
-            fmt_sig(d.peak_contact_force_n),
-            pct(d.energy_balance_rel)
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "<div class=\"banner warn\" id=\"drop-summary\"><strong>No floor contact during simulated interval</strong> (launch speed {} m/s): \
-             peak von Mises {}, peak floor force {} N, energy balance {}.</div>",
-            fmt_sig(launch_speed),
-            mpa(d.peak_von_mises_pa),
-            fmt_sig(d.peak_contact_force_n),
-            pct(d.energy_balance_rel)
-        );
-    }
+    let _ = writeln!(
+        out,
+        "<div class=\"banner warn\" id=\"drop-summary\"><strong>Impact safety — {}</strong> {} Impact verdict WITHHELD.</div>",
+        safety_status(assessment.status),
+        html_escape(&assessment.reason)
+    );
     out.push_str("<h2>Drop Test Results</h2>\n<table id=\"drop-results\">\n");
-    row(out, "Launch speed", &format!("{} m/s", fmt_sig(launch_speed)));
-    match observed_impact {
-        Some(v) => row(out, "Observed impact speed", &format!("{} m/s", fmt_sig(v))),
-        None => row(out, "Observed impact speed", "No floor contact during simulated interval"),
+    safety_rows(out, assessment);
+    if d.floor_contact_detected
+        && let Some(sf) = assessment.diagnostic_safety_factor
+    {
+        row(out, "Diagnostic safety factor", &fmt_sig(sf));
     }
+    row(out, "Launch speed", &format!("{} m/s", fmt_sig(launch_speed)));
+    let observed = if d.floor_contact_detected {
+        d.observed_impact_speed_m_s.map_or_else(|| "Unavailable".to_owned(), |v| format!("{} m/s", fmt_sig(v)))
+    } else {
+        "No floor contact during simulated interval".to_owned()
+    };
+    row(out, "Observed impact speed", &observed);
     row(out, "Duration", &ms(d.duration_s));
     row(out, "Time increments", &d.increments.to_string());
     row(out, "Smallest time increment", &format!("{} µs", fmt_sig(d.min_dt_s * 1e6)));
     row(out, "Peak von Mises stress", &mpa(d.peak_von_mises_pa));
     row(out, "Peak displacement", &mm(d.peak_displacement_m));
-    row(out, "Peak deceleration", &format!("{} g", fmt_sig(d.peak_deceleration_g)));
-    row(out, "Peak contact force", &format!("{} N", fmt_sig(d.peak_contact_force_n)));
+    row(out, "Peak contact force (window average)", &format!("{} N", fmt_sig(d.peak_contact_force_n)));
+    row(out, "Peak deceleration from averaged force", &format!("{} g", fmt_sig(d.peak_deceleration_g)));
+    let energy_status = if !d.energy_balance_rel.is_finite() || d.energy_balance_rel < 0.0 {
+        "Unavailable"
+    } else if d.energy_balance_rel > DROP_ENERGY_BALANCE_WARN {
+        "Above 5% limit"
+    } else {
+        "Within 5% limit"
+    };
     row(out, "Energy balance error", &pct(d.energy_balance_rel));
+    row(out, "Energy balance status", energy_status);
     row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
-    if !balance_ok {
+    out.push_str(
+        "<p class=\"sub\">Peak force is the highest time-weighted average over ten element wave transits. \
+         Saved frames show instantaneous force samples. Force and deceleration have no independent convergence check or physical validation.</p>\n",
+    );
+    if d.energy_balance_rel.is_finite() && d.energy_balance_rel > DROP_ENERGY_BALANCE_WARN {
         out.push_str(
             "<p class=\"sub\">The energy balance error is above 5%: try a smaller time-step fraction or a finer mesh before trusting the peaks.</p>\n",
         );
@@ -1997,8 +2044,100 @@ fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &Wir
     }
 }
 
+/// Render the worker measurements, including intermediate runs whose warnings may
+/// differ from the final solve. No individual run confers an impact verdict.
+fn impact_results(out: &mut String, impact: &ImpactConvergence, assessment: &SafetyAssessment) {
+    out.push_str("<h2>Impact convergence study</h2>\n<table id=\"impact-convergence\">\n");
+    let check = |converged, change| {
+        let status = if converged { "Converged" } else { "Unresolved" };
+        format!("{status} (largest peak change {})", pct(change))
+    };
+    row(out, "Time-step refinement", &check(impact.time_converged, impact.time_peak_change_rel));
+    row(out, "Mesh refinement", &check(impact.mesh_converged, impact.mesh_peak_change_rel));
+    if assessment.status != SafetyStatus::NoContact {
+        let ambiguity = if assessment.status == SafetyStatus::Unavailable || impact.safety_factor_range.is_none() {
+            "Undetermined — incomplete strength data"
+        } else if impact.threshold_ambiguous {
+            "Yes — uncertainty reaches SF = 1 or a body lacks yield data"
+        } else if !impact.time_converged || !impact.mesh_converged || assessment.status == SafetyStatus::Unresolved {
+            "Undetermined — refinement unresolved"
+        } else {
+            "No overlap detected in the numerical checks"
+        };
+        row(out, "Yield threshold ambiguity", ambiguity);
+        if assessment.status != SafetyStatus::Unavailable
+            && impact.runs.iter().all(|r| r.floor_contact_detected)
+            && let Some([low, high]) = impact.safety_factor_range
+        {
+            row(out, "Observed diagnostic safety factor range", &format!("{} to {} (sampled runs only)", fmt_sig(low), fmt_sig(high)));
+        }
+    }
+    out.push_str(
+        "</table>\n<p class=\"sub\">Compare peak stress and displacement across time steps on each mesh, then across meshes at the smallest time step. \
+         The 5% limit applies to each successive change in stress and displacement only. \
+         Peak force uses a mesh-dependent averaging window of ten element wave transits. Numerical convergence alone cannot validate impact safety.</p>\n\
+         <table class=\"grid num\" id=\"impact-runs\"><tr><th>Run</th><th>Mesh</th><th>Target size</th><th>Elements</th><th>Nodes</th>\
+         <th>Time-step fraction</th><th>Increments</th><th>Min step (µs)</th><th>Duration</th><th>Floor contact</th><th>Peak force (window average, N)</th>\
+         <th>Peak von Mises</th><th>Energy error</th></tr>\n",
+    );
+    for (i, run) in impact.runs.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            i + 1,
+            html_escape(&run.mesh_label),
+            mm(run.target_size_m),
+            run.element_count,
+            run.node_count,
+            fmt_sig(run.dt_scale),
+            run.increments,
+            fmt_sig(run.min_dt_s * 1e6),
+            ms(run.duration_s),
+            if run.floor_contact_detected { "Yes" } else { "No" },
+            fmt_sig(run.peak_contact_force_n),
+            mpa(run.peak_von_mises_pa),
+            pct(run.energy_balance_rel)
+        );
+    }
+    out.push_str("</table>\n");
+    if impact.runs.iter().any(|r| !r.bodies.is_empty()) {
+        out.push_str(
+            "<h3>Per-body peaks</h3>\n<table class=\"grid num\" id=\"impact-body-peaks\"><tr><th>Run</th><th>Body</th><th>Elements</th>\
+             <th>Nodes</th><th>Peak von Mises</th><th>Peak displacement</th></tr>\n",
+        );
+        for (i, run) in impact.runs.iter().enumerate() {
+            for body in &run.bodies {
+                let _ = writeln!(
+                    out,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    i + 1,
+                    html_escape(&body.id),
+                    body.element_count,
+                    body.node_count,
+                    mpa(body.max_von_mises_pa),
+                    mm(body.max_displacement_m)
+                );
+            }
+        }
+        out.push_str("</table>\n");
+    }
+    out.push_str("<h3>Run details</h3>\n<table class=\"grid\"><tr><th>Run</th><th>Solve hash</th><th>Warnings</th></tr>\n");
+    for (i, run) in impact.runs.iter().enumerate() {
+        let warnings = run.warnings.iter().map(|w| html_escape(w)).collect::<Vec<_>>().join("<br>");
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            i + 1,
+            html_escape(&run.solve_hash),
+            if warnings.is_empty() { "—" } else { &warnings }
+        );
+    }
+    out.push_str("</table>\n");
+}
+
 /// Energy balance error above which a drop test result is flagged.
-pub const DROP_ENERGY_BALANCE_WARN: f64 = 0.05;
+pub use crate::converge::DROP_ENERGY_BALANCE_WARN;
 
 /// One series of a [`time_series_svg`] chart: its CSS class, colour and `(x, y)` points.
 struct Series<'a> {
@@ -2075,7 +2214,7 @@ pub fn drop_stress_svg(history: &[WireDropHistoryPoint]) -> String {
 
 /// The Random Vibration (PSD) Results section: the input RMS, the modes superposed, the 1σ and
 /// 3σ displacement and stress, and the input PSD and modal RMS charts.
-fn psd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, p: &WirePsdSummary) {
+fn psd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, p: &WirePsdSummary, assessment: &SafetyAssessment) {
     let _ = writeln!(
         out,
         "<div class=\"banner ok\" id=\"psd-summary\"><strong>3σ peak von Mises {}</strong> (1σ RMS {}) under {} g RMS base input, {} \
@@ -2094,6 +2233,7 @@ fn psd_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResul
     row(out, "Max displacement (3σ peak)", &mm(p.max_disp_3sigma_m));
     row(out, "Max von Mises stress (1σ RMS)", &mpa(p.max_von_mises_1sigma_pa));
     row(out, "Max von Mises stress (3σ peak)", &mpa(p.max_von_mises_3sigma_pa));
+    safety_rows(out, assessment);
     match crate::headline_safety_factor(sum, None) {
         crate::HeadlineSafetyFactor::Value(sf) => row(out, "3σ safety factor against yield", &fmt_sig(sf)),
         crate::HeadlineSafetyFactor::None => {
@@ -2288,9 +2428,12 @@ fn contact_setup(out: &mut String, input: &HtmlReportInput<'_>) {
 
 /// The Nonlinear Static Results section: a banner when the full load was not reached, the
 /// convergence metrics, the load–displacement curve and the contact pairs' results.
-fn nonlinear_results(out: &mut String, nl: &WireNonlinearSummary) {
-    let reached = nl.final_load_factor.is_finite() && nl.final_load_factor >= 1.0 - 1e-9;
-    if reached {
+fn nonlinear_results(out: &mut String, input: &HtmlReportInput<'_>, nl: &WireNonlinearSummary) {
+    let target = match &input.study.analysis {
+        WireAnalysisType::NonlinearStatic { arc_length: Some(arc), .. } => arc.max_load_factor,
+        _ => 1.0,
+    };
+    if crate::sweep::load_factor_mismatch(input.study, &input.completed.summary).is_none() {
         let _ = writeln!(
             out,
             "<div class=\"banner ok\" id=\"nonlinear-summary\"><strong>Full load reached</strong> in {} converged increments.</div>",
@@ -2301,7 +2444,7 @@ fn nonlinear_results(out: &mut String, nl: &WireNonlinearSummary) {
             out,
             "<div class=\"banner warn\" id=\"nonlinear-summary\"><strong>Stopped at {}% of the load</strong> (λ = {}): the results \
              are at that load. Try smaller steps, more increments or line search.</div>",
-            fmt_sig(nl.final_load_factor * 100.0),
+            fmt_sig(nl.final_load_factor / target * 100.0),
             fmt_sig(nl.final_load_factor)
         );
     }
@@ -2485,17 +2628,18 @@ fn thermal_results(
 }
 
 /// The static banner and Results table (von Mises, safety factor, equilibrium).
-fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
+fn static_results(out: &mut String, input: &HtmlReportInput<'_>, assessment: &SafetyAssessment) {
     let study = input.study;
     let done = input.completed;
     let sum = &done.summary;
     // Verdict banner.
     match input.convergence {
-        Some(c) if c.safety_factor_withheld => {
+        Some(_) if assessment.status != SafetyStatus::Converged => {
             let _ = writeln!(
                 out,
-                "<div class=\"banner withheld\" id=\"sf-withheld\"><strong>Safety factor WITHHELD — probable stress singularity</strong>{}</div>",
-                html_escape(&c.explanation)
+                "<div class=\"banner withheld\" id=\"sf-withheld\"><strong>Safety factor {}</strong>{}</div>",
+                withheld_label(assessment.status),
+                html_escape(&assessment.reason)
             );
         }
         Some(c) => {
@@ -2539,8 +2683,9 @@ fn static_results(out: &mut String, input: &HtmlReportInput<'_>) {
     let unavg = crate::converge::max_unaveraged_von_mises_pa(sum, done.surface_field.as_ref());
     row(out, "Peak von Mises (unaveraged, element)", &mpa(unavg));
     row(out, "Maximum displacement", &mm(sum.max_displacement_m));
-    let sf_text = match crate::headline_safety_factor(sum, input.convergence) {
-        crate::HeadlineSafetyFactor::Withheld => "WITHHELD — probable stress singularity".to_owned(),
+    safety_rows(out, assessment);
+    let sf_text = match report_factor(input) {
+        crate::HeadlineSafetyFactor::Withheld => withheld_label(assessment.status).to_owned(),
         crate::HeadlineSafetyFactor::Value(sf) => format!("{} (minimum over the whole model)", fmt_sig(sf)),
         crate::HeadlineSafetyFactor::None => {
             let missing = crate::missing_strength_bodies(sum);
@@ -2650,12 +2795,22 @@ fn body_structural_columns(study: &FeaStudy, sum: &fx_fea_types::WireResultSumma
 }
 
 /// The per-body summary and bonded-tie tables of a multi-body result (nothing for one body).
-fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
+fn body_tables(out: &mut String, input: &HtmlReportInput<'_>, assessment: &SafetyAssessment) {
     let sum = &input.completed.summary;
     if !sum.body_summaries.is_empty() {
         let cols = body_structural_columns(input.study, sum);
         let temperatures = input.study.analysis.uses_thermal() || sum.body_summaries.iter().any(|b| b.max_temperature_c.is_some());
-        let sf_withheld = matches!(cols, BodyStructuralColumns::Standard) && safety_factor_withheld(input);
+        let single_drop = input.convergence.is_none()
+            && sum.drop_test.as_ref().is_some_and(|d| d.floor_contact_detected)
+            && assessment.status == SafetyStatus::Diagnostic
+            && assessment.diagnostic_safety_factor.is_some();
+        let has_sf_column =
+            matches!(cols, BodyStructuralColumns::Standard | BodyStructuralColumns::Psd3Sigma | BodyStructuralColumns::Harmonic { has_sf: true, .. });
+        let sf_withheld = has_sf_column
+            && !single_drop
+            && (input.study.analysis.is_drop_test()
+                || sum.drop_test.is_some()
+                || !matches!(assessment.status, SafetyStatus::Converged | SafetyStatus::Diagnostic));
         out.push_str("<h2>Bodies</h2>\n");
         out.push_str("<table class=\"grid num\" id=\"body-table\"><tr><th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>");
         if temperatures {
@@ -2663,6 +2818,7 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
         }
         match cols {
             BodyStructuralColumns::None => {}
+            BodyStructuralColumns::Standard if single_drop => out.push_str("<th>Peak Stress</th><th>Max Disp</th><th>Diagnostic Min SF</th>"),
             BodyStructuralColumns::Standard => out.push_str("<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>"),
             BodyStructuralColumns::Psd3Sigma => out.push_str("<th>Peak Stress (3σ)</th><th>Max Disp (3σ)</th><th>Min SF (3σ)</th>"),
             BodyStructuralColumns::Harmonic { has_stress, has_sf } => {
@@ -2691,12 +2847,17 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
             );
             let sf = if sf_withheld {
                 if body.min_safety_factor.is_some() || body.max_von_mises_pa > 0.0 {
-                    "WITHHELD (probable singularity)".to_owned()
+                    body_withheld_label(assessment.status).to_owned()
                 } else {
                     "—".to_owned()
                 }
             } else {
-                body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(|| "—".to_owned(), fmt_sig)
+                body.min_safety_factor.filter(|v| v.is_finite() && *v > 0.0).map_or_else(
+                    || "—".to_owned(),
+                    |v| {
+                        if single_drop { format!("{} (diagnostic only)", fmt_sig(v)) } else { fmt_sig(v) }
+                    },
+                )
             };
             let _ = write!(
                 out,
@@ -2730,10 +2891,13 @@ fn body_tables(out: &mut String, input: &HtmlReportInput<'_>) {
         }
         out.push_str("</table>\n");
         if sf_withheld {
-            out.push_str(
-                "<p class=\"sub\" id=\"body-sf-withheld-note\">Per-body safety factors are withheld because the mesh convergence study flagged a \
-                 probable stress singularity: resolve the singularity or verify part margins with a converged local check.</p>\n",
+            let _ = writeln!(
+                out,
+                "<p class=\"sub\" id=\"body-sf-withheld-note\">Per-body safety factors are withheld. {}</p>",
+                html_escape(&assessment.reason)
             );
+        } else if assessment.status == SafetyStatus::Diagnostic && has_sf_column {
+            out.push_str("<p class=\"sub\">Per-body safety factors are diagnostic estimates only.</p>\n");
         }
         match cols {
             BodyStructuralColumns::Psd3Sigma => {
@@ -3176,12 +3340,12 @@ mod tests {
     }
 
     fn report(verdict: ConvergenceVerdict, withheld: bool) -> ConvergenceReport {
-        let level = |label: &str, s: f64| ConvergenceLevel {
+        let level = |label: &str, target_size_m, count, s: f64| ConvergenceLevel {
             label: label.into(),
-            target_size_m: 0.002,
-            element_count: 100,
-            node_count: 200,
-            dof_count: 600,
+            target_size_m,
+            element_count: count,
+            node_count: count * 2,
+            dof_count: count * 6,
             max_displacement_m: 5e-6,
             tracked_von_mises_pa: s,
             global_max_von_mises_pa: s,
@@ -3191,17 +3355,23 @@ mod tests {
             solve_hash: label.into(),
             elapsed_ms: 10,
         };
+        let [coarse, medium, fine] = match verdict {
+            ConvergenceVerdict::Converged => [115e6, 118e6, 120e6],
+            ConvergenceVerdict::Refining => [135e6, 110e6, 120e6],
+            ConvergenceVerdict::ProbablySingular => [100e6, 140e6, 182e6],
+        };
         ConvergenceReport {
+            impact: None,
             study_id: "bracket".into(),
             body: "Body".into(),
             tracked_target: Some("face F1:<corner>".into()),
-            levels: vec![level("Coarse", 100e6), level("Medium", 140e6), level("Fine", 182e6)],
+            levels: vec![level("Coarse", 0.003, 100, coarse), level("Medium", 0.002, 250, medium), level("Fine", 0.0013, 600, fine)],
             disp_change_rel: 0.002,
-            stress_change_rel: 0.23,
+            stress_change_rel: (fine - medium) / fine,
             verdict,
             safety_factor_withheld: withheld,
             safety_factor: (!withheld).then_some(1.37),
-            explanation: "Sharp re-entrant corner <here>".into(),
+            explanation: "Stress at <corner>".into(),
         }
     }
 
@@ -3321,9 +3491,9 @@ mod tests {
             "id=\"body-table\"",
             "<th>Body</th><th>Material</th><th>Nodes</th><th>Elements</th>",
             "<th>Peak Stress</th><th>Max Disp</th><th>Min SF</th>",
-            "<td>Block</td><td>Steel</td><td>600</td><td>300</td><td>120 MPa</td><td>0.002 mm</td><td>2.08</td>",
+            "<td>Block</td><td>Steel</td><td>600</td><td>300</td><td>120 MPa</td><td>0.002 mm</td><td>WITHHELD — unavailable</td>",
             "<td>Block (Part:2)</td><td>Aluminium (CAD)</td>",
-            "<td>80 MPa</td><td>0.002 mm</td><td>—</td>",
+            "<td>80 MPa</td><td>0.002 mm</td><td>WITHHELD — unavailable</td>",
             "<h2>Bonded Ties</h2>",
             "<th>Tie Name</th><th>Main Faces</th><th>Secondary Faces</th><th>Tolerance</th>",
             "<td>Glue &lt;seam&gt;</td><td>Block :: F1:+y</td><td>Block (Part:2) :: F1:-y</td><td>0.1 mm</td>",
@@ -3340,7 +3510,7 @@ mod tests {
     #[test]
     fn report_escapes_every_user_string() {
         let (st, done, info) = (study(), completed(), info());
-        let conv = report(ConvergenceVerdict::Refining, false);
+        let conv = report(ConvergenceVerdict::Refining, true);
         let html = render_html_report(&input(&st, &done, Some(&conv), &info));
         assert!(html.contains("Bracket &lt;load&gt; &amp; &quot;test&quot;"));
         assert!(html.contains("Clamp&lt;script&gt;"));
@@ -3348,7 +3518,9 @@ mod tests {
         assert!(html.contains("face F1:&lt;corner&gt;"));
         assert!(!html.contains("<script>") && !html.contains("<load>") && !html.contains("<corner>"));
         assert_eq!(html_escape("a&<>\"'\u{7}b"), "a&amp;&lt;&gt;&quot;&#39; b");
-        assert!(html.contains("2.08 (minimum over the whole model)"), "a tracked local factor must not replace the actual solve minimum");
+        assert!(html.contains("Safety status</th><td>Unresolved"));
+        assert!(html.contains("Safety factor</th><td>WITHHELD — unresolved"));
+        assert!(!html.contains("2.08") && !html.contains("singular"));
     }
 
     #[test]
@@ -4125,7 +4297,8 @@ mod tests {
             f.max_damage = 0.0;
         }
         let html = render_html_report(&input(&st, &done, None, &info));
-        assert!(html.contains("Infinite (≥10⁹)") && html.contains("banner ok\" id=\"fatigue-summary"));
+        assert!(html.contains("Infinite (≥10⁹)") && html.contains("Diagnostic fatigue estimate"));
+        assert!(!html.contains("banner ok\" id=\"fatigue-summary") && !html.contains("The part reaches the design life"));
         // A finite life at the 10⁹ display cap is not infinite: only the worker's flag says so.
         if let Some(f) = done.summary.fatigue.as_mut() {
             f.min_life_cycles = 1e9;
@@ -4245,8 +4418,7 @@ mod tests {
         vec![p(0.0, 0.0, 1.0, 0.0, 0.0), p(0.001, 180e6, 0.2, 0.75, 3200.0), p(0.002, 40e6, 0.6, 0.35, 0.0)]
     }
 
-    #[test]
-    fn drop_report_shows_peaks_energy_balance_and_time_charts_instead_of_static_stress() {
+    fn contact_drop() -> (FeaStudy, CompletedSolve) {
         let mut st = study();
         st.analysis = WireAnalysisType::drop_test_default();
         let mut done = completed();
@@ -4265,18 +4437,32 @@ mod tests {
             observed_impact_speed_m_s: Some(4.43),
             floor_contact_detected: true,
         });
+        (st, done)
+    }
+
+    #[test]
+    fn drop_report_shows_peaks_energy_balance_and_time_charts_instead_of_static_stress() {
+        let (st, mut done) = contact_drop();
         let info = info();
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
             "Explicit dynamics drop test",
             "<h2>Drop Test Results</h2>",
-            "banner ok\" id=\"drop-summary\"",
-            "Peak von Mises 180 MPa",
+            "banner warn\" id=\"drop-summary\"",
+            "Impact verdict WITHHELD",
+            "Safety status</th><td>Diagnostic",
+            "Safety assessment reason",
+            "Diagnostic safety factor</th><td>2.08",
+            "Energy balance status</th><td>Within 5% limit",
+            "Peak von Mises stress</th><td>180 MPa",
             "Launch speed</th><td>4.429 m/s",
             "Observed impact speed</th><td>4.43 m/s",
             "Duration</th><td>2 ms",
-            "410 g",
-            "3200 N",
+            "Peak deceleration from averaged force</th><td>410 g",
+            "Peak contact force (window average)</th><td>3200 N",
+            "highest time-weighted average over ten element wave transits",
+            "instantaneous force samples",
+            "no independent convergence check or physical validation",
             "Energy balance error</th><td>1.2%",
             "id=\"drop-energy\"",
             "class=\"kinetic\"",
@@ -4294,6 +4480,8 @@ mod tests {
         for absent in ["Stress-jump error indicator", "id=\"sf-withheld\"", "Linear elastic, small-displacement analysis", "<td>Pull</td>"] {
             assert!(!html.contains(absent), "drop report shows `{absent}`");
         }
+        assert!(!html.contains("banner ok") && !html.contains("singular"));
+        assert!(safety_factor_withheld(&input(&st, &done, None, &info)));
         // A poor energy balance warns; no history draws no chart; no block says so.
         if let Some(d) = done.summary.drop_test.as_mut() {
             d.energy_balance_rel = 0.2;
@@ -4312,6 +4500,111 @@ mod tests {
         for svg in [drop_energy_svg(&bad), drop_stress_svg(&bad), drop_energy_svg(&[])] {
             assert!(svg.contains("</svg>") && !svg.contains("NaN") && !svg.contains("inf"), "{svg}");
         }
+    }
+
+    #[test]
+    fn impact_report_separates_contact_diagnostics_from_refinement_and_preserves_run_warnings() {
+        let (st, mut done) = contact_drop();
+        let info = info();
+        let body = |id: &str, stress, sf| fx_fea_types::WireBodySummary {
+            id: id.into(),
+            node_count: 600,
+            element_count: 300,
+            max_displacement_m: 4e-5,
+            max_von_mises_pa: stress,
+            min_safety_factor: Some(sf),
+            min_temperature_c: None,
+            max_temperature_c: None,
+        };
+        done.summary.body_summaries = vec![body("Top", 40e6, 6.25), body("Base<x>", 180e6, 0.92)];
+        done.summary.min_safety_factor = Some(0.92);
+        let single = render_html_report(&input(&st, &done, None, &info));
+        assert!(single.contains("Diagnostic Min SF") && single.contains("0.92 (diagnostic only)"));
+        assert!(single.contains("Diagnostic safety factor</th><td>0.92"));
+        assert!(!single.contains("banner ok"));
+
+        let mut c = report(ConvergenceVerdict::Refining, true);
+        let mut runs = Vec::new();
+        for level in &c.levels {
+            for (dt_scale, increments) in [(0.8, 300), (0.4, 600), (0.2, 1200)] {
+                runs.push(fx_fea_types::ImpactRun {
+                    mesh_label: level.label.clone(),
+                    target_size_m: level.target_size_m,
+                    element_count: level.element_count,
+                    node_count: level.node_count,
+                    dt_scale,
+                    increments,
+                    min_dt_s: dt_scale * 8e-6,
+                    duration_s: 0.002,
+                    energy_balance_rel: 0.012,
+                    peak_von_mises_pa: 180e6,
+                    min_safety_factor: Some(0.92),
+                    floor_contact_detected: true,
+                    peak_contact_force_n: 3200.0,
+                    bodies: done.summary.body_summaries.clone(),
+                    solve_hash: format!("{}-{}", level.label, increments),
+                    warnings: vec![],
+                });
+            }
+        }
+        runs[0].warnings.push("Yield exceeded <Base>".into());
+        runs[8].solve_hash.clone_from(&done.staleness.solve_hash);
+        c.levels[1].solve_hash.clone_from(&runs[5].solve_hash);
+        c.impact = Some(ImpactConvergence {
+            runs,
+            time_converged: true,
+            mesh_converged: false,
+            time_peak_change_rel: 0.01,
+            mesh_peak_change_rel: 0.2,
+            safety_factor_range: Some([0.92, 1.08]),
+            threshold_ambiguous: true,
+        });
+        let report_input = input(&st, &done, Some(&c), &info);
+        let html = render_html_report(&report_input);
+        // Desktop export lacks the CLI's explicit base hash. Both must identify
+        // the authored Medium solve, not the time-refined Medium solve.
+        let cli_meta = ReportMeta::default().with_base_solve_hash("Medium-300");
+        assert_eq!(html, render_html_report_with_meta(&report_input, &cli_meta));
+        for text in [
+            "Base / Medium solve hash</th><td>Medium-300</td>",
+            "Base / Medium time-step fraction</th><td>0.8</td>",
+            "Headline solve level</th><td>Fine mesh, smallest time-step fraction</td>",
+            "Solve hash (Fine headline)</th><td>solve-hash-4</td>",
+            "Impact safety — Unresolved",
+            "Impact convergence study",
+            "Peak force (window average, N)",
+            "mesh-dependent averaging window of ten element wave transits",
+            "Numerical convergence alone cannot validate impact safety",
+            "Mesh refinement</th><td>Unresolved",
+            "Time-step refinement</th><td>Converged",
+            "Yes — uncertainty reaches SF = 1",
+            "0.92 to 1.08 (sampled runs only)",
+            "Time-step fraction (of critical)</th><td>0.2",
+            "Yield exceeded &lt;Base&gt;",
+            "id=\"impact-body-peaks\"",
+            "<td>9</td><td>Base&lt;x&gt;</td>",
+            "<td>0.2</td><td>1200</td><td>1.6</td>",
+            "WITHHELD — unresolved",
+        ] {
+            assert!(html.contains(text), "impact report missing {text}");
+        }
+        assert_eq!(html.matches("<td>180 MPa</td><td>0.04 mm</td></tr>").count(), 9);
+        for text in ["<Base>", "singular", "banner ok", "6.25", "Diagnostic Min SF"] {
+            assert!(!html.contains(text), "impact report leaked {text}");
+        }
+        let impact = c.impact.as_mut().unwrap();
+        impact.threshold_ambiguous = false;
+        impact.safety_factor_range = Some([1.02, 1.08]);
+        let unresolved = render_html_report(&input(&st, &done, Some(&c), &info));
+        assert!(unresolved.contains("Undetermined — refinement unresolved"));
+
+        let drop = done.summary.drop_test.as_mut().unwrap();
+        drop.floor_contact_detected = false;
+        drop.observed_impact_speed_m_s = None;
+        drop.peak_contact_force_n = 0.0;
+        let no_contact = render_html_report(&input(&st, &done, None, &info));
+        assert!(no_contact.contains("Impact safety — No contact"));
+        assert!(!no_contact.contains("6.25") && !no_contact.contains("0.92") && !no_contact.contains("Diagnostic Min SF"));
     }
 
     #[test]
@@ -4406,6 +4699,15 @@ mod tests {
         let info = info();
         let html = render_html_report(&input(&st, &done, None, &info));
         assert!(html.contains("Arc-length (Riks), spherical constraint, stops at λ = 2.5"), "riks not noted");
+        let mut partial = done.clone();
+        partial.summary.nonlinear = Some(nonlinear_summary(1.25, false));
+        let partial_input = input(&st, &partial, None, &info);
+        assert!(safety_factor_withheld(&partial_input));
+        let html = render_html_report(&partial_input);
+        assert!(html.contains("Stopped at 50% of the load"));
+        assert!(html.contains("Safety status</th><td>Unavailable"));
+        assert!(html.contains("Safety factor</th><td>WITHHELD — unavailable"));
+        assert!(!html.contains("Full load reached") && !html.contains("2.08 (minimum over the whole model)"));
         st.analysis = WireAnalysisType::NonlinearStatic {
             nonlinear_geometry: true,
             initial_increment: 0.25,
@@ -5004,11 +5306,13 @@ mod tests {
             "Drop height</th><td>Inactive (replaced by explicit launch velocity)",
             "Launch speed</th><td>1 m/s",
             "Observed impact speed</th><td>No floor contact during simulated interval",
+            "Safety status</th><td>No contact",
             "banner warn\" id=\"drop-summary\"",
         ] {
             assert!(html.contains(needle), "B1 no-contact replace-mode report lacks `{needle}`");
         }
         assert!(!html.contains("Drop height</th><td>1 m</td>"), "inactive drop height must not appear as active");
+        assert!(!html.contains("Diagnostic safety factor") && !html.contains("2.08") && !html.contains("singular"));
     }
 
     #[test]
@@ -5221,6 +5525,19 @@ mod tests {
             assert!(!mb_singular_html.contains(forbidden), "multi-body singular fatigue report leaked `{forbidden}`");
         }
 
+        // Withholding for unresolved refinement or missing strength must never imply a singularity.
+        let refining = report(ConvergenceVerdict::Refining, true);
+        let unresolved = render_html_report(&input(&st, &mb_done, Some(&refining), &info));
+        mb_done.summary.min_safety_factor = None;
+        let missing = render_html_report(&input(&st, &mb_done, None, &info));
+        assert!(unresolved.contains("Fatigue verdict WITHHELD — unresolved"));
+        assert!(missing.contains("Fatigue verdict WITHHELD — unavailable"));
+        for html in [unresolved, missing] {
+            for forbidden in ["singular", "2.4728", "<td>5.12</td>", "Infinite (≥10⁹)", "The part reaches the design life"] {
+                assert!(!html.contains(forbidden), "withheld report leaked {forbidden}");
+            }
+        }
+
         // 3. Converged smooth bar control: keeps positive infinite-life verdict and margins.
         let converged = report(ConvergenceVerdict::Converged, false);
         let converged_html = render_html_report(&input(&st, &done, Some(&converged), &info));
@@ -5323,7 +5640,8 @@ mod tests {
             f.body_results[1].max_stress_amplitude_pa = 0.0;
         }
         let ctrl_html = render_html_report(&input(&st, &done, None, &info));
-        assert!(ctrl_html.contains("banner ok\" id=\"fatigue-summary\""));
+        assert!(ctrl_html.contains("Diagnostic fatigue estimate"));
+        assert!(!ctrl_html.contains("banner ok\" id=\"fatigue-summary\""));
         assert!(!ctrl_html.contains("id=\"fatigue-curve-mismatch\""));
         assert!(ctrl_html.contains("id=\"fatigue-shared-curve-note\""));
 

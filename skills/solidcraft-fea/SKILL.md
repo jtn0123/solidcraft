@@ -1,48 +1,33 @@
 ---
 name: solidcraft-fea
-description: Use when running a finite element, CFD or topology study on a SolidCraft design over MCP (stress, modes, buckling, heat, nonlinear, dynamics, fatigue, airflow, assemblies), checking a result can be trusted, or iterating a design to a target.
+description: Use when running FEA, CFD or topology studies on SolidCraft designs over MCP, checking results or iterating a design to a target.
 ---
 
 # SolidCraft FEA
 
-Studies live in the design; `fea-worker` solves them. Call `sim.*` via `call_command`. SI: m, Pa, N, °C, s, Hz. Estimates vs. validated outputs & examples: [docs/fx-fea-guide.md](../../docs/fx-fea-guide.md).
+Studies live in the design. `fea-worker` solves them. Call `sim.*` via `call_command` in SI (m, Pa, N, °C, s, Hz). See the [practical guide](../../docs/fx-fea-guide.md).
 
-## Before the first call
-1. `sim.ping`: `worker_available` must be true or stop.
-2. `sim.study.list`: reuse/update a study before creating one.
-3. `body_topology` gives face `name`s. Bind by `face_names` only; `inferred_face_warnings` means rebind.
-4. Material: CAD elastic material or `material`. Else it falls back to steel and warns: assign real data (`yield_pa` per loaded body) or ask.
+## Setup
+1. Stop unless `sim.ping` returns `worker_available: true`. Check `sim.study.list` for studies to reuse.
+2. Use face names from `body_topology` in `face_names`. Rebind on `inferred_face_warnings`.
+3. Assign CAD material or `material` with `yield_pa` per loaded body. Resolve steel fallback warnings.
+4. Assemblies use `bodies[].key` with `definition` and `occurrence_path`, and `face_refs` like `[{"body":0,"face":"F1:+x"}]`. Confirm pairs from read-only `sim.ties.suggest` before writing `ties` or `contacts`.
 
 ## Study types (`analysis.kind`)
-- `static`; `modal`; `buckle`; `thermal`; `thermal_stress`.
-- `nonlinear_static`: `nonlinear_geometry`, increments, plasticity (`yield_pa`), `contacts`; `arc_length` (snap-through); `preload_loads` (bolts first; not with `arc_length`).
-- `transient_thermal`; `harmonic` (`start_hz`, `stop_hz`, `damping_ratio`).
-- `drop_test`: `drop_height_m`, `floor_normal`, `duration_s`.
-- `random_vibration`: `psd_table` `[[hz, g²/Hz]]`, `direction`; 1σ & 3σ frames.
-- `topology_opt`: `volume_fraction`, `penalty`, `preserve_bc_regions` (true), `symmetry_plane` (`x`/`y`/`z`), `crisp_edges` (true), `min_member_thickness_m` (0 = none). Single solid only.
-- `cfd_flow`: `mode` `external` (drag, lift) or `internal` (`inlet_faces`/`outlet_faces`), `flow_axis`, `inlet_velocity_m_s`; `thermal_coupling` + `solid_heat_power_w` for CHT (real air conductivity; older results with `fluid_conductivity_factor > 1` => indicative solid T only; `steady_converged: false` => unsettled). No supports/loads needed.
-
-Extras: `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`); `shell` (`thickness_m`, `face_names`, `offset`) for thin walls (`static`, `modal`): one skin (`offset` 0.5) or mid-surface, never both skins or all faces.
-
-## Assemblies
-`bodies` keyed `{"definition","occurrence_path"}`; faces via `face_refs` `{"body":i,"face"}`. `sim.ties.suggest` is read-only: confirm pairs before writing `ties`/`contacts`.
+- `static`, `modal`, `buckle`, `thermal`, `thermal_stress`, `transient_thermal`, `harmonic` (`start_hz`, `stop_hz`, `damping_ratio`).
+- `nonlinear_static` (`nonlinear_geometry`, increments, plasticity with `yield_pa`, `contacts`). Never combine `preload_loads` with `arc_length`.
+- `drop_test` (`drop_height_m`, `floor_normal`, `duration_s`), `random_vibration` (`psd_table` pairs in Hz and g²/Hz, `direction`, 1σ and 3σ frames).
+- `topology_opt` (`volume_fraction`, `penalty`, `preserve_bc_regions`, `symmetry_plane`, `crisp_edges`, `min_member_thickness_m`, single solid).
+- `cfd_flow` (`external` or `internal` with `inlet_faces`/`outlet_faces`, `flow_axis`, `inlet_velocity_m_s`). CHT uses `thermal_coupling` and `solid_heat_power_w`. Treat `fluid_conductivity_factor > 1` as indicative and `steady_converged: false` as unsettled. Check CHT against laminar, steady-flow assumptions.
+- Extras include `fatigue` (`ultimate_pa`, `endurance_pa`, `mean_stress`) and `shell` for static/modal (`thickness_m`, `face_names`, one skin only with `offset` 0.5 or mid-surface 0).
 
 ## Solve and verify
-1. `sim.solve {"study_id"}`: check `summary`, `cached`, `warnings`. In the app, async jobs return `job_id`: poll `sim.status`; `sim.cancel` stops; `"wait": true` blocks.
-2. `sim.converge` on peak, `face_name` or `probe_point_m`. Rising corner stress is a singularity: probe away. Mesh counts must grow across levels.
-3. Hand check: 10× off = setup error.
-4. `sim.report.html`; `sim.export.vtu` (CFD `volumetric`: full grid or coarse + `note`; `all_frames`: `.pvd`); `sim.export.stl` (`threshold` 0.5, mm).
+1. `sim.solve` takes `{"study_id":"bar"}`. For desktop jobs poll `sim.status` with `job_id`, use `sim.cancel` or set `wait` to `true` when starting the job.
+2. Check `cached`, `summary.warnings` and `safety_assessment` (`status`, `reason`, `diagnostic_safety_factor`, which can be `null`). A single solve gives at most a diagnostic margin. Hand-check loads, units and magnitudes.
+3. `sim.converge` checks three meshes (1.5×, 1×, 0.65× base size). For static/thermal stress, each stressed body must gain elements twice and settle within 5% peak stress change from Medium to Fine. A local `face_name` or `probe_point_m` cannot clear a global singularity.
+4. For drops, `sim.converge` runs three `dt_scale` values per mesh at fixed duration (default 0.85, then 0.425, 0.2125). Inspect all nine `report.impact.runs`. The sampled factor range cannot bound true peaks. Check each body's peaks for changes above 5% per step or cumulatively in one direction. No contact means no impact margin. Even if `report.verdict` is `converged`, impact safety stays `diagnostic`. Energy balance cannot verify stress. More frames only change sampling.
 
-## Design iteration
-- Change user parameters, not raw dimensions; only stale stages re-solve.
-- `sim.sweep` (one parameter); `sim.optimize` (≤ 4 `variables`, `objective`, `constraints`; apply winner via `parameters.change`). Report winner, margin, candidates, convergence.
+## Iterate and export
+Use `sim.sweep` for one parameter or `sim.optimize` for up to four. Provisional winners cannot be applied. A separate `sim.converge` does not unlock Apply Optimal.
 
-## Red flags
-
-| Thought | Do instead |
-|---|---|
-| "Face nearest the load" | Bind by `body_topology` name. |
-| "Peak stress is the answer" | `sim.converge` first. |
-| "Steel is ~200 GPa" | CAD material or ask. |
-| "Topology layout is the part" | Export STL, remodel, re-solve `static`. |
-| "CHT temperature is validated" | Laminar, steady, coarse-grid only; older `fluid_conductivity_factor > 1` results are indicative ([guide](../../docs/fx-fea-guide.md)). |
+Use `sim.report.html` (`include_convergence: true` for refinement), `sim.export.vtu` (`volumetric` for a volume mesh or `all_frames` for a surface series) or `sim.export.stl` (topology, threshold 0.5, mm). Remodel topology concepts and re-solve as `static`.

@@ -1069,13 +1069,8 @@ fn phase2c_solidcraft_shaft_torsion_and_plate_hole_symmetry_oracles() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-#[test]
-fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
-    let _worker_lane = acquire_worker_test_lane();
-    let worker_bin = locate_fea_worker();
-    let cache_dir = temp_cache_dir("phase2d-bar");
-    let mut s = solidcraft_engine_app::session();
-    s.param_check = ParamCheck::Strict;
+fn axial_bar_session() -> Session {
+    let mut s = strict_session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
     run(
         &mut s,
@@ -1090,6 +1085,15 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
             "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]}]
         }),
     );
+    s
+}
+
+#[test]
+fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker_bin = locate_fea_worker();
+    let cache_dir = temp_cache_dir("phase2d-bar");
+    let mut s = axial_bar_session();
     let (wb, cd) = (worker_bin.to_string_lossy().into_owned(), cache_dir.to_string_lossy().into_owned());
 
     // A uniform bar is exact on every mesh: the study converges and keeps the safety factor 25.
@@ -1103,6 +1107,8 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
     assert!(elements[0] < elements[2], "Fine must have more elements than Coarse: {elements:?}");
     assert_eq!(report["verdict"], "converged", "{report}");
     assert_eq!(report["safety_factor_withheld"], false);
+    assert!(!conv["safety_factor_withheld"].as_bool().unwrap_or(false), "converged axial bar must not withhold SF: {conv}");
+    assert_safety_assessment(&conv, "converged", None, "trust-bar sim.converge");
     let sf = report["safety_factor"].as_f64().unwrap();
     assert!((sf - 25.0).abs() / 25.0 < 1e-3, "safety factor {sf}");
     assert_eq!(conv["fine_summary"]["element_count"], levels[2]["element_count"]);
@@ -1149,10 +1155,13 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
         json!({"study_id": "trust-bar", "out_path": html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
     );
     assert_eq!(rep["safety_factor_withheld"], false);
+    assert_safety_assessment(&rep, "converged", None, "trust-bar sim.report.html");
     assert_eq!(rep["solve_hash"], levels[2]["solve_hash"], "the report shows the Fine level, served from the mesh study's cache");
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("Trust &lt;Bar&gt;") && html.contains(levels[2]["solve_hash"].as_str().unwrap()));
     assert!(html.contains("Mesh convergence study") && html.contains("Converged"));
+    let html_sf = html_results_safety_factor(&html).expect("converged axial bar HTML safety factor");
+    assert!((html_sf - 25.0).abs() / 25.0 < 1e-3, "axial bar HTML safety factor {html_sf}");
 
     // Bad inputs are refused before any work.
     let bad_shot = cache_dir.join("not-a-png.png");
@@ -1192,6 +1201,10 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
             let rep_p = &conv_p["report"];
             assert_eq!(rep_p["verdict"], "converged", "probe {label} should converge: {rep_p}");
             assert_eq!(rep_p["safety_factor_withheld"], false, "probe {label} must not withhold SF: {rep_p}");
+            assert_safety_assessment(conv_p, "converged", None, label);
+            let medium = rep_p["levels"][1]["global_max_von_mises_pa"].as_f64().unwrap();
+            let fine = rep_p["levels"][2]["global_max_von_mises_pa"].as_f64().unwrap();
+            assert!((medium - fine).abs() / fine <= 0.05, "probe {label} global stress changed from {medium} to {fine}");
             let rep_sf = rep_p["safety_factor"].as_f64().expect("probe report safety_factor");
             assert!(
                 (rep_sf - fine_sf).abs() < 1e-6 && rep_sf < 1.0,
@@ -1257,6 +1270,7 @@ fn phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report() {
             json!({"study_id": "probe-beam", "out_path": probe_html_path.to_string_lossy(), "include_convergence": true, "worker_bin": wb, "cache_dir": cd}),
         );
         assert_eq!(probe_rep["safety_factor_withheld"], false);
+        assert_safety_assessment(&probe_rep, "converged", None, "probe-beam CLI HTML");
         let probe_html = std::fs::read_to_string(&probe_html_path).unwrap();
         let html_sf = html_results_safety_factor(&probe_html).expect("CLI probe beam HTML headline safety factor");
         assert!(
@@ -1389,7 +1403,10 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
         );
         assert_eq!(report["verdict"], "probably_singular", "sharp 90-deg re-entrant corner must flag probably_singular: {report}");
         assert_eq!(report["safety_factor_withheld"], true);
+        assert_eq!(conv["safety_factor_withheld"], true);
         assert!(report["safety_factor"].is_null(), "safety factor must be withheld for singular corner");
+        let fine_raw_sf = conv["fine_summary"]["min_safety_factor"].as_f64().expect("fine raw min_safety_factor");
+        assert_safety_assessment(&conv, "singular", Some(fine_raw_sf), "sharp-l-bracket sim.converge");
 
         // HTML report must withhold safety factor and include versions, hashes, warnings & convergence table.
         let html_path = cache_dir.join("out").join("l_bracket_singular.html");
@@ -1405,6 +1422,7 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
             }),
         );
         assert_eq!(rep["safety_factor_withheld"], true);
+        assert_safety_assessment(&rep, "singular", Some(fine_raw_sf), "sharp-l-bracket sim.report.html");
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("WITHHELD"), "HTML report must prominently state WITHHELD for singular corner");
         assert!(html.contains("cd61ee70") && html.contains("<svg"), "HTML report must include FieldCraft rev and inline SVG charts");
@@ -5076,4 +5094,468 @@ exit 1\n"
     assert_eq!(fx_engine_fea::jobs::active_slots(), 0);
 
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safety assessments, impact refinement and presentation across commands.
+// ---------------------------------------------------------------------------------------------
+
+fn assert_safety_assessment(reply: &Value, expected_status: &str, expected_diag_sf: Option<f64>, ctx: &str) {
+    let assessment = &reply["safety_assessment"];
+    assert_eq!(assessment["status"].as_str(), Some(expected_status), "{ctx}: unexpected safety_assessment: {assessment}");
+    assert!(assessment["reason"].as_str().is_some_and(|r| !r.trim().is_empty()), "{ctx}: safety_assessment.reason must be non-empty: {assessment}");
+    match expected_diag_sf {
+        Some(want) => {
+            let got = assessment["diagnostic_safety_factor"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{ctx}: missing numeric diagnostic_safety_factor: {assessment}"));
+            assert!(
+                got.is_finite() && (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+                "{ctx}: diagnostic_safety_factor {got} diverged from expected raw {want}"
+            );
+        }
+        None => {
+            assert!(assessment["diagnostic_safety_factor"].is_null(), "{ctx}: expected null diagnostic_safety_factor, got {assessment}");
+        }
+    }
+}
+
+fn assert_no_green_banner(html: &str, ctx: &str) {
+    assert!(
+        !html.contains("class=\"banner ok\"") && !html.contains("class='banner ok'"),
+        "{ctx}: impact HTML report must not emit a green passing banner"
+    );
+}
+
+/// Two 20 mm cubes staggered by 1.26 mm. Part1 yields at 58 MPa, between the elastic peaks
+/// on the 10 mm and 5 mm meshes. Start at dt_scale 0.8 so the study also samples 0.4 and 0.2.
+fn staggered_drop_58mpa_session(target_size_m: f64) -> Session {
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0.0], "body_name": "Part0"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 1.26], "body_name": "Part1"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "d", "name": "drop",
+            "bodies": [
+                {
+                    "key": {"definition": "Part0", "occurrence_path": []}, "label": "Part0", "use_cad_material": false,
+                    "material": {"name": "Part0", "young_pa": 200e9, "density_kg_m3": 7850.0, "poisson": 0.3, "yield_pa": 250e6}
+                },
+                {
+                    "key": {"definition": "Part1", "occurrence_path": []}, "label": "Part1", "use_cad_material": false,
+                    "material": {"name": "Part1", "young_pa": 70e9, "density_kg_m3": 2700.0, "poisson": 0.33, "yield_pa": 58e6}
+                }
+            ],
+            "analysis": {
+                "kind": "drop_test", "drop_height_m": 0.5, "initial_velocity_m_s": [0.0, 0.0, 0.0], "velocity_mode": "add_to_drop_height",
+                "floor_normal": [0.0, 0.0, 1.0], "floor_offset_m": 3e-5, "floor_friction": 0.0, "duration_s": 0.0008, "dt_scale": 0.8, "frames": 6
+            },
+            "mesh": {"target_size_m": target_size_m, "quadratic": false, "max_tets": 2000}
+        }),
+    );
+    s
+}
+
+#[test]
+fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("result-trust-drop-58mpa");
+    let cd = cache_dir.to_string_lossy().into_owned();
+
+    // The raw factor crosses 1 despite small energy errors. Both results remain diagnostic.
+    let mut s10 = staggered_drop_58mpa_session(0.01);
+    let mut s5 = staggered_drop_58mpa_session(0.005);
+
+    let solve = |s: &mut Session, label: &str| {
+        let args = json!({"study_id": "d", "wait": true, "worker_bin": wb, "cache_dir": cd});
+        let fresh = run(s, "sim.solve", args.clone());
+        let cached = run(s, "sim.solve", args);
+        assert_eq!(fresh["cached"], false);
+        assert_eq!(cached["cached"], true);
+        assert_eq!(cached["staleness"]["solve_hash"], fresh["staleness"]["solve_hash"]);
+        assert_eq!(cached["summary"], fresh["summary"]);
+        assert_eq!(cached["safety_assessment"], fresh["safety_assessment"]);
+        let summary = &fresh["summary"];
+        let part = &summary["body_summaries"][1];
+        assert_eq!(part["id"], "Part1");
+        let peak = part["max_von_mises_pa"].as_f64().unwrap();
+        let sf = summary["min_safety_factor"].as_f64().unwrap();
+        assert!(rel_diff(sf, 58e6 / peak) < 1e-9, "{label}: Part1 must govern at {peak} Pa, got SF {sf}");
+        assert_eq!(part["min_safety_factor"], summary["min_safety_factor"]);
+        assert_eq!(summary["drop_test"]["floor_contact_detected"], true);
+        let energy = summary["drop_test"]["energy_balance_rel"].as_f64().unwrap();
+        assert!((0.0..0.01).contains(&energy), "{label}: energy error {energy}");
+        assert_safety_assessment(&fresh, "diagnostic", Some(sf), label);
+        fresh
+    };
+    let solve10 = solve(&mut s10, "10 mm");
+    let solve5 = solve(&mut s5, "5 mm");
+    assert_ne!(solve10["staleness"]["solve_hash"], solve5["staleness"]["solve_hash"]);
+    let raw_sf10 = solve10["summary"]["min_safety_factor"].as_f64().unwrap();
+    let raw_sf5 = solve5["summary"]["min_safety_factor"].as_f64().unwrap();
+    assert!(raw_sf10 > 1.0 && raw_sf5 < 1.0, "raw SF must reverse across 1.0: 10mm={raw_sf10}, 5mm={raw_sf5}");
+    let peak10 = solve10["summary"]["body_summaries"][1]["max_von_mises_pa"].as_f64().unwrap();
+    let peak5 = solve5["summary"]["body_summaries"][1]["max_von_mises_pa"].as_f64().unwrap();
+    assert!(peak10 < 58e6 && peak5 > 58e6, "Part1 peak did not cross yield: {peak10} to {peak5} Pa");
+    let warnings = solve5["summary"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().filter_map(Value::as_str).any(|w| w.contains("Part1") && w.to_ascii_lowercase().contains("yield")),
+        "5 mm: missing Part1 yield warning: {warnings:?}"
+    );
+
+    // Both single-solve reports withhold a verdict even at low energy error.
+    let fresh_html_cache = cache_dir.join("fresh-html-cache");
+    std::fs::create_dir_all(&fresh_html_cache).unwrap();
+    let html10_fresh_path = cache_dir.join("drop10_fresh.html");
+    let mut s10_fresh_html = staggered_drop_58mpa_session(0.01);
+    let rep10_fresh = run(
+        &mut s10_fresh_html,
+        "sim.report.html",
+        json!({
+            "study_id": "d",
+            "out_path": html10_fresh_path.to_string_lossy(),
+            "worker_bin": wb,
+            "cache_dir": fresh_html_cache.to_string_lossy()
+        }),
+    );
+    assert_eq!(rep10_fresh["fresh_solve"], true);
+    let html10_cached_path = cache_dir.join("drop10_cached.html");
+    let rep10_cached = run(
+        &mut s10,
+        "sim.report.html",
+        json!({"study_id": "d", "out_path": html10_cached_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+    );
+    assert!(!rep10_cached["fresh_solve"].as_bool().unwrap_or(false));
+    assert_eq!(rep10_cached["solve_hash"], rep10_fresh["solve_hash"]);
+    assert_eq!(rep10_cached["safety_assessment"]["reason"], rep10_fresh["safety_assessment"]["reason"]);
+    assert_eq!(rep10_cached["solve_hash"], solve10["staleness"]["solve_hash"]);
+    let html5_path = cache_dir.join("drop5_cached.html");
+    let rep5 = run(&mut s5, "sim.report.html", json!({"study_id": "d", "out_path": html5_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(rep5["solve_hash"], solve5["staleness"]["solve_hash"]);
+    assert!(!rep5["fresh_solve"].as_bool().unwrap_or(false));
+    for (ctx, rep, path, raw_sf) in [
+        ("10 mm fresh HTML", &rep10_fresh, &html10_fresh_path, raw_sf10),
+        ("10 mm cached HTML", &rep10_cached, &html10_cached_path, raw_sf10),
+        ("5 mm cached HTML", &rep5, &html5_path, raw_sf5),
+    ] {
+        assert_eq!(rep["safety_factor_withheld"], true, "{ctx}: drop HTML must withhold safety factor");
+        assert_safety_assessment(rep, "diagnostic", Some(raw_sf), ctx);
+        let html = std::fs::read_to_string(path).unwrap();
+        assert_no_green_banner(&html, ctx);
+        assert!(html.contains("id=\"drop-summary\"") && html.contains("WITHHELD"), "{ctx}: drop summary must state WITHHELD");
+        assert!(html.contains("Energy balance status") && html.contains("Safety status"), "{ctx}: energy and safety statuses must be separate");
+    }
+
+    // An invalid worker path makes a refusal after worker invocation fail this check.
+    let missing_worker = cache_dir.join("no-such-worker");
+    for (key, target) in [("face_name", json!("Part0::F1:-z")), ("probe_point_m", json!([0.01, 0.01, 0.0]))] {
+        let mut args = json!({"study_id": "d", "worker_bin": missing_worker, "cache_dir": cd});
+        args[key] = target;
+        let err = try_run(&mut s10, "sim.converge", args).expect_err("drop convergence must refuse a local target");
+        assert!(err.contains(fx_engine_fea::CONVERGE_DROP_TARGET_REFUSAL), "{err}");
+    }
+
+    // The automatic grid includes the original 10 mm solve and eight new solves.
+    let conv_fresh = run(&mut s10, "sim.converge", json!({"study_id": "d", "worker_bin": wb, "cache_dir": cd}));
+    let conv_cached = run(&mut s10, "sim.converge", json!({"study_id": "d", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(conv_cached["staleness"]["solve_hash"], conv_fresh["staleness"]["solve_hash"]);
+    assert_eq!(conv_cached["safety_assessment"], conv_fresh["safety_assessment"]);
+    assert_eq!(conv_cached["report"], conv_fresh["report"]);
+
+    let report = &conv_fresh["report"];
+    let parsed: fx_fea_types::ConvergenceReport = serde_json::from_value(report.clone()).unwrap();
+    let impact = parsed.impact.as_ref().expect("drop evidence");
+    let runs = &impact.runs;
+    assert_eq!(runs.len(), 9);
+    assert_eq!(parsed.levels.len(), 3);
+    assert_eq!(parsed.verdict, fx_fea_types::ConvergenceVerdict::Refining);
+    assert!(impact.time_converged && impact.time_peak_change_rel <= 0.05, "{report}");
+    assert!(!impact.mesh_converged && impact.mesh_peak_change_rel > 0.05, "{report}");
+    assert_eq!(runs[3].solve_hash, solve10["staleness"]["solve_hash"].as_str().unwrap());
+    let [low, high] = impact.safety_factor_range.unwrap();
+    assert!(low > 1.0 && high >= low, "the sampled grid misses the 5 mm reversal: {low} to {high}");
+    let mut hashes = std::collections::HashSet::new();
+    for ((level, row), (label, size)) in
+        parsed.levels.iter().zip(runs.as_chunks::<3>().0).zip([("Coarse", 0.015), ("Medium", 0.01), ("Fine", 0.0065)])
+    {
+        for (run, dt) in row.iter().zip([0.8, 0.4, 0.2]) {
+            assert_eq!(run.mesh_label, label);
+            assert!(rel_diff(run.target_size_m, size) < 1e-12 && rel_diff(run.dt_scale, dt) < 1e-12);
+            assert!(run.element_count > 0 && run.node_count > 0);
+            assert_eq!((run.element_count, run.node_count), (level.element_count, level.node_count));
+            assert!(run.floor_contact_detected && run.peak_contact_force_n > 0.0 && run.peak_von_mises_pa > 0.0);
+            assert!((run.duration_s - 0.0008).abs() < 1e-9 && (0.0..0.05).contains(&run.energy_balance_rel));
+            assert!(!run.solve_hash.is_empty() && hashes.insert(&run.solve_hash));
+            assert_eq!(run.bodies.len(), 2);
+            for ((body, first), (id, strength)) in run.bodies.iter().zip(&row[0].bodies).zip([("Part0", 250e6), ("Part1", 58e6)]) {
+                assert_eq!(body.id, id);
+                assert_eq!((body.element_count, body.node_count), (first.element_count, first.node_count));
+                assert!(body.max_von_mises_pa > 0.0 && body.max_displacement_m > 0.0);
+                assert!(rel_diff(body.min_safety_factor.unwrap(), strength / body.max_von_mises_pa) < 1e-9);
+            }
+            assert_eq!(run.min_safety_factor, run.bodies[1].min_safety_factor);
+        }
+        assert!(row.array_windows().all(|[a, b]| a.increments < b.increments && a.min_dt_s > b.min_dt_s));
+        assert!(row[0].increments > 0 && row[2].min_dt_s > 0.0);
+        assert_eq!(level.label, label);
+        assert_eq!(level.solve_hash, row[2].solve_hash);
+        assert!(rel_diff(level.global_max_von_mises_pa, row[2].peak_von_mises_pa) < 1e-9);
+    }
+    for (a, b) in [(&runs[2], &runs[5]), (&runs[5], &runs[8])] {
+        assert!(a.element_count < b.element_count);
+        assert!(a.bodies.iter().zip(&b.bodies).all(|(x, y)| x.element_count < y.element_count));
+    }
+
+    let fine_raw_sf = conv_fresh["fine_summary"]["min_safety_factor"].as_f64().expect("fine raw min_safety_factor");
+    assert_eq!(conv_fresh["staleness"]["solve_hash"], runs[8].solve_hash);
+    assert_eq!(conv_fresh["safety_factor_withheld"], true);
+    assert_eq!(report["safety_factor_withheld"], true);
+    assert!(report["safety_factor"].is_null(), "impact convergence must withhold headline safety_factor: {report}");
+    assert_safety_assessment(&conv_fresh, "unresolved", Some(fine_raw_sf), "58 MPa drop sim.converge");
+
+    // The cached report must preserve all nine run identities and the withheld decision.
+    let conv_html_path = cache_dir.join("drop10_converge.html");
+    let conv_html_rep = run(
+        &mut s10,
+        "sim.report.html",
+        json!({
+            "study_id": "d",
+            "out_path": conv_html_path.to_string_lossy(),
+            "include_convergence": true,
+            "worker_bin": wb,
+            "cache_dir": cd
+        }),
+    );
+    assert_eq!(conv_html_rep["safety_factor_withheld"], true);
+    assert_eq!(conv_html_rep["safety_assessment"], conv_fresh["safety_assessment"]);
+    assert_eq!(conv_html_rep["solve_hash"], conv_fresh["staleness"]["solve_hash"]);
+    let conv_html = std::fs::read_to_string(&conv_html_path).unwrap();
+    assert_no_green_banner(&conv_html, "58 MPa drop convergence HTML");
+    assert!(conv_html.contains("id=\"impact-runs\"") && conv_html.contains("id=\"impact-body-peaks\""), "missing 9-run impact evidence tables");
+    for hash in hashes {
+        assert!(conv_html.contains(hash), "convergence HTML missing run solve hash {hash}");
+    }
+
+    assert_stable_impact_withheld(&s10, &wb, &cd, &conv_fresh);
+
+    // Positive control: existing axial bar (SF = 25 within 0.1%) still qualifies as `converged`.
+    let mut s_axial = axial_bar_session();
+    let axial_solve = run(&mut s_axial, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": wb, "cache_dir": cd}));
+    let axial_raw_sf = axial_solve["summary"]["min_safety_factor"].as_f64().expect("axial raw SF");
+    assert!((axial_raw_sf - 25.0).abs() / 25.0 < 1e-3, "axial single-solve SF {axial_raw_sf}");
+    assert_safety_assessment(&axial_solve, "diagnostic", Some(axial_raw_sf), "axial single sim.solve");
+
+    let axial_conv = run(&mut s_axial, "sim.converge", json!({"study_id": "trust-bar", "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(axial_conv["report"]["verdict"], "converged");
+    assert_eq!(axial_conv["report"]["safety_factor_withheld"], false);
+    assert!(!axial_conv["safety_factor_withheld"].as_bool().unwrap_or(false));
+    let axial_conv_sf = axial_conv["report"]["safety_factor"].as_f64().expect("axial converged SF");
+    assert!((axial_conv_sf - 25.0).abs() / 25.0 < 1e-3, "axial converged SF {axial_conv_sf}");
+    assert_safety_assessment(&axial_conv, "converged", None, "axial sim.converge");
+
+    let axial_html_path = cache_dir.join("axial_sf25.html");
+    let axial_html_rep = run(
+        &mut s_axial,
+        "sim.report.html",
+        json!({
+            "study_id": "trust-bar",
+            "out_path": axial_html_path.to_string_lossy(),
+            "include_convergence": true,
+            "worker_bin": wb,
+            "cache_dir": cd
+        }),
+    );
+    assert_eq!(axial_html_rep["safety_factor_withheld"], false);
+    assert_safety_assessment(&axial_html_rep, "converged", None, "axial sim.report.html");
+    let axial_html = std::fs::read_to_string(&axial_html_path).unwrap();
+    let axial_html_sf = html_results_safety_factor(&axial_html).expect("axial HTML SF");
+    assert!((axial_html_sf - 25.0).abs() / 25.0 < 1e-3, "axial HTML SF {axial_html_sf}");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn result_trust_drop_no_contact_unavailable_repeated_meshes_and_stable_impact_withheld() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("result-trust-drop-gates");
+    let cd = cache_dir.to_string_lossy().into_owned();
+
+    let cube = |id: &str, material: &Value, target_size_m: f64, floor_offset_m: f64| {
+        let mut s = strict_session();
+        run(&mut s, "parameters.add", json!({"name": "cube_h", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "cube_h", "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": "Cube", "material": material,
+                "analysis": {
+                    "kind": "drop_test", "drop_height_m": 0.2, "velocity_mode": "add_to_drop_height",
+                    "floor_offset_m": floor_offset_m, "floor_friction": 0.0, "duration_s": 0.0002, "frames": 4
+                },
+                "mesh": {"target_size_m": target_size_m, "quadratic": false, "max_tets": 2000}
+            }),
+        );
+        s
+    };
+    let steel = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6});
+    let steel_no_yield = json!({"name": "SteelNoYield", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0});
+
+    // A 50 mm floor gap exceeds the travel during 0.2 ms. No impact factor is meaningful.
+    {
+        let mut s = cube("drop-no-contact", &steel, 0.01, 0.05);
+        let fresh = run(&mut s, "sim.solve", json!({"study_id": "drop-no-contact", "worker_bin": wb, "cache_dir": cd}));
+        let cached = run(&mut s, "sim.solve", json!({"study_id": "drop-no-contact", "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(fresh["cached"], false);
+        assert_eq!(cached["cached"], true);
+        assert_eq!(fresh["summary"]["drop_test"]["floor_contact_detected"], false);
+        assert_eq!(cached["summary"]["drop_test"]["floor_contact_detected"], false);
+        assert_safety_assessment(&fresh, "no_contact", None, "no-contact fresh sim.solve");
+        assert_safety_assessment(&cached, "no_contact", None, "no-contact cached sim.solve");
+        assert_eq!(cached["safety_assessment"], fresh["safety_assessment"]);
+
+        let html_path = cache_dir.join("drop_no_contact.html");
+        let rep = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "drop-no-contact", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(rep["safety_factor_withheld"], true);
+        assert_safety_assessment(&rep, "no_contact", None, "no-contact sim.report.html");
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert_no_green_banner(&html, "no-contact HTML");
+        assert!(html.contains("No floor contact"), "no-contact HTML must state no floor contact");
+
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "drop-no-contact", "worker_bin": wb, "cache_dir": cd}));
+        let runs = conv["report"]["impact"]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 9);
+        assert!(runs.iter().all(|r| r["floor_contact_detected"].as_bool() == Some(false) && r["peak_contact_force_n"].as_f64() == Some(0.0)));
+        assert_eq!(conv["report"]["levels"].as_array().map(Vec::len), Some(3));
+        assert_eq!(conv["safety_factor_withheld"], true);
+        assert!(conv["report"]["safety_factor"].is_null());
+        assert_safety_assessment(&conv, "no_contact", None, "no-contact sim.converge");
+    }
+
+    // Floor contact without a yield strength cannot supply a safety factor.
+    {
+        let mut s = cube("drop-no-yield", &steel_no_yield, 0.01, 3e-5);
+        let fresh = run(&mut s, "sim.solve", json!({"study_id": "drop-no-yield", "worker_bin": wb, "cache_dir": cd}));
+        let cached = run(&mut s, "sim.solve", json!({"study_id": "drop-no-yield", "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(fresh["cached"], false);
+        assert_eq!(cached["cached"], true);
+        assert_eq!(fresh["summary"]["drop_test"]["floor_contact_detected"], true);
+        assert!(fresh["summary"]["min_safety_factor"].is_null());
+        assert_safety_assessment(&fresh, "unavailable", None, "no-yield fresh sim.solve");
+        assert_safety_assessment(&cached, "unavailable", None, "no-yield cached sim.solve");
+
+        let html_path = cache_dir.join("drop_no_yield.html");
+        let rep = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id": "drop-no-yield", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(rep["safety_factor_withheld"], true);
+        assert_safety_assessment(&rep, "unavailable", None, "no-yield sim.report.html");
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert_no_green_banner(&html, "no-yield HTML");
+    }
+
+    // A much larger target than the cube repeats a mesh. Agreement cannot establish convergence.
+    {
+        let mut s = cube("drop-repeated-mesh", &steel, 0.2, 3e-5);
+        let conv = run(&mut s, "sim.converge", json!({"study_id": "drop-repeated-mesh", "worker_bin": wb, "cache_dir": cd}));
+        let runs = conv["report"]["impact"]["runs"].as_array().expect("repeated-mesh impact runs");
+        let levels = conv["report"]["levels"].as_array().expect("repeated-mesh levels");
+        assert_eq!(runs.len(), 9);
+        assert_eq!(levels.len(), 3);
+        let elems: Vec<u64> = levels.iter().map(|l| l["element_count"].as_u64().unwrap()).collect();
+        assert!(!(elems[0] < elems[1] && elems[1] < elems[2]), "expected non-growing meshes at target_size_m=0.2: {elems:?}");
+        assert_eq!(conv["report"]["impact"]["mesh_converged"], false);
+        assert_eq!(conv["report"]["verdict"], "refining");
+        assert_eq!(conv["safety_factor_withheld"], true);
+        assert_eq!(conv["report"]["safety_factor_withheld"], true);
+        assert!(conv["report"]["safety_factor"].is_null());
+        let fine_raw_sf = conv["fine_summary"]["min_safety_factor"].as_f64().expect("repeated-mesh raw Fine SF");
+        assert_safety_assessment(&conv, "unresolved", Some(fine_raw_sf), "repeated-mesh drop sim.converge");
+    }
+
+    // A parameter sweep must preserve the diagnostic factor without using it as a decision metric.
+    {
+        let mut s = cube("drop-sweep", &steel, 0.01, 3e-5);
+        let sweep = run(
+            &mut s,
+            "sim.sweep",
+            json!({"study_id": "drop-sweep", "parameter": "cube_h", "values": [20.0, 22.0], "worker_bin": wb, "cache_dir": cd}),
+        );
+        assert_eq!(sweep["report"]["provisional_feasibility"], true);
+        let pts = sweep["report"]["points"].as_array().expect("drop sweep points");
+        assert_eq!(pts.len(), 2);
+        for pt in pts {
+            assert!(pt["error"].is_null(), "drop sweep point failed: {pt}");
+            assert_eq!(pt["provisional_feasibility"], true);
+            assert!(pt["min_safety_factor"].is_null(), "drop sweep must withhold min_safety_factor: {pt}");
+            assert_eq!(pt["safety_assessment"]["status"], "diagnostic", "drop sweep point must be diagnostic: {pt}");
+            assert!(pt["safety_assessment"]["diagnostic_safety_factor"].as_f64().is_some_and(|sf| sf.is_finite() && sf > 0.0));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// Exercise presentation independently of the numerical classifier. Keep every measured
+/// run intact and inject a successful refinement decision only into this local report.
+fn assert_stable_impact_withheld(s: &Session, wb: &str, cd: &str, conv: &Value) {
+    let study = fx_engine_fea::load_studies(&s.doc).studies.into_iter().find(|st| st.id == "d").unwrap();
+    let body_materials: Vec<_> = study.bodies.iter().map(|b| (b.label.clone(), b.material.clone().unwrap(), false)).collect();
+    let (mut stable_report, completed) = fx_engine_fea::converge::run_convergence_study(
+        &s.doc.to_json(),
+        &study,
+        fx_engine_fea::default_exchange_tolerance(),
+        Some(wb),
+        Some(cd),
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("cached staggered drop study");
+    assert!(completed.cached);
+    assert_eq!(conv["staleness"]["solve_hash"], completed.staleness.solve_hash);
+    let raw_sf = completed.summary.min_safety_factor.unwrap();
+    stable_report.verdict = fx_fea_types::ConvergenceVerdict::Converged;
+    let impact = stable_report.impact.as_mut().unwrap();
+    impact.time_converged = true;
+    impact.mesh_converged = true;
+    impact.threshold_ambiguous = false;
+    let assessment = fx_engine_fea::safety_assessment(&completed.summary, Some(&stable_report));
+    assert_eq!(assessment.status, fx_fea_types::SafetyStatus::Diagnostic, "numerically stable impact must remain diagnostic: {assessment:?}");
+    assert!(!assessment.reason.trim().is_empty());
+    assert!(
+        assessment.diagnostic_safety_factor.is_some_and(|sf| (sf - raw_sf).abs() < 1e-9),
+        "diagnostic SF must keep raw Fine factor {raw_sf}: {assessment:?}"
+    );
+    assert_eq!(
+        fx_engine_fea::headline_safety_factor(&completed.summary, Some(&stable_report)),
+        fx_engine_fea::HeadlineSafetyFactor::Withheld,
+        "numerically stable impact must still withhold headline SF"
+    );
+    let html_input = fx_engine_fea::report_html::HtmlReportInput {
+        solidcraft_version: fx_engine_fea::SOLIDCRAFT_VERSION,
+        worker_info: None,
+        study: &study,
+        material: &study.material,
+        material_from_cad: false,
+        completed: &completed,
+        body_materials: &body_materials,
+        convergence: Some(&stable_report),
+        screenshot_png: None,
+    };
+    assert!(fx_engine_fea::report_html::safety_factor_withheld(&html_input));
+    let stable_html = fx_engine_fea::report_html::render_html_report(&html_input);
+    assert_no_green_banner(&stable_html, "numerically stable impact HTML");
+    assert!(stable_html.contains("WITHHELD"), "numerically stable impact HTML must still state WITHHELD");
 }
