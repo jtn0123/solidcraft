@@ -699,10 +699,12 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     let u_r_max = sum["max_displacement_m"].as_f64().unwrap();
     let eq_err = sum["equilibrium_error_rel"].as_f64().unwrap();
 
-    // Exact plane-strain Lamé inner radial displacement:
-    // u_r(ri) = ((1+nu)*p*ri / (E*(ro^2 - ri^2))) * ((1-2*nu)*ri^2 + ro^2)
-    let (ri, ro, p, e, nu) = (0.02_f64, 0.04_f64, 10e6_f64, 200e9_f64, 0.3_f64);
-    let expected_ur = ((1.0 + nu) * p * ri / (e * (ro * ro - ri * ri))) * ((1.0 - 2.0 * nu) * ri * ri + ro * ro);
+    // Plane-strain Lamé solution: hoop and radial stresses A ± B/r², axial stress 2νA.
+    let (ri, ro, h, p, e, nu) = (0.02_f64, 0.04_f64, 0.02_f64, 10e6_f64, 200e9_f64, 0.3_f64);
+    let a = p * ri * ri / (ro * ro - ri * ri);
+    let b = a * ro * ro;
+    let ur_over_r = |r_sq: f64| (1.0 + nu) * ((1.0 - 2.0 * nu) * a + b / r_sq) / e;
+    let expected_ur = ri * ur_over_r(ri * ri);
     let ur_err = ((u_r_max - expected_ur) / expected_ur).abs();
 
     eprintln!(
@@ -726,10 +728,58 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     assert!(ur_err < 0.01, "Lame radial displacement error > 1%: {:.3}%", ur_err * 100.0);
     assert!(eq_err < 1e-6, "curved cylinder equilibrium error too high: {eq_err:e}");
 
-    // Exports read the solve the study was last solved with, tolerance included (A3). The
-    // tolerance meshes curved faces, so a coarser one keys another solve of this part.
+    // Project the bore onto each symmetry plane. Work uses the arc area, not the projected area.
+    let force = p * ri * h;
+    let energy = sum["strain_energy_j"].as_f64().unwrap();
+    let exact_energy = 0.5 * force * std::f64::consts::FRAC_PI_2 * expected_ur;
+    eprintln!("Lamé applied={} reaction={} N, U={energy:e}/{exact_energy:e} J", sum["applied_force_n"], sum["reaction_force_n"]);
+    for (axis, expected) in [force, force, 0.0].into_iter().enumerate() {
+        let applied = sum["applied_force_n"][axis].as_f64().unwrap();
+        let reaction = sum["reaction_force_n"][axis].as_f64().unwrap();
+        assert!((applied - expected).abs() < 0.001 * force, "axis {axis}: applied {applied} N, expected {expected} N");
+        assert!((reaction + expected).abs() < 0.001 * force, "axis {axis}: reaction {reaction} N, expected {} N", -expected);
+    }
+    assert!((energy / exact_energy - 1.0).abs() < 0.01, "Lamé energy {energy} J, expected {exact_energy} J");
+
     let default_hash = res["staleness"]["solve_hash"].as_str().unwrap().to_owned();
     let (bin, cache) = (worker_bin.to_string_lossy(), cache_dir.to_string_lossy());
+    let sf = fx_engine_fea::worker::load_cached_surface_field(&default_hash, Some(&cache)).unwrap();
+    let mut max_error = 0.0_f64;
+    for (i, pos) in sf.positions_m.iter().enumerate() {
+        let [x, y, _] = pos.map(f64::from);
+        let [ux, uy, uz] = sf.frames[0].displacements_m[i].map(f64::from);
+        let r_sq = x * x + y * y;
+        let scale = ur_over_r(r_sq);
+        let (dx, dy) = (ux - scale * x, uy - scale * y);
+        let error = ((dx * dx + dy * dy + uz * uz) / r_sq).sqrt() / scale;
+        assert!(error < 0.01, "Lamé displacement vector at {pos:?}: relative error {error}");
+        max_error = max_error.max(error);
+    }
+    eprintln!("Lamé max relative vector error {max_error:e} over {} surface nodes", sf.positions_m.len());
+
+    // Recovered nodal stresses are extrapolated and averaged. Check RMS over unique nodes
+    // of each curved face independently. Scale both principal errors by p since σr(ro) = 0.
+    for (face, r) in [(&inner_face, ri), (&outer_face, ro)] {
+        let nodes: std::collections::BTreeSet<_> =
+            sf.tri_indices.iter().zip(&sf.tri_face).filter(|(_, id)| &sf.face_names[**id as usize] == face).flat_map(|(tri, _)| *tri).collect();
+        assert!(!nodes.is_empty(), "missing Lamé surface {face}");
+        let t = b / (r * r);
+        let q = (1.0 - 2.0 * nu) * a;
+        let vm = (3.0 * t * t + q * q).sqrt();
+        for (name, expected, scale) in [("principal_max", a + t, p), ("principal_min", a - t, p), ("von_mises_avg", vm, vm)] {
+            let field = sf.field(0, name).unwrap();
+            let squared_error = nodes.iter().map(|&i| {
+                let delta = f64::from(field.values[i as usize]) - expected;
+                delta * delta
+            });
+            let rms = (squared_error.sum::<f64>() / nodes.len() as f64).sqrt();
+            eprintln!("Lamé {face} ({} nodes) {name}: expected {expected:e} Pa, RMS error {rms:e} Pa", nodes.len());
+            assert!(rms < 0.05 * scale, "Lamé {face} {name} RMS error {rms} Pa exceeds 5% of {scale} Pa");
+        }
+    }
+
+    // Exports read the solve the study was last solved with, tolerance included (A3). The
+    // tolerance meshes curved faces, so a coarser one keys another solve of this part.
     let coarse = run(&mut s, "sim.solve", json!({"study_id": "lame-quarter", "tolerance_relative": 0.01, "worker_bin": bin, "cache_dir": cache}));
     let coarse_hash = coarse["staleness"]["solve_hash"].as_str().unwrap().to_owned();
     assert_ne!(coarse_hash, default_hash, "a curved part's tolerance keys its solve");
@@ -3207,6 +3257,91 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
 }
 
 #[test]
+fn analytical_fatigue_high_mean_stress_at_finite_design_life() {
+    use fx_fea_types::{FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FIELD_VON_MISES_AVG, FieldLocation};
+
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("finite-fatigue");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "cycle", "name": "High tensile mean", "body": "Bar",
+            "material": {"name": "Synthetic", "young_pa": 200e9, "poisson": 0.0, "yield_pa": 400e6, "density_kg_m3": 7850.0},
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 40000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [37500.0, 0.0, 0.0]}]
+        }),
+    );
+
+    // 37.5 kN on 100 mm² gives 375 MPa, below yield. R = 0.8 cycles from 300 to 375 MPa.
+    // The synthetic Basquin line drops one decade in strength (450 to 45 MPa) over three
+    // decades in cycles, so N = 1000 (450 / S)^3 and S(27000) = 150 MPa.
+    for (model, reference) in [("goodman", 500.0), ("gerber", 500.0), ("soderberg", 400.0)] {
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({"id": "cycle", "fatigue": {
+                "load_ratio": 0.8, "ultimate_pa": 500e6, "endurance_pa": 45e6, "endurance_cycles": 1e6,
+                "design_cycles": 27000.0, "mean_stress": model
+            }}),
+        );
+        let result = run(&mut s, "sim.solve", json!({"study_id": "cycle", "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(result["cached"], false);
+        let f = &result["summary"]["fatigue"];
+        assert_eq!(f["mean_stress"], model);
+        assert_eq!(f["infinite_life"], false);
+        let mean_term = |n: f64| {
+            let x = n * 337.5 / reference;
+            if model == "gerber" { x * x } else { x }
+        };
+        let ratio = 450.0 * (1.0 - mean_term(1.0)) / 37.5;
+        let life = 1000.0 * ratio * ratio * ratio;
+        let damage = 27000.0 / life;
+        // Scale both alternating and mean stresses onto the failure locus at fixed R.
+        // This checks the fatigue factor separately from the static yield margin.
+        let on_locus = |n: f64, strength: f64| n > 0.0 && (n * 37.5 / strength + mean_term(n) - 1.0).abs() < 0.001;
+        let sf = f["min_fatigue_sf"].as_f64().unwrap();
+        let endurance = f["endurance_safety_factor"].as_f64().unwrap();
+        let cycles = f["min_life_cycles"].as_f64().unwrap();
+        let miner = f["max_damage"].as_f64().unwrap();
+        eprintln!(
+            "{model} R=0.8: life={cycles:.3} (exact {life:.3}), damage={miner:.6} (exact {damage:.6}), design SF={sf:.6}, endurance SF={endurance:.6}"
+        );
+        assert!((cycles / life - 1.0).abs() < 0.001 && (miner / damage - 1.0).abs() < 0.001, "{model}: {f}");
+        assert!(on_locus(sf, 150.0) && on_locus(endurance, 45.0), "{model}: {f}");
+        assert_eq!(sf >= 1.0, life >= 27000.0, "{model}: {f}");
+
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cd)).unwrap();
+        let volume = fx_engine_fea::worker::load_cached_volume_field(hash, Some(&cd)).unwrap();
+        let log_life = cad_geom::det::log10(life);
+        for key in [FIELD_VON_MISES_AVG, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF] {
+            let field = surface.field(0, key).unwrap();
+            assert_eq!(field.location, FieldLocation::Node);
+            let bulk = volume.field(key).unwrap();
+            for (kind, values, count) in [("surface", &field.values, surface.positions_m.len()), ("volume", &bulk.values, volume.positions_m.len())] {
+                assert!(count > 0 && values.len() == count, "{model} {kind} {key}");
+                for (i, value) in values.iter().copied().map(f64::from).enumerate() {
+                    let valid = match key {
+                        FIELD_VON_MISES_AVG => (value / 375e6 - 1.0).abs() < 0.001,
+                        FIELD_FATIGUE_LOG_LIFE => (value - log_life).abs() < 0.001,
+                        FIELD_FATIGUE_DAMAGE => (value / damage - 1.0).abs() < 0.001,
+                        _ => on_locus(value, 150.0),
+                    };
+                    assert!(valid, "{model} {kind} node {i} {key} = {value}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+
+#[test]
 fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
     let _worker_lane = acquire_worker_test_lane();
     let worker_bin = locate_fea_worker();
@@ -3793,6 +3928,109 @@ fn phase5d_solidcraft_topology_opt_gate() {
     assert!(html.contains("Topology") && html.contains("<svg"), "topology HTML missing summary or SVG chart");
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn analytical_elastic_rod_impact_compression_and_rebound() {
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("rod-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (young, rho, length, speed, gap) = (200e9_f64, 8000.0, 0.080, 2.0_f64, 16e-6);
+    // The default gravity acts throughout. Include it in the approach and free-tip
+    // travel. Its velocity increment over all 72 µs is below 0.04% of launch speed,
+    // negligible in the constant-speed wave and rebound estimates.
+    let g = 9.80665;
+    let impact = (speed * speed + 2.0 * g * gap).sqrt();
+    let contact = 2.0 * gap / (speed + impact);
+    // With ν = 0 the axial wave is an exact 3D solution. It reaches the free end one
+    // transit after contact, reflects as a release wave and lifts the rod after two.
+    let c = (young / rho).sqrt();
+    let transit = length / c;
+    let compression = contact + transit;
+    let travel = speed * compression + 0.5 * g * compression * compression;
+    let end = 72e-6;
+    let energy = 0.5 * rho * 0.010 * 0.010 * length * speed * speed;
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 80, "corner": [0, 0, 0], "body_name": "Rod"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "rod", "name": "Elastic impact", "body": "Rod",
+            "material": {"name": "Elastic", "young_pa": young, "poisson": 0.0, "density_kg_m3": rho, "yield_pa": 250e6},
+            "mesh": {"target_size_m": 0.0025, "quadratic": false, "max_tets": 20000},
+            "analysis": {
+                "kind": "drop_test", "drop_height_m": 0.0, "velocity_mode": "replace_drop_height", "initial_velocity_m_s": [0.0, 0.0, -speed],
+                "floor_normal": [0.0, 0.0, 1.0], "floor_offset_m": gap, "floor_friction": 0.0,
+                "duration_s": end, "frames": 49, "dt_scale": 0.5, "nonlinear_geometry": false
+            }
+        }),
+    );
+    let result = run(&mut s, "sim.solve", json!({"study_id": "rod", "worker_bin": locate_fea_worker(), "cache_dir": cache}));
+    let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+    let (summary, surface) = fx_engine_fea::worker::load_cached_result(hash, Some(&cache.to_string_lossy())).unwrap();
+    let surface = surface.unwrap();
+    let drop = summary.drop_test.unwrap();
+    let history = &drop.history;
+    assert!(drop.floor_contact_detected);
+    assert!((drop.observed_impact_speed_m_s.unwrap() / impact - 1.0).abs() < 0.01);
+    assert_safety_assessment(&result, "diagnostic", Some(summary.min_safety_factor.unwrap()), "elastic impact");
+
+    // The peak-stress frame can land between output times. Read actual times through
+    // the stored sample indices, and avoid integrating the sparsely sampled forces.
+    let mut times = Vec::new();
+    for frame in &surface.frames {
+        let time = history[frame.sample_index.unwrap() as usize].time_s;
+        assert_eq!(frame.value, Some(time));
+        times.push(time);
+    }
+    assert!(times.windows(2).all(|pair| pair[1] > pair[0]));
+    assert!(times[0].abs() < 1e-12 && (times.last().unwrap() - end).abs() < 1e-12);
+    let nearest = |t: f64| {
+        let i = (0..times.len()).min_by(|&a, &b| (times[a] - t).abs().total_cmp(&(times[b] - t).abs())).unwrap();
+        assert!((times[i] - t).abs() < 0.1 * transit);
+        i
+    };
+    let compressed = nearest(compression);
+    let stress = surface.field(compressed, fx_fea_types::FIELD_VON_MISES_AVG).unwrap();
+    let mut top = Vec::new();
+    let (mut sum, mut count) = (0.0, 0);
+    for (i, p) in surface.positions_m.iter().enumerate() {
+        let z = f64::from(p[2]);
+        if (z - length).abs() < 1e-7 {
+            top.push(i);
+        }
+        if (0.25 * length..=0.75 * length).contains(&z) {
+            sum += f64::from(stress.values[i]);
+            count += 1;
+        }
+    }
+    assert!(!top.is_empty() && count > 0);
+    let mean_vm = sum / f64::from(count);
+    let tip = |k: usize| top.iter().map(|&i| f64::from(surface.frames[k].displacements_m[i][2])).sum::<f64>() / top.len() as f64;
+    let (a, b) = (nearest(end - transit), times.len() - 1);
+    let rebound = (tip(b) - tip(a)) / (times[b] - times[a]);
+    let stored = history.iter().max_by(|a, b| a.internal_energy_j.total_cmp(&b.internal_energy_j)).unwrap();
+    let recovered = history.last().unwrap().kinetic_energy_j / energy;
+    eprintln!(
+        "Rod impact: peak strain energy at {:.3} µs, stored {:.4}, recovered {recovered:.4}, balance {:.4}, \
+         midspan {:.3} MPa, tip {:.3} µm, rebound {rebound:.4} m/s",
+        stored.time_s * 1e6,
+        stored.internal_energy_j / energy,
+        drop.energy_balance_rel,
+        mean_vm * 1e-6,
+        tip(compressed) * 1e6
+    );
+    // Bulk viscosity and the discrete wave front spread the ideal energy transfer.
+    // Only the central half is compared to the stress plateau, away from both ends.
+    assert!((history[0].kinetic_energy_j / energy - 1.0).abs() < 1e-6);
+    assert!((0.0..0.05).contains(&drop.energy_balance_rel));
+    assert!((stored.time_s - compression).abs() < 0.2 * transit);
+    assert!((0.75..=1.05).contains(&(stored.internal_energy_j / energy)) && (0.75..=1.05).contains(&recovered));
+    assert!((mean_vm / (rho * c * impact) - 1.0).abs() < 0.05);
+    assert!((tip(compressed) + travel).abs() < 0.2 * impact * transit);
+    assert!((rebound / impact - 1.0).abs() < 0.15);
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 #[test]

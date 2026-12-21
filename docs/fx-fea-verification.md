@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [analytical tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids, run `sim.solve` with the real worker and compare summaries and fields with independent formulas. A pass covers the listed outputs for idealized rectangular solids. The slender beam reference neglects shear deformation, the bar guides suppress bending and torsion, and heat flow is one-dimensional. These checks give no accuracy bound for peak stress, complex supports, contact, plasticity, fatigue, buckling, impact or flow. Physical validation and design approval remain separate.
+The [analytical tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids, run `sim.solve` with the real worker and compare summaries and fields with independent formulas. A pass covers only the listed geometries, loads and outputs. The slender beam reference neglects shear deformation, the bar guides suppress bending and torsion, and heat flow is one-dimensional. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact. Physical validation and design approval remain separate.
 
 ## Reproduce the checks
 
@@ -18,15 +18,16 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
   (cd "$worker" && cargo build --locked --offline --release --bin fea-worker --target-dir target)
   export FX_FEA_WORKER_BIN="$worker/target/release/fea-worker" RUST_MIN_STACK=8388608
   "$FX_FEA_WORKER_BIN" version --json
-  cargo test --locked --offline -p fx-engine-fea --test end_to_end -- analytical_ --nocapture --test-threads=1
+  cargo test --locked --offline -p fx-engine-fea --test end_to_end -- \
+    analytical_ cad_to_worker_curved_quarter_cylinder_lame_gate --nocapture --test-threads=1
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **four tests passed, zero failed, zero ignored**.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **seven tests passed, zero failed, zero ignored**. The second filter includes the quarter cylinder.
 
 ## Acceptance matrix
 
-Use SI units. Compare signed values before taking absolute errors. Percentages use the reference magnitude unless specified. Every case must pass independently. Quadratic meshes target 4 mm except for the 2 mm transient mesh.
+Use SI units. Compare signed values before taking absolute errors. Percentages use the reference magnitude unless specified. Every case must pass independently. The four cases in this table use quadratic meshes with a 4 mm target except for the 2 mm transient mesh. The three further cases specify their own meshes below.
 
 | Case | Setup and independent reference | Acceptance limits |
 |---|---|---|
@@ -58,6 +59,34 @@ T(x,t) − 21 = 80 Σ [2 sin(λx) exp(−αλ²t) / (λL)].
 ```
 
 Let Tₙ be the reported maximum at 64 s after n steps. Each Tₙ must exceed the exact insulated-end temperature. Require (T₆₄ − T₁₂₈)/(T₁₂₈ − T₂₅₆) between 1.8 and 2.2 inclusive. The ratio approaches 2 for first-order time convergence. This check leaves spatial convergence and the initial cooling transient unverified.
+
+## Pressure, fatigue and impact
+
+### Pressurised quarter cylinder
+
+Use plane strain in a quarter annulus with radii a = 20 mm and b = 40 mm, height H = 20 mm, internal pressure p = 10 MPa, E = 200 GPa and ν = 0.3. For the 6 mm quadratic mesh, the pressure resultant is (4000, 4000, 0) N and the reaction is its negative. Check each component within 0.1% of p·a·H.
+
+Lamé’s solution gives A = pa²/(b² − a²), B = Ab² and radial travel u(r) = (1 + ν)[(1 − 2ν)Ar + B/r]/E. At every surface node require the displacement vector to agree with u(r)(x/r, y/r, 0) within 1% of u(r). Check maximum travel against u(a) and strain energy against p(πaH/2)u(a)/2, both within 1%. The energy uses the curved bore area.
+
+Check unique nodes on the bore and outer face separately. Compare maximum and minimum principal stresses with A + B/r² and A − B/r². Limit each root mean square error to 5% of p because the outside radial stress vanishes. For averaged von Mises stress, require root mean square error below 5% of √[3(B/r²)² + ((1 − 2ν)A)²].
+
+### Fatigue at a fixed load ratio
+
+Clamp a 100 × 10 × 10 mm bar with E = 200 GPa and ν = 0. Use a 6 mm quadratic mesh. The 37.5 kN axial pull gives 375 MPa. At R = 0.8 the amplitude is 37.5 MPa and the mean is 337.5 MPa. The synthetic S–N curve S(N) = 450(N/1000)^(−1/3) MPa gives 150 MPa at 27,000 cycles and 45 MPa at the 10⁶-cycle endurance knee.
+
+With stresses in MPa, set g(m) to m/500 for Goodman, (m/500)² for Gerber or m/400 for Soderberg. The equivalent amplitude q = 37.5/[1 − g(337.5)] gives life N = 1000(450/q)³ and damage 27,000/N. All lives are finite. Goodman and Gerber predict survival to the design life. Soderberg predicts earlier failure.
+
+Require summary life and damage within 0.1%. For each positive factor n, scale the entire cycle and require |n·37.5/S + g(n·337.5) − 1| < 0.001. Use S = 150 for the design factor and 45 for the endurance factor. At every surface and volume node, repeat the design factor check and require stress and damage within 0.1% and log₁₀ life within 0.001. Fatigue factors leave static yielding to a separate assessment.
+
+### Elastic rod striking a rigid floor
+
+Launch a 10 × 10 × 80 mm rod vertically downward at v₀ = 2 m/s across a gap h = 16 µm above a frictionless floor. Use 2.5 mm linear tetrahedra, E = 200 GPa, ν = 0 and ρ = 8000 kg/m³. Omit the gravity load to use the default downward g = 9.80665 m/s² throughout. The worker rejects an explicit zero gravity vector.
+
+Require contact and observed incoming speed within 1% of v = √(v₀² + 2gh) ≈ 2.000078 m/s. Contact starts at t₀ = 2h/(v₀ + v) ≈ 8 µs. Wave speed c = √(E/ρ) = 5000 m/s gives transit time τ = L/c = 16 µs. The wave reaches the free end at T = t₀ + τ ≈ 24 µs and the reflected wave releases the rod around 40 µs.
+
+Check initial kinetic energy against 0.128 J within 10⁻⁶ relative. Peak internal energy must occur within 3.2 µs of T. Both this peak and the kinetic energy at 72 µs must lie between 75% and 105% of the initial reference energy. Require relative energy imbalance below 5%.
+
+Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by sample index and require increasing times from 0 to 72 µs. Use the nearest frames to T and 56 µs, each within 1.6 µs. At T check mean free-end displacement against −v₀T − gT²/2 ≈ −48.003 µm within 0.2vτ. Check mean surface von Mises stress over the central half against ρcv ≈ 80.003 MPa within 5%. From the later frame to the last, require mean free-end velocity within 15% of +v. The wave and rebound estimates neglect further gravitational acceleration, which changes speed by less than 0.04% of v₀ over 72 µs. Sparse frames and spatial averages can miss local peaks. The impact safety factor must stay diagnostic.
 
 ## Preregister a future blinded bending experiment
 

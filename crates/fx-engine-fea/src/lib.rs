@@ -1290,7 +1290,29 @@ fn validate_topology(
     Ok(())
 }
 
+/// Match the worker's active mechanical loads. A drop with no gravity load uses the
+/// worker's default gravity toward the floor, so an explicit zero cannot turn it off.
+fn zero_gravity_error(study: &FeaStudy) -> Option<(&str, String)> {
+    if !study.analysis.uses_structural() || study.analysis.is_modal() || study.analysis.is_random_vibration() {
+        return None;
+    }
+    study.loads.iter().find_map(|load| match load {
+        WireLoad::Gravity { name, acceleration_m_s2 } if !non_zero(acceleration_m_s2) => {
+            Some((name.as_str(), format!("gravity load `{name}` needs at least one non-zero acceleration component to define its direction")))
+        }
+        _ => None,
+    })
+}
+
 fn validate_study(cmd: &str, study: &FeaStudy) -> Result<()> {
+    validate_study_fields(cmd, study)?;
+    if let Some((_, message)) = zero_gravity_error(study) {
+        return Err(bad(cmd, message));
+    }
+    Ok(())
+}
+
+fn validate_study_fields(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_non_empty_text(cmd, "id", &study.id)?;
     validate_non_empty_text(cmd, "name", &study.name)?;
     validate_non_empty_text(cmd, "body", &study.body)?;
@@ -1764,6 +1786,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         updated.constraints = constraints;
     }
     let loads_changed = params.loads.is_some();
+    let analysis_changed = params.analysis.is_some();
     if let Some(loads) = params.loads {
         updated.loads = loads;
     }
@@ -1796,7 +1819,13 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     // An edited study stores how its drop velocity runs (none given, here or in a study saved
     // before the setting existed: the older rule, reported).
     param_warnings.extend(updated.analysis.resolve_drop_velocity_mode(&updated.id));
-    validate_study(UPDATE_CMD, &updated)?;
+    // Older studies could store a zero gravity vector. Allow unrelated edits while
+    // requiring a valid vector whenever a command sets loads or activates gravity.
+    if loads_changed || analysis_changed {
+        validate_study(UPDATE_CMD, &updated)?;
+    } else {
+        validate_study_fields(UPDATE_CMD, &updated)?;
+    }
 
     if let Some(slot) = data.studies.get_mut(idx) {
         *slot = updated.clone();
@@ -2583,6 +2612,9 @@ pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hin
 /// but no heat sink (an insulated part heating up is a valid transient); a harmonic study needs a
 /// density and at least one mechanical load; a static study keeps the worker's own checks.
 pub fn check_analysis_ready(study: &FeaStudy, material: &WireMaterial) -> std::result::Result<(), SolveFailure> {
+    if let Some((name, message)) = zero_gravity_error(study) {
+        return Err(invalid_input(message, Some(name), "Set the gravity acceleration vector in m/s²"));
+    }
     if study.analysis.is_nonlinear()
         && let Err(msg) = validate_preload_load_names(study)
     {
@@ -5615,6 +5647,72 @@ mod tests {
         // Switching back to static keeps working.
         s.execute("sim.study.update", &json!({"id": "topo", "analysis": {"kind": "static"}})).unwrap();
         assert!(studies(&s)[0].analysis.is_static());
+    }
+
+    #[test]
+    fn active_zero_gravity_is_refused_on_create_update_and_activation() {
+        let mut s = bar_session();
+        let zero = json!({"kind": "gravity", "name": "ZeroGravity", "acceleration_m_s2": [0.0, -0.0, 0.0]});
+        let valid = json!({"kind": "gravity", "name": "Sideways", "acceleration_m_s2": [2.0, 0.0, 0.0]});
+        let impact = json!({"kind": "drop_test"});
+        let mut params = json!({"id": "g", "name": "Gravity", "body": "Bar", "analysis": impact, "loads": [valid, zero]});
+        let err = s.execute(CREATE_CMD, &params).unwrap_err().to_string();
+        assert!(err.contains("ZeroGravity") && err.contains("non-zero"), "{err}");
+        assert!(studies(&s).is_empty());
+
+        params["loads"] = json!([]);
+        s.execute(CREATE_CMD, &params).unwrap();
+        assert!(studies(&s)[0].loads.is_empty(), "no override leaves default drop gravity to the worker");
+        s.execute(UPDATE_CMD, &json!({"id": "g", "loads": [valid]})).unwrap();
+        let before = studies(&s);
+        let err = s.execute(UPDATE_CMD, &json!({"id": "g", "loads": [zero]})).unwrap_err().to_string();
+        assert!(err.contains("ZeroGravity"), "{err}");
+        assert_eq!(studies(&s), before);
+
+        // These analyses ignore gravity. Switching to a mechanical load case activates it.
+        for analysis in [
+            json!({"kind": "thermal"}),
+            json!({"kind": "transient_thermal", "end_time_s": 10.0, "dt_s": 1.0}),
+            json!({"kind": "cfd_flow"}),
+            json!({"kind": "random_vibration", "psd_table": [[20.0, 0.01], [2000.0, 0.01]]}),
+            json!({"kind": "modal"}),
+        ] {
+            s.execute(UPDATE_CMD, &json!({"id": "g", "analysis": analysis, "loads": [zero]})).unwrap();
+        }
+        let inactive = studies(&s);
+        for analysis in
+            [impact, json!({"kind": "static"}), json!({"kind": "thermal_stress"}), json!({"kind": "harmonic", "start_hz": 1.0, "stop_hz": 10.0})]
+        {
+            let err = s.execute(UPDATE_CMD, &json!({"id": "g", "analysis": analysis})).unwrap_err().to_string();
+            assert!(err.contains("ZeroGravity"), "{analysis}: {err}");
+            assert_eq!(studies(&s), inactive);
+        }
+        s.execute(UPDATE_CMD, &json!({"id": "g", "analysis": {"kind": "static"}, "loads": [valid]})).unwrap();
+    }
+
+    #[test]
+    fn legacy_zero_gravity_stays_editable_and_fails_before_worker_launch() {
+        let mut s = bar_session();
+        s.execute(CREATE_CMD, &json!({"id": "g", "name": "Gravity", "body": "Bar", "analysis": {"kind": "drop_test"}})).unwrap();
+        let (mut data, _) = read_workspace_data(LIST_CMD, &s).unwrap();
+        data.studies[0].loads.push(WireLoad::Gravity { name: "OldLoad".into(), acceleration_m_s2: [0.0; 3] });
+        write_workspace_data(UPDATE_CMD, &mut s, &data).unwrap();
+
+        s.execute(UPDATE_CMD, &json!({"id": "g", "name": "Legacy"})).unwrap();
+        let listed = s.execute(LIST_CMD, &json!({})).unwrap();
+        assert_eq!(listed["studies"][0]["loads"][0]["name"], "OldLoad");
+        let err = s.execute(SOLVE_CMD, &json!({"study_id": "g", "worker_bin": NO_WORKER})).unwrap_err().to_string();
+        assert!(err.contains("OldLoad") && err.contains("non-zero"), "{err}");
+        let st = &data.studies[0];
+        let fail = check_analysis_ready(st, &st.material).unwrap_err();
+        let detail = fail.wire_error.unwrap();
+        assert_eq!(detail.code, WireErrorCode::InvalidInput);
+        assert_eq!(detail.owner.as_deref(), Some("OldLoad"));
+
+        s.execute(UPDATE_CMD, &json!({"id": "g", "loads": []})).unwrap();
+        assert!(studies(&s)[0].loads.is_empty());
+        s.execute(DELETE_CMD, &json!({"id": "g"})).unwrap();
+        assert!(studies(&s).is_empty());
     }
 
     #[test]
