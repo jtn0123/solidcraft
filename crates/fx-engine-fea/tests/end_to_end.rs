@@ -717,6 +717,126 @@ fn analytical_princeton_beam_bending_and_measurement_diagnostics() {
     let _ = std::fs::remove_dir_all(cache);
 }
 
+// Full-vector surface MAC for a bending shape w(x). Include the axial motion
+// −r w′ from section rotation and all three FE components in the norm.
+fn bending_mac(positions: &[[f32; 3]], displacements: &[[f32; 3]], depth: f64, axis: usize, shape: impl Fn(f64) -> (f64, f64)) -> f64 {
+    assert_eq!(positions.len(), displacements.len());
+    let (mut dot, mut reference, mut norm) = (0.0, 0.0, 0.0);
+    for (p, u) in positions.iter().zip(displacements) {
+        let (w, slope) = shape(f64::from(p[0]));
+        let axial = -(f64::from(p[axis]) - 0.5 * depth) * slope;
+        let v = u.map(f64::from);
+        dot += axial * v[0] + w * v[axis];
+        reference += axial * axial + w * w;
+        norm += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    }
+    let mac = dot * dot / (reference * norm);
+    assert!(mac.is_finite());
+    mac
+}
+
+#[test]
+fn experimental_princeton_unloaded_bending_modes() {
+    use cad_geom::det::{cos, cosh, sin, sinh};
+    // Same nominal section, handbook E and ideal clamp as the static test.
+    // Kaiser 7075 density is nominal. Neither test identifies fixture stiffness.
+    const E: f64 = 10.4e6 * 4.448_221_615_260_5 / (0.0254 * 0.0254);
+    const RHO: f64 = 2800.0;
+    let [length, width, thickness] = [20.0, 0.5, 0.125].map(|inch| inch * 0.0254);
+    let mass = RHO * length * width * thickness;
+
+    // First clamped-free root of cos(β) cosh(β) = −1. For a rectangle I/A = depth²/12.
+    let beta = 1.875_104_068_711_961;
+    let k = beta / length;
+    let coefficient = (cosh(beta) + cos(beta)) / (sinh(beta) + sin(beta));
+    let shape = |x: f64| {
+        let t = k * x;
+        let w = cosh(t) - cos(t) - coefficient * (sinh(t) - sin(t));
+        let slope = k * (sinh(t) + sin(t) - coefficient * (cosh(t) - cos(t)));
+        (w, slope)
+    };
+    let frequency = |depth: f64| k * k / std::f64::consts::TAU * (E * depth * depth / (12.0 * RHO)).sqrt();
+    let theory = [frequency(thickness), frequency(width), width / thickness];
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("princeton-modal");
+    let mut previous: Option<([f64; 3], u64)> = None;
+    for h in [0.005, 0.0035] {
+        let mut s = strict_session();
+        run(&mut s, "solid.box", json!({"length": 508, "width": 12.7, "height": 3.175, "corner": [0,0,0], "body_name": "Beam"}));
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "princeton-modal", "name": "Princeton unloaded", "body": "Beam", "analysis": {"kind": "modal", "modes": 4},
+                "material": {"name": "7075-T651", "young_pa": E, "poisson": 0.33, "density_kg_m3": RHO},
+                "mesh": {"target_size_m": h, "quadratic": true, "max_tets": 60000},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}], "loads": []
+            }),
+        );
+        let result = run(&mut s, "sim.solve", json!({"study_id": "princeton-modal", "worker_bin": worker, "cache_dir": cache, "max_threads": 1}));
+        assert_eq!(result["cached"], false);
+        let summary = &result["summary"];
+        let count = summary["element_count"].as_u64().unwrap();
+        assert!(count > previous.map_or(0, |(_, n)| n));
+        let modal: fx_fea_types::WireModalSummary = serde_json::from_value(summary["modal"].clone()).unwrap();
+        assert_eq!(modal.rigid_body_mode_count, 0);
+        assert_eq!(modal.modes.len(), 4);
+        assert!((modal.total_mass_kg / mass - 1.0).abs() < 0.001);
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+        assert_eq!(surface.frames.len(), modal.modes.len());
+        eprintln!("Princeton unloaded h={h} m, {count} Tet10, mass {} kg, warnings={}", modal.total_mass_kg, summary["warnings"]);
+
+        // Pick both modes by shape alone, before inspecting any frequencies.
+        let [flat, edge] = [(2, thickness), (1, width)].map(|(axis, depth)| {
+            let mut matched = None;
+            for (i, frame) in surface.frames.iter().enumerate() {
+                let mac = bending_mac(&surface.positions_m, &frame.displacements_m, depth, axis, shape);
+                if mac >= 0.98 {
+                    assert!(matched.replace(i).is_none(), "ambiguous cantilever bending axis {axis}");
+                    eprintln!("Princeton axis {axis}, mode {}, MAC {mac:.7}", modal.modes[i].mode_number);
+                }
+            }
+            matched.unwrap_or_else(|| panic!("missing cantilever bending axis {axis}"))
+        });
+        assert_ne!(flat, edge);
+        for (i, mode) in modal.modes.iter().enumerate() {
+            assert!(!mode.is_rigid_body && mode.frequency_hz.is_finite() && mode.frequency_hz > 0.0);
+            let frame = &surface.frames[i];
+            assert_eq!(frame.sample_index, Some(i as u32));
+            assert!(rel_diff(frame.value.unwrap(), mode.frequency_hz) < 16.0 * f64::EPSILON);
+        }
+        let flat_hz = modal.modes[flat].frequency_hz;
+        let edge_hz = modal.modes[edge].frequency_hz;
+        let predictions = [flat_hz, edge_hz, edge_hz / flat_hz];
+        eprintln!("Princeton [flat Hz, edge Hz, edge/flat] {predictions:.7?}, theory {theory:.7?}");
+        for (i, target) in theory.into_iter().enumerate() {
+            assert!((predictions[i] / target - 1.0).abs() < 0.01, "quantity {i} differs from beam theory");
+            if let Some((coarse, _)) = previous {
+                assert!((predictions[i] - coarse[i]).abs() < 0.005 * target, "quantity {i} shifted under refinement");
+            }
+        }
+        previous = Some((predictions, count));
+
+        // NASA-CR-137968 Table I, p. 45, Test 51. Zero load and pitch.
+        // Only run 105 records both frequencies. Their ratio cancels the common √(E/ρ).
+        // This unblinded comparison does not resolve the static displacement discrepancies.
+        for (reading, prediction, measured) in [
+            ("105 flapwise Hz", flat_hz, 10.154),
+            ("106 flapwise Hz", flat_hz, 10.152),
+            ("107 flapwise Hz", flat_hz, 10.143),
+            ("105 chordwise Hz", edge_hz, 41.143),
+            ("105 chordwise/flapwise", edge_hz / flat_hz, 41.143 / 10.154),
+        ] {
+            let error = prediction / measured - 1.0;
+            eprintln!("Princeton run {reading}, predicted {prediction:.6}, measured {measured:.6}, error {:+.3}%", 100.0 * error);
+            assert!(error.abs() <= 0.03, "Princeton run {reading} exceeds 3% error");
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 #[test]
 fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     let _worker_lane = acquire_worker_test_lane();
@@ -1814,25 +1934,15 @@ fn free_bar_mac(positions: &[[f32; 3]], displacements: &[[f32; 3]], dimensions_m
     use cad_geom::det::{cos, cosh, sin, sinh};
     let a = [2.365020372431352, 3.926602312047919, 5.497803919000836][order - 1];
     let k = 2.0 * a / dimensions_m[0];
-    assert_eq!(positions.len(), displacements.len());
-    let (mut dot, mut reference, mut norm) = (0.0, 0.0, 0.0);
-    for (p, u) in positions.iter().zip(displacements) {
-        let t = k * f64::from(p[0]) - a;
-        let r = f64::from(p[axis]) - 0.5 * dimensions_m[axis];
+    bending_mac(positions, displacements, dimensions_m[axis], axis, |x| {
+        let t = k * x - a;
         let (w, derivative) = if order == 2 {
             (sinh(t) / sinh(a) + sin(t) / sin(a), cosh(t) / sinh(a) + cos(t) / sin(a))
         } else {
             (cosh(t) / cosh(a) + cos(t) / cos(a), sinh(t) / cosh(a) - sin(t) / cos(a))
         };
-        let axial = -r * k * derivative;
-        let v = u.map(f64::from);
-        dot += axial * v[0] + w * v[axis];
-        reference += axial * axial + w * w;
-        norm += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    }
-    let mac = dot * dot / (reference * norm);
-    assert!(mac.is_finite());
-    mac
+        (w, k * derivative)
+    })
 }
 
 struct FreeBar {
@@ -2470,6 +2580,160 @@ fn analytical_bonded_rods_transfer_uniform_tension_and_compression() {
                 eprintln!("{case}: interface nodes {counts:?}, peak vector error / tip={peak_err:e}, U={energy:e} J, eq={eq:e}");
             }
         }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+// A finite solid support transmits both shear and bending through a bonded interface.
+// Compare the soft support with an equal-E control on the same two mesh levels.
+#[test]
+fn analytical_flexure_support_transfers_translation_and_rotation() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("flexure-support");
+    let (a, b, h, force, beam_e) = (0.04_f64, 0.16, 0.006, -10.0, 200e9);
+    let inertia = 0.010 * h * h * h / 12.0;
+    let length = a + b;
+    let body = |name: &str, young: f64, size: f64| {
+        json!({
+            "key": {"definition": name, "occurrence_path": []}, "label": name, "use_cad_material": false,
+            "material": {"name": name, "young_pa": young, "poisson": 0.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": size, "quadratic": true, "max_tets": 80000}
+        })
+    };
+
+    let faces = [json!({"body": 0, "face": "F1:+x"}), json!({"body": 1, "face": "F2:-x"})];
+    let solve_support = |support_e: f64, main: usize| {
+        let main_name = ["Flexure", "Beam"][main];
+        // Integrate EI w'' = F(L-x) from the clamp. The free span starts with both w and w'.
+        // For nu=0, rectangular-section shear adds under 0.2% to the support translation.
+        let translation = force * a * a * (3.0 * length - a) / (6.0 * support_e * inertia);
+        let slope = force * a * (2.0 * length - a) / (2.0 * support_e * inertia);
+        let tip = translation + b * slope + force * b * b * b / (3.0 * beam_e * inertia);
+        let energy = 0.5 * force * tip;
+        let mut previous_counts = [0; 2];
+        let mut previous: Option<[f64; 6]> = None;
+        let tips = [(0.004, 0.005), (0.0025, 0.0035)].map(|(support_size, beam_size)| {
+            let case = format!("support E={support_e} Pa, mesh {support_size}/{beam_size} m, main={main_name}");
+            let mut s = strict_session();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 6, "corner": [0, 0, 0], "body_name": "Flexure"}));
+            run(&mut s, "solid.box", json!({"length": 160, "width": 10, "height": 6, "corner": [40, 0, 0], "body_name": "Beam"}));
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": "support", "name": "Compliant support",
+                    "bodies": [body("Flexure", support_e, support_size), body("Beam", beam_e, beam_size)],
+                    "ties": [{"name": "Bond", "main": [faces[main]], "secondary": [faces[1 - main]]}],
+                    "constraints": [{"name": "Clamp", "kind": "fixed", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+                    "loads": [{"name": "Tip", "kind": "force_on_faces", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0, 0, force]}]
+                }),
+            );
+            let result = run(&mut s, "sim.solve", json!({"study_id": "support", "worker_bin": worker, "cache_dir": cache, "max_threads": 1}));
+            assert_eq!(result["cached"], false);
+            let sum = &result["summary"];
+            let bodies = sum["body_summaries"].as_array().unwrap();
+            for (name, last) in ["Flexure", "Beam"].into_iter().zip(&mut previous_counts) {
+                let count = bodies.iter().find(|row| row["id"] == name).unwrap()["element_count"].as_u64().unwrap();
+                assert!(count > *last, "{case}: {name} elements {last} -> {count}");
+                *last = count;
+            }
+            for (axis, load) in [0.0, 0.0, force].into_iter().enumerate() {
+                let applied = sum["applied_force_n"][axis].as_f64().unwrap();
+                let reaction = sum["reaction_force_n"][axis].as_f64().unwrap();
+                assert!((applied - load).abs() < 1e-5 && (reaction + load).abs() < 1e-5, "{case} axis {axis}: F={applied}, R={reaction}");
+            }
+            let force_err = sum["equilibrium_force_residual_n"].as_f64().unwrap() / force.abs();
+            let moment_err = sum["moment_equilibrium_residual_n_m"].as_f64().unwrap() / (force.abs() * length);
+            assert!((0.0..1e-6).contains(&force_err) && (0.0..1e-6).contains(&moment_err), "{case}: F err={force_err}, M err={moment_err}");
+
+            let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+            let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+            // Away from the clamp, bond and load, outer-fiber VM reduces to |M|h/(2I).
+            // The separate jump diagnostic includes the bond, where this model does not apply.
+            let vm = surface.field(0, fx_fea_types::FIELD_VON_MISES_AVG).unwrap();
+            assert_eq!(vm.location, fx_fea_types::FieldLocation::Node);
+            assert_eq!(vm.values.len(), surface.positions_m.len());
+            let jump = &sum["stress_jump"];
+            eprintln!("{case}: peak stress jump {:.3}% at {} m", 100.0 * jump["max_jump_rel"].as_f64().unwrap(), jump["max_jump_pos_m"]);
+            let tol = 1e-8;
+            for (part, start, end) in [("Flexure", 0.015, 0.025), ("Beam", 0.065, 0.160)] {
+                let mut worst = 0.0_f64;
+                let counts = [0.0, h].map(|face_z| {
+                    let mut count = 0;
+                    for (p, &value) in surface.positions_m.iter().zip(&vm.values) {
+                        let [x, _, z] = p.map(f64::from);
+                        if (start - tol..=end + tol).contains(&x) && (z - face_z).abs() < tol {
+                            let expected = force.abs() * (length - x) * h / (2.0 * inertia);
+                            let error = (f64::from(value) / expected - 1.0).abs();
+                            assert!(error < 0.05, "{case} {part} VM at {p:?}: {value} Pa, expected {expected}");
+                            worst = worst.max(error);
+                            count += 1;
+                        }
+                    }
+                    assert!(count > 0, "{case}: no {part} stress samples at z={face_z}");
+                    count
+                });
+                eprintln!("{case}: {part} bottom/top samples={counts:?}, worst VM error {:.3}%", 100.0 * worst);
+            }
+
+            // Sample the same four corners on each face so mesh grading cannot bias the average.
+            let section = |face: &str, x: f64| {
+                let nodes = surface_face_nodes(&surface, face);
+                let [bottom, top] = [0.0, h].map(|z| {
+                    let [left, right] = [0.0, 0.010].map(|y| {
+                        let &i = nodes
+                            .iter()
+                            .find(|&&i| {
+                                let [px, py, pz] = surface.positions_m[i as usize].map(f64::from);
+                                (px - x).abs() < 1e-7 && (py - y).abs() < 1e-7 && (pz - z).abs() < 1e-7
+                            })
+                            .unwrap_or_else(|| panic!("{case}: missing corner {x},{y},{z} on {face}"));
+                        surface.frames[0].displacements_m[i as usize].map(f64::from)
+                    });
+                    [(left[0] + right[0]) / 2.0, (left[2] + right[2]) / 2.0]
+                });
+                ((bottom[1] + top[1]) / 2.0, (bottom[0] - top[0]) / h, nodes.len())
+            };
+            let (wa, sa, support_nodes) = section("Flexure::F1:+x", a);
+            let (wb, sb, beam_nodes) = section("Beam::F2:-x", a);
+            assert_ne!(support_nodes, beam_nodes, "{case}: expected nonmatching bond meshes");
+            let (wt, _, _) = section("Beam::F2:+x", length);
+            let u = sum["strain_energy_j"].as_f64().unwrap();
+            eprintln!("{case}: joint w={wa:e},{wb:e}/{translation:e} m, slope={sa:e},{sb:e}/{slope:e}, tip={wt:e}/{tip:e} m, U={u:e}/{energy:e} J");
+            assert!((wa - wb).abs() < 0.005 * translation.abs() && (sa - sb).abs() < 0.005 * slope.abs(), "{case}: bond discontinuity");
+            let values = [wa, wb, sa, sb, wt, u];
+            let checks = [
+                ("support w", translation, 0.02),
+                ("beam root w", translation, 0.02),
+                ("support slope", slope, 0.02),
+                ("beam root slope", slope, 0.02),
+                ("tip", tip, 0.01),
+                ("energy", energy, 0.01),
+            ];
+            for (index, (name, expected, bound)) in checks.into_iter().enumerate() {
+                let value = values[index];
+                assert!((value / expected - 1.0).abs() < bound, "{case}: {name} {value}, expected {expected}");
+                if let Some(coarse) = previous {
+                    assert!((value - coarse[index]).abs() < 0.005 * expected.abs(), "{case}: {name} changed from {} to {value}", coarse[index]);
+                }
+            }
+            previous = Some(values);
+            wt
+        });
+        (tip, tips)
+    };
+    let [(control_tip, control), (soft_tip, compliant)] = [beam_e, 50e9].map(|support_e| {
+        let (tip, forward) = solve_support(support_e, 0);
+        let (_, reverse) = solve_support(support_e, 1);
+        for (a, b) in forward.into_iter().zip(reverse) {
+            assert!((a - b).abs() < 0.005 * tip.abs(), "support E={support_e}: reversing bond shifted tip from {a} to {b}");
+        }
+        (tip, [forward, reverse])
+    });
+    let extra = soft_tip - control_tip;
+    for (soft, stiff) in compliant.into_iter().flatten().zip(control.into_iter().flatten()) {
+        assert!(((soft - stiff) / extra - 1.0).abs() < 0.01, "extra tip travel {} m, expected {extra}", soft - stiff);
     }
     let _ = std::fs::remove_dir_all(cache);
 }

@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Nine tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks. Two compare modal frequencies with measurements on three steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Ten tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks. Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **twelve tests passed, zero failed, zero ignored**. The three filters select eight `analytical_` tests, the quarter cylinder and three `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **fourteen tests passed, zero failed, zero ignored**. The three filters select nine `analytical_` tests, the quarter cylinder and four `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -58,6 +58,27 @@ Check every surface node on both bodies, including both sides of the tie. Requir
 **Scarf joint.** Require x − y = 45 mm within 10⁻⁷ m at every interface node. Sum triangle areas separately on each face in coordinates ((x + y)/√2, z). Each must agree with 100√2 mm² within 10⁻⁵ relative.
 
 Only the tie transfers force between the two halves. Express the force on the left half two ways, from the negative clamp reaction and from the applied tip load. Project each onto the normal (1, −1, 0)/√2 and tangent (1, 1, 0)/√2 and divide by the corresponding face area. Both mean tractions must equal σ/2 (±5 MPa) within 10⁻⁴ relative. This infers averages by force balance. It does not measure the local traction distribution.
+
+### Bending on a flexible support
+
+Clamp a flexure of length a = 40 mm at x = 0 and tie its other end to a beam of length b = 160 mm. Both solids have a 10 × 6 mm section and ν = 0. Distribute F = −10 N along z over the free end. Keep the beam modulus E = 200 GPa and change the flexure modulus Eₛ from 200 to 50 GPa.
+
+Use Tet10 targets of 4 and 5 mm on the flexure and beam, then 2.5 and 3.5 mm. For each mesh and modulus, use each side of the tie as the main face in turn, giving eight fresh solves. Require unequal node counts across the tie and more elements in each solid on refinement.
+
+Set L = a + b and I = width × height³/12 with height h = 6 mm along z. Integrating the Euler–Bernoulli curvature F(L − x)/(Eₛ I) from the clamp gives the translation and rotation carried into the beam.
+
+- Joint travel w = Fa²(3L − a)/(6Eₛ I) and slope θ = Fa(2L − a)/(2Eₛ I).
+- Tip travel δ = w + bθ + Fb³/(3EI) and strain energy U = Fδ/2.
+
+Average z displacement at the four corners of each joint face and the tip. On each joint face subtract the mean axial displacement of the top corners from that of the bottom corners and divide by h to estimate θ. Require both sides within 2% of w and θ, and δ, U and the change in δ between materials within 1% of theory. Limit differences across the tie and changes in w, θ, δ and U between meshes to 0.5% of the corresponding theoretical magnitude.
+
+For each mesh and modulus, swapping the main and secondary faces must change tip travel by less than 0.5% of |δ|. Require applied and reaction forces within 10⁻⁵ N per component. Force and moment residuals must be below 10⁻⁶ of |F| and |F|L respectively.
+
+**Bending stress away from the joint.** Sample every surface node at z = 0 or 6 mm in the bands 15 ≤ x ≤ 25 mm on the flexure and 65 ≤ x ≤ 160 mm on the beam. Allow 10⁻⁸ m at the coordinate limits. Require samples on both the top and bottom of each band. At each node the averaged von Mises stress must differ from |F|(L − x)h/(2I) by less than 5% of that value.
+
+**Joint stress diagnostic.** At each surface vertex the worker measures the spread of unaveraged von Mises stresses from adjacent elements. It divides the largest spread by the peak averaged surface von Mises stress. With the 50 GPa flexure, refinement increased this ratio from 24.13% to 52.18% with the flexure as main and reduced it from 14.69% to 12.39% with the beam as main.
+
+On the finer mesh the two runs had identical surface meshes and the largest jumps occurred at the same point on the tie. Swapping the main face changed the jump from 17.48 to 4.15 MPa and tip travel by about 0.034% of |δ|. This diagnostic measures disagreement between elements. It cannot quantify the actual stress error or establish which tie direction is more accurate. Peak stress remains unverified.
 
 ### Mode shapes and reporting
 
@@ -97,7 +118,7 @@ Require summary life and damage within 0.1%. For each positive factor n, scale t
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the twelve tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the fourteen tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -130,6 +151,16 @@ Use 5 and 3.5 mm Tet10 targets and require more elements on refinement. Apply on
 **Experimental limits.** Report prediction minus measurement at every station. Score all three traces on each mesh. Any `MISS` leaves the overall comparison `UNQUALIFIED` even if the regression passes. Use a 3% tip limit. Midspan bow B = u₄/2 − u₂ removes a small root rotation. D = u₁ − u₂ − u₃ + u₄ removes both translation and linear rotation. Applying the reported vertical accuracy of ±0.001 in (p. 4) to each station gives worst-case contributions of 0.0015 in for B and 0.004 in for D. Use 3% of measured B plus 0.0015 in for B and 0.004 in for D. These checks omit other sources of experimental uncertainty.
 
 **The experiment remains unresolved.** At the finer target the edgewise tip was 6.74% low. Both flatwise tip errors were below 0.71%. At +90° the calculated B of 0.29541 in exceeded the measured 0.283 in by 0.01241 in, above the 0.00999 in limit. The absolute errors in D ranged from 0.0055 to 0.0066 in, all above 0.004 in. A rigid shift and rotation alone cannot account for the residuals under the assumed reading errors. A passing regression does not qualify the fixture model or clamp stresses.
+
+### Unloaded bending modes of Princeton beam 2
+
+Use the same nominal section, span, E, ν, fixed root and two mesh targets as in the static test. Remove the tip load and use ρ = 2800 kg/m³, the nominal density at 20 °C from [Kaiser Aluminum, 7075 data sheet, p. 2](https://online.kaiseraluminum.com/depot/PublicProductInformation/Document/1017/Kaiser_Aluminum_7075_Sheet_Coil_and_Plate.pdf#page=2). The specimen density is unknown. Keep all properties fixed for this unblinded comparison.
+
+At 0° pitch, [NASA-CR-137968, Table I, p. 45](https://ntrs.nasa.gov/api/citations/19770003066/downloads/19770003066.pdf#page=54) reports flatwise (flapwise, z) frequencies of 10.154, 10.152 and 10.143 Hz in runs 105–107. Only run 105 also gives the edgewise (chordwise, y) frequency of 41.143 Hz. Compare the ratio using that pair alone.
+
+For the first clamped-free bending mode let β = 1.8751040687, k = β/L and C = (cosh β + cos β)/(sinh β + sin β). Use the Euler–Bernoulli shape w(x) = cosh(kx) − cos(kx) − C[sinh(kx) − sin(kx)] with axial displacement −s dw/dx at signed distance s from the centroid along the bending direction. For section depth d in that direction, f = k²√(Ed²/(12ρ))/(2π). The edgewise to flatwise ratio is 4 in this model. The common factor √(E/ρ) cancels.
+
+Require four elastic modes with four matching surface frames, no rigid modes, mass within 0.1% of ρAL for section area A, and more elements on refinement. Identify the two directions by full surface vectors before comparing frequencies. Require exactly one match per shape at MAC ≥ 0.98 and distinct modes. On both meshes require both frequencies and their ratio within 1% of theory and shifts between meshes below 0.5% of theory. Check each of the four readings and the paired ratio within 3%. Frequency agreement cannot establish fixture stiffness or resolve the static discrepancies.
 
 ## Experimental comparisons of free-free bending
 
