@@ -589,6 +589,134 @@ fn analytical_solid_cantilever_signed_bending_and_energy() {
     let _ = std::fs::remove_dir_all(cache_dir);
 }
 
+// Average the four longitudinal edges to estimate displacement of the elastic axis.
+// The experimental sign convention is positive downwards. Stations need not be nodes.
+fn princeton_stations_in(surface: &fx_fea_types::WireSurfaceField, component: &str) -> [f64; 4] {
+    let u = surface.field(0, component).unwrap();
+    assert_eq!(u.location, fx_fea_types::FieldLocation::Node);
+    assert_eq!(u.values.len(), surface.positions_m.len());
+    let mut stations = [0.0; 4];
+    for y in [0.0, 0.0127] {
+        for z in [0.0, 0.003175] {
+            let mut edge: Vec<_> = surface
+                .positions_m
+                .iter()
+                .zip(&u.values)
+                .filter_map(|(p, &d)| {
+                    let [x, py, pz] = p.map(f64::from);
+                    ((py - y).abs() < 1e-7 && (pz - z).abs() < 1e-7).then_some((x, -f64::from(d) / 0.0254))
+                })
+                .collect();
+            edge.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let &(end, tip) = edge.last().expect("missing longitudinal edge");
+            assert!(edge[0].0.abs() < 1e-7 && edge[0].1.abs() < 1e-9 && (end - 0.508).abs() < 1e-7);
+            stations[3] += tip / 4.0;
+            for (x, station) in [0.127, 0.254, 0.381].into_iter().zip(&mut stations) {
+                let i = edge.partition_point(|&(s, _)| s < x);
+                let (a, ua) = edge[i - 1];
+                let (b, ub) = edge[i];
+                assert!(b > a && b - a <= 0.005, "missing samples across {x} m");
+                *station += (ua + (ub - ua) * (x - a) / (b - a)) / 4.0;
+            }
+        }
+    }
+    stations
+}
+
+#[test]
+fn analytical_princeton_beam_bending_and_measurement_diagnostics() {
+    // NASA-CR-137969 Table I, pp. 61, 72–73, Beam 2. Lowest nonzero loads,
+    // incremental vertical readings in inches from the unloaded datum. E is
+    // the handbook value in NASA-CR-137968 p. 3, independent of these readings.
+    const LBF_N: f64 = 4.448_221_615_260_5;
+    const E_PSI: f64 = 10.4e6;
+    let flat = [(90, [0.136, 0.497, 0.984, 1.560]), (-90, [0.137, 0.494, 0.996, 1.569])];
+    let edge = [(0, [0.023, 0.069, 0.131, 0.211])];
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("princeton");
+    let mut all_measurements_pass = true;
+    for (axis, field, depth, width, load, traces) in
+        [(1, "disp_y", 0.5, 0.125, 1.0, edge.as_slice()), (2, "disp_z", 0.125, 0.5, 0.5, flat.as_slice())]
+    {
+        // Rotate the load into the local cross-section axes. Both 90°
+        // readings share one flatwise prediction by reflection symmetry.
+        let mut force = [0.0; 3];
+        force[axis] = -load * LBF_N;
+        let inertia = width * depth * depth * depth / 12.0;
+        let tip_in = load * 20.0 * 20.0 * 20.0 / (3.0 * E_PSI * inertia);
+        let theory = [0.25, 0.5, 0.75, 1.0].map(|t| tip_in * t * t * (3.0 - t) / 2.0);
+        let mut previous: Option<([f64; 4], u64)> = None;
+        for h in [0.005, 0.0035] {
+            let mut s = strict_session();
+            run(&mut s, "solid.box", json!({"length": 508, "width": 12.7, "height": 3.175, "corner": [0,0,0], "body_name": "Beam"}));
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": "princeton", "name": "Princeton Beam 2", "body": "Beam",
+                    "material": {"name": "7075-T651", "young_pa": E_PSI * LBF_N / (0.0254 * 0.0254), "poisson": 0.33},
+                    "mesh": {"target_size_m": h, "quadratic": true, "max_tets": 60000},
+                    "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                    "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": force}]
+                }),
+            );
+            let res = run(&mut s, "sim.solve", json!({"study_id": "princeton", "worker_bin": worker, "cache_dir": cache, "max_threads": 1}));
+            assert_eq!(res["cached"], false);
+            let sum = &res["summary"];
+            for (i, target) in force.into_iter().enumerate() {
+                let applied = sum["applied_force_n"][i].as_f64().unwrap();
+                let reaction = sum["reaction_force_n"][i].as_f64().unwrap();
+                assert!((applied - target).abs() < 1e-6 * force[axis].abs() && (reaction + target).abs() < 1e-6 * force[axis].abs());
+            }
+            let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+            let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+            let u = princeton_stations_in(&surface, field);
+            let count = sum["element_count"].as_u64().unwrap();
+            eprintln!("Princeton {field}, h={h} m, {count} Tet10, u={u:.7?} in, theory={theory:.7?} in, warnings={}", sum["warnings"]);
+            for (i, tol) in [0.02, 0.01, 0.02, 0.01].into_iter().enumerate() {
+                assert!((u[i] / theory[i] - 1.0).abs() < tol, "{field} station {i} differs from beam theory");
+                if let Some((coarse, _)) = previous {
+                    assert!((u[i] - coarse[i]).abs() < 0.005 * theory[i], "{field} station {i} shifted under refinement");
+                }
+            }
+            assert!(previous.is_none_or(|(_, n)| count > n));
+            previous = Some((u, count));
+
+            // B cancels an added root rotation. D cancels translation too. Neither
+            // diagnostic removes curvature or independently identifies the fixture.
+            let b = |v: [f64; 4]| 0.5 * v[3] - v[1];
+            let d = |v: [f64; 4]| v[0] - v[1] - v[2] + v[3];
+            for &(pitch, measured) in traces {
+                let residual = std::array::from_fn::<_, 4, _>(|i| u[i] - measured[i]);
+                let tip_error = u[3] / measured[3] - 1.0;
+                let db = b(u) - b(measured);
+                let dd = d(u) - d(measured);
+                let tip_ok = tip_error.abs() <= 0.03;
+                let b_ok = db.abs() <= 0.03 * b(measured).abs() + 0.0015;
+                let d_ok = dd.abs() <= 0.004;
+                all_measurements_pass &= tip_ok && b_ok && d_ok;
+                let status = |ok| if ok { "PASS" } else { "MISS" };
+                eprintln!(
+                    "Princeton {pitch}° prediction minus observation {residual:.6?} in, tip {:+.3}% {}, \
+                     B error {db:+.6} in {}, D error {dd:+.6} in {}",
+                    100.0 * tip_error,
+                    status(tip_ok),
+                    status(b_ok),
+                    status(d_ok)
+                );
+                // Only the flatwise tip comparison is a measurement gate. The
+                // edgewise tip and both shape checks remain unqualified diagnostics.
+                if pitch != 0 {
+                    assert!(tip_ok, "flatwise tip error {tip_error} at {pitch}°");
+                }
+            }
+        }
+    }
+    eprintln!("Princeton measurement comparisons overall: {}", if all_measurements_pass { "PASS" } else { "UNQUALIFIED (one or more misses)" });
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 #[test]
 fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     let _worker_lane = acquire_worker_test_lane();
@@ -1832,7 +1960,7 @@ fn experimental_gehr_suspended_beam_vertical_resonances() {
 }
 
 // The display triangles subdivide each Tet10 face and include midside nodes.
-fn plate_face_nodes(surface: &fx_fea_types::WireSurfaceField, face: &str) -> std::collections::BTreeSet<u32> {
+fn surface_face_nodes(surface: &fx_fea_types::WireSurfaceField, face: &str) -> std::collections::BTreeSet<u32> {
     let nodes: std::collections::BTreeSet<_> = surface
         .tri_indices
         .iter()
@@ -1840,7 +1968,7 @@ fn plate_face_nodes(surface: &fx_fea_types::WireSurfaceField, face: &str) -> std
         .filter(|(_, id)| surface.face_names[**id as usize] == face)
         .flat_map(|(tri, _)| *tri)
         .collect();
-    assert!(!nodes.is_empty(), "missing plate face {face}");
+    assert!(!nodes.is_empty(), "missing surface face {face}");
     nodes
 }
 
@@ -1853,7 +1981,7 @@ fn bore_tension_pa(surface: &fx_fea_types::WireSurfaceField, radius_m: f64, half
     let principal = surface.field(0, fx_fea_types::FIELD_PRINCIPAL_MAX).unwrap();
     assert_eq!(principal.location, fx_fea_types::FieldLocation::Node);
     assert_eq!(principal.values.len(), surface.positions_m.len());
-    let mut samples: Vec<_> = plate_face_nodes(surface, "F2:side:hole")
+    let mut samples: Vec<_> = surface_face_nodes(surface, "F2:side:hole")
         .into_iter()
         .filter_map(|index| {
             let i = index as usize;
@@ -1947,7 +2075,7 @@ fn experimental_photoelastic_plate_bore_stress_concentrations() {
             let displacements = &surface.frames[0].displacements_m;
             assert_eq!(displacements.len(), surface.positions_m.len());
             for (axis, face) in ["F2:side:left", "F2:side:bot", "F2:start"].into_iter().enumerate() {
-                for i in plate_face_nodes(&surface, face) {
+                for i in surface_face_nodes(&surface, face) {
                     let normal = displacements[i as usize][axis];
                     assert!(normal.abs() < 1e-12, "{id} normal displacement on {face} at node {i}: {normal} m");
                 }
@@ -2190,6 +2318,160 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     assert!(neg_err < 0.02, "tension negative BLF1 error > 2%: {:.2}%", neg_err * 100.0);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+// Balance each rod separately. The root reaction and tip load independently
+// determine the mean tractions on the left side of the bond.
+fn check_scarf_traction(surface: &fx_fea_types::WireSurfaceField, face: &str, resultant: [f64; 2], stress: f64) {
+    use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
+
+    // Measure the area on each mesh in orthonormal coordinates along the diagonal and z.
+    let area: f64 = surface
+        .tri_indices
+        .iter()
+        .zip(&surface.tri_face)
+        .filter(|(_, id)| surface.face_names[**id as usize] == face)
+        .map(|(triangle, _)| {
+            let [a, b, c] = triangle.map(|i| {
+                let [x, y, z] = surface.positions_m[i as usize].map(f64::from);
+                assert!((x - y - 0.045).abs() < 1e-7, "{face} off-plane node {i}");
+                [(x + y) * FRAC_1_SQRT_2, z]
+            });
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+        })
+        .sum();
+    assert!((area / (1e-4 * SQRT_2) - 1.0).abs() < 1e-5, "{face} area {area} m²");
+    let [fx, fy] = resultant;
+    for (direction, force) in [("normal", fx - fy), ("tangential", fx + fy)] {
+        let mean = force * FRAC_1_SQRT_2 / area;
+        assert!((mean / (0.5 * stress) - 1.0).abs() < 1e-4, "{face} mean {direction} traction {mean} Pa");
+    }
+}
+
+#[test]
+fn analytical_bonded_rods_transfer_uniform_tension_and_compression() {
+    use fx_fea_types::{FIELD_PRINCIPAL_MAX, FIELD_PRINCIPAL_MIN, FIELD_VON_MISES_AVG, FieldLocation};
+
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("bonded-rods");
+    for inclined in [false, true] {
+        let mut s = strict_session();
+        let ([left, right], [root, bond_a, bond_b, end], right_e, right_yield) = if inclined {
+            // Identical material here keeps the affine field compatible across the 45° cut.
+            for (name, [a, b, c, d], side, last) in [
+                ("LeftBar", [[0, 0], [45, 0], [55, 10], [0, 10]], "bond", "wall"),
+                ("RightBar", [[45, 0], [100, 0], [100, 10], [55, 10]], "tip", "bond"),
+            ] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("{name}Profile")}));
+                run(&mut s, "sketch.line", json!({"points": [a, b], "ids": ["bot"]}));
+                run(&mut s, "sketch.line", json!({"points": ["bot.end", c], "ids": [side]}));
+                run(&mut s, "sketch.line", json!({"points": [format!("{side}.end"), d], "ids": ["top"]}));
+                run(&mut s, "sketch.line", json!({"points": ["top.end", "bot.start"], "ids": [last]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": name}));
+            }
+            (["LeftBar", "RightBar"], ["F2:side:wall", "F2:side:bond", "F4:side:bond", "F4:side:tip"], 200e9, 250e6)
+        } else {
+            // Zero lateral contraction permits different axial strains at the transverse bond.
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "SteelBar"}));
+            run(&mut s, "solid.box", json!({"length": 60, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "AlBar"}));
+            (["SteelBar", "AlBar"], ["F1:-x", "F1:+x", "F2:-x", "F2:+x"], 70e9, 120e6)
+        };
+        let body = |label: &str, young: f64, yield_pa: f64, h: f64| {
+            json!({
+                "key": {"definition": label, "occurrence_path": []}, "label": label, "use_cad_material": false,
+                "material": {"name": label, "young_pa": young, "poisson": 0.0, "yield_pa": yield_pa},
+                "mesh": {"target_size_m": h, "quadratic": true, "max_tets": 80000}
+            })
+        };
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": "bonded", "name": "Bonded rods",
+                "bodies": [body(left, 200e9, 250e6, 0.003), body(right, right_e, right_yield, 0.005)],
+                "constraints": [{"kind": "fixed", "name": "Root", "face_refs": [{"body": 0, "face": root}]}]
+            }),
+        );
+        let faces = [json!({"body": 0, "face": bond_a}), json!({"body": 1, "face": bond_b})];
+        for main in [0, 1] {
+            for force in [1000.0, -1000.0] {
+                run(
+                    &mut s,
+                    "sim.study.update",
+                    json!({
+                        "id": "bonded",
+                        "ties": [{"name": "Joint", "main": [faces[main]], "secondary": [faces[1 - main]]}],
+                        "loads": [{"kind": "force_on_faces", "name": "Axial", "face_refs": [{"body": 1, "face": end}], "force_n": [force, 0, 0]}]
+                    }),
+                );
+                let result = run(&mut s, "sim.solve", json!({"study_id": "bonded", "worker_bin": worker, "cache_dir": cache}));
+                assert_eq!(result["cached"], false);
+                let summary = &result["summary"];
+                let case = format!("bonded rods, inclined={inclined}, main={main}, F={force} N");
+                let stress = force / 1e-4;
+                let ux = |x: f64| {
+                    if inclined { stress * x / 200e9 } else { stress * (x.min(0.04) / 200e9 + (x - 0.04).max(0.0) / right_e) }
+                };
+                let tip = ux(0.1);
+                let energy = summary["strain_energy_j"].as_f64().unwrap();
+                let eq = summary["equilibrium_error_rel"].as_f64().unwrap();
+                assert!((0.0..1e-8).contains(&eq), "{case} equilibrium error {eq}");
+                assert!((energy / (0.5 * force * tip) - 1.0).abs() < 1e-3, "{case} energy {energy} J");
+                for (axis, load) in [force, 0.0, 0.0].into_iter().enumerate() {
+                    let applied = summary["applied_force_n"][axis].as_f64().unwrap();
+                    let reaction = summary["reaction_force_n"][axis].as_f64().unwrap();
+                    assert!((applied - load).abs() < 1e-4 && (reaction + load).abs() < 1e-4, "{case} axis {axis}: F={applied}, R={reaction}");
+                }
+                let bodies = summary["body_summaries"].as_array().unwrap();
+                assert_eq!(bodies.len(), 2);
+                let minimum = if inclined { 25.0 } else { 12.0 };
+                for (name, margin) in [(left, 25.0), (right, minimum)] {
+                    let part = bodies.iter().find(|b| b["id"] == name).unwrap();
+                    let vm = part["max_von_mises_pa"].as_f64().unwrap();
+                    let sf = part["min_safety_factor"].as_f64().unwrap();
+                    assert!((vm / stress.abs() - 1.0).abs() < 1e-4, "{case} {name} peak stress {vm} Pa");
+                    assert!((sf / margin - 1.0).abs() < 1e-4, "{case} {name} safety factor {sf}");
+                }
+                assert!((summary["min_safety_factor"].as_f64().unwrap() / minimum - 1.0).abs() < 1e-4, "{case} assembly safety factor");
+                let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+                let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+                let bonds = [format!("{left}::{bond_a}"), format!("{right}::{bond_b}")];
+                if inclined {
+                    let reaction = [0usize, 1].map(|axis| -summary["reaction_force_n"][axis].as_f64().unwrap());
+                    let applied = [0usize, 1].map(|axis| summary["applied_force_n"][axis].as_f64().unwrap());
+                    check_scarf_traction(&surface, &bonds[0], reaction, stress);
+                    check_scarf_traction(&surface, &bonds[1], applied, stress);
+                }
+                let counts = bonds.map(|face| surface_face_nodes(&surface, &face).len());
+                assert_ne!(counts[0], counts[1], "{case} expected nonmatching interface meshes");
+                let u = &surface.frames[0].displacements_m;
+                assert_eq!(u.len(), surface.positions_m.len());
+                let mut peak_err = 0.0_f64;
+                for (i, p) in surface.positions_m.iter().enumerate() {
+                    let [x, y, z] = u[i].map(f64::from);
+                    let dx = x - ux(f64::from(p[0]));
+                    let error = (dx * dx + y * y + z * z).sqrt() / tip.abs();
+                    assert!(error < 1e-4, "{case} displacement error / tip at {p:?} = {error}");
+                    peak_err = peak_err.max(error);
+                }
+                // VM alone cannot detect a reversed tensile/compressive stress.
+                for (name, expected) in
+                    [(FIELD_VON_MISES_AVG, stress.abs()), (FIELD_PRINCIPAL_MAX, stress.max(0.0)), (FIELD_PRINCIPAL_MIN, stress.min(0.0))]
+                {
+                    let field = surface.field(0, name).unwrap();
+                    assert_eq!(field.location, FieldLocation::Node);
+                    assert_eq!(field.values.len(), surface.positions_m.len());
+                    for (i, &value) in field.values.iter().enumerate() {
+                        assert!((f64::from(value) - expected).abs() < 1e-4 * stress.abs(), "{case} {name} at node {i} = {value} Pa");
+                    }
+                }
+                eprintln!("{case}: interface nodes {counts:?}, peak vector error / tip={peak_err:e}, U={energy:e} J, eq={eq:e}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 #[test]

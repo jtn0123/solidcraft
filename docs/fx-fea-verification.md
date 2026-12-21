@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Seven tests compare summaries and fields with independent formulas. Two compare modal frequencies with measurements on three steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Nine tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks. Two compare modal frequencies with measurements on three steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **ten tests passed, zero failed, zero ignored**. The three filters select six analytical tests, the quarter cylinder and three experimental comparisons.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **twelve tests passed, zero failed, zero ignored**. The three filters select eight `analytical_` tests, the quarter cylinder and three `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -41,6 +41,23 @@ Use SI units. Compare signed values before taking absolute errors. Percentages u
 Force and moment residuals divided by the magnitudes of F and FL respectively must each be below 10⁻⁶. At every surface node the three named displacement fields must equal the displacement vector component by component.
 
 At each span, reversing the load must reverse mean tip travel and slope while preserving strain energy. Compute slope as the difference between the bottom and top mean axial tip displacements divided by h. Each comparison must have relative difference below 10⁻⁶, using the larger magnitude as denominator.
+
+### Bonded rods with different meshes
+
+Test two joints in a 100 mm bar with 10 × 10 mm cross section. Clamp x = 0 and apply F = ±1000 N along x at the opposite end. Use Tet10 targets of 3 mm on the left and 5 mm on the right. Set ν = 0 to eliminate lateral contraction. For each joint and load sign swap the main and secondary faces of the tie, giving eight fresh solves. Require different node counts on the two interface faces.
+
+| Joint | Left material | Right material | Tip displacement | Strain energy | Minimum safety factor |
+|---|---|---|---:|---:|---:|
+| Transverse, x = 40 mm | Steel | Aluminium | ±10.57143 µm | 5.28571 mJ | 12 |
+| 45° scarf, x − y = 45 mm | Steel | Steel | ±5 µm | 2.5 mJ | 25 |
+
+Use E = 200 GPa and yield strength 250 MPa for steel, 70 GPa and 120 MPa for aluminium. The axial stress σ = F/A is ±10 MPa. Integrate the axial strain σ/E from the clamp. At the transverse joint displacement is continuous (±2 µm) while strain changes. The scarf joint uses identical materials so u(x) = σx/E on both sides. Transverse displacement vanishes and strain energy is F·u(L)/2.
+
+Check every surface node on both bodies, including both sides of the tie. Require displacement vector error below 10⁻⁴ of tip travel. Check the largest and smallest principal stresses max(σ, 0) and min(σ, 0) and the von Mises stress |σ| within 10⁻⁴ of the stress magnitude. Require each body's peak von Mises stress, its safety factor (25 for steel, 12 for aluminium) and the assembly minimum within 10⁻⁴ relative. Require energy within 0.1%, applied load and opposite reaction within 10⁻⁴ N per component, and relative equilibrium error below 10⁻⁸.
+
+**Scarf joint.** Require x − y = 45 mm within 10⁻⁷ m at every interface node. Sum triangle areas separately on each face in coordinates ((x + y)/√2, z). Each must agree with 100√2 mm² within 10⁻⁵ relative.
+
+Only the tie transfers force between the two halves. Express the force on the left half two ways, from the negative clamp reaction and from the applied tip load. Project each onto the normal (1, −1, 0)/√2 and tangent (1, 1, 0)/√2 and divide by the corresponding face area. Both mean tractions must equal σ/2 (±5 MPa) within 10⁻⁴ relative. This infers averages by force balance. It does not measure the local traction distribution.
 
 ### Mode shapes and reporting
 
@@ -80,7 +97,7 @@ Require summary life and damage within 0.1%. For each positive factor n, scale t
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the ten tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the twelve tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -95,6 +112,24 @@ Require contact and observed incoming speed within 1% of v = √(v₀² + 2gh) �
 Check initial kinetic energy against 0.128 J within 10⁻⁶ relative. Peak internal energy must occur within 3.2 µs of T. Both this peak and the kinetic energy at 72 µs must lie between 75% and 105% of the initial reference energy. Require relative energy imbalance below 5%.
 
 Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by sample index and require increasing times from 0 to 72 µs. Use the nearest frames to T and 56 µs, each within 1.6 µs. At T check mean free-end displacement against −v₀T − gT²/2 ≈ −48.003 µm within 0.2vτ. Check mean surface von Mises stress over the central half against ρcv ≈ 80.003 MPa within 5%. From the later frame to the last, require mean free-end velocity within 15% of +v. The wave and rebound estimates neglect further gravitational acceleration, which changes speed by less than 0.04% of v₀ over 72 µs. Sparse frames and spatial averages can miss local peaks. The impact safety factor must stay diagnostic.
+
+## Cantilever bending in two directions
+
+Model Princeton beam 2 as a rigidly clamped 20 × 0.5 × 0.125 in bar of 7075-T651 aluminium. Use the nominal E = 10.4 million psi from [NASA-CR-137968, p. 3](https://ntrs.nasa.gov/citations/19770003066) and assume ν = 0.33. [NASA-CR-137969, Table I, pp. 61 and 72–73](https://ntrs.nasa.gov/citations/19770003067) gives vertical motion Z of the elastic axis from paired reference rod readings. Compare the lowest nonzero loads in the principal directions to limit large-deflection effects. The comparisons are unblinded. Keep stiffness and support conditions fixed across orientations.
+
+| Pitch | Tip load (lbf) | Z at L/4 (in) | L/2 | 3L/4 | L |
+|---|---:|---:|---:|---:|---:|
+| 0° edgewise | 1 | 0.023 | 0.069 | 0.131 | 0.211 |
+| +90° flatwise | 0.5 | 0.136 | 0.497 | 0.984 | 1.560 |
+| −90° flatwise | 0.5 | 0.137 | 0.494 | 0.996 | 1.569 |
+
+Use 5 and 3.5 mm Tet10 targets and require more elements on refinement. Apply only the incremental tip force, distributed over the end face along −y edgewise and −z flatwise. Both flatwise orientations use the same prediction by reflection. Read each longitudinal edge within 10⁻⁷ m of its nominal y and z. Interpolate signed displacement linearly at each interior station using adjacent nodes at most 5 mm apart, including midside nodes. Use the end node at the tip. Average over the four edges and report u₁ through u₄ in station order, positive downward.
+
+**Regression checks.** With t = x/L, use Euler–Bernoulli travel u(t) = FL³t²(3 − t)/(6EI), where F is the load magnitude and I = bh³/12 with h along the load. Require each station within 2%, 1%, 2% and 1% of theory respectively, and mesh changes below 0.5% of theory. Require applied and reaction forces within 10⁻⁶ of load magnitude per component. Both meshes must reproduce both flatwise tip readings within 3%.
+
+**Experimental limits.** Report prediction minus measurement at every station. Score all three traces on each mesh. Any `MISS` leaves the overall comparison `UNQUALIFIED` even if the regression passes. Use a 3% tip limit. Midspan bow B = u₄/2 − u₂ removes a small root rotation. D = u₁ − u₂ − u₃ + u₄ removes both translation and linear rotation. Applying the reported vertical accuracy of ±0.001 in (p. 4) to each station gives worst-case contributions of 0.0015 in for B and 0.004 in for D. Use 3% of measured B plus 0.0015 in for B and 0.004 in for D. These checks omit other sources of experimental uncertainty.
+
+**The experiment remains unresolved.** At the finer target the edgewise tip was 6.74% low. Both flatwise tip errors were below 0.71%. At +90° the calculated B of 0.29541 in exceeded the measured 0.283 in by 0.01241 in, above the 0.00999 in limit. The absolute errors in D ranged from 0.0055 to 0.0066 in, all above 0.004 in. A rigid shift and rotation alone cannot account for the residuals under the assumed reading errors. A passing regression does not qualify the fixture model or clamp stresses.
 
 ## Experimental comparisons of free-free bending
 
@@ -150,7 +185,7 @@ For each plate and each integration method independently, require Kt within 8% o
 
 ## Preregister a future blinded bending experiment
 
-This separate plan concerns a future experiment with new deflection measurements. The published frequency and stress comparisons above were unblinded.
+This separate plan concerns a future experiment with new deflection measurements. The published deflection, frequency and stress comparisons above were unblinded.
 
 1. **Define the comparison.** Record specimen IDs, measured sections and spans, independent elastic properties, clamp setup, load positions and levels, temperature and the exact point and direction of signed deflection. Choose the linear range and exclusion rules in advance.
 2. **Plan the uncertainty budget.** List instrument IDs, calibration dates, resolution and uncertainty for dimensions, force and displacement. Specify how to propagate these and clamp compliance into deflection uncertainty. Set the number of independent remounts and load cycles, zero checks and allowable drift.
