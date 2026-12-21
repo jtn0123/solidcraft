@@ -1093,6 +1093,8 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             .is_some_and(|y| y.is_finite() && y > 0.0 && sum.max_von_mises_pa.is_finite() && sum.max_von_mises_pa > y * YIELD_TOL)
             || (sum.body_summaries.is_empty() && sum.min_safety_factor.is_some_and(|sf| sf.is_finite() && sf > 0.0 && sf < 1.0 - 1e-6)));
     let yield_exceeded = !yielded_bodies.is_empty() || single_yield_exceeded;
+    let at_endurance_limit = crate::fatigue_at_endurance_limit(f);
+    let damage_exceeded = f.max_damage > 1.0 && !crate::fatigue_failure_is_roundoff(f);
     let endurance_mismatch_bodies: Vec<(&str, f64)> = match input.study.fatigue.as_ref() {
         Some(cfg) if cfg.endurance_pa.is_finite() && cfg.endurance_pa > 0.0 && !f.body_results.is_empty() => f
             .body_results
@@ -1113,12 +1115,12 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             withheld_label(assessment.status),
             html_escape(&assessment.reason)
         );
-        if f.max_damage.is_finite() && f.max_damage > 1.0 {
+        if f.max_damage.is_finite() && damage_exceeded {
             out.push_str("<p class=\"sub warn\">The diagnostic estimate of fatigue damage already exceeds 1.</p>\n");
         }
     } else if yield_exceeded {
         let where_text = if !yielded_bodies.is_empty() { format!("on {}", yielded_bodies.join(", ")) } else { "on the part".to_owned() };
-        let detail = if !f.max_damage.is_finite() || f.max_damage > 1.0 {
+        let detail = if !f.max_damage.is_finite() || damage_exceeded {
             format!(
                 "Damage exceeds 1 before the design life of {} cycles, and peak stress exceeds static yield ({where_text}): \
                  high-cycle elastic S–N predictions do not apply above yield.",
@@ -1144,7 +1146,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
             fmt_sig(f.design_cycles)
         );
-    } else if f.max_damage > 1.0 {
+    } else if damage_exceeded && !at_endurance_limit {
         let _ = writeln!(
             out,
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> Damage exceeds 1: the part is expected to fail before the design life of {} cycles.</div>",
@@ -1162,6 +1164,11 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             html_escape(&names.join(", ")),
             fmt_sig(f.design_cycles)
         );
+    } else if at_endurance_limit {
+        out.push_str(
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Fatigue at the endurance limit</strong> \
+             Roundoff can switch the prediction between finite and infinite life. Verify the stress and endurance limit before assessing design life.</div>\n",
+        );
     } else if assessment.status == SafetyStatus::Diagnostic {
         out.push_str("<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Diagnostic fatigue estimate</strong> Verify stress convergence before assessing design life.</div>\n");
     } else {
@@ -1176,6 +1183,14 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     out.push_str("<h2>Fatigue (S–N) Life Results</h2>\n<table id=\"fatigue-results\">\n");
     if assessment.status == SafetyStatus::Diagnostic {
         row(out, "Fatigue results", "Diagnostic only. Stress convergence has not been verified.");
+    }
+    if !sf_withheld && at_endurance_limit {
+        let note = if damage_exceeded {
+            "Diagnostic only. Calculated damage exceeds 1 on the finite-life branch."
+        } else {
+            "Diagnostic only. The endurance safety factor is numerically indistinguishable from 1."
+        };
+        row(out, "Life and damage", note);
     }
     row(out, "Load ratio R", &fmt_sig(f.load_ratio));
     row(out, "Mean stress correction", mean_stress_label(f.mean_stress));
@@ -5552,6 +5567,49 @@ mod tests {
             assert!(converged_html.contains(needle), "converged fatigue control lacks `{needle}`");
         }
         assert!(!converged_html.contains("Fatigue verdict WITHHELD"));
+    }
+
+    #[test]
+    fn fatigue_at_endurance_limit_keeps_estimates_but_avoids_a_roundoff_verdict() {
+        let info = info();
+        let st = study();
+        let mut done = completed();
+        let converged = report(ConvergenceVerdict::Converged, false);
+        let singular = report(ConvergenceVerdict::ProbablySingular, true);
+        // A uniform nominal 45 ksi amplitude at a 45 ksi knee landed just
+        // above it after solving. Check both sides even on a converged mesh.
+        for (endurance, damage, infinite) in [(1.0 - 2.48e-13, 1.00000000000269, false), (1.0, 0.0, true), (1.0 + 2.48e-13, 0.0, true)] {
+            done.summary.fatigue = Some(WireFatigueSummary {
+                load_ratio: -1.0,
+                mean_stress: WireMeanStressCorrection::Goodman,
+                min_life_cycles: if infinite { 1e9 } else { 1e7 / damage },
+                max_damage: damage,
+                min_fatigue_sf: endurance,
+                design_cycles: 1e7,
+                infinite_life: infinite,
+                endurance_safety_factor: Some(endurance),
+                body_results: Vec::new(),
+            });
+            let html = render_html_report(&input(&st, &done, Some(&converged), &info));
+            assert!(html.contains("Fatigue at the endurance limit") && html.contains("numerically indistinguishable from 1"));
+            let life = if infinite { "Infinite (≥10⁹)" } else { "1.0000e7 cycles" };
+            assert!(html.contains(&format!("<th>Min Life Cycles</th><td>{life}</td>")));
+            assert!(!html.contains("expected to fail before") && !html.contains("The part reaches the design life"));
+            let withheld = render_html_report(&input(&st, &done, Some(&singular), &info));
+            assert!(withheld.contains("Fatigue verdict WITHHELD"));
+            assert!(!withheld.contains("Fatigue at the endurance limit") && !withheld.contains("damage already exceeds 1"));
+        }
+
+        // The design can extend beyond the knee. Keep a substantial damage warning.
+        let f = done.summary.fatigue.as_mut().unwrap();
+        f.infinite_life = false;
+        f.min_fatigue_sf = 1.0 - 2.48e-13;
+        f.endurance_safety_factor = Some(f.min_fatigue_sf);
+        f.min_life_cycles = 1e7;
+        f.design_cycles = 2e7;
+        f.max_damage = 2.0;
+        let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("Calculated damage exceeds 1") && html.contains("<th>Max Damage D</th><td>2</td>"));
     }
 
     #[test]

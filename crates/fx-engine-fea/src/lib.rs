@@ -2296,6 +2296,7 @@ fn push_missing_strength_warning(warnings: &mut Vec<String>, body_id: &str) {
 fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
     let body_specs: Vec<(&str, &str, Option<f64>)> = bodies.map(|b| (b.adapted.body_name.as_str(), b.label.as_str(), b.material.yield_pa)).collect();
     normalize_safety_summary(summary, &study.analysis, &body_specs);
+    qualify_fatigue_warning(summary.fatigue.as_ref(), &mut summary.warnings);
     if let Some(reason) = sweep::load_factor_mismatch(study, summary) {
         summary.min_safety_factor = None;
         for body in &mut summary.body_summaries {
@@ -2303,6 +2304,60 @@ fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, 
         }
         add_warnings(&mut summary.warnings, vec![reason]);
     }
+}
+
+// At the endurance limit even roundoff in a uniform stress field can switch
+// the life model between finite and infinite. This band qualifies the wording
+// only. Never change the worker's stress, life, damage or safety factors.
+const FATIGUE_ROUNDOFF: f64 = 1e-9;
+
+pub(crate) fn fatigue_at_endurance_limit(f: &fx_fea_types::WireFatigueSummary) -> bool {
+    f.endurance_safety_factor.is_some_and(|sf| (sf - 1.0).abs() <= FATIGUE_ROUNDOFF)
+}
+
+/// A marginal failure at the knee must also agree with the reported design
+/// factor and life. Keep substantive or inconsistent failure warnings intact.
+pub(crate) fn fatigue_failure_is_roundoff(f: &fx_fea_types::WireFatigueSummary) -> bool {
+    fatigue_at_endurance_limit(f)
+        && !f.infinite_life
+        && f.max_damage > 1.0
+        && f.max_damage <= 1.0 + FATIGUE_ROUNDOFF
+        && (f.min_fatigue_sf - 1.0).abs() <= FATIGUE_ROUNDOFF
+        && f.min_life_cycles > 0.0
+        && (f.design_cycles / f.min_life_cycles - 1.0).abs() <= FATIGUE_ROUNDOFF
+}
+
+fn qualify_fatigue_warning(fatigue: Option<&fx_fea_types::WireFatigueSummary>, warnings: &mut Vec<String>) {
+    let Some(f) = fatigue else {
+        return;
+    };
+    // Some workers derive fields from f32 stresses. Even with a well-resolved assembly
+    // minimum, a second body can straddle the knee at field precision.
+    let near_field_limit = |sf: f64| (sf - 1.0).abs() <= f64::from(f32::EPSILON);
+    if !f.endurance_safety_factor.is_some_and(near_field_limit)
+        && !f.body_results.iter().any(|b| b.endurance_safety_factor.is_some_and(near_field_limit))
+    {
+        return;
+    }
+    if fatigue_failure_is_roundoff(f) {
+        // Replace only the pinned worker's exact aggregate verdict for these values.
+        let verdict = format!(
+            "Fatigue: the part fails before its design life ({:.3e} cycles): the shortest life is {:.3e} cycles (damage {:.3})",
+            f.design_cycles, f.min_life_cycles, f.max_damage
+        );
+        warnings.retain(|w| w != &verdict);
+    }
+    let field_note = "Lower-precision surface and section-cut fatigue fields can differ from the summary when the worker rounds stress before \
+                      computing fatigue. Check the unrounded stress against the endurance limit.";
+    let warning = if fatigue_at_endurance_limit(f) {
+        format!(
+            "Fatigue endurance safety factor is numerically indistinguishable from 1. Roundoff can switch between finite and infinite life. \
+             Treat the result as diagnostic. {field_note}"
+        )
+    } else {
+        field_note.to_owned()
+    };
+    add_warnings(warnings, vec![warning]);
 }
 
 /// Normalize `summary.min_safety_factor` and `summary.body_summaries` against each solved body's
@@ -6349,6 +6404,113 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(started, json!({"job_id": "job-1", "command": "sim.solve", "study_id": "bar", "status": "running"}));
+    }
+
+    #[test]
+    fn fatigue_at_the_endurance_limit_qualifies_only_the_marginal_verdict() {
+        // A guided bar at exactly 45 ksi nominal tension solved 2.5e-13 above the limit.
+        let mut f = fx_fea_types::WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
+            min_life_cycles: 9_999_999.999_973_133,
+            max_damage: 1.000_000_000_002_686_7,
+            min_fatigue_sf: 0.999_999_999_999_752,
+            design_cycles: 1e7,
+            infinite_life: false,
+            endurance_safety_factor: Some(0.999_999_999_999_752),
+            body_results: Vec::new(),
+        };
+        let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
+        let other = format!("{failure} on another body");
+        let mut warnings = vec![failure.to_owned(), other.clone(), "Static yield exceeded".to_owned()];
+        qualify_fatigue_warning(Some(&f), &mut warnings);
+        qualify_fatigue_warning(Some(&f), &mut warnings);
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(warnings[0], other);
+        assert_eq!(warnings[1], "Static yield exceeded");
+        assert!(warnings[2].contains("Roundoff"));
+        assert!(warnings[2].contains("section-cut fatigue fields"));
+
+        // Even where rounded warning text matches, preserve a real failure or inconsistent data.
+        for suspect in [
+            fx_fea_types::WireFatigueSummary { max_damage: 1.0001, min_life_cycles: 1e7 / 1.0001, ..f.clone() },
+            fx_fea_types::WireFatigueSummary { min_fatigue_sf: 0.9, ..f.clone() },
+            fx_fea_types::WireFatigueSummary { min_life_cycles: 0.0, ..f.clone() },
+            fx_fea_types::WireFatigueSummary { design_cycles: f64::INFINITY, ..f.clone() },
+        ] {
+            let mut warnings = vec![failure.to_owned()];
+            qualify_fatigue_warning(Some(&suspect), &mut warnings);
+            assert_eq!(warnings[0], failure);
+        }
+
+        f.infinite_life = true;
+        f.max_damage = 0.0;
+        f.min_life_cycles = 1e9;
+        for factor in [1.0, 1.0 + 1e-12] {
+            f.endurance_safety_factor = Some(factor);
+            let mut warnings = Vec::new();
+            qualify_fatigue_warning(Some(&f), &mut warnings);
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("Roundoff"));
+        }
+        for factor in [1.0 - 1e-8, 1.0 + 1e-8] {
+            f.endurance_safety_factor = Some(factor);
+            let mut warnings = Vec::new();
+            qualify_fatigue_warning(Some(&f), &mut warnings);
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("section-cut fatigue fields") && !warnings[0].contains("Roundoff"));
+        }
+        let mut untouched = vec![failure.to_owned()];
+        qualify_fatigue_warning(None, &mut untouched);
+        for sf in [None, Some(f64::NAN), Some(f64::INFINITY), Some(1.0 - 2e-7), Some(1.0 + 2e-7)] {
+            f.endurance_safety_factor = sf;
+            qualify_fatigue_warning(Some(&f), &mut untouched);
+        }
+        assert_eq!(untouched, [failure]);
+    }
+
+    #[test]
+    fn fatigue_field_precision_caution_keeps_the_summary_failure() {
+        // The 45 ksi peak rounds below the chosen endurance limit in the field.
+        let peak_pa = 310_264_078.192_653_2_f64;
+        let endurance_pa = 310_264_073.0;
+        assert!(f64::from(peak_pa as f32) < endurance_pa && peak_pa > endurance_pa);
+        let sf = endurance_pa / peak_pa;
+        let mut f = fx_fea_types::WireFatigueSummary {
+            load_ratio: -1.0,
+            mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
+            min_life_cycles: 9_999_998.0,
+            max_damage: 1e7 / 9_999_998.0,
+            min_fatigue_sf: sf,
+            design_cycles: 1e7,
+            infinite_life: false,
+            endurance_safety_factor: Some(sf),
+            body_results: Vec::new(),
+        };
+        let check = |f: &fx_fea_types::WireFatigueSummary| {
+            let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
+            let mut warnings = vec![failure.to_owned()];
+            qualify_fatigue_warning(Some(f), &mut warnings);
+            qualify_fatigue_warning(Some(f), &mut warnings);
+            assert!(!fatigue_at_endurance_limit(f));
+            assert_eq!(warnings.len(), 2);
+            assert_eq!(warnings[0], failure);
+            assert!(warnings[1].starts_with("Lower-precision surface and section-cut fatigue fields"));
+        };
+        check(&f);
+        f.endurance_safety_factor = Some(0.8);
+        f.body_results.push(fx_fea_types::WireFatigueBodySummary {
+            body_name: "Near limit".into(),
+            max_von_mises_pa: peak_pa,
+            max_stress_amplitude_pa: peak_pa,
+            min_cycles: f.min_life_cycles,
+            max_damage: f.max_damage,
+            min_safety_factor: sf,
+            endurance_safety_factor: Some(sf),
+            yield_pa: None,
+            uts_pa: None,
+        });
+        check(&f);
     }
 
     /// Older protocol-compatible workers and stale cached results must never expose a partial or

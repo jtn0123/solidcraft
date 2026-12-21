@@ -1831,6 +1831,154 @@ fn experimental_gehr_suspended_beam_vertical_resonances() {
     eprint!("{report}");
 }
 
+// The display triangles subdivide each Tet10 face and include midside nodes.
+fn plate_face_nodes(surface: &fx_fea_types::WireSurfaceField, face: &str) -> std::collections::BTreeSet<u32> {
+    let nodes: std::collections::BTreeSet<_> = surface
+        .tri_indices
+        .iter()
+        .zip(&surface.tri_face)
+        .filter(|(_, id)| surface.face_names[**id as usize] == face)
+        .flat_map(|(tri, _)| *tri)
+        .collect();
+    assert!(!nodes.is_empty(), "missing plate face {face}");
+    nodes
+}
+
+// Transmission through the plate samples its full thickness. At the transverse
+// tangent (x=0, y=r) of a traction-free bore, radial stress vanishes and the
+// hoop tension is the major principal stress. Use this line on the bore only.
+// Reflection about z=0 makes the half-thickness mean equal the full mean.
+fn bore_tension_pa(surface: &fx_fea_types::WireSurfaceField, radius_m: f64, half_thickness_m: f64) -> ([f64; 2], usize) {
+    const EPS_M: f64 = 1e-7;
+    let principal = surface.field(0, fx_fea_types::FIELD_PRINCIPAL_MAX).unwrap();
+    assert_eq!(principal.location, fx_fea_types::FieldLocation::Node);
+    assert_eq!(principal.values.len(), surface.positions_m.len());
+    let mut samples: Vec<_> = plate_face_nodes(surface, "F2:side:hole")
+        .into_iter()
+        .filter_map(|index| {
+            let i = index as usize;
+            let [x, y, z] = surface.positions_m[i].map(f64::from);
+            (x.abs() < EPS_M && (y - radius_m).abs() < EPS_M).then_some((z, f64::from(principal.values[i])))
+        })
+        .collect();
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(samples.len() >= 3 && !samples.len().is_multiple_of(2), "expected complete Tet10 edges: {samples:?}");
+    assert!(samples[0].0.abs() < EPS_M && (samples.last().unwrap().0 - half_thickness_m).abs() < EPS_M, "incomplete bore edge: {samples:?}");
+    let mut trapezoid = 0.0;
+    for pair in samples.windows(2) {
+        let dz = pair[1].0 - pair[0].0;
+        assert!(dz > 0.0 && dz <= half_thickness_m / 2.0 + EPS_M, "invalid bore spacing: {samples:?}");
+        trapezoid += dz * 0.5 * (pair[0].1 + pair[1].1);
+    }
+    // Adjacent edges can have different lengths. Apply Simpson's rule separately
+    // on each edge after checking that its midside node bisects the interval.
+    let mut simpson = 0.0;
+    for edge in samples.windows(3).step_by(2) {
+        let ((a, sa), (m, sm), (b, sb)) = (edge[0], edge[1], edge[2]);
+        assert!((m - a.midpoint(b)).abs() < 1e-9, "off-centre Tet10 node: {edge:?}");
+        simpson += (b - a) * (sa + 4.0 * sm + sb) / 6.0;
+    }
+    ([trapezoid / half_thickness_m, simpson / half_thickness_m], samples.len())
+}
+
+#[test]
+fn experimental_photoelastic_plate_bore_stress_concentrations() {
+    // Pappalettere & Galietti, Strain (1995), pp. 69–70 and p. 73, Fig. 4 and
+    // Table 4, unfrozen specimens. https://doi.org/10.1111/j.1475-1305.1995.tb00960.x
+    // Replace the end fixtures and pin holes with uniform tension on the gross
+    // section. Linear elasticity makes Kt independent of the chosen load scale.
+    const TENSION_PA: f64 = 1e6;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("photoelastic-plate");
+    for (id, width_mm, thickness_mm, diameter_mm, measured) in [("plate-a", 26.0, 3.0, 8.5, 3.35), ("plate-c", 30.0, 2.0, 8.2, 3.15)] {
+        // One octant of a 120 mm long perforated strip. The loaded face covers
+        // one quarter of its gross area and the bore runs through half its depth.
+        let mut s = strict_session();
+        let radius = diameter_mm / 2.0;
+        let half_width = width_mm / 2.0;
+        let depth = thickness_mm / 2.0;
+        let force_n = TENSION_PA * half_width * depth * 1e-6;
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterPlate"}));
+        run(&mut s, "sketch.line", json!({"points": [[radius, 0], [60, 0]], "ids": ["bot"]}));
+        run(&mut s, "sketch.line", json!({"points": ["bot.end", [60, half_width]], "ids": ["right"]}));
+        run(&mut s, "sketch.line", json!({"points": ["right.end", [0, half_width]], "ids": ["top"]}));
+        run(&mut s, "sketch.line", json!({"points": ["top.end", [0, radius]], "ids": ["left"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "bot.start", "end": "left.end", "id": "hole"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": depth, "body_name": "Plate"}));
+        let mut coarse: Option<(u64, String, usize, [f64; 2])> = None;
+        for (level, h_mm) in [0.8, 0.45].into_iter().enumerate() {
+            let mesh = json!({
+                "target_size_m": 0.003, "quadratic": true, "max_tets": 150000,
+                "local_sizes": [{"name": "Bore", "face_names": ["F2:side:hole"], "target_size_m": h_mm * 1e-3}]
+            });
+            if level == 0 {
+                run(
+                    &mut s,
+                    "sim.study.create",
+                    json!({
+                        "id": id, "name": id, "body": "Plate", "mesh": mesh,
+                        "material": {"name": "Polycarbonate", "young_pa": 2.4e9, "poisson": 0.33},
+                        "constraints": [
+                            {"kind": "symmetry", "name": "SymX", "face_names": ["F2:side:left"]},
+                            {"kind": "symmetry", "name": "SymY", "face_names": ["F2:side:bot"]},
+                            {"kind": "symmetry", "name": "SymZ", "face_names": ["F2:start"]}
+                        ],
+                        "loads": [{"kind": "pressure", "name": "Tension", "face_names": ["F2:side:right"], "pressure_pa": -TENSION_PA}]
+                    }),
+                );
+            } else {
+                run(&mut s, "sim.study.update", json!({"id": id, "mesh": mesh}));
+            }
+            let result = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": worker, "cache_dir": cache}));
+            assert_eq!(result["cached"], false);
+            assert_eq!(result["inferred_face_warnings"], json!([]));
+            let summary = &result["summary"];
+            let min_sj = summary["min_scaled_jacobian"].as_f64().unwrap();
+            assert!(min_sj > 0.0, "{id} minimum scaled Jacobian {min_sj}");
+            let elements = summary["element_count"].as_u64().unwrap();
+            let applied = summary["applied_force_n"][0].as_f64().unwrap();
+            let reaction = summary["reaction_force_n"][0].as_f64().unwrap();
+            let eq = summary["equilibrium_error_rel"].as_f64().unwrap();
+            let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+            let mesh_hash = result["staleness"]["mesh_hash"].as_str().unwrap();
+            let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+            let displacements = &surface.frames[0].displacements_m;
+            assert_eq!(displacements.len(), surface.positions_m.len());
+            for (axis, face) in ["F2:side:left", "F2:side:bot", "F2:start"].into_iter().enumerate() {
+                for i in plate_face_nodes(&surface, face) {
+                    let normal = displacements[i as usize][axis];
+                    assert!(normal.abs() < 1e-12, "{id} normal displacement on {face} at node {i}: {normal} m");
+                }
+            }
+            let (stress, samples) = bore_tension_pa(&surface, radius * 1e-3, depth * 1e-3);
+            let kt = stress.map(|mean| mean / TENSION_PA);
+            eprintln!(
+                "{id}, bore h={h_mm} mm, {elements} Tet10, {} nodes, Fx={applied:.6} N, Rx={reaction:.6} N, eq={eq:e}, \
+                 min scaled Jacobian={min_sj:.5}, {samples} samples, gross Kt trapezoid={:.6}, Simpson={:.6} (measured {measured})",
+                summary["node_count"], kt[0], kt[1]
+            );
+            assert!((applied / force_n - 1.0).abs() < 1e-5 && (reaction / force_n + 1.0).abs() < 1e-5, "{id} expected ±{force_n} N");
+            assert!(eq < 1e-6, "{id} equilibrium error {eq:e}");
+            for value in kt {
+                assert!((value / measured - 1.0).abs() <= 0.08, "{id} Kt={value}, measured {measured}");
+            }
+            if let Some((count, previous_hash, previous_samples, previous_kt)) = &coarse {
+                assert!(elements > *count, "{id} mesh failed to refine");
+                assert_ne!(mesh_hash, previous_hash);
+                assert!(samples > *previous_samples, "{id} bore failed to refine");
+                for (fine, base) in kt.into_iter().zip(previous_kt) {
+                    assert!((fine - base).abs() < 0.03 * measured, "{id} mesh shift from {base} to {fine}");
+                }
+            } else {
+                coarse = Some((elements, mesh_hash.to_owned(), samples, kt));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 #[test]
 fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let _worker_lane = acquire_worker_test_lane();
@@ -3492,6 +3640,49 @@ fn analytical_fatigue_high_mean_stress_at_finite_design_life() {
         }
     }
     let _ = std::fs::remove_dir_all(cache_dir);
+}
+
+#[test]
+fn fatigue_at_endurance_knee_flags_roundoff_on_fresh_and_cached_results() {
+    // With zero Poisson ratio the uniform axial solution gives 1000 N / 100 mm² = 10 MPa.
+    // At R = −1 this is exactly the alternating stress. Roundoff can put the recovered
+    // stress on either side of the knee, so leave the finite/infinite branch unconstrained.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("fatigue-knee");
+    let mut s = axial_bar_session();
+    run(
+        &mut s,
+        "sim.study.update",
+        json!({"id": "trust-bar", "fatigue": {
+            "load_ratio": -1.0, "ultimate_pa": 500e6, "endurance_pa": 10e6,
+            "endurance_cycles": 1e7, "design_cycles": 1e7, "mean_stress": "goodman"
+        }}),
+    );
+    let mut params = json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache});
+    let fresh = run(&mut s, "sim.solve", params.clone());
+    let cached = run(&mut s, "sim.solve", params.clone());
+    assert_eq!(fresh["cached"], false);
+    assert_eq!(cached["cached"], true);
+    assert_eq!(fresh["staleness"]["solve_hash"], cached["staleness"]["solve_hash"]);
+    assert_eq!(fresh["summary"]["fatigue"], cached["summary"]["fatigue"]);
+    for result in [&fresh, &cached] {
+        let summary = &result["summary"];
+        let factor = summary["fatigue"]["endurance_safety_factor"].as_f64().unwrap();
+        assert!((factor - 1.0).abs() < 1e-9, "endurance factor {factor}");
+        let warnings = summary["warnings"].as_array().unwrap();
+        let boundary = warnings.iter().filter_map(Value::as_str).filter(|text| text.starts_with("Fatigue endurance safety factor"));
+        assert_eq!(boundary.count(), 1, "{warnings:?}");
+        assert!(!warnings.iter().filter_map(Value::as_str).any(|text| text.contains("fails before its design life")), "{warnings:?}");
+    }
+    let path = cache.join("knee.html");
+    params["out_path"] = json!(path);
+    params["solve_hash"] = fresh["staleness"]["solve_hash"].clone();
+    run(&mut s, "sim.report.html", params);
+    let html = std::fs::read_to_string(path).unwrap();
+    assert!(html.contains("Fatigue at the endurance limit"));
+    assert!(!html.contains("The part reaches the design life") && !html.contains("expected to fail before the design life"));
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 #[test]
