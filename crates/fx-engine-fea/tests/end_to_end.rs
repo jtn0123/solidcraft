@@ -1678,6 +1678,159 @@ fn analytical_guided_bar_axial_modes_and_participation() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+// Free-free Euler–Bernoulli shapes classify the plane and order without any frequency input.
+// With x centered and a=kL/2, the zero end moment and shear conditions give tan(a)=-tanh(a)
+// for symmetric shapes and tan(a)=tanh(a) for antisymmetric shapes. Include the axial
+// motion −r w′ caused by section rotation when computing the full-vector surface MAC.
+fn free_bar_mac(positions: &[[f32; 3]], displacements: &[[f32; 3]], dimensions_m: [f64; 3], axis: usize, order: usize) -> f64 {
+    use cad_geom::det::{cos, cosh, sin, sinh};
+    let a = [2.365020372431352, 3.926602312047919, 5.497803919000836][order - 1];
+    let k = 2.0 * a / dimensions_m[0];
+    assert_eq!(positions.len(), displacements.len());
+    let (mut dot, mut reference, mut norm) = (0.0, 0.0, 0.0);
+    for (p, u) in positions.iter().zip(displacements) {
+        let t = k * f64::from(p[0]) - a;
+        let r = f64::from(p[axis]) - 0.5 * dimensions_m[axis];
+        let (w, derivative) = if order == 2 {
+            (sinh(t) / sinh(a) + sin(t) / sin(a), cosh(t) / sinh(a) + cos(t) / sin(a))
+        } else {
+            (cosh(t) / cosh(a) + cos(t) / cos(a), sinh(t) / cosh(a) - sin(t) / cos(a))
+        };
+        let axial = -r * k * derivative;
+        let v = u.map(f64::from);
+        dot += axial * v[0] + w * v[axis];
+        reference += axial * axial + w * w;
+        norm += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    }
+    let mac = dot * dot / (reference * norm);
+    assert!(mac.is_finite());
+    mac
+}
+
+struct FreeBar {
+    id: &'static str,
+    dimensions_mm: [f64; 3],
+    young_pa: f64,
+    poisson: f64,
+    density_kg_m3: f64,
+    mesh_sizes_m: [f64; 2],
+    modes: usize,
+}
+
+fn check_free_bar(bar: FreeBar, measurements: &[(usize, usize, f64)]) -> String {
+    use std::fmt::Write as _;
+    let mut report = String::new();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir(bar.id);
+    let id = bar.id;
+    let [length, width, depth] = bar.dimensions_mm;
+    let dims = bar.dimensions_mm.map(|mm| mm * 1e-3);
+    let mass = dims.iter().product::<f64>() * bar.density_kg_m3;
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": length, "width": width, "height": depth, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let mut previous_elements = 0;
+    let mut coarse_hz = vec![0.0; measurements.len()];
+    for (level, size) in bar.mesh_sizes_m.into_iter().enumerate() {
+        let mesh = json!({"target_size_m": size, "quadratic": true, "max_tets": 30000});
+        if level == 0 {
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": id, "name": id, "body": "Bar", "analysis": {"kind": "modal", "modes": bar.modes},
+                    "material": {"name": "Steel", "young_pa": bar.young_pa, "poisson": bar.poisson, "density_kg_m3": bar.density_kg_m3},
+                    "mesh": mesh, "constraints": [], "loads": []
+                }),
+            );
+        } else {
+            run(&mut s, "sim.study.update", json!({"id": id, "mesh": mesh}));
+        }
+        let result = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": worker, "cache_dir": cache}));
+        assert_eq!(result["cached"], false);
+        let elements = result["summary"]["element_count"].as_u64().unwrap();
+        assert!(elements > previous_elements);
+        previous_elements = elements;
+        let modal: fx_fea_types::WireModalSummary = serde_json::from_value(result["summary"]["modal"].clone()).unwrap();
+        assert_eq!(modal.rigid_body_mode_count, 6);
+        assert_eq!(modal.modes.len(), bar.modes);
+        assert!((modal.total_mass_kg / mass - 1.0).abs() < 1e-5);
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+        assert_eq!(surface.frames.len(), modal.modes.len());
+        writeln!(report, "{id}, h={size} m, {elements} elements, {} nodes, mass {} kg", result["summary"]["node_count"], modal.total_mass_kg)
+            .unwrap();
+
+        // Identify exactly one elastic mode per shape before comparing frequencies. Leave
+        // room for shear and cross-section distortion in the shorter bars.
+        let mut used = std::collections::BTreeSet::new();
+        for (&(axis, order, target), coarse) in measurements.iter().zip(&mut coarse_hz) {
+            let mut matched = None;
+            for (i, mode) in modal.modes.iter().enumerate().filter(|(_, m)| !m.is_rigid_body) {
+                let frame = &surface.frames[i];
+                assert_eq!(frame.sample_index, Some(i as u32));
+                assert!(rel_diff(frame.value.unwrap(), mode.frequency_hz) < 16.0 * f64::EPSILON);
+                let mac = free_bar_mac(&surface.positions_m, &frame.displacements_m, dims, axis, order);
+                if mac >= 0.95 {
+                    assert!(matched.replace((mode, mac)).is_none(), "{id} ambiguous bending axis {axis} order {order}");
+                }
+            }
+            let (mode, mac) = matched.unwrap_or_else(|| panic!("{id} missing bending axis {axis} order {order}"));
+            assert!(used.insert(mode.mode_number));
+            let hz = mode.frequency_hz;
+            let direction = if axis == 2 { "flatwise" } else { "edgewise" };
+            writeln!(report, "{id} {direction} {order}, mode {}: MAC {mac:.6}, {hz:.3} Hz (measured {target} Hz)", mode.mode_number).unwrap();
+            assert!((hz / target - 1.0).abs() <= 0.03, "{id} {direction} {order} frequency {hz} Hz");
+            if level == 0 {
+                *coarse = hz;
+            } else {
+                assert!((hz - *coarse).abs() < 0.01 * target, "{id} {direction} {order} mesh shift");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+    report
+}
+
+#[test]
+fn experimental_nbs_free_bar_flexural_resonances() {
+    // NBS J. Research 64A (1960), pp. 148–149, Table 2. Both bars use the set II
+    // immersion density. The measured fundamentals are flatwise (z) and edgewise (y).
+    // https://nvlpubs.nist.gov/nistpubs/jres/64A/jresv64An2p147_A1b.pdf
+    let _worker_lane = acquire_worker_test_lane();
+    for (id, depth, flat, edge) in [("II-2", 25.405, 5379.0, 6399.0), ("II-3", 19.055, 4183.0, 6398.0)] {
+        let bar = FreeBar {
+            id,
+            dimensions_mm: [152.02, 31.433, depth],
+            young_pa: 211.3e9,
+            poisson: 0.285,
+            density_kg_m3: 7816.0,
+            mesh_sizes_m: [0.008, 0.005],
+            modes: 10,
+        };
+        let report = check_free_bar(bar, &[(2, 1, flat), (1, 1, edge)]);
+        eprint!("{report}");
+    }
+}
+
+#[test]
+fn experimental_gehr_suspended_beam_vertical_resonances() {
+    // Gehr et al., https://arxiv.org/pdf/2207.00795, Tables 1, 3 and 4. Compare the
+    // measured free-free vertical bending frequencies. Idealize the fishing-wire
+    // suspension and its small holes away and leave the nominal steel density unchanged.
+    let _worker_lane = acquire_worker_test_lane();
+    let bar = FreeBar {
+        id: "Gehr",
+        dimensions_mm: [210.0, 15.0, 10.0],
+        young_pa: 210e9,
+        poisson: 0.30,
+        density_kg_m3: 7800.0,
+        mesh_sizes_m: [0.006, 0.004],
+        modes: 14,
+    };
+    let report = check_free_bar(bar, &[(2, 1, 1190.0), (2, 2, 3230.0), (2, 3, 6210.0)]);
+    eprint!("{report}");
+}
+
 #[test]
 fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let _worker_lane = acquire_worker_test_lane();

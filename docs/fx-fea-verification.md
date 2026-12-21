@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [analytical tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids, run `sim.solve` with the real worker and compare summaries and fields with independent formulas. A pass covers only the listed geometries, loads and outputs. The slender beam reference neglects shear deformation, the bar guides suppress bending and torsion, and heat flow is one-dimensional. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact. Physical validation and design approval remain separate.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Seven tests compare summaries and fields with independent formulas. Two more compare modal frequencies with published measurements on three steel specimens. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -19,15 +19,15 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
   export FX_FEA_WORKER_BIN="$worker/target/release/fea-worker" RUST_MIN_STACK=8388608
   "$FX_FEA_WORKER_BIN" version --json
   cargo test --locked --offline -p fx-engine-fea --test end_to_end -- \
-    analytical_ cad_to_worker_curved_quarter_cylinder_lame_gate --nocapture --test-threads=1
+    analytical_ cad_to_worker_curved_quarter_cylinder_lame_gate experimental_ --nocapture --test-threads=1
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **seven tests passed, zero failed, zero ignored**. The second filter includes the quarter cylinder.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **nine tests passed, zero failed, zero ignored**. The three filters select six analytical tests, the quarter cylinder and both experimental comparisons.
 
-## Acceptance matrix
+## Analytical acceptance matrix
 
-Use SI units. Compare signed values before taking absolute errors. Percentages use the reference magnitude unless specified. Every case must pass independently. The four cases in this table use quadratic meshes with a 4 mm target except for the 2 mm transient mesh. The three further cases specify their own meshes below.
+Use SI units. Compare signed values before taking absolute errors. Percentages use the reference magnitude unless specified. Every case must pass independently. The slender beam reference neglects shear deformation, the bar guides suppress bending and torsion, and heat flow is one-dimensional. The four cases in this table use quadratic meshes with a 4 mm target except for the 2 mm transient mesh. The remaining cases specify their own meshes below.
 
 | Case | Setup and independent reference | Acceptance limits |
 |---|---|---|
@@ -88,9 +88,40 @@ Check initial kinetic energy against 0.128 J within 10⁻⁶ relative. Peak inte
 
 Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by sample index and require increasing times from 0 to 72 µs. Use the nearest frames to T and 56 µs, each within 1.6 µs. At T check mean free-end displacement against −v₀T − gT²/2 ≈ −48.003 µm within 0.2vτ. Check mean surface von Mises stress over the central half against ρcv ≈ 80.003 MPa within 5%. From the later frame to the last, require mean free-end velocity within 15% of +v. The wave and rebound estimates neglect further gravitational acceleration, which changes speed by less than 0.04% of v₀ over 72 µs. Sparse frames and spatial averages can miss local peaks. The impact safety factor must stay diagnostic.
 
+## Experimental comparisons of free-free bending
+
+These retrospective comparisons use published measurements. The measured frequencies were available when designing the checks. Use the specified material inputs on both meshes without fitting them to the bending data.
+
+### National Bureau of Standards steel bars
+
+Spinner, Reichard and Tefft ([1960](https://doi.org/10.6028/jres.064A.014)) measured fundamental bending frequencies of bars cut from the same stock of annealed tool steel. [Table 2, p. 149](https://nvlpubs.nist.gov/nistpubs/jres/64A/jresv64An2p147_A1b.pdf#page=3) gives both directions.
+
+| Specimen | Length × width × depth (mm) | Flatwise (Hz) | Edgewise (Hz) |
+|---|---|---:|---:|
+| II–2 | 152.02 × 31.433 × 25.405 | 5379 | 6399 |
+| II–3 | 152.02 × 31.433 × 19.055 | 4183 | 6398 |
+
+Use the immersion density of 7816 kg/m³ for both bars. The authors preferred this value because it agreed with measurements on precision specimens. Individual mass and dimension estimates gave 7819 and 7814 kg/m³ (§2.2, p. 148). Use E = 211.3 GPa from longitudinal resonance of cylinders II–4r₁ and II–4r₂, and ν = 0.285 from E and torsional G = 82.21 GPa (§3.1, pp. 150–151, Table 4). The authors favoured an alternative ν = 0.292 from longitudinal dispersion. Request 10 modes with 8 and 5 mm mesh targets.
+
+The experiment used foam supports near vibration nodes or thread suspension. Dimensional accuracy was ±0.01 mm and frequency accuracy typically better than 0.025% (§§2.2–2.3). Individual mounting details and material anisotropy remain uncertain.
+
+### Suspended S235 steel beam
+
+[Gehr et al., Tables 1 and 3, pp. 4 and 7](https://arxiv.org/pdf/2207.00795#page=4) report a 210 × 15 × 10 mm beam with the 10 mm dimension vertical. Use nominal E = 210 GPa, ν = 0.30 and ρ = 7800 kg/m³. This gives a solid mass of 245.7 g versus 247 g reported. Omit the suspension wires, glue, two 1 mm holes and reflective tape. Request 14 modes with 6 and 4 mm mesh targets.
+
+Compare only the free-free linear vertical bending frequencies extracted from repeated hammer measurements. [Table 4, p. 11](https://arxiv.org/pdf/2207.00795#page=11) reports 1.19, 3.23 and 6.21 kHz for modes 1F, 2F and 3F respectively. The published values are rounded. Clamped and sphere impact tests are outside scope.
+
+### Shared acceptance criteria
+
+Solve unsupported isotropic Tet10 solids. Require six rigid modes, relative mass error below 10⁻⁵ against nominal volume times density and more elements on the finer mesh.
+
+Exclude the rigid modes. Identify each bending mode independently of frequency by comparing full surface displacement vectors with free-free Euler–Bernoulli shapes. For transverse travel w(x), include axial motion −s dw/dx at signed offset s from the centroid along depth (flatwise or vertical) or width (edgewise). For the suspended beam, vertical shapes 1 and 3 are symmetric about midspan and shape 2 is antisymmetric. Require exactly one match per shape at MAC ≥ 0.95 and a distinct mode for each match.
+
+Require each frequency within 3% of its measurement on both meshes and absolute change between meshes below 1% of that measurement. These engineering limits check frequency agreement and mesh sensitivity. Two meshes cannot establish convergence. The seven measured frequencies provide no estimate of local stress accuracy.
+
 ## Preregister a future blinded bending experiment
 
-This template is for collecting new physical evidence. No specimen measurements are reported here.
+This separate plan concerns a future experiment with new deflection measurements. The published frequency comparisons above were unblinded.
 
 1. **Define the comparison.** Record specimen IDs, measured sections and spans, independent elastic properties, clamp setup, load positions and levels, temperature and the exact point and direction of signed deflection. Choose the linear range and exclusion rules in advance.
 2. **Plan the uncertainty budget.** List instrument IDs, calibration dates, resolution and uncertainty for dimensions, force and displacement. Specify how to propagate these and clamp compliance into deflection uncertainty. Set the number of independent remounts and load cycles, zero checks and allowable drift.
