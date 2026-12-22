@@ -2217,6 +2217,250 @@ fn experimental_photoelastic_plate_bore_stress_concentrations() {
     let _ = std::fs::remove_dir_all(cache);
 }
 
+// Perforated cover-plate columns of Stang and Greenspan, four-angle series C1. One eighth of a
+// repeating bay runs from the hole centre (x=0) to mid-bay, with the plate midplane at z=0.
+const NBS_IN_MM: f64 = 25.4;
+const NBS_HALF_WIDTH_IN: f64 = 10.0;
+const NBS_HALF_THICKNESS_IN: f64 = 0.1875;
+const NBS_RADIUS_IN: f64 = 4.5;
+// The angle is 8 x 4 x 1/2 in with its heel 11 in from the column axis.
+const NBS_ANGLE_AREA_IN2: f64 = 5.75;
+// Mean plate coupon properties, 29,550 kips/in² and 0.280.
+const NBS_YOUNG_PA: f64 = 29.55e6 * 6_894.757_293_168;
+const NBS_STRAIN: f64 = 1e-4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NbsJoint {
+    /// The whole 3 in overlap is one piece of steel.
+    Bonded,
+    /// Tied only along a strip as wide as a bolt body on the bolt line.
+    Strip,
+    /// No shear transfer within the bay. The angle shortens uniformly on its own.
+    Sliding,
+}
+
+struct NbsBay {
+    elements: u64,
+    /// Unbalanced end force over the end force.
+    residual: f64,
+    /// Column stiffness over that of the same column without holes, on gross area.
+    column_k: f64,
+    /// Share of the plate's gross area that resists shortening.
+    plate_k: f64,
+    /// Young's modulus times midthickness edge strain, over P/A gross, at a point and over 2 in.
+    stress: [f64; 2],
+}
+
+/// Shorten one bay and return the two measured ratios. `perforated = false` is the control.
+fn solve_nbs_bay(spacing_in: f64, joint: NbsJoint, fine: bool, perforated: bool, worker: &str, cache: &str) -> NbsBay {
+    let case = format!("NBS {spacing_in} in, {joint:?}, fine={fine}, perforated={perforated}");
+    let mm = |inches: f64| inches * NBS_IN_MM;
+    let (length, half_width, t, radius) = (mm(spacing_in / 2.0), mm(NBS_HALF_WIDTH_IN), mm(NBS_HALF_THICKNESS_IN), mm(NBS_RADIUS_IN));
+    let ([plate_h, bore_h, angle_h], layers) = if fine { ([0.014, 0.008, 0.018], 1.0) } else { ([0.020, 0.010, 0.026], 0.5) };
+    let mut s = strict_session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "QuarterPlate"}));
+    let x0 = if perforated { radius } else { 0.0 };
+    run(&mut s, "sketch.line", json!({"points": [[x0, 0], [length, 0]], "ids": ["bot"]}));
+    run(&mut s, "sketch.line", json!({"points": ["bot.end", [length, half_width]], "ids": ["right"]}));
+    run(&mut s, "sketch.line", json!({"points": ["right.end", [0, half_width]], "ids": ["top"]}));
+    if perforated {
+        run(&mut s, "sketch.line", json!({"points": ["top.end", [0, radius]], "ids": ["left"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": "bot.start", "end": "left.end", "id": "hole"}));
+    } else {
+        run(&mut s, "sketch.line", json!({"points": ["top.end", "bot.start"], "ids": ["left"]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": t, "body_name": "Plate"}));
+
+    // Turned bolt bodies are 0.917 in across, 8.5 in from the column axis.
+    let strip = [8.5 - 0.917 / 2.0, 8.5 + 0.917 / 2.0].map(mm);
+    let split = |s: &mut Session, body: &str| {
+        for (y, at) in strip.into_iter().zip([strip[1] - 1.0, mm(8.5)]) {
+            let plane = json!({"origin": [0, y, 0], "normal": [0, 1, 0]});
+            run(s, "solid.split_face", json!({"faces": [[0.99 * length, at, t]], "body": body, "plane": plane}));
+        }
+    };
+    if joint == NbsJoint::Strip {
+        split(&mut s, "Plate");
+    }
+    if joint != NbsJoint::Sliding {
+        let [toe, heel, inner] = [7.0, 11.0, 10.5].map(mm);
+        let (leg, tip) = (t + mm(0.5), t + mm(8.0));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "AngleSection"}));
+        run(&mut s, "sketch.line", json!({"points": [[toe, t], [heel, t]], "ids": ["seat"]}));
+        run(&mut s, "sketch.line", json!({"points": ["seat.end", [heel, tip]], "ids": ["back"]}));
+        run(&mut s, "sketch.line", json!({"points": ["back.end", [inner, tip]], "ids": ["tip"]}));
+        run(&mut s, "sketch.line", json!({"points": ["tip.end", [inner, leg]], "ids": ["inside"]}));
+        run(&mut s, "sketch.line", json!({"points": ["inside.end", [toe, leg]], "ids": ["upper"]}));
+        run(&mut s, "sketch.line", json!({"points": ["upper.end", "seat.start"], "ids": ["toe"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": length, "body_name": "Angle"}));
+        if joint == NbsJoint::Strip {
+            split(&mut s, "Angle");
+        } else {
+            run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Angle"], "operation": "join"}));
+        }
+    }
+
+    let material = json!({"name": "Steel", "young_pa": NBS_YOUNG_PA, "poisson": 0.280, "yield_pa": 250e6});
+    let mesh = |h: f64| json!({"target_size_m": h, "quadratic": true, "max_tets": 100000, "layers_through_thickness": layers});
+    let shortening = NBS_STRAIN * length * 1e-3;
+    let face = |body: usize, name: &str| json!({"body": body, "face": name});
+    let (mut hole_plane, mut mid_bay) = (vec![face(0, "F2:side:left")], vec![face(0, "F2:side:right")]);
+    let mut study = json!({"id": "bay", "name": case, "loads": []});
+    let bore = if perforated { json!([{"name": "Bore", "face_refs": [face(0, "F2:side:hole")], "target_size_m": bore_h}]) } else { json!([]) };
+    if joint == NbsJoint::Strip {
+        hole_plane.push(face(1, "F6:start"));
+        mid_bay.push(face(1, "F6:top"));
+        let body = |name: &str, h: f64| json!({"key": {"definition": name, "occurrence_path": []}, "label": name, "use_cad_material": false, "material": material, "mesh": mesh(h)});
+        study["bodies"] = json!([body("Plate", plate_h), body("Angle", angle_h)]);
+        study["mesh"] = json!({"local_sizes": bore});
+        study["ties"] = json!([{
+            "name": "BoltLine", "main": [face(0, "F2:top#[F3:split:+,F4:split:-]")], "secondary": [face(1, "F6:side:seat#[F7:split:+,F8:split:-]")]
+        }]);
+    } else {
+        study["body"] = json!("Plate");
+        study["material"] = material;
+        study["mesh"] = mesh(plate_h);
+        study["mesh"]["local_sizes"] = bore;
+    }
+    study["constraints"] = json!([
+        {"kind": "symmetry", "name": "HoleCentre", "face_refs": hole_plane},
+        {"kind": "symmetry", "name": "ColumnAxis", "face_refs": [face(0, "F2:side:bot")]},
+        {"kind": "symmetry", "name": "Midplane", "face_refs": [face(0, "F2:start")]},
+        {"kind": "displacement", "name": "MidBay", "face_refs": mid_bay, "values_m": [-shortening, null, null]}
+    ]);
+    run(&mut s, "sim.study.create", study);
+    let result = run(&mut s, "sim.solve", json!({"study_id": "bay", "worker_bin": worker, "cache_dir": cache}));
+    assert_eq!(result["cached"], false);
+    assert_eq!(result["inferred_face_warnings"], json!([]));
+    let sum = &result["summary"];
+    assert!(sum["min_scaled_jacobian"].as_f64().unwrap() > 0.0, "{case}: inverted element");
+
+    // Only the two end planes do work, so twice the strain energy over the shortening is the
+    // end force. The two end reactions must cancel.
+    let [plate_area, angle_area] = [NBS_HALF_WIDTH_IN * NBS_HALF_THICKNESS_IN, NBS_ANGLE_AREA_IN2].map(|a| a * NBS_IN_MM * NBS_IN_MM * 1e-6);
+    let area = plate_area + angle_area;
+    let mut force = 2.0 * sum["strain_energy_j"].as_f64().unwrap() / shortening;
+    let residual = (0..3).map(|axis| sum["reaction_force_n"][axis].as_f64().unwrap().abs()).fold(0.0, f64::max) / force;
+    assert!(residual < 1e-6, "{case}: unbalanced end force {residual:e}");
+    assert!(sum["equilibrium_error_rel"].as_f64().unwrap() < 1e-6, "{case}: equilibrium");
+    if joint == NbsJoint::Sliding {
+        force += NBS_YOUNG_PA * NBS_STRAIN * angle_area;
+    }
+    let nominal = force / area;
+    let column_k = nominal / (NBS_YOUNG_PA * NBS_STRAIN);
+    let plate_k = (column_k * area - angle_area) / plate_area;
+    let elements = sum["element_count"].as_u64().unwrap();
+    if !perforated {
+        return NbsBay { elements, residual, column_k, plate_k, stress: [1.0; 2] };
+    }
+
+    let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+    let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(cache)).unwrap();
+    let u = &surface.frames[0].displacements_m;
+    let prefix = if joint == NbsJoint::Strip { "Plate::" } else { "" };
+    if joint == NbsJoint::Bonded {
+        // Joining merges the plate and angle ends, so the plate's end face must reach the tip.
+        let top = surface_face_nodes(&surface, "F2:side:right").into_iter().map(|i| f64::from(surface.positions_m[i as usize][2]));
+        assert!((top.fold(0.0, f64::max) - (t + mm(8.0)) * 1e-3).abs() < 1e-6, "{case}: the angle end is not on the moved face");
+    }
+    // A strain gauge across the transverse tangent reads the change of its chord. By symmetry
+    // about x=0 that is u_x/x at the gauge end. Extrapolate to zero length for the point strain.
+    let r = radius * 1e-3;
+    let chords: Vec<_> = surface_face_nodes(&surface, &format!("{prefix}F2:side:hole"))
+        .into_iter()
+        .filter_map(|i| {
+            let [x, _, z] = surface.positions_m[i as usize].map(f64::from);
+            let ux = f64::from(u[i as usize][0]);
+            (z.abs() < 1e-7 && x > 1e-3 && x < 0.3 * r).then(|| (x * x / (r * r), ux / x * NBS_YOUNG_PA / nominal))
+        })
+        .collect();
+    assert!(chords.len() >= 5, "{case}: only {} bore samples", chords.len());
+    let (point, slope) = least_squares_line(&chords);
+    let gauge = point + slope / (NBS_RADIUS_IN * NBS_RADIUS_IN);
+    NbsBay { elements, residual, column_k, plate_k, stress: [point, gauge] }
+}
+
+#[test]
+fn experimental_nbs_perforated_cover_plate_columns() {
+    // Stang & Greenspan, NBS RP1527 (1943): Fig. 1 p. 179 and Table 5 p. 182, with methods in
+    // RP1473 pp. 677-684 and column ratios in RP1880 Table 3 p. 352. Four-angle columns only.
+    // https://nvlpubs.nist.gov/nistpubs/jres/30/jresv30n3p177_A1b.pdf
+    // The bolted joint's slip is unknown. Bonded and sliding bound it for column stiffness.
+    use NbsJoint::{Bonded, Sliding, Strip};
+    const K_LIMIT: f64 = 0.015;
+    // Plate K is a fraction of gross plate area, so this limit is absolute.
+    const PLATE_LIMIT: f64 = 0.055;
+    const STRESS_LIMIT: f64 = 0.06;
+    // The limits were set before the first solve. This one combination fails them and stays
+    // listed so that the miss is neither hidden nor tuned away.
+    const KNOWN_MISSES: [(&str, NbsJoint, &str); 1] = [("C1C", Bonded, "stress")];
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("nbs-cover-plates");
+    let cache = cache_dir.to_string_lossy().into_owned();
+
+    // Without a hole every joint state is uniform compression and must return exactly one.
+    let control = solve_nbs_bay(21.0, Strip, false, false, &worker, &cache);
+    eprintln!("NBS control: {} Tet10, column K={:.6}, end-force residual={:e}", control.elements, control.column_k, control.residual);
+    assert!((control.column_k - 1.0).abs() < 1e-4, "solid control K={}", control.column_k);
+
+    for (id, spacing, column_ks, plate, stress) in [
+        ("C1A", 21.0, [0.908, 0.915, 0.911], 0.64, -2.50),
+        ("C1B", 33.0, [0.928, 0.928, 0.925], 0.71, -2.91),
+        ("C1C", 45.0, [0.942, 0.939, 0.942], 0.77, -3.06),
+    ] {
+        let measured = column_ks.iter().sum::<f64>() / 3.0;
+        let mut coarse: Vec<NbsBay> = Vec::new();
+        for fine in [false, true] {
+            let bays = [Bonded, Strip, Sliding].map(|joint| (joint, solve_nbs_bay(spacing, joint, fine, true, &worker, &cache)));
+            for (index, (joint, bay)) in bays.iter().enumerate() {
+                eprintln!(
+                    "{id} {joint:?} fine={fine}: {} Tet10, column K={:.5}, plate K={:.4}, edge stress/(P/A)={:.4} (2 in chord {:.4}), end-force residual={:e}",
+                    bay.elements, bay.column_k, bay.plate_k, bay.stress[0], bay.stress[1], bay.residual
+                );
+                let checks = [
+                    ("column K", bay.column_k / measured - 1.0, K_LIMIT),
+                    ("plate K", bay.plate_k - plate, PLATE_LIMIT),
+                    ("stress", bay.stress[0] / stress - 1.0, STRESS_LIMIT),
+                ];
+                for (quantity, error, limit) in checks {
+                    let miss = error.abs() > limit;
+                    // Sliding is a bound on the joint and makes no claim about the test columns.
+                    let verdict = if *joint == Sliding {
+                        "BOUND"
+                    } else if miss {
+                        "MISS"
+                    } else {
+                        "PASS"
+                    };
+                    eprintln!(
+                        "{id} {joint:?} fine={fine} {quantity}: {:+.2}% from measurement, limit {:.1}%, {verdict}",
+                        100.0 * error,
+                        100.0 * limit
+                    );
+                    if *joint != Sliding {
+                        assert_eq!(miss, KNOWN_MISSES.contains(&(id, *joint, quantity)), "{id} {joint:?} fine={fine} {quantity} error {error}");
+                    }
+                }
+                if let Some(base) = coarse.get(index) {
+                    assert!(bay.elements > base.elements, "{id} {joint:?} mesh failed to refine");
+                    assert!((bay.column_k - base.column_k).abs() < 0.002 * measured, "{id} {joint:?} stiffness mesh shift");
+                    assert!((bay.stress[0] - base.stress[0]).abs() < 0.015 * stress.abs(), "{id} {joint:?} stress mesh shift");
+                }
+            }
+            let [bonded, strip, sliding] = [0, 1, 2].map(|i: usize| bays[i].1.column_k);
+            assert!(sliding < strip && strip < bonded, "{id} stiffness order {sliding}, {strip}, {bonded}");
+            assert!(measured > sliding * (1.0 - K_LIMIT) && measured < bonded * (1.0 + K_LIMIT), "{id} measured K outside the joint bounds");
+            if !fine {
+                coarse.extend(bays.map(|(_, bay)| bay));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+
 #[test]
 fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let _worker_lane = acquire_worker_test_lane();
@@ -2649,13 +2893,29 @@ fn analytical_flexure_support_transfers_translation_and_rotation() {
 
             let hash = result["staleness"]["solve_hash"].as_str().unwrap();
             let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
-            // Away from the clamp, bond and load, outer-fiber VM reduces to |M|h/(2I).
-            // The separate jump diagnostic includes the bond, where this model does not apply.
+            // Away from the clamp and load, outer-fiber VM reduces to |M|h/(2I).
             let vm = surface.field(0, fx_fea_types::FIELD_VON_MISES_AVG).unwrap();
             assert_eq!(vm.location, fx_fea_types::FieldLocation::Node);
             assert_eq!(vm.values.len(), surface.positions_m.len());
             let jump = &sum["stress_jump"];
-            eprintln!("{case}: peak stress jump {:.3}% at {} m", 100.0 * jump["max_jump_rel"].as_f64().unwrap(), jump["max_jump_pos_m"]);
+            let jump_rel = jump["max_jump_rel"].as_f64().unwrap();
+            eprintln!("{case}: peak stress jump {:.3}% at {} m", 100.0 * jump_rel, jump["max_jump_pos_m"]);
+            assert!((0.0..0.05).contains(&jump_rel), "{case}: stress jump {jump_rel}");
+            // For nu=0 neither body strains sideways, so unequal moduli leave the beam stresses
+            // unchanged at the bond: linear bending stress and parabolic shear stress.
+            let outer = force.abs() * (length - a) * h / (2.0 * inertia);
+            for face in ["Flexure::F1:+x", "Beam::F2:-x"] {
+                let mut worst = 0.0_f64;
+                for i in surface_face_nodes(&surface, face) {
+                    let depth = 2.0 * f64::from(surface.positions_m[i as usize][2]) / h - 1.0;
+                    let shear = 1.5 * force / (0.010 * h) * (1.0 - depth * depth);
+                    let bending = outer * depth;
+                    let expected = (bending * bending + 3.0 * shear * shear).sqrt();
+                    worst = worst.max((f64::from(vm.values[i as usize]) - expected).abs() / outer);
+                }
+                eprintln!("{case}: {face} worst joint VM error {:.3}% of the outer-fiber stress", 100.0 * worst);
+                assert!(worst < 0.02, "{case}: {face} joint VM error {worst}");
+            }
             let tol = 1e-8;
             for (part, start, end) in [("Flexure", 0.015, 0.025), ("Beam", 0.065, 0.160)] {
                 let mut worst = 0.0_f64;
@@ -2727,7 +2987,7 @@ fn analytical_flexure_support_transfers_translation_and_rotation() {
         let (tip, forward) = solve_support(support_e, 0);
         let (_, reverse) = solve_support(support_e, 1);
         for (a, b) in forward.into_iter().zip(reverse) {
-            assert!((a - b).abs() < 0.005 * tip.abs(), "support E={support_e}: reversing bond shifted tip from {a} to {b}");
+            assert!((a - b).abs() < 1e-5 * tip.abs(), "support E={support_e}: reversing bond shifted tip from {a} to {b}");
         }
         (tip, [forward, reverse])
     });
@@ -3846,6 +4106,336 @@ fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
     }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+// Bilinear beam for the elastoplastic bending benchmark: 4 x 10 mm section, 80 mm long.
+const BEAM_B_M: f64 = 4e-3;
+const BEAM_H_M: f64 = 10e-3;
+const BEAM_L_M: f64 = 80e-3;
+const BEAM_E_PA: f64 = 200e9;
+const BEAM_SY_PA: f64 = 200e6;
+const BEAM_HM_PA: f64 = 20e9;
+
+/// Yield curvature `κy = 2 σy / (E h)`: the outer fibre first reaches `σy`. Here 0.2 m⁻¹.
+fn beam_kappa_yield() -> f64 {
+    2.0 * BEAM_SY_PA / (BEAM_E_PA * BEAM_H_M)
+}
+
+/// Plastic branch in strain terms: `Et = E H / (E + H)` and intercept `A = σy E / (E + H)`.
+/// The law is `σ = σy + H εp` with `ε = σ/E + εp`, so `σ = Et ε + A`.
+fn beam_plastic_branch() -> (f64, f64) {
+    let (e, hm) = (BEAM_E_PA, BEAM_HM_PA);
+    (e * hm / (e + hm), BEAM_SY_PA * e / (e + hm))
+}
+
+/// Half-depth of the elastic core: `c = σy / (E κ)` past yield, the full half-height before it.
+fn beam_core_half_depth(kappa: f64) -> f64 {
+    if kappa <= beam_kappa_yield() { BEAM_H_M / 2.0 } else { BEAM_SY_PA / (BEAM_E_PA * kappa) }
+}
+
+/// Section moment `M(κ)` for plane sections and `ν = 0`.
+///
+/// The core `|z| ≤ c` has `σ = E κ z`. The shell `c < |z| ≤ h/2` has `σ = Et κ z + A`.
+/// Integrating `2 ∫ σ z dz` over the half-depth gives
+/// `M = 2b [E κ c³/3 + A (h²/8 − c²/2) + Et κ (h³/24 − c³/3)]`.
+fn beam_section_moment(kappa: f64) -> f64 {
+    let (b, h) = (BEAM_B_M, BEAM_H_M);
+    if kappa <= beam_kappa_yield() {
+        return BEAM_E_PA * beam_second_moment() * kappa;
+    }
+    let c = beam_core_half_depth(kappa);
+    let (et, a) = beam_plastic_branch();
+    let (h2, h3, c2, c3) = (h * h, h * h * h, c * c, c * c * c);
+    2.0 * b * (BEAM_E_PA * kappa * c3 / 3.0 + a * (h2 / 8.0 - c2 / 2.0) + et * kappa * (h3 / 24.0 - c3 / 3.0))
+}
+
+/// Second moment of area of the section, `I = b h³ / 12`.
+fn beam_second_moment() -> f64 {
+    BEAM_B_M * BEAM_H_M * BEAM_H_M * BEAM_H_M / 12.0
+}
+
+/// Outer-fibre plastic strain `εp = (σ(h/2) − σy) / H`, with `σ(h/2) = Et κ h/2 + A`.
+fn beam_outer_peeq(kappa: f64) -> f64 {
+    if kappa <= beam_kappa_yield() {
+        return 0.0;
+    }
+    let (et, a) = beam_plastic_branch();
+    (et * kappa * BEAM_H_M / 2.0 + a - BEAM_SY_PA) / BEAM_HM_PA
+}
+
+/// Least-squares line `y = intercept + slope x` through `points`.
+fn least_squares_line(points: &[(f64, f64)]) -> (f64, f64) {
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxy: f64 = points.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
+    let sxx: f64 = points.iter().map(|(x, _)| (x - mx) * (x - mx)).sum();
+    let slope = sxy / sxx;
+    (my - slope * mx, slope)
+}
+
+/// Solve the cantilever under a tip couple `M(ratio κy)` and return its summary and surface field.
+fn solve_beam(s: &mut Session, id: &str, ratio: f64, size_m: f64, increment: f64, wb: &str, cd: &str) -> (Value, fx_fea_types::WireSurfaceField) {
+    let moment = beam_section_moment(ratio * beam_kappa_yield());
+    run(
+        s,
+        "sim.study.create",
+        json!({
+            "id": id,
+            "name": id,
+            "body": "Beam",
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": increment, "max_increments": 60},
+            "material": {"name": "Bilinear", "young_pa": BEAM_E_PA, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": BEAM_SY_PA, "hardening_modulus_pa": BEAM_HM_PA},
+            "mesh": {"target_size_m": size_m, "quadratic": true, "max_tets": 120000},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "remote_load", "name": "Tip", "face_names": ["F1:+x"], "moment_n_m": [0.0, -moment, 0.0]}]
+        }),
+    );
+    let res = run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+    let summary = res["summary"].clone();
+    let equilibrium = summary["moment_equilibrium_error_rel"].as_f64().unwrap();
+    assert!(equilibrium <= 1e-6, "{id}: moment equilibrium error {equilibrium:.3e} exceeds 1e-6");
+    let load = summary["nonlinear"]["final_load_factor"].as_f64().unwrap();
+    assert!((load - 1.0).abs() < 1e-6, "{id}: load factor {load} did not reach 1");
+    let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(cd)).expect("bending FXSF v2 surface field");
+    (summary, surface)
+}
+
+/// Curvature from the axial-strain slopes of the top and bottom faces over mid-span.
+/// Plane sections give `du_x/dx = κ (z − h/2)`, so the top–bottom difference is `κ h`.
+fn beam_measured_curvature(surface: &fx_fea_types::WireSurfaceField, last: usize) -> f64 {
+    let frame = &surface.frames[last];
+    let axial_slope = |face: &str| {
+        let points: Vec<(f64, f64)> = surface_face_nodes(surface, face)
+            .into_iter()
+            .filter_map(|index| {
+                let i = index as usize;
+                let x = f64::from(surface.positions_m[i][0]);
+                (BEAM_L_M / 4.0..=3.0 * BEAM_L_M / 4.0).contains(&x).then(|| (x, f64::from(frame.displacements_m[i][0])))
+            })
+            .collect();
+        least_squares_line(&points).1
+    };
+    (axial_slope("F1:+z") - axial_slope("F1:-z")).abs() / BEAM_H_M
+}
+
+/// Outer-fibre PEEQ and core half-depth from a linear fit of side-face PEEQ against the distance
+/// from the neutral axis. Nodes are within `band` of mid-span, outside the core (`d > c + 0.5 mm`),
+/// and have positive plastic strain. Returns `(outer, core, node count)`.
+fn beam_plastic_fit(surface: &fx_fea_types::WireSurfaceField, last: usize, ratio: f64, band: f64) -> (f64, f64, usize) {
+    use fx_fea_types::{FIELD_PLASTIC_STRAIN, FieldLocation};
+    let peeq = surface.field(last, FIELD_PLASTIC_STRAIN).expect("final frame plastic_strain");
+    assert_eq!(peeq.location, FieldLocation::Node);
+    let mut nodes = surface_face_nodes(surface, "F1:+y");
+    nodes.extend(surface_face_nodes(surface, "F1:-y"));
+    let core = beam_core_half_depth(ratio * beam_kappa_yield());
+    let rows: Vec<(f64, f64)> = nodes
+        .into_iter()
+        .filter_map(|index| {
+            let i = index as usize;
+            let [x, _, z] = surface.positions_m[i].map(f64::from);
+            let d = (z - BEAM_H_M / 2.0).abs();
+            let p = f64::from(peeq.values[i]);
+            ((x - BEAM_L_M / 2.0).abs() < band && d > core + 0.5e-3 && p > 0.0).then_some((d, p))
+        })
+        .collect();
+    let (intercept, slope) = least_squares_line(&rows);
+    (intercept + slope * BEAM_H_M / 2.0, -intercept / slope, rows.len())
+}
+
+#[test]
+fn analytical_elastoplastic_bending_moment_curvature() {
+    // Pure bending of a bilinear cantilever against section analysis (see `beam_section_moment`).
+    // Checks: elastic curvature 0.01 % and PEEQ 1e-6 (L1), elastic tip displacement 0.1 % (L2), plastic
+    // curvature 1 % at 1.0 mm and 2 % at 1.5 mm (L3–L4), outer PEEQ 15 % at 1.0 mm (L5), 1.0 mm no
+    // worse than 1.5 mm (L6), core half-depth within half a node at 1.0 mm (L7), and moment
+    // equilibrium 1e-6 for every solve (L8).
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("bending-benchmark");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let ky = beam_kappa_yield();
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 4, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+
+    // L1–L2: elastic control at κ = 0.5 κy (M = 6.67 N·m), 1.0 mm mesh.
+    // Under an end couple the tip deflects w = M L² / (2 E I), I = b h³ / 12, and its outer fibres
+    // move κ L h / 2 = w h / L along the bar. The largest displacement is the resultant of the two.
+    let (sum, surf) = solve_beam(&mut s, "bend-elastic", 0.5, 1.0e-3, 0.5, &wb, &cd);
+    let last = surf.frames.len() - 1;
+    let kappa_err = beam_measured_curvature(&surf, last) / (0.5 * ky) - 1.0;
+    let w_theory = beam_section_moment(0.5 * ky) * BEAM_L_M * BEAM_L_M / (2.0 * BEAM_E_PA * beam_second_moment());
+    let tip_theory = w_theory * (1.0 + (BEAM_H_M * BEAM_H_M) / (BEAM_L_M * BEAM_L_M)).sqrt();
+    let w_err = sum["max_displacement_m"].as_f64().unwrap() / tip_theory - 1.0;
+    let elastic_peeq = sum["nonlinear"]["max_plastic_strain"].as_f64().unwrap();
+    eprintln!("Analytical bending elastic (SolidCraft -> fea-worker): κ err {kappa_err:+.3e}, tip err {w_err:+.3e}, max PEEQ {elastic_peeq:.3e}");
+    assert!(kappa_err.abs() <= 1e-4, "L1 elastic curvature error {kappa_err:+.4e} exceeds 0.01 %");
+    assert!(elastic_peeq <= 1e-6, "L1 elastic PEEQ {elastic_peeq:.3e} exceeds 1e-6");
+    assert!(w_err.abs() <= 1e-3, "L2 tip displacement error {w_err:+.4e} exceeds 0.1 %");
+
+    // L3–L7: plastic cases. Ratios κ/κy at mesh size; the 1.5 mm run supplies the L4/L6/L7 check.
+    let mut outer_errors = Vec::new();
+    for (id, ratio, size_m, increment) in [("bend-p15-m1", 1.5, 1.0e-3, 0.1), ("bend-p30-m1", 3.0, 1.0e-3, 0.5), ("bend-p15-m15", 1.5, 1.5e-3, 0.1)] {
+        let (sum, surf) = solve_beam(&mut s, id, ratio, size_m, increment, &wb, &cd);
+        let last = surf.frames.len() - 1;
+        let k = ratio * ky;
+        let kappa_err = beam_measured_curvature(&surf, last) / k - 1.0;
+        let (outer, core, nodes) = beam_plastic_fit(&surf, last, ratio, 0.6 * size_m);
+        let outer_th = beam_outer_peeq(k);
+        let outer_err = outer / outer_th - 1.0;
+        let core_err = core - beam_core_half_depth(k);
+        let moment = beam_section_moment(k);
+        eprintln!(
+            "Analytical bending {id} (SolidCraft -> fea-worker): M_th {moment:.3} N·m, κ err {kappa_err:+.3e}, outer PEEQ {outer:.4e} vs {outer_th:.4e} ({outer_err:+.3}), core {core_err:+.3e} m, fit nodes {nodes}, solve {} ms",
+            sum["solve_elapsed_ms"]
+        );
+        let (kappa_limit, core_limit) = if size_m < 1.2e-3 { (0.01, 0.5e-3) } else { (0.02, 0.75e-3) };
+        assert!(kappa_err.abs() <= kappa_limit, "{id}: curvature error {kappa_err:+.4e} exceeds {kappa_limit}");
+        assert!(core_err.abs() <= core_limit, "{id}: core half-depth error {core_err:+.4e} m exceeds {core_limit} m");
+        if size_m < 1.2e-3 {
+            assert!(outer_err.abs() <= 0.15, "{id}: outer PEEQ error {outer_err:+.4} exceeds 15 %");
+        }
+        if ratio == 1.5 {
+            outer_errors.push((size_m, outer_err));
+        }
+    }
+    // L6: the 1.0 mm outer-fibre PEEQ is no further from the theory than the 1.5 mm one.
+    let (fine, coarse) = (outer_errors[0].1.abs(), outer_errors[1].1.abs());
+    assert!(fine <= coarse, "L6: |PEEQ err| at 1.0 mm {fine:.3} exceeds 1.5 mm {coarse:.3}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+// Hertz line contact: steel cylinder (R = 40 mm, plane strain) on a polymer block (E = 3 GPa).
+const HERTZ_R_M: f64 = 40e-3;
+const HERTZ_T_M: f64 = 0.7e-3;
+
+/// Hertz (plane strain, Johnson §4.3) for force per unit thickness `q` in N/m.
+/// Returns `(half-width b, peak pressure p0)` with `b = sqrt(4 q R / (π E*))` and `p0 = 2 q / (π b)`.
+fn hertz_line_contact(force_per_m: f64) -> (f64, f64) {
+    let (nu, eb, es) = (0.3f64, 3.0e9f64, 200e9f64);
+    let e_star = 1.0 / ((1.0 - nu * nu) / eb + (1.0 - nu * nu) / es);
+    let b = (4.0 * force_per_m * HERTZ_R_M / (std::f64::consts::PI * e_star)).sqrt();
+    (b, 2.0 * force_per_m / (std::f64::consts::PI * b))
+}
+
+/// Contact pressure along the block top `Block::F1:+y`, sorted by x, from the final frame.
+fn hertz_block_top_profile(surface: &fx_fea_types::WireSurfaceField, last: usize) -> Vec<(f64, f64)> {
+    use fx_fea_types::{FIELD_CONTACT_PRESSURE, FieldLocation};
+    let pressure = surface.field(last, FIELD_CONTACT_PRESSURE).expect("final frame contact_pressure");
+    assert_eq!(pressure.location, FieldLocation::Node);
+    assert_eq!(pressure.values.len(), surface.positions_m.len());
+    let mut profile: Vec<(f64, f64)> = surface_face_nodes(surface, "Block::F1:+y")
+        .into_iter()
+        .map(|index| {
+            let i = index as usize;
+            (f64::from(surface.positions_m[i][0]), f64::from(pressure.values[i]))
+        })
+        .collect();
+    profile.sort_by(|a, b| a.0.total_cmp(&b.0));
+    profile
+}
+
+/// Solve one approach `δ` (µm) of the cylinder onto the block at mesh size `mesh_m`.
+fn solve_hertz(s: &mut Session, id: &str, mesh_m: f64, approach_um: f64, wb: &str, cd: &str) -> (Value, fx_fea_types::WireSurfaceField) {
+    let mesh = json!({"target_size_m": mesh_m, "quadratic": true, "max_tets": 200000});
+    run(
+        s,
+        "sim.study.create",
+        json!({
+            "id": id,
+            "name": id,
+            "bodies": [
+                {"key": {"definition": "Block", "occurrence_path": []}, "label": "Block", "use_cad_material": false,
+                 "material": {"name": "Polymer", "young_pa": 3.0e9, "poisson": 0.3, "density_kg_m3": 1200.0}, "mesh": mesh},
+                {"key": {"definition": "Cyl", "occurrence_path": []}, "label": "Cyl", "use_cad_material": false,
+                 "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0}, "mesh": mesh}
+            ],
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0, "max_increments": 40},
+            "constraints": [
+                {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:-y"}]},
+                {"kind": "displacement", "name": "PlaneStrainBlock", "face_refs": [{"body": 0, "face": "F1:+z"}, {"body": 0, "face": "F1:-z"}], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "PlaneStrainCyl", "face_refs": [{"body": 1, "face": "F2:top"}, {"body": 1, "face": "F2:bottom"}], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "Approach", "face_refs": [{"body": 1, "face": "F3:-y"}], "values_m": [0.0, -approach_um * 1e-6, null]}
+            ],
+            "contacts": [{"name": "Line", "main": [{"body": 1, "face": "F2:side"}], "secondary": [{"body": 0, "face": "F1:+y"}], "friction": 0.0}]
+        }),
+    );
+    let res = run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+    let summary = res["summary"].clone();
+    let closed = summary["nonlinear"]["contacts"][0]["closed_nodes"].as_u64().unwrap();
+    assert!(closed > 0, "{id}: contact did not close");
+    let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(cd)).expect("Hertz FXSF v2 surface field");
+    (summary, surface)
+}
+
+#[test]
+fn analytical_hertz_line_contact_pressure_and_width() {
+    // Frictionless plane-strain line contact (Johnson, Contact Mechanics, §4.3). The approach `δ`
+    // is a prescribed input. F(δ) is not compared with a closed form, because the line-contact
+    // approach relation depends on the finite cylinder and block. The checks are force balance,
+    // peak pressure, contact width and the F'–b² scaling: H1 force balance 2 %, H2 peak pressure 3 %, H3 width
+    // 3 % at 0.7 mm, H4 F'–b² scaling 3 %, H5 1.0 mm vs 0.7 mm 3 %.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("hertz-benchmark");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    // Block 40 x 20 mm (top at y = 0), cylinder R = 40 mm sitting on it, cut to y ≥ 2.5 mm.
+    // Slab thickness 0.7 mm in z; plane strain on both bodies.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 0.7, "corner": [-20, -20, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 0.7, "base": [0, 40, 0], "body_name": "Cyl"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10.7, "corner": [-50, 2.5, -5], "operation": "cut", "targets": ["Cyl"]}));
+
+    // (id, mesh m, approach µm): fine 0.7 mm at two approaches, coarse 1.0 mm at the first.
+    let mut runs = Vec::new();
+    for (id, mesh_m, approach_um) in [("hz-m07-d150", 0.7e-3, 150.0), ("hz-m07-d75", 0.7e-3, 75.0), ("hz-m10-d150", 1.0e-3, 150.0)] {
+        let (summary, surf) = solve_hertz(&mut s, id, mesh_m, approach_um, &wb, &cd);
+        let last = surf.frames.len() - 1;
+        let profile = hertz_block_top_profile(&surf, last);
+        // H1: total force from the trapezoid of the top-face pressure, per unit thickness, times t.
+        let q = profile.windows(2).map(|w| (w[1].0 - w[0].0) * 0.5 * (w[0].1 + w[1].1)).sum::<f64>();
+        let force_fe = q * HERTZ_T_M;
+        let force_sum = summary["nonlinear"]["contacts"][0]["normal_force_n"].as_f64().unwrap();
+        let force_err = force_fe / force_sum - 1.0;
+        // Peak pressure and core width: fit p² = p0² (1 − x²/b²) to nodes with p ≥ 0.3 p_max.
+        let pmax = profile.iter().map(|pt| pt.1).fold(0.0, f64::max);
+        let core: Vec<(f64, f64)> = profile.iter().filter(|pt| pt.1 >= 0.3 * pmax).map(|&(x, p)| (x * x, p * p)).collect();
+        let (p0sq, slope) = least_squares_line(&core);
+        let b_fit = (-p0sq / slope).sqrt();
+        let (b_th, p0_th) = hertz_line_contact(q);
+        eprintln!(
+            "Analytical Hertz {id} (SolidCraft -> fea-worker): F_fe {force_fe:.3} N vs summary {force_sum:.3} N ({force_err:+.3e}), \
+             p_max {pmax:.4e} vs p0 {p0_th:.4e} ({:+.3e}), b core {:.4} mm vs {:.4} mm ({:+.3e}), solve {} ms",
+            pmax / p0_th - 1.0,
+            b_fit * 1e3,
+            b_th * 1e3,
+            b_fit / b_th - 1.0,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(force_err.abs() <= 0.02, "{id}: H1 force balance {force_err:+.4e} exceeds 2 %");
+        if mesh_m < 0.8e-3 {
+            assert!((pmax / p0_th - 1.0).abs() <= 0.03, "{id}: H2 peak pressure {:+.4e} exceeds 3 %", pmax / p0_th - 1.0);
+            assert!((b_fit / b_th - 1.0).abs() <= 0.03, "{id}: H3 contact half-width {:+.4e} exceeds 3 %", b_fit / b_th - 1.0);
+        }
+        // (force per unit thickness, peak pressure, core half-width)
+        runs.push((q, pmax, b_fit));
+    }
+    // H4: b² ∝ F' between the two 0.7 mm approaches.
+    let (f1, f2) = (runs[0].0, runs[1].0);
+    let (b1, b2) = (runs[0].2, runs[1].2);
+    let scaling = (b2 * b2 / (b1 * b1)) / (f2 / f1) - 1.0;
+    eprintln!("Analytical Hertz H4 scaling (0.7 mm, δ 75 vs 150 µm): (b2²/b1²)/(F2'/F1') − 1 = {scaling:+.3e}");
+    assert!(scaling.abs() <= 0.03, "H4 F'–b² scaling {scaling:+.4e} exceeds 3 %");
+    // H5: 1.0 mm against 0.7 mm at 150 µm, for peak pressure and width.
+    let (p_fine, b_fine) = (runs[0].1, runs[0].2);
+    let (p_coarse, b_coarse) = (runs[2].1, runs[2].2);
+    let (dp, db) = (p_coarse / p_fine - 1.0, b_coarse / b_fine - 1.0);
+    eprintln!("Analytical Hertz H5 mesh (1.0 mm vs 0.7 mm, δ 150 µm): p_max {dp:+.3e}, b {db:+.3e}");
+    assert!(dp.abs() <= 0.03, "H5 peak pressure mesh change {dp:+.4e} exceeds 3 %");
+    assert!(db.abs() <= 0.03, "H5 width mesh change {db:+.4e} exceeds 3 %");
+    let _ = std::fs::remove_dir_all(&cache);
 }
 
 #[test]

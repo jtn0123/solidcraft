@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Ten tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks. Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twelve tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and two nonlinear benchmarks (elastoplastic bending and Hertz line contact). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **fourteen tests passed, zero failed, zero ignored**. The three filters select nine `analytical_` tests, the quarter cylinder and four `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **seventeen tests passed, zero failed, zero ignored**. The three filters select eleven `analytical_` tests, the quarter cylinder and five `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -72,13 +72,23 @@ Set L = a + b and I = width × height³/12 with height h = 6 mm along z. Integra
 
 Average z displacement at the four corners of each joint face and the tip. On each joint face subtract the mean axial displacement of the top corners from that of the bottom corners and divide by h to estimate θ. Require both sides within 2% of w and θ, and δ, U and the change in δ between materials within 1% of theory. Limit differences across the tie and changes in w, θ, δ and U between meshes to 0.5% of the corresponding theoretical magnitude.
 
-For each mesh and modulus, swapping the main and secondary faces must change tip travel by less than 0.5% of |δ|. Require applied and reaction forces within 10⁻⁵ N per component. Force and moment residuals must be below 10⁻⁶ of |F| and |F|L respectively.
+For each mesh and modulus, swapping the main and secondary faces must change tip travel by less than 10⁻⁵ of |δ|. Require applied and reaction forces within 10⁻⁵ N per component. Force and moment residuals must be below 10⁻⁶ of |F| and |F|L respectively.
 
 **Bending stress away from the joint.** Sample every surface node at z = 0 or 6 mm in the bands 15 ≤ x ≤ 25 mm on the flexure and 65 ≤ x ≤ 160 mm on the beam. Allow 10⁻⁸ m at the coordinate limits. Require samples on both the top and bottom of each band. At each node the averaged von Mises stress must differ from |F|(L − x)h/(2I) by less than 5% of that value.
 
-**Joint stress diagnostic.** At each surface vertex the worker measures the spread of unaveraged von Mises stresses from adjacent elements. It divides the largest spread by the peak averaged surface von Mises stress. With the 50 GPa flexure, refinement increased this ratio from 24.13% to 52.18% with the flexure as main and reduced it from 14.69% to 12.39% with the beam as main.
+**Stress at the joint.** With ν = 0 neither solid strains sideways, so unequal moduli leave the beam stresses unchanged at the bond. With η = 2z/h − 1, the normal stress is |F|bhη/(2I) and the shear stress is 1.5|F|(1 − η²)/(width × h). At every node of both joint faces the averaged von Mises stress must lie within 2% of the outer-fibre stress |F|bh/(2I) of the resulting value.
 
-On the finer mesh the two runs had identical surface meshes and the largest jumps occurred at the same point on the tie. Swapping the main face changed the jump from 17.48 to 4.15 MPa and tip travel by about 0.034% of |δ|. This diagnostic measures disagreement between elements. It cannot quantify the actual stress error or establish which tie direction is more accurate. Peak stress remains unverified.
+**Stress jump.** At each surface vertex the worker measures the spread of unaveraged von Mises stresses from adjacent elements and divides the largest by the peak averaged surface value. Require less than 5%. This measures disagreement between elements and cannot by itself quantify the stress error.
+
+Workers up to `b63ecc97` used a dual mortar tie here, which carries uniform but not linear tractions exactly on nonnested meshes. With the 50 GPa flexure on the finer mesh, the table compares it with the standard mortar tie that isolated, flat, fully overlapping joints in linear static studies now use.
+
+| Finer mesh, 50 GPa flexure | Dual tie, flexure / beam as main | Standard tie, flexure / beam as main |
+|---|---:|---:|
+| Largest stress jump | 52.2% / 12.4% | 1.5% / 1.5% |
+| Largest joint von Mises error | 10.7% / 8.6% | 0.6% / 0.6% |
+| Tip travel | −1.826433 / −1.825822 mm | −1.825808 / −1.825808 mm |
+
+This check covers ν = 0 only. When the solids differ in stiffness and lateral contraction, real stress peaks form along the joint's edges and no reference here verifies them. Other studies and other joints still use the dual tie.
 
 ### Mode shapes and reporting
 
@@ -118,7 +128,7 @@ Require summary life and damage within 0.1%. For each positive factor n, scale t
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the fourteen tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the seventeen tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -133,6 +143,61 @@ Require contact and observed incoming speed within 1% of v = √(v₀² + 2gh) �
 Check initial kinetic energy against 0.128 J within 10⁻⁶ relative. Peak internal energy must occur within 3.2 µs of T. Both this peak and the kinetic energy at 72 µs must lie between 75% and 105% of the initial reference energy. Require relative energy imbalance below 5%.
 
 Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by sample index and require increasing times from 0 to 72 µs. Use the nearest frames to T and 56 µs, each within 1.6 µs. At T check mean free-end displacement against −v₀T − gT²/2 ≈ −48.003 µm within 0.2vτ. Check mean surface von Mises stress over the central half against ρcv ≈ 80.003 MPa within 5%. From the later frame to the last, require mean free-end velocity within 15% of +v. The wave and rebound estimates neglect further gravitational acceleration, which changes speed by less than 0.04% of v₀ over 72 µs. Sparse frames and spatial averages can miss local peaks. The impact safety factor must stay diagnostic.
+
+## Nonlinear analytical benchmarks
+
+The two `analytical_` tests below run the worker's nonlinear static solver. Their limits are fixed in the test code.
+
+### Elastoplastic bending of a bilinear cantilever
+
+Set-up: an 80 × 4 × 10 mm bar clamped at x = 0 and loaded by a pure tip couple M about y. The steel is bilinear with E = 200 GPa, ν = 0, yield stress σy = 200 MPa and plastic modulus H = 20 GPa, so σ = σy + H εp with ε = σ/E + εp. Quadratic tets at 1.0 mm (the elastic control and two plastic cases) and 1.5 mm (one plastic case).
+
+Reference: plane sections and the law above. With κy = 2σy/(E h) = 0.2 m⁻¹, a core |z| ≤ c = σy/(Eκ) stays elastic, and
+
+M(κ) = 2b [E κ c³/3 + A (h²/8 − c²/2) + Et κ (h³/24 − c³/3)], with Et = EH/(E + H) and A = σy E/(E + H).
+
+The outer-fibre plastic strain is εp = (Et κ h/2 + A − σy)/H. In the elastic control the tip deflects w = M L²/(2EI) with I = bh³/12. The outer fibres also move w h/L along the bar, so the largest displacement is w√(1 + (h/L)²).
+
+Measurement: κ = |s_top − s_bot|/h, where s is the slope of axial displacement against x over mid-span on the top and bottom faces. Outer PEEQ and core half-depth come from a linear fit of side-face PEEQ against distance from the neutral axis. The fit uses nodes within 0.6 mesh sizes of mid-span, outside the core, with positive plastic strain. It is extrapolated to the outer fibre, and the core is its zero crossing.
+
+| Check | Limit |
+|---|---|
+| Elastic κ at 0.5 κy, maximum PEEQ | 0.01 %, and 10⁻⁶ |
+| Elastic tip displacement | 0.1 % |
+| κ at 1.5 κy and 3 κy, 1.0 mm mesh | 1 % |
+| κ at 1.5 κy, 1.5 mm mesh | 2 % |
+| Outer-fibre PEEQ, 1.0 mm mesh | 15 % |
+| Outer-fibre PEEQ error at 1.0 mm against 1.5 mm | not larger |
+| Core half-depth error, 1.0 mm and 1.5 mm | 0.5 mm and 0.75 mm |
+| Moment equilibrium, every solve | 10⁻⁶ |
+
+The PEEQ limit reflects the mesh rather than the solver tolerance. Across one 1 mm element, εp changes by about h Et κ/H, comparable with the outer value, so nodal averaging biases the outer fit by tens of per cent. The limit is what this discretisation supports. The mesh-pair check confirms that refinement does not make the error worse.
+
+Not verified: stresses beyond plane sections, the stress state at the clamp and tip, unloading and reversed bending, hardening other than bilinear, and convergence on more than two meshes.
+
+### Plane-strain Hertz line contact
+
+Set-up: a steel cylinder segment (R = 40 mm, E = 200 GPa, ν = 0.3), cut to y ≥ 2.5 mm, is pressed by a prescribed approach of 150 µm or 75 µm onto a polymer block (E = 3 GPa, ν = 0.3, 40 × 20 mm). Both bodies are 0.7 mm thick in plane strain. The block base is fixed, and contact is frictionless penalty contact. Two approaches run on a 0.7 mm mesh and one on a 1.0 mm mesh.
+
+Reference (Johnson, *Contact Mechanics*, §4.3): with F' = F/t per unit thickness and 1/E* = (1 − ν₁²)/E₁ + (1 − ν₂²)/E₂,
+
+b = √(4F'R/(πE*)), p0 = 2F'/(πb).
+
+F' is the integral of the block-top pressure. The contact half-width comes from a fit of p² = p0²(1 − x²/b²) to nodes with p ≥ 0.3 p_max.
+
+The approach is an input, so F(δ) is not checked against a closed form, because the line-contact approach relation depends on the finite cylinder and block. The checks cover force balance, peak pressure, contact width and the scaling of b² with F'.
+
+| Check | Limit |
+|---|---|
+| H1: pressure integral times t against the solver's contact force | 2 % |
+| H2: p_max against p0 at the FE force, 0.7 mm | 3 % |
+| H3: fitted b against b at the FE force, 0.7 mm | 3 % |
+| H4: (b₂²/b₁²)/(F₂'/F₁') − 1 for the two 0.7 mm approaches | 3 % |
+| H5: 1.0 mm against 0.7 mm, p_max and b | 3 % |
+
+The 1.0 mm run is limited only through H1 and H5. Its fitted width scattered by about 2 % against theory in prototype runs.
+
+Not verified: finite-depth and finite-width half-space effects beyond what H2–H4 capture, friction, three-dimensional (sphere) contact, the force–approach law, subsurface stress, and convergence on more than two meshes.
 
 ## Cantilever bending in two directions
 
@@ -151,6 +216,8 @@ Use 5 and 3.5 mm Tet10 targets and require more elements on refinement. Apply on
 **Experimental limits.** Report prediction minus measurement at every station. Score all three traces on each mesh. Any `MISS` leaves the overall comparison `UNQUALIFIED` even if the regression passes. Use a 3% tip limit. Midspan bow B = u₄/2 − u₂ removes a small root rotation. D = u₁ − u₂ − u₃ + u₄ removes both translation and linear rotation. Applying the reported vertical accuracy of ±0.001 in (p. 4) to each station gives worst-case contributions of 0.0015 in for B and 0.004 in for D. Use 3% of measured B plus 0.0015 in for B and 0.004 in for D. These checks omit other sources of experimental uncertainty.
 
 **The experiment remains unresolved.** At the finer target the edgewise tip was 6.74% low. Both flatwise tip errors were below 0.71%. At +90° the calculated B of 0.29541 in exceeded the measured 0.283 in by 0.01241 in, above the 0.00999 in limit. The absolute errors in D ranged from 0.0055 to 0.0066 in, all above 0.004 in. A rigid shift and rotation alone cannot account for the residuals under the assumed reading errors. A passing regression does not qualify the fixture model or clamp stresses.
+
+**The edgewise offset is systematic.** Table I (p. 61) gives edgewise tip readings of 0.211, 0.418, 0.631 and 0.841 in at 1, 2, 3 and 4 lbf. They exceed FL³/(3EI) by 7.1%, 6.1%, 6.8% and 6.8%, so the offset is proportional to load and one bad reading does not explain it. [Bauchau et al. (2016)](https://doi.org/10.1007/s11044-016-9514-y) report the same gap for this beam: hand calculation gives 5.004 mm against 5.359 mm measured, −6.6%. They then adjusted the section dimensions to fit. This comparison keeps the nominal section. The solver agrees with beam theory here, and the cause of the gap is unknown.
 
 ### Unloaded bending modes of Princeton beam 2
 
@@ -213,6 +280,52 @@ Compute two estimates of the integral of the nodally averaged `principal_max` ov
 This approximates the in-plane principal stress difference sensed by the light, assuming zero radial stress at the free bore and dominant tensile hoop stress. The exported scalars cannot recover principal directions or reproduce the optical fringes.
 
 For each plate and each integration method independently, require Kt within 8% of its measurement on both meshes and absolute change between meshes below 3% of that measurement. Across both methods and meshes, initial estimates were 3.5% to 5.3% above the measurements. For context only, Table 4 gives theoretical values of 3.45 for A and 3.30 for C. These two plates give no general stress accuracy bound.
+
+## Experimental comparison of perforated cover-plate columns
+
+Stang and Greenspan ([RP1527, 1943](https://nvlpubs.nist.gov/nistpubs/jres/30/jresv30n3p177_A1b.pdf)) compressed full-size bolted steel columns at the National Bureau of Standards. Their methods are in [RP1473](https://nvlpubs.nist.gov/nistpubs/jres/28/jresv28n6p669_A1b.pdf) and a later summary in [RP1880](https://nvlpubs.nist.gov/nistpubs/jres/40/jresv40n5p347_A1b.pdf). Use the three four-angle column types of series C1. Each has a 20 × 3/8 in plate, 14 ft 9 in long, with four 9 in holes, and four 8 × 4 × 1/2 in angles (RP1527 Fig. 1, p. 179). The two-angle columns are omitted because their section is eccentric.
+
+**Measured quantities.** A is the gross area of plate and angles without deductions, and P/A is the mean stress.
+
+- *Column K* is the modulus E′ of the perforated column over E′ of the same column with a solid plate. E′ is P/A over the mean strain in a gauge length spanning whole bays at midheight (RP1473 pp. 678–679). The ratio removes the common part of the coupon and gauge errors. The end fixtures lie outside the gauge.
+- *Plate K* is the share of gross plate area that resists shortening, from the same two moduli (RP1473 eq. 3, p. 680).
+- *Edge stress* is coupon E times the strain along the hole edge at midthickness, divided by P/A. The authors converted readings over 2 in to strain at a point (RP1473 pp. 680–683). The table gives the largest value, at the side of the hole. It averages four quadrants and three columns.
+
+| Column | Hole spacing (in) | Column K of three columns (RP1880 Table 3, p. 352) | Mean | Plate K (RP1527 Table 5, p. 182) | Edge stress/(P/A) (RP1527 Table 5) |
+|---|---:|---|---:|---:|---:|
+| C1A | 21 | 0.908, 0.915, 0.911 | 0.9113 | 0.64 | −2.50 |
+| C1B | 33 | 0.928, 0.928, 0.925 | 0.9270 | 0.71 | −2.91 |
+| C1C | 45 | 0.942, 0.939, 0.942 | 0.9410 | 0.77 | −3.06 |
+
+**Model.** Solve one eighth of a repeating bay, from hole centre to mid-bay, with symmetry at the hole centre, the column axis and the plate midplane. Move the mid-bay plane axially by 10⁻⁴ of the length. Use nominal dimensions without fillets or bolt holes, and one steel with E = 29,550 kips/in² and ν = 0.280, the mean of the six C1A to C1C plate coupons (RP1527 Table 3, p. 181). Both ratios are independent of E.
+
+The bolts had clearance and the slip is unknown, so solve three joints.
+
+- *Bonded* makes the whole 3 in overlap one piece of steel. No joint can be stiffer.
+- *Strip* ties only a 0.917 in strip, one bolt body wide, along the bolt line.
+- *Sliding* transfers no shear within the bay. No linear joint in a repeating bay can be more flexible. This is a bound and makes no claim about the test columns.
+
+The end force is twice the strain energy over the shortening. A column without a hole must return K = 1 within 10⁻⁴. The end reactions must cancel to 10⁻⁶ of the end force. Fit the axial displacement of midthickness edge nodes within 0.3 radius of the side of the hole to obtain strain over a chord, then extrapolate to zero chord length. A 2 in chord gives stress within 0.6% of the point value.
+
+**Limits.** These were fixed before the first solve, although the measurements were known. The column K limit of 1.5% combines rounding, scatter between columns, gauge error, coupon scatter, hole size and the repeating-bay idealization. It corresponds to 0.055 on plate K. The stress limit of 6% combines gauge reading, conversion to a point, load, and holes up to 0.3 in out of round. The authors state no overall uncertainty, so several of these terms are estimates. On both meshes, bonded and strip must each meet every limit, stiffness must rise from sliding to strip to bonded, and measured column K must lie within 1.5% of the range from sliding to bonded.
+
+| Column and joint | Column K | Error | Plate K | Edge stress/(P/A) | Error | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| C1A bonded | 0.9192 | +0.86% | 0.671 | −2.443 | −2.3% | pass |
+| C1A strip | 0.9188 | +0.82% | 0.670 | −2.475 | −1.0% | pass |
+| C1A sliding | 0.9151 | +0.41% | 0.655 | −2.708 | +8.3% | bound |
+| C1B bonded | 0.9376 | +1.14% | 0.746 | −2.775 | −4.6% | pass |
+| C1B strip | 0.9371 | +1.09% | 0.744 | −2.831 | −2.7% | pass |
+| C1B sliding | 0.9335 | +0.70% | 0.730 | −3.139 | +7.9% | bound |
+| C1C bonded | 0.9519 | +1.16% | 0.804 | −2.841 | −7.2% | **stress miss** |
+| C1C strip | 0.9513 | +1.09% | 0.802 | −2.915 | −4.7% | pass |
+| C1C sliding | 0.9474 | +0.68% | 0.786 | −3.332 | +8.9% | bound |
+
+The table uses the finer mesh. Between meshes, with about 1.5 to 2 times as many Tet10 elements, column K changed by less than 0.01% and edge stress by less than 0.1%. The test limits these changes to 0.2% and 1.5%.
+
+**The bonded C1C edge stress misses its limit.** The test records this as its one expected miss and fails if the miss disappears or another appears. All three measured edge stresses lie between the strip and sliding results, which is consistent with partial slip but does not prove it.
+
+**What agreement does not show.** The angles are three quarters of the area, so column K alone is a weak check. Plate K is the sharper form of the same measurement. Every calculated stiffness exceeds its measurement, even with a sliding joint, so slip alone cannot explain that bias. The authors' own theory overshoots as well, with plate K of 0.66, 0.76 and 0.81 (RP1880 Table 3). A separate bonded model of the real half column with flat, uniformly moved ends changed column K by at most 0.2%. It changed the edge stress at the inner hole by 1.0% on C1A and less than 0.1% on C1B and C1C. Uneven end bearing, bolt holes, clamping, real hole shapes, stress in the joint and the two-angle columns remain unverified.
 
 ## Preregister a future blinded bending experiment
 
