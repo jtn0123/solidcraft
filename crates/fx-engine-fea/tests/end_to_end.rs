@@ -4177,6 +4177,29 @@ fn least_squares_line(points: &[(f64, f64)]) -> (f64, f64) {
 /// Solve the cantilever under a tip couple `M(ratio κy)` and return its summary and surface field.
 fn solve_beam(s: &mut Session, id: &str, ratio: f64, size_m: f64, increment: f64, wb: &str, cd: &str) -> (Value, fx_fea_types::WireSurfaceField) {
     let moment = beam_section_moment(ratio * beam_kappa_yield());
+    solve_beam_loads(s, id, &[("Tip", moment, false)], size_m, increment, wb, cd)
+}
+
+/// Solve the cantilever under tip couples `(name, moment, preload)`. A preload reaches full value over
+/// the first half of the step and stays; with preloads, the others follow over the second half.
+fn solve_beam_loads(
+    s: &mut Session,
+    id: &str,
+    couples: &[(&str, f64, bool)],
+    size_m: f64,
+    increment: f64,
+    wb: &str,
+    cd: &str,
+) -> (Value, fx_fea_types::WireSurfaceField) {
+    let mut analysis = json!({"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": increment, "max_increments": 60});
+    let preloads: Vec<&str> = couples.iter().filter(|c| c.2).map(|c| c.0).collect();
+    if !preloads.is_empty() {
+        analysis["preload_loads"] = json!(preloads);
+    }
+    let loads: Vec<Value> = couples
+        .iter()
+        .map(|(name, moment, _)| json!({"kind": "remote_load", "name": name, "face_names": ["F1:+x"], "moment_n_m": [0.0, -moment, 0.0]}))
+        .collect();
     run(
         s,
         "sim.study.create",
@@ -4184,11 +4207,11 @@ fn solve_beam(s: &mut Session, id: &str, ratio: f64, size_m: f64, increment: f64
             "id": id,
             "name": id,
             "body": "Beam",
-            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": increment, "max_increments": 60},
+            "analysis": analysis,
             "material": {"name": "Bilinear", "young_pa": BEAM_E_PA, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": BEAM_SY_PA, "hardening_modulus_pa": BEAM_HM_PA},
             "mesh": {"target_size_m": size_m, "quadratic": true, "max_tets": 120000},
             "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
-            "loads": [{"kind": "remote_load", "name": "Tip", "face_names": ["F1:+x"], "moment_n_m": [0.0, -moment, 0.0]}]
+            "loads": loads
         }),
     );
     let res = run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
@@ -4204,7 +4227,8 @@ fn solve_beam(s: &mut Session, id: &str, ratio: f64, size_m: f64, increment: f64
 
 /// Curvature from the axial-strain slopes of the top and bottom faces over mid-span.
 /// Plane sections give `du_x/dx = κ (z − h/2)`, so the top–bottom difference is `κ h`.
-fn beam_measured_curvature(surface: &fx_fea_types::WireSurfaceField, last: usize) -> f64 {
+/// Signed: positive the way a positive tip couple bends the beam.
+fn beam_signed_curvature(surface: &fx_fea_types::WireSurfaceField, last: usize) -> f64 {
     let frame = &surface.frames[last];
     let axial_slope = |face: &str| {
         let points: Vec<(f64, f64)> = surface_face_nodes(surface, face)
@@ -4217,7 +4241,27 @@ fn beam_measured_curvature(surface: &fx_fea_types::WireSurfaceField, last: usize
             .collect();
         least_squares_line(&points).1
     };
-    (axial_slope("F1:+z") - axial_slope("F1:-z")).abs() / BEAM_H_M
+    (axial_slope("F1:-z") - axial_slope("F1:+z")) / BEAM_H_M
+}
+
+/// Magnitude of [`beam_signed_curvature`].
+fn beam_measured_curvature(surface: &fx_fea_types::WireSurfaceField, last: usize) -> f64 {
+    beam_signed_curvature(surface, last).abs()
+}
+
+/// Mean PEEQ of the nodes on the top and bottom faces within `band` of mid-span.
+fn beam_outer_face_peeq(surface: &fx_fea_types::WireSurfaceField, last: usize, band: f64) -> f64 {
+    let peeq = surface.field(last, fx_fea_types::FIELD_PLASTIC_STRAIN).expect("final frame plastic_strain");
+    let mut nodes = surface_face_nodes(surface, "F1:+z");
+    nodes.extend(surface_face_nodes(surface, "F1:-z"));
+    let values: Vec<f64> = nodes
+        .into_iter()
+        .map(|i| i as usize)
+        .filter(|&i| (f64::from(surface.positions_m[i][0]) - BEAM_L_M / 2.0).abs() < band)
+        .map(|i| f64::from(peeq.values[i]))
+        .collect();
+    assert!(!values.is_empty(), "no outer-face nodes at mid-span");
+    values.iter().sum::<f64>() / values.len() as f64
 }
 
 /// Outer-fibre PEEQ and core half-depth from a linear fit of side-face PEEQ against the distance
@@ -4248,9 +4292,10 @@ fn beam_plastic_fit(surface: &fx_fea_types::WireSurfaceField, last: usize, ratio
 fn analytical_elastoplastic_bending_moment_curvature() {
     // Pure bending of a bilinear cantilever against section analysis (see `beam_section_moment`).
     // Checks: elastic curvature 0.01 % and PEEQ 1e-6 (L1), elastic tip displacement 0.1 % (L2), plastic
-    // curvature 1 % at 1.0 mm and 2 % at 1.5 mm (L3–L4), outer PEEQ 15 % at 1.0 mm (L5), 1.0 mm no
-    // worse than 1.5 mm (L6), core half-depth within half a node at 1.0 mm (L7), and moment
-    // equilibrium 1e-6 for every solve (L8).
+    // curvature 1 % at 1.0 mm and 2 % at 1.5 mm (L3–L4), outer PEEQ 5 % at 1.0 mm and 8 % at 1.5 mm,
+    // both on the outer faces and by the side-face fit (L5), the fit at 1.0 mm no worse than at
+    // 1.5 mm (L6), core half-depth within half a node at 1.0 mm (L7), and moment equilibrium 1e-6 for
+    // every solve (L8). The summary's largest PEEQ is not below the field's.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("bending-benchmark");
@@ -4284,18 +4329,23 @@ fn analytical_elastoplastic_bending_moment_curvature() {
         let (outer, core, nodes) = beam_plastic_fit(&surf, last, ratio, 0.6 * size_m);
         let outer_th = beam_outer_peeq(k);
         let outer_err = outer / outer_th - 1.0;
+        let face = beam_outer_face_peeq(&surf, last, 0.6 * size_m);
+        let face_err = face / outer_th - 1.0;
         let core_err = core - beam_core_half_depth(k);
         let moment = beam_section_moment(k);
         eprintln!(
-            "Analytical bending {id} (SolidCraft -> fea-worker): M_th {moment:.3} N·m, κ err {kappa_err:+.3e}, outer PEEQ {outer:.4e} vs {outer_th:.4e} ({outer_err:+.3}), core {core_err:+.3e} m, fit nodes {nodes}, solve {} ms",
+            "Analytical bending {id} (SolidCraft -> fea-worker): M_th {moment:.3} N·m, κ err {kappa_err:+.3e}, outer PEEQ {face:.4e} on the faces and {outer:.4e} by fit vs {outer_th:.4e} ({face_err:+.3}, {outer_err:+.3}), core {core_err:+.3e} m, fit nodes {nodes}, solve {} ms",
             sum["solve_elapsed_ms"]
         );
         let (kappa_limit, core_limit) = if size_m < 1.2e-3 { (0.01, 0.5e-3) } else { (0.02, 0.75e-3) };
         assert!(kappa_err.abs() <= kappa_limit, "{id}: curvature error {kappa_err:+.4e} exceeds {kappa_limit}");
         assert!(core_err.abs() <= core_limit, "{id}: core half-depth error {core_err:+.4e} m exceeds {core_limit} m");
-        if size_m < 1.2e-3 {
-            assert!(outer_err.abs() <= 0.15, "{id}: outer PEEQ error {outer_err:+.4} exceeds 15 %");
-        }
+        let peeq_limit = if size_m < 1.2e-3 { 0.05 } else { 0.08 };
+        assert!(face_err.abs() <= peeq_limit, "{id}: outer-face PEEQ error {face_err:+.4} exceeds {peeq_limit}");
+        assert!(outer_err.abs() <= peeq_limit, "{id}: fitted outer PEEQ error {outer_err:+.4} exceeds {peeq_limit}");
+        let field_max = surf.field(last, fx_fea_types::FIELD_PLASTIC_STRAIN).unwrap().values.iter().copied().fold(0.0, f32::max);
+        let reported = sum["nonlinear"]["max_plastic_strain"].as_f64().unwrap();
+        assert!(reported >= f64::from(field_max) * (1.0 - 1e-6), "{id}: summary PEEQ {reported:.4e} is below the field's {field_max:.4e}");
         if ratio == 1.5 {
             outer_errors.push((size_m, outer_err));
         }
@@ -4303,6 +4353,426 @@ fn analytical_elastoplastic_bending_moment_curvature() {
     // L6: the 1.0 mm outer-fibre PEEQ is no further from the theory than the 1.5 mm one.
     let (fine, coarse) = (outer_errors[0].1.abs(), outer_errors[1].1.abs());
     assert!(fine <= coarse, "L6: |PEEQ err| at 1.0 mm {fine:.3} exceeds 1.5 mm {coarse:.3}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// One layer of the beam section, by its history: signed plastic strain and PEEQ.
+#[derive(Clone, Copy, Default)]
+struct BeamLayer {
+    plastic: f64,
+    peeq: f64,
+}
+
+impl BeamLayer {
+    /// Uniaxial stress and state at total strain `strain`. Isotropic hardening: the yield stress
+    /// `σy + H PEEQ` holds in tension and compression.
+    fn at_strain(self, strain: f64) -> (f64, Self) {
+        let trial = BEAM_E_PA * (strain - self.plastic);
+        let excess = trial.abs() - (BEAM_SY_PA + BEAM_HM_PA * self.peeq);
+        if excess <= 0.0 {
+            return (trial, self);
+        }
+        let step = excess / (BEAM_E_PA + BEAM_HM_PA);
+        let next = Self { plastic: self.plastic + step * trial.signum(), peeq: self.peeq + step };
+        (BEAM_E_PA * (strain - next.plastic), next)
+    }
+}
+
+/// The beam section after a load history: curvature, then stress and PEEQ per layer of the upper half.
+struct BeamSection {
+    kappa: f64,
+    stress: Vec<f64>,
+    layers: Vec<BeamLayer>,
+}
+
+impl BeamSection {
+    const LAYERS: usize = 2000;
+
+    /// Section analysis of successive end moments: plane sections, uniaxial fibres (`ν = 0`), the
+    /// curvature of each moment found by bisection. The section is symmetric, so half is integrated.
+    fn after(moments: &[f64]) -> Self {
+        let dz = BEAM_H_M / 2.0 / Self::LAYERS as f64;
+        let height = |i: usize| (i as f64 + 0.5) * dz;
+        let mut section = Self { kappa: 0.0, stress: vec![0.0; Self::LAYERS], layers: vec![BeamLayer::default(); Self::LAYERS] };
+        for &moment in moments {
+            let carried = |kappa: f64| {
+                let half: f64 = section.layers.iter().enumerate().map(|(i, layer)| layer.at_strain(kappa * height(i)).0 * height(i)).sum();
+                2.0 * BEAM_B_M * dz * half
+            };
+            let (mut low, mut high) = (-20.0 * beam_kappa_yield(), 20.0 * beam_kappa_yield());
+            for _ in 0..60 {
+                let mid = 0.5 * (low + high);
+                if carried(mid) < moment { low = mid } else { high = mid }
+            }
+            section.kappa = 0.5 * (low + high);
+            for (i, (layer, stress)) in section.layers.iter_mut().zip(&mut section.stress).enumerate() {
+                (*stress, *layer) = layer.at_strain(section.kappa * height(i));
+            }
+        }
+        section
+    }
+
+    /// Axial stress and PEEQ at distance `z` above the neutral axis (negative below).
+    fn at(&self, z: f64) -> (f64, f64) {
+        let i = ((z.abs() / (BEAM_H_M / 2.0) * Self::LAYERS as f64) as usize).min(Self::LAYERS - 1);
+        (self.stress[i] * z.signum(), self.layers[i].peeq)
+    }
+
+    /// Stress and PEEQ at the outer fibre.
+    fn outer(&self) -> (f64, f64) {
+        self.at(BEAM_H_M / 2.0)
+    }
+}
+
+/// Mean over the middle half of the beam of the outer-fibre stress (tension positive on the side
+/// that `+M` stretches) and PEEQ, and the RMS stress error over the depth on the side faces.
+/// `σxx` is the sum of the extreme principal stresses, the other two being zero in pure bending.
+fn beam_stress_and_peeq(surface: &fx_fea_types::WireSurfaceField, last: usize, section: &BeamSection) -> (f64, f64, f64) {
+    use fx_fea_types::FIELD_PLASTIC_STRAIN;
+    let field = |name: &str| surface.field(last, name).unwrap_or_else(|| panic!("final frame {name}"));
+    let (major, minor, peeq) = (field("principal_max"), field("principal_min"), field(FIELD_PLASTIC_STRAIN));
+    let rows = |faces: [&str; 2]| -> Vec<(f64, f64, f64)> {
+        let nodes: std::collections::BTreeSet<u32> = faces.iter().flat_map(|face| surface_face_nodes(surface, face)).collect();
+        let row = |i: usize| {
+            let [x, _, z] = surface.positions_m[i].map(f64::from);
+            // `+M` acts about −y, so it stretches the lower half.
+            let stress = f64::from(major.values[i]) + f64::from(minor.values[i]);
+            (BEAM_L_M / 4.0..=3.0 * BEAM_L_M / 4.0).contains(&x).then_some((BEAM_H_M / 2.0 - z, stress, f64::from(peeq.values[i])))
+        };
+        nodes.into_iter().filter_map(|i| row(i as usize)).collect()
+    };
+    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let outer = rows(["F1:+z", "F1:-z"]);
+    let stress = mean(&outer.iter().map(|r| r.1 * r.0.signum()).collect::<Vec<_>>());
+    let strain = mean(&outer.iter().map(|r| r.2).collect::<Vec<_>>());
+    let squares: Vec<f64> = rows(["F1:+y", "F1:-y"])
+        .iter()
+        .map(|&(z, s, _)| {
+            let error = s - if z.abs() < 1e-9 { 0.0 } else { section.at(z).0 };
+            error * error
+        })
+        .collect();
+    (stress, strain, mean(&squares).sqrt())
+}
+
+#[test]
+fn analytical_bent_beam_unloading_and_reversal() {
+    // The bilinear beam bent to 3 κy, then unloaded (+M as preload, −M after it) or bent back
+    // (−2M after it), against the fibre-integrated section `BeamSection`.
+    // U1 preload curvature 1 % (1.0 mm) and 2 % (1.5 mm); U2 residual curvature 2 % and 4 %; U3 outer
+    // residual stress 2 % of σy; U4 RMS stress over the depth 3 % and 5 % of σy; U5 outer PEEQ 5 % and
+    // 8 %. Reversed, 1.5 mm: R1 curvature 4 %, R2 outer stress 2 % of σy, R3 outer PEEQ 8 %.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("bending-unload");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let peak = 3.0 * beam_kappa_yield();
+    let moment = beam_section_moment(peak);
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 4, "height": 10, "corner": [0, 0, 0], "body_name": "Beam"}));
+
+    // The integration against closed forms: κ = 3 κy at M, and κ − M/(E I) after elastic unloading.
+    let loaded = BeamSection::after(&[moment]);
+    assert!((loaded.kappa / peak - 1.0).abs() < 1e-5);
+    assert!((loaded.outer().1 / beam_outer_peeq(peak) - 1.0).abs() < 1e-3);
+    let released = BeamSection::after(&[moment, 0.0]);
+    assert!((released.kappa / (peak - moment / (BEAM_E_PA * beam_second_moment())) - 1.0).abs() < 1e-5);
+
+    for (id, back, size_m) in [("bend-unload-m1", 1.0, 1.0e-3), ("bend-unload-m15", 1.0, 1.5e-3), ("bend-reverse-m15", 2.0, 1.5e-3)] {
+        let fine = size_m < 1.2e-3;
+        let section = BeamSection::after(&[moment, (1.0 - back) * moment]);
+        let (summary, surface) = solve_beam_loads(&mut s, id, &[("Bend", moment, true), ("Back", -back * moment, false)], size_m, 0.5, &wb, &cd);
+        let last = surface.frames.len() - 1;
+        let half = surface.frames.iter().position(|f| f.value.is_some_and(|v| (v - 0.5).abs() < 1e-9)).expect("a frame at the full preload");
+        let preload_err = beam_signed_curvature(&surface, half) / peak - 1.0;
+        let kappa_err = beam_signed_curvature(&surface, last) / section.kappa - 1.0;
+        let (stress, peeq, rms) = beam_stress_and_peeq(&surface, last, &section);
+        let (stress_th, peeq_th) = section.outer();
+        let (stress_err, peeq_err) = ((stress - stress_th) / BEAM_SY_PA, peeq / peeq_th - 1.0);
+        eprintln!(
+            "Analytical {id} (SolidCraft -> fea-worker): preload κ err {preload_err:+.3e}, final κ/κy {:.4} vs {:.4} ({kappa_err:+.3e}), outer stress {:.2} vs {:.2} MPa ({stress_err:+.3e} σy), depth RMS {:.3e} σy, outer PEEQ {peeq:.4e} vs {peeq_th:.4e} ({peeq_err:+.3e}), min SF {}, solve {} ms",
+            beam_signed_curvature(&surface, last) / beam_kappa_yield(),
+            section.kappa / beam_kappa_yield(),
+            stress * 1e-6,
+            stress_th * 1e-6,
+            rms / BEAM_SY_PA,
+            summary["min_safety_factor"],
+            summary["solve_elapsed_ms"]
+        );
+        let limit = if fine { 0.01 } else { 0.02 };
+        assert!(preload_err.abs() <= limit, "{id}: U1 preload curvature error {preload_err:+.4e} exceeds {limit}");
+        assert!(kappa_err.abs() <= 2.0 * limit, "{id}: U2/R1 curvature error {kappa_err:+.4e} exceeds {}", 2.0 * limit);
+        assert!(stress_err.abs() <= 0.02, "{id}: U3/R2 outer stress error {stress_err:+.4e} σy exceeds 2 %");
+        let peeq_limit = if fine { 0.05 } else { 0.08 };
+        assert!(peeq_err.abs() <= peeq_limit, "{id}: U5/R3 outer PEEQ error {peeq_err:+.4e} exceeds {peeq_limit}");
+        if back == 1.0 {
+            let rms_limit = if fine { 0.03 } else { 0.05 };
+            assert!(rms / BEAM_SY_PA <= rms_limit, "{id}: U4 residual stress RMS error {:.4e} σy exceeds {rms_limit}", rms / BEAM_SY_PA);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
+    // Uniaxial bar (ν = 0.3, E = 200 GPa, σy = 200 MPa, H = 20 GPa) taken to 1.25 σy, then to a second
+    // stress: 0 (B1), −1.2 σy (B2) and −1.5 σy (B3). Isotropic hardening moves yield to ±1.25 σy, so only
+    // B3 yields again. Uniform stress: strains 1e-4. B4: bonded to a bar that stays elastic.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("bar-unload");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let [young, nu, sy, hm, area, length, side]: [f64; 7] = [200e9, 0.3, 200e6, 20e9, 1e-4, 40e-3, 10e-3];
+    let material = json!({"name": "Bilinear", "young_pa": young, "poisson": nu, "density_kg_m3": 7850.0, "yield_pa": sy, "hardening_modulus_pa": hm});
+    let mesh = json!({"target_size_m": 5e-3, "quadratic": true, "max_tets": 50000});
+    let nonlinear = json!({"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60});
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let peak = 1.25 * sy;
+    let first_strain = (peak - sy) / hm;
+    let solve = |s: &mut Session, study: Value| {
+        let id = study["id"].clone();
+        run(s, "sim.study.create", study);
+        let res = run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+        let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cd)).expect("bar FXSF v2 surface field");
+        (res["summary"].clone(), surface)
+    };
+    let on_face = |surface: &fx_fea_types::WireSurfaceField, face: &str, name: &str| -> Vec<f64> {
+        let field = surface.field(surface.frames.len() - 1, name).unwrap_or_else(|| panic!("final frame {name}"));
+        surface_face_nodes(surface, face).into_iter().map(|i| f64::from(field.values[i as usize])).collect()
+    };
+
+    for (id, second) in [("bar-unload", 0.0), ("bar-back", -1.2 * sy), ("bar-reyield", -1.5 * sy)] {
+        // Plastic flow on the way back starts past −1.25 σy and hardens from there.
+        let again = ((second.abs() - peak) / hm).max(0.0);
+        let (axial, peeq_th) = (first_strain - again, first_strain + again);
+        let (summary, surface) = solve(
+            &mut s,
+            json!({
+                "id": id, "name": id, "body": "Bar", "material": material, "mesh": mesh,
+                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60, "preload_loads": ["Pull"]},
+                "constraints": [
+                    {"kind": "displacement", "name": "RollX", "face_names": ["F1:-x"], "values_m": [0.0, null, null]},
+                    {"kind": "displacement", "name": "RollY", "face_names": ["F1:-y"], "values_m": [null, 0.0, null]},
+                    {"kind": "displacement", "name": "RollZ", "face_names": ["F1:-z"], "values_m": [null, null, 0.0]}
+                ],
+                "loads": [
+                    {"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [peak * area, 0.0, 0.0]},
+                    {"kind": "force_on_faces", "name": "Back", "face_names": ["F1:+x"], "force_n": [(second - peak) * area, 0.0, 0.0]}
+                ]
+            }),
+        );
+        let reported = summary["nonlinear"]["max_plastic_strain"].as_f64().unwrap();
+        // Elongation L (σ/E + εp) and lateral motion side × (−ν σ/E − εp/2): plastic flow keeps volume.
+        let (ux, uz) = (length * (second / young + axial), side * (-nu * second / young - 0.5 * axial));
+        let strain_scale = first_strain * length;
+        let ux_err = on_face(&surface, "F1:+x", "disp_x").iter().map(|v| (v - ux).abs()).fold(0.0, f64::max) / strain_scale;
+        let uz_err = on_face(&surface, "F1:+z", "disp_z").iter().map(|v| (v - uz).abs()).fold(0.0, f64::max) / (first_strain * side);
+        let peeq_err = on_face(&surface, "F1:+x", "plastic_strain").iter().map(|v| (v / peeq_th - 1.0).abs()).fold(0.0, f64::max);
+        eprintln!(
+            "Analytical {id} (SolidCraft -> fea-worker): u_x {ux:.4e} m (err {ux_err:.2e}), u_z {uz:.4e} m (err {uz_err:.2e}), PEEQ {peeq_th:.4e} (err {peeq_err:.2e}), max {reported:.6e}, min SF {}, warnings {}",
+            summary["min_safety_factor"], summary["warnings"]
+        );
+        assert!(ux_err <= 1e-4, "{id}: elongation error {ux_err:.3e} exceeds 1e-4");
+        assert!(uz_err <= 1e-4, "{id}: lateral displacement error {uz_err:.3e} exceeds 1e-4");
+        assert!(peeq_err <= 1e-4, "{id}: PEEQ error {peeq_err:.3e} exceeds 1e-4");
+        assert!((reported / peeq_th - 1.0).abs() <= 1e-4, "{id}: summary PEEQ {reported:.6e} vs {peeq_th:.6e}");
+    }
+
+    // B4: the recovery never averages across the bonded faces of two bodies.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Elastic"}));
+    let mut elastic = material.clone();
+    elastic.as_object_mut().unwrap().remove("hardening_modulus_pa");
+    let body = |name: &str, material: &Value| json!({"key": {"definition": name, "occurrence_path": []}, "label": name, "use_cad_material": false, "material": material, "mesh": mesh});
+    let (_, surface) = solve(
+        &mut s,
+        json!({
+            "id": "bar-bonded", "name": "bar-bonded", "analysis": nonlinear,
+            "bodies": [body("Bar", &material), body("Elastic", &elastic)],
+            "ties": [{"name": "Bond", "main": [{"body": 1, "face": "F2:-x"}], "secondary": [{"body": 0, "face": "F1:+x"}]}],
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_refs": [{"body": 1, "face": "F2:+x"}]}],
+            "loads": [{"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 0, "face": "F1:-x"}], "force_n": [-peak * area, 0.0, 0.0]}]
+        }),
+    );
+    let elastic_peeq = ["-x", "+x", "-y", "+y", "-z", "+z"]
+        .iter()
+        .flat_map(|side| on_face(&surface, &format!("Elastic::F2:{side}"), "plastic_strain"))
+        .fold(0.0, f64::max);
+    let far = on_face(&surface, "Bar::F1:-x", "plastic_strain");
+    let far_err = far.iter().map(|v| (v / first_strain - 1.0).abs()).fold(0.0, f64::max);
+    let near = on_face(&surface, "Bar::F1:+x", "plastic_strain").into_iter().fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "Analytical bar-bonded (SolidCraft -> fea-worker): elastic bar PEEQ {elastic_peeq:e}, far face err {far_err:.2e}, least at the joint {near:.3e}"
+    );
+    assert!(elastic_peeq == 0.0, "B4: PEEQ {elastic_peeq:e} on the elastic bar");
+    assert!(near > 0.0, "B4: the yielding side of the joint has no plastic strain somewhere");
+    assert!(far_err <= 0.01, "B4: PEEQ error {far_err:.3e} on the loaded face exceeds 1 %");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+// Thick spherical shell, perfectly plastic (Hill, The Mathematical Theory of Plasticity, 1950, ch. V).
+const SHELL_A_M: f64 = 10e-3;
+const SHELL_B_M: f64 = 20e-3;
+const SHELL_C_M: f64 = 14e-3;
+const SHELL_E_PA: f64 = 200e9;
+const SHELL_NU: f64 = 0.3;
+const SHELL_SY_PA: f64 = 200e6;
+
+fn cube(v: f64) -> f64 {
+    v * v * v
+}
+
+/// The internal pressure that makes the shell plastic out to `SHELL_C_M`:
+/// `p = 2 σy ln(c/a) + (2 σy/3)(1 − c³/b³)`.
+fn shell_pressure() -> f64 {
+    let outer = 1.0 - cube(SHELL_C_M / SHELL_B_M);
+    2.0 * SHELL_SY_PA * (cad_geom::det::ln(SHELL_C_M / SHELL_A_M) + outer / 3.0)
+}
+
+/// `(σr, σθ)` at radius `r` under [`shell_pressure`]. In the plastic zone `σθ − σr = σy` (Mises and
+/// Tresca alike) and `dσr/dr = 2 σy/r`; outside it Lamé's solution yields just at `c`.
+fn shell_stress(r: f64) -> (f64, f64) {
+    let share = cube(SHELL_C_M / SHELL_B_M);
+    if r <= SHELL_C_M {
+        let radial = -2.0 * SHELL_SY_PA * (cad_geom::det::ln(SHELL_C_M / r) + (1.0 - share) / 3.0);
+        return (radial, radial + SHELL_SY_PA);
+    }
+    let k = 2.0 * SHELL_SY_PA * share / 3.0;
+    let ratio = cube(SHELL_B_M / r);
+    (-k * (ratio - 1.0), k * (0.5 * ratio + 1.0))
+}
+
+/// Lamé's elastic `(σr, σθ)` at radius `r` under [`shell_pressure`]: what unloading takes away.
+fn shell_elastic_stress(r: f64) -> (f64, f64) {
+    let k = shell_pressure() / (cube(SHELL_B_M / SHELL_A_M) - 1.0);
+    let ratio = cube(SHELL_B_M / r);
+    (-k * (ratio - 1.0), k * (0.5 * ratio + 1.0))
+}
+
+/// `PEEQ = 2 (1 − ν)(σy/E)(c³/r³ − 1)` inside `c`. From `u = r/E [(1 − ν) σθ − ν σr] + r εp/2`, the
+/// volume change being elastic, and continuity of `u` at `c`.
+fn shell_peeq(r: f64) -> f64 {
+    (2.0 * (1.0 - SHELL_NU) * SHELL_SY_PA / SHELL_E_PA * (cube(SHELL_C_M / r) - 1.0)).max(0.0)
+}
+
+#[test]
+fn analytical_plastic_spherical_shell_pressure_and_unloading() {
+    // Octant of a perfectly plastic shell, a = 10 mm, b = 20 mm, plastic to c = 14 mm at 222.2 MPa.
+    // S1 mean bore and outer stresses 2 % of σy; S2 RMS stress error over all surface nodes 2 %
+    // (1.25 mm) and 3 % (2 mm) of σy; S3 plastic radius 2 %; S4 outer displacement 2 %; S5 bore PEEQ
+    // 5 % and 10 %; S6 unloaded, 2 mm: bore hoop stress 2 % of σy, RMS 3 %, outer displacement 3 %.
+    use fx_fea_types::FIELD_PLASTIC_STRAIN;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("plastic-shell");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "Shell"}));
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "cut", "targets": ["Shell"]}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 30, "corner": [0, 0, 0], "operation": "intersect", "targets": ["Shell"]}));
+    let pressure = shell_pressure();
+    // Unloading stays elastic below twice the first-yield pressure (2 σy/3)(1 − a³/b³).
+    assert!(pressure < 2.0 * (2.0 * SHELL_SY_PA / 3.0) * (1.0 - cube(SHELL_A_M / SHELL_B_M)));
+
+    for (id, size_m, unload) in [("shell-m2", 2e-3, false), ("shell-m125", 1.25e-3, false), ("shell-unload-m2", 2e-3, true)] {
+        let mut analysis = json!({"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60});
+        let mut loads = vec![json!({"kind": "pressure", "name": "Bore", "face_names": ["F2:side"], "pressure_pa": pressure})];
+        if unload {
+            analysis["preload_loads"] = json!(["Bore"]);
+            loads.push(json!({"kind": "pressure", "name": "Release", "face_names": ["F2:side"], "pressure_pa": -pressure}));
+        }
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": "Shell", "analysis": analysis, "loads": loads,
+                "material": {"name": "Perfectly plastic", "young_pa": SHELL_E_PA, "poisson": SHELL_NU, "density_kg_m3": 7850.0, "yield_pa": SHELL_SY_PA, "hardening_modulus_pa": 0.0},
+                "mesh": {"target_size_m": size_m, "quadratic": true, "max_tets": 120000},
+                "constraints": [
+                    {"kind": "displacement", "name": "SymX", "face_names": ["F3:-x"], "values_m": [0.0, null, null]},
+                    {"kind": "displacement", "name": "SymY", "face_names": ["F3:-y"], "values_m": [null, 0.0, null]},
+                    {"kind": "displacement", "name": "SymZ", "face_names": ["F3:-z"], "values_m": [null, null, 0.0]}
+                ]
+            }),
+        );
+        let res = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+        let summary = res["summary"].clone();
+        let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cd)).expect("shell FXSF v2 surface field");
+        let last = surface.frames.len() - 1;
+        let field = |name: &str| surface.field(last, name).unwrap_or_else(|| panic!("final frame {name}"));
+        let (major, minor, peeq) = (field("principal_max"), field("principal_min"), field(FIELD_PLASTIC_STRAIN));
+        let radius = |i: usize| {
+            let [x, y, z] = surface.positions_m[i].map(f64::from);
+            (x * x + y * y + z * z).sqrt()
+        };
+        let theory = |r: f64| {
+            let (radial, hoop) = shell_stress(r);
+            let gone = if unload { shell_elastic_stress(r) } else { (0.0, 0.0) };
+            (radial - gone.0, hoop - gone.1)
+        };
+        // Two of the three principal stresses are the hoop stress; compare the extremes in order.
+        let mut squares = 0.0;
+        for i in 0..surface.positions_m.len() {
+            let (radial, hoop) = theory(radius(i));
+            let (high, low) = (f64::from(major.values[i]) - radial.max(hoop), f64::from(minor.values[i]) - radial.min(hoop));
+            squares += high * high + low * low;
+        }
+        let rms = (squares / (2 * surface.positions_m.len()) as f64).sqrt() / SHELL_SY_PA;
+        let mean_on = |face: &str, value: &dyn Fn(usize) -> f64| {
+            let nodes = surface_face_nodes(&surface, face);
+            nodes.iter().map(|&i| value(i as usize)).sum::<f64>() / nodes.len() as f64
+        };
+        // Loaded: hoop is the major stress everywhere. Unloaded: the bore is in hoop compression.
+        let (bore_hoop, bore_radial) = if unload { (minor, major) } else { (major, minor) };
+        let hoop = mean_on("F2:side", &|i| f64::from(bore_hoop.values[i]));
+        let radial = mean_on("F2:side", &|i| f64::from(bore_radial.values[i]));
+        let outer_hoop = mean_on("F1:side", &|i| f64::from(major.values[i]));
+        let (hoop_err, radial_err, outer_err) = (
+            (hoop - theory(SHELL_A_M).1) / SHELL_SY_PA,
+            (radial - theory(SHELL_A_M).0) / SHELL_SY_PA,
+            (outer_hoop - theory(SHELL_B_M).1) / SHELL_SY_PA,
+        );
+        let bore_peeq = mean_on("F2:side", &|i| f64::from(peeq.values[i]));
+        let peeq_err = bore_peeq / shell_peeq(SHELL_A_M) - 1.0;
+        // u(b) = b/E [(1 − ν) σθ − ν σr], with σr = 0 outside.
+        let motion = mean_on("F1:side", &|i| {
+            let (p, u) = (surface.positions_m[i], surface.frames[last].displacements_m[i]);
+            p.iter().zip(u).map(|(x, u)| f64::from(*x) * f64::from(u)).sum::<f64>() / radius(i)
+        });
+        let motion_err = motion / (SHELL_B_M / SHELL_E_PA * (1.0 - SHELL_NU) * theory(SHELL_B_M).1) - 1.0;
+        // PEEQ is linear in a³/r³ and zero at c.
+        let profile: Vec<(f64, f64)> = (0..surface.positions_m.len())
+            .filter(|&i| radius(i) < SHELL_C_M - 1e-3 && peeq.values[i] > 0.0)
+            .map(|i| (cube(SHELL_A_M / radius(i)), f64::from(peeq.values[i])))
+            .collect();
+        let (intercept, slope) = least_squares_line(&profile);
+        let front = SHELL_A_M * cad_geom::det::cbrt(-slope / intercept);
+        let front_err = front / SHELL_C_M - 1.0;
+        let reported = summary["nonlinear"]["max_plastic_strain"].as_f64().unwrap();
+        eprintln!(
+            "Analytical {id} (SolidCraft -> fea-worker): bore σr {:.2} MPa ({radial_err:+.2e} σy), bore σθ {:.2} MPa ({hoop_err:+.2e} σy), outer σθ {:.3} MPa ({outer_err:+.2e} σy), RMS {rms:.2e} σy, c {:.3} mm ({front_err:+.2e}), u(b) {motion:.4e} m ({motion_err:+.2e}), bore PEEQ {bore_peeq:.4e} ({peeq_err:+.2e}), max {reported:.4e}, max VM {} Pa, min SF {}, solve {} ms",
+            radial * 1e-6,
+            hoop * 1e-6,
+            outer_hoop * 1e-6,
+            front * 1e3,
+            summary["max_von_mises_pa"],
+            summary["min_safety_factor"],
+            summary["solve_elapsed_ms"]
+        );
+        for (what, error) in [("bore radial", radial_err), ("bore hoop", hoop_err), ("outer hoop", outer_err)] {
+            assert!(error.abs() <= 0.02, "{id}: S1/S6 {what} stress error {error:+.4e} σy exceeds 2 %");
+        }
+        let fine = size_m < 1.5e-3;
+        let rms_limit = if fine { 0.02 } else { 0.03 };
+        assert!(rms <= rms_limit, "{id}: S2/S6 RMS stress error {rms:.4e} σy exceeds {rms_limit}");
+        assert!(front_err.abs() <= 0.02, "{id}: S3 plastic radius error {front_err:+.4e} exceeds 2 %");
+        let motion_limit = if unload { 0.03 } else { 0.02 };
+        assert!(motion_err.abs() <= motion_limit, "{id}: S4/S6 outer displacement error {motion_err:+.4e} exceeds {motion_limit}");
+        let peeq_limit = if fine { 0.05 } else { 0.10 };
+        assert!(peeq_err.abs() <= peeq_limit, "{id}: S5 bore PEEQ error {peeq_err:+.4e} exceeds {peeq_limit}");
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }
 
@@ -4435,6 +4905,385 @@ fn analytical_hertz_line_contact_pressure_and_width() {
     eprintln!("Analytical Hertz H5 mesh (1.0 mm vs 0.7 mm, δ 150 µm): p_max {dp:+.3e}, b {db:+.3e}");
     assert!(dp.abs() <= 0.03, "H5 peak pressure mesh change {dp:+.4e} exceeds 3 %");
     assert!(db.abs() <= 0.03, "H5 width mesh change {db:+.4e} exceeds 3 %");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bodies held by contact under a force. Limits and their derivation: docs/fx-fea-verification.md.
+// ---------------------------------------------------------------------------------------------
+
+/// One body of a contact study: its label, `E` (Pa), Poisson's ratio and mesh size (m).
+fn contact_body(label: &str, young_pa: f64, poisson: f64, size_m: f64) -> Value {
+    json!({"key": {"definition": label, "occurrence_path": []}, "label": label, "use_cad_material": false,
+           "material": {"name": label, "young_pa": young_pa, "poisson": poisson, "density_kg_m3": 1000.0},
+           "mesh": {"target_size_m": size_m, "quadratic": true, "max_tets": 200000}})
+}
+
+/// Creates and solves study `id`; its summary and surface field, or the solve's error.
+fn try_contact_study(s: &mut Session, id: &str, mut study: Value, wb: &str, cd: &str) -> Result<(Value, fx_fea_types::WireSurfaceField), String> {
+    study["id"] = json!(id);
+    study["name"] = json!(id);
+    run(s, "sim.study.create", study);
+    let res = try_run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd, "max_threads": 2}))?;
+    let hash = res["staleness"]["solve_hash"].as_str().unwrap();
+    let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(cd)).expect("contact study surface field");
+    Ok((res["summary"].clone(), surface))
+}
+
+fn solve_contact_study(s: &mut Session, id: &str, study: Value, wb: &str, cd: &str) -> (Value, fx_fea_types::WireSurfaceField) {
+    try_contact_study(s, id, study, wb, cd).unwrap_or_else(|e| panic!("{id}: {e}"))
+}
+
+/// Component `k` of the force the supports do not return, over `load_n`: what the grounded
+/// stabilizing springs of a body held by contact still carry.
+fn spring_share(summary: &Value, k: usize, load_n: f64) -> f64 {
+    let sum = |key: &str| summary[key][k].as_f64().unwrap();
+    ((sum("applied_force_n") + sum("reaction_force_n")) / load_n).abs()
+}
+
+/// Final contact pressure of the nodes of `face` with their positions.
+fn face_pressures(surface: &fx_fea_types::WireSurfaceField, face: &str) -> Vec<([f64; 3], f64)> {
+    let last = surface.frames.len() - 1;
+    let pressure = surface.field(last, fx_fea_types::FIELD_CONTACT_PRESSURE).expect("final contact pressure");
+    let point = |i: usize| (surface.positions_m[i].map(f64::from), f64::from(pressure.values[i]));
+    surface_face_nodes(surface, face).into_iter().map(|i| point(i as usize)).collect()
+}
+
+/// Final displacement along x of every surface node with its position.
+fn moves_along_x(surface: &fx_fea_types::WireSurfaceField) -> Vec<([f64; 3], f64)> {
+    let moves = surface.field(surface.frames.len() - 1, "disp_x").expect("final disp_x");
+    surface.positions_m.iter().zip(&moves.values).map(|(x, u)| (x.map(f64::from), f64::from(*u))).collect()
+}
+
+/// Hertz's ellipse p² = p0² (1 − r²/a²) through `(r², p)` with p ≥ 0.3 p_max: `(p0, a)`.
+fn fit_hertz_ellipse(points: &[(f64, f64)]) -> (f64, f64) {
+    let pmax = points.iter().map(|p| p.1).fold(0.0, f64::max);
+    let core: Vec<(f64, f64)> = points.iter().filter(|p| p.1 >= 0.3 * pmax).map(|&(r2, p)| (r2, p * p)).collect();
+    let (p0sq, slope) = least_squares_line(&core);
+    (p0sq.sqrt(), (-p0sq / slope).sqrt())
+}
+
+#[test]
+fn analytical_hertz_line_contact_under_force_control() {
+    // The line contact of `analytical_hertz_line_contact_pressure_and_width` (R = 40 mm, plane
+    // strain), but the cylinder is pressed down by a force and held in y by the contact alone.
+    // The force is the input, so p0 and b follow from Hertz with nothing measured:
+    // F' = π E* b²/(4 R) for b = 2 mm. Limits: peak pressure 3 %, half-width 3 %, springs 1 % of the load.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("hertz-line-force");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    let (half_width, thickness) = (2e-3f64, 1e-3f64);
+    let e_star = 1.0 / (0.91 / 3.0e9 + 0.91 / 200e9);
+    let force = std::f64::consts::PI * e_star * half_width * half_width / (4.0 * HERTZ_R_M) * thickness;
+    let (b_th, p0_th) = hertz_line_contact(force / thickness);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 1, "corner": [-20, -20, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 1, "base": [0, 40, 0], "body_name": "Cyl"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 11, "corner": [-50, 2.5, -5], "operation": "cut", "targets": ["Cyl"]}));
+    // Strips |x| < 3 mm on both faces, so that only the contact is meshed finely.
+    let on_arc = 40.0 - (1600.0f64 - 0.01).sqrt();
+    for (body, y, x, name) in [("Block", 0.0, 3, "BR"), ("Block", 0.0, -3, "BL"), ("Cyl", on_arc, 3, "CR"), ("Cyl", on_arc, -3, "CL")] {
+        run(
+            &mut s,
+            "solid.split_face",
+            json!({"body": body, "faces": [[0.1, y, 0.5]], "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}, "name": name}),
+        );
+    }
+    let (strip, arc) = ("F1:+y#[F4:split:-,F5:split:+]", "F2:side#[F6:split:-,F7:split:+]");
+    let study = json!({
+        "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Cyl", 200e9, 0.3, 1.5e-3)],
+        "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
+            {"name": "Strip", "face_refs": [{"body": 0, "face": strip}], "target_size_m": 0.6e-3},
+            {"name": "Arc", "face_refs": [{"body": 1, "face": arc}], "target_size_m": 0.6e-3}]},
+        "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0, "max_increments": 40},
+        "constraints": [
+            {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:-y"}]},
+            {"kind": "displacement", "name": "PlaneStrainBlock", "face_refs": [{"body": 0, "face": "F1:+z"}, {"body": 0, "face": "F1:-z"}], "values_m": [null, null, 0.0]},
+            {"kind": "displacement", "name": "PlaneStrainCyl", "face_refs": [{"body": 1, "face": "F2:top"}, {"body": 1, "face": "F2:bottom"}], "values_m": [null, null, 0.0]},
+            {"kind": "displacement", "name": "Upright", "face_refs": [{"body": 1, "face": "F3:-y"}], "values_m": [0.0, null, null]}],
+        "loads": [{"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F3:-y"}], "force_n": [0.0, -force, 0.0]}],
+        "contacts": [{"name": "Line", "main": [{"body": 1, "face": arc}], "secondary": [{"body": 0, "face": strip}], "friction": 0.0}]
+    });
+    let (summary, surface) = solve_contact_study(&mut s, "hz-line-force", study, &wb, &cd);
+    let points: Vec<(f64, f64)> = face_pressures(&surface, &format!("Block::{strip}")).into_iter().map(|(x, p)| (x[0] * x[0], p)).collect();
+    let pmax = points.iter().map(|p| p.1).fold(0.0, f64::max);
+    let (p0, b) = fit_hertz_ellipse(&points);
+    let (max_err, p0_err, b_err) = (pmax / p0_th - 1.0, p0 / p0_th - 1.0, b / b_th - 1.0);
+    let springs = spring_share(&summary, 1, force);
+    eprintln!(
+        "Hertz line, force {force:.2} N: p0 {:.3} MPa theory, largest {max_err:+.3e}, fitted {p0_err:+.3e}; b {:.3} mm theory, {b_err:+.3e}; \
+         springs {springs:.2e} of the load; solve {} ms",
+        p0_th / 1e6,
+        b_th * 1e3,
+        summary["solve_elapsed_ms"]
+    );
+    assert!(not_held_warnings(&summary).is_empty(), "{:?}", not_held_warnings(&summary));
+    assert!(springs <= 0.01, "the stabilizing springs carry {springs:.4} of the load, more than 1 %");
+    assert!(max_err.abs() <= 0.03, "largest pressure {max_err:+.4e} exceeds 3 %");
+    assert!(p0_err.abs() <= 0.03, "fitted peak pressure {p0_err:+.4e} exceeds 3 %");
+    assert!(b_err.abs() <= 0.03, "contact half-width {b_err:+.4e} exceeds 3 %");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn analytical_hertz_sphere_contact_under_load() {
+    // Hertz (Johnson, Contact Mechanics, §4.2): a³ = 3 F R/(4 E*), p0 = 3 F/(2 π a²). A steel cap
+    // (R = 20 mm) on a polymer block, a quarter of each, pressed by a force and held in z by the
+    // contact alone. The block is 10 a wide and deep, which moves a and p0 by less than 0.5 %.
+    // Limits: p0 and a 5 % on the finer mesh, 5 % between the meshes, springs 1 % of the load.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("hertz-sphere");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    let (radius, a_th) = (20e-3f64, 1e-3f64);
+    let e_star = 1.0 / (0.91 / 3.0e9 + 0.91 / 200e9);
+    let force = 4.0 * e_star * a_th * a_th * a_th / (3.0 * radius);
+    let p0_th = 3.0 * force / (2.0 * std::f64::consts::PI * a_th * a_th);
+    let quarter =
+        |body: &str| json!({"length": 100, "width": 100, "height": 100, "corner": [0, 0, -50], "operation": "intersect", "targets": [body]});
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, -10], "body_name": "Block"}));
+    run(&mut s, "solid.box", quarter("Block"));
+    // A circle of 1.8 a on both faces, so that only the contact is meshed finely.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1.8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"body": "Block", "faces": [[4, 4, 0]], "sketch": "Spot", "name": "Imprint"}));
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 20], "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 14, "base": [0, 0, -10], "operation": "intersect", "targets": ["Ball"]}));
+    run(&mut s, "solid.box", quarter("Ball"));
+    let on_ball = 20.0 - (400.0f64 - 2.0 * 2.4 * 2.4).sqrt();
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"body": "Ball", "faces": [[2.4, 2.4, on_ball]], "sketch": "Spot", "direction": [0, 0, 1], "name": "ImprintBall"}),
+    );
+    let (spot, tip) = ("F1:top#[F4:split:in]", "F5:side#[F8:split:in]");
+    let mut fits = Vec::new();
+    for (id, size_m) in [("hz-ball-coarse", 0.4e-3), ("hz-ball-fine", 0.25e-3)] {
+        let study = json!({
+            "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Ball", 200e9, 0.3, 1e-3)],
+            "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
+                {"name": "Spot", "face_refs": [{"body": 0, "face": spot}], "target_size_m": size_m},
+                {"name": "Tip", "face_refs": [{"body": 1, "face": tip}], "target_size_m": size_m}]},
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0, "max_increments": 60},
+            "constraints": [
+                {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:bottom"}]},
+                {"kind": "displacement", "name": "SymX", "face_refs": [{"body": 0, "face": "F2:-x"}, {"body": 1, "face": "F7:-x"}], "values_m": [0.0, null, null]},
+                {"kind": "displacement", "name": "SymY", "face_refs": [{"body": 0, "face": "F2:-y"}, {"body": 1, "face": "F7:-y"}], "values_m": [null, 0.0, null]}],
+            "loads": [{"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F6:top"}], "force_n": [0.0, 0.0, -force / 4.0]}],
+            "contacts": [{"name": "Ball", "main": [{"body": 1, "face": tip}], "secondary": [{"body": 0, "face": spot}], "friction": 0.0}]
+        });
+        let (summary, surface) = solve_contact_study(&mut s, id, study, &wb, &cd);
+        let points: Vec<(f64, f64)> =
+            face_pressures(&surface, &format!("Block::{spot}")).into_iter().map(|(x, p)| (x[0] * x[0] + x[1] * x[1], p)).collect();
+        let (p0, a) = fit_hertz_ellipse(&points);
+        let springs = spring_share(&summary, 2, force / 4.0);
+        eprintln!(
+            "Hertz sphere {id}, force {force:.2} N: p0 {:.3} MPa vs {:.3} ({:+.3e}), a {:.4} mm vs {:.4} ({:+.3e}), springs {springs:.2e} of the load, solve {} ms",
+            p0 / 1e6,
+            p0_th / 1e6,
+            p0 / p0_th - 1.0,
+            a * 1e3,
+            a_th * 1e3,
+            a / a_th - 1.0,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "{id}: {:?}", not_held_warnings(&summary));
+        assert!(springs <= 0.01, "{id}: the stabilizing springs carry {springs:.4} of the load, more than 1 %");
+        fits.push((p0, a));
+    }
+    let ((p_coarse, a_coarse), (p_fine, a_fine)) = (fits[0], fits[1]);
+    assert!((p_fine / p0_th - 1.0).abs() <= 0.05, "peak pressure {:+.4e} exceeds 5 %", p_fine / p0_th - 1.0);
+    assert!((a_fine / a_th - 1.0).abs() <= 0.05, "contact radius {:+.4e} exceeds 5 %", a_fine / a_th - 1.0);
+    assert!((p_coarse / p_fine - 1.0).abs() <= 0.05, "peak pressure changes by {:+.4e} between the meshes", p_coarse / p_fine - 1.0);
+    assert!((a_coarse / a_fine - 1.0).abs() <= 0.05, "contact radius changes by {:+.4e} between the meshes", a_coarse / a_fine - 1.0);
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// The warnings of a result whose bodies the contact does not hold, or may not.
+fn not_held_warnings(summary: &Value) -> Vec<&str> {
+    let warnings = summary["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+    warnings.filter(|w| w.contains("Contact alone does not hold") || w.contains("Could not confirm that contact alone holds")).collect()
+}
+
+const BLOCK_MU: f64 = 0.3;
+const BLOCK_PRESS_N: f64 = 1000.0;
+
+/// An 8 × 8 × 4 mm slider on a fixed 16 × 12 × 4 mm base (E = 70 GPa, μ = 0.3), pressed down by
+/// 1000 N, with a 4 × 2 mm bar along x whose end is pushed by a force or moved (one of the two).
+fn friction_block_study(push_n: Option<f64>, drag_m: Option<f64>) -> Value {
+    let end = json!([{"body": 1, "face": "F3:+x"}]);
+    let mut loads =
+        vec![json!({"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": [0.0, 0.0, -BLOCK_PRESS_N]})];
+    let mut constraints = vec![json!({"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:-z"}]})];
+    loads.extend(push_n.map(|t| json!({"kind": "force_on_faces", "name": "Push", "face_refs": end, "force_n": [t, 0.0, 0.0]})));
+    constraints.extend(drag_m.map(|d| json!({"kind": "displacement", "name": "Drag", "face_refs": end, "values_m": [d, null, null]})));
+    json!({
+        "bodies": [contact_body("Base", 70e9, 0.3, 2e-3), contact_body("Slider", 70e9, 0.3, 2e-3)],
+        "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60},
+        "constraints": constraints, "loads": loads,
+        "contacts": [{"name": "Face", "main": [{"body": 0, "face": "F1:+z"}], "secondary": [{"body": 1, "face": "F2:-z"}], "friction": BLOCK_MU}]
+    })
+}
+
+/// The bar as a load cell: the force E A Δu/L from the mean stretch of its four long edges
+/// between x = 9 and 16 mm. Exact for tension with bending and linear warping.
+fn bar_tension_n(surface: &fx_fea_types::WireSurfaceField) -> f64 {
+    let (from, to) = (9e-3f64, 16e-3f64);
+    let moves = moves_along_x(surface);
+    let mut stretch = 0.0;
+    for y in [-2e-3f64, 2e-3] {
+        for z in [1e-3f64, 3e-3] {
+            let on_edge = |x: &[f64; 3]| (x[1] - y).abs() < 1e-7 && (x[2] - z).abs() < 1e-7 && x[0] > 5e-3;
+            let mut edge: Vec<(f64, f64)> = moves.iter().filter(|(x, _)| on_edge(x)).map(|(x, u)| (x[0], *u)).collect();
+            edge.sort_by(|a, b| a.0.total_cmp(&b.0));
+            edge.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
+            let at = |s: f64| {
+                let w = edge.windows(2).find(|w| w[0].0 <= s && s <= w[1].0).expect("a bar edge across the load cell");
+                w[0].1 + (w[1].1 - w[0].1) * (s - w[0].0) / (w[1].0 - w[0].0)
+            };
+            stretch += (at(to) - at(from)) / 4.0;
+        }
+    }
+    70e9 * 8e-6 * stretch / (to - from)
+}
+
+#[test]
+fn analytical_contact_friction_stick_and_slip() {
+    // Coulomb friction on a body that only contact holds. Stick: a push T < μ N is returned by the
+    // base through friction. Slip: a dragged slider pulls back with μ N. Overload: a push T > μ N
+    // has no equilibrium, so it must fail or say that contact does not hold the body.
+    // Limits: friction force 2 %, springs 1 % of the load.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("friction-block");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 16, "width": 12, "height": 4, "corner": [-8, -6, -4], "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 4, "corner": [-4, -4, 0], "body_name": "Slider"}));
+    run(&mut s, "solid.box", json!({"length": 17, "width": 4, "height": 2, "corner": [3, -2, 1], "operation": "join", "targets": ["Slider"]}));
+    let limit = BLOCK_MU * BLOCK_PRESS_N;
+
+    let push = 0.7 * limit;
+    let (summary, surface) = solve_contact_study(&mut s, "friction-stick", friction_block_study(Some(push), None), &wb, &cd);
+    let returned = -summary["reaction_force_n"][0].as_f64().unwrap();
+    let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 0, push));
+    eprintln!(
+        "Friction, stick at T = {push} N (0.7 μN): base returns {returned:.4} N ({:+.3e}), bar carries {cell:.3} N ({:+.3e}), springs {springs:.2e} of T, solve {} ms",
+        returned / push - 1.0,
+        cell / push - 1.0,
+        summary["solve_elapsed_ms"]
+    );
+    assert!(not_held_warnings(&summary).is_empty(), "stick: {:?}", not_held_warnings(&summary));
+    assert!((returned / push - 1.0).abs() <= 0.02, "stick: the base returns {returned} N of {push} N");
+    assert!((cell / push - 1.0).abs() <= 0.02, "stick: the load cell reads {cell} N of {push} N");
+    assert!(springs <= 0.01, "stick: the springs carry {springs:.4} of the push, more than 1 %");
+
+    let (summary, surface) = solve_contact_study(&mut s, "friction-slip", friction_block_study(None, Some(20e-6)), &wb, &cd);
+    let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 2, BLOCK_PRESS_N));
+    let bottom = surface_face_nodes(&surface, "Slider::F2:-z");
+    let moves = moves_along_x(&surface);
+    let least_slip = bottom.iter().map(|i| moves[*i as usize].1).fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "Friction, dragged by 20 µm: {cell:.3} N vs μN = {limit} N ({:+.3e}), least move of the sliding face {:.2} µm, springs {springs:.2e} of N, solve {} ms",
+        cell / limit - 1.0,
+        least_slip * 1e6,
+        summary["solve_elapsed_ms"]
+    );
+    assert!(not_held_warnings(&summary).is_empty(), "slip: {:?}", not_held_warnings(&summary));
+    assert!(least_slip > 5e-6, "slip: the sliding face moved by only {least_slip} m somewhere");
+    assert!((cell / limit - 1.0).abs() <= 0.02, "slip: {cell} N, not μN = {limit} N");
+    assert!(springs <= 0.01, "slip: the springs carry {springs:.4} of the load, more than 1 %");
+
+    let outcome = try_contact_study(&mut s, "friction-overload", friction_block_study(Some(1.3 * limit), None), &wb, &cd);
+    match outcome {
+        Ok((summary, _)) => {
+            eprintln!("Friction, T = 1.3 μN: solved with {:?}", not_held_warnings(&summary));
+            assert!(!not_held_warnings(&summary).is_empty(), "a push above μN looks valid: {}", summary["warnings"]);
+        }
+        Err(e) => {
+            eprintln!("Friction, T = 1.3 μN: refused, {e}");
+            assert!(e.contains("did not converge"), "a push above μN failed for another reason: {e}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn analytical_friction_held_strip_pull_out() {
+    // A strip (thickness t, plane strain with ν = 0) lies on a stiff base under a uniform pressure
+    // q and is pulled at one end by P < μ N. It slips over the length ℓ that friction needs to
+    // return P and sticks beyond it: N(x) falls linearly at μ q per unit area, so
+    // u(x) = μ q (x − x_s)²/(2 E t) from the slip front x_s. The pull acts t/2 above the friction,
+    // and the couple presses the pulled end down with μ q t/2 more per unit width (moment balance
+    // of the flat strip), hence ℓ = P/(μ q w) − μ t/2 and a pull-out of μ q ℓ²/(2 E t).
+    // √u is a straight line in x: its slope gives the friction traction, its zero the slip front.
+    // Limits: friction traction, slip length and pull-out 2 %, springs 1 % of the pull.
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("friction-strip");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let (young, mu, q, width) = (2e9f64, 0.3f64, 1e5f64, 2e-3f64);
+    // (id, length, thickness, strip and base mesh sizes): ℓ/t = 20 at 1.0 and 1.5 t per element.
+    for (id, length, t, size_m, base_m) in [("strip-t2", 80e-3f64, 2e-3f64, 2e-3, 3e-3), ("strip-t1", 40e-3, 1e-3, 1.5e-3, 2.25e-3)] {
+        let mut s = strict_session();
+        let (l_mm, t_mm) = ((length * 1e3).round(), (t * 1e3).round());
+        run(&mut s, "solid.box", json!({"length": l_mm + 8.0, "width": 2, "height": 4, "corner": [-4, 0, -4], "body_name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": l_mm, "width": 2, "height": t_mm, "corner": [0, 0, 0], "body_name": "Strip"}));
+        let press = q * length * width;
+        let pull = 0.5 * mu * press;
+        let study = json!({
+            "bodies": [contact_body("Base", 200e9, 0.0, base_m), contact_body("Strip", young, 0.0, size_m)],
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 100, "preload_loads": ["Press"]},
+            "constraints": [
+                {"kind": "fixed", "name": "Floor", "face_refs": [{"body": 0, "face": "F1:-z"}]},
+                {"kind": "displacement", "name": "PlaneStrainBase", "face_refs": [{"body": 0, "face": "F1:-y"}, {"body": 0, "face": "F1:+y"}], "values_m": [null, 0.0, null]},
+                {"kind": "displacement", "name": "PlaneStrainStrip", "face_refs": [{"body": 1, "face": "F2:-y"}, {"body": 1, "face": "F2:+y"}], "values_m": [null, 0.0, null]}],
+            "loads": [
+                {"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": [0.0, 0.0, -press]},
+                {"kind": "force_on_faces", "name": "Pull", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [pull, 0.0, 0.0]}],
+            "contacts": [{"name": "Face", "main": [{"body": 0, "face": "F1:+z"}], "secondary": [{"body": 1, "face": "F2:-z"}], "friction": mu}]
+        });
+        let (summary, surface) = solve_contact_study(&mut s, id, study, &wb, &cd);
+        let slip_th = pull / (mu * q * width) - mu * t / 2.0;
+        let out_th = mu * q * slip_th * slip_th / (2.0 * young * t);
+        let moves = moves_along_x(&surface);
+        let mut on: Vec<([f64; 3], f64)> = Vec::new();
+        for face in ["Strip::F2:-z", "Strip::F2:+z"] {
+            on.extend(surface_face_nodes(&surface, face).into_iter().map(|i| moves[i as usize]));
+        }
+        let mean = |keep: &dyn Fn(f64) -> bool| {
+            let kept: Vec<f64> = on.iter().filter(|(x, _)| keep(x[0])).map(|(_, u)| *u).collect();
+            kept.iter().sum::<f64>() / kept.len() as f64
+        };
+        let stuck = mean(&|x| x < 0.25 * length);
+        let out = mean(&|x| (x - length).abs() < 1e-7) - stuck;
+        // Inside the slip zone, 3 t from its front and 2 t from the pulled end.
+        let zone = (length - pull / (mu * q * width) + 3.0 * t)..(length - 2.0 * t);
+        let roots: Vec<(f64, f64)> = on.iter().filter(|(x, u)| zone.contains(&x[0]) && *u > stuck).map(|(x, u)| (x[0], (u - stuck).sqrt())).collect();
+        let (intercept, slope) = least_squares_line(&roots);
+        let (traction, slip) = (slope * slope * 2.0 * young * t, length + intercept / slope);
+        let (f_err, slip_err, out_err) = (traction / (mu * q) - 1.0, slip / slip_th - 1.0, out / out_th - 1.0);
+        let springs = spring_share(&summary, 0, pull);
+        eprintln!(
+            "Friction strip {id}: traction {traction:.1} Pa vs μq = {:.1} ({f_err:+.3e}), slip length {:.3} mm vs {:.3} ({slip_err:+.3e}), \
+             pull-out {:.4} µm vs {:.4} ({out_err:+.3e}), springs {springs:.2e} of the pull, {} nodes fitted, solve {} ms",
+            mu * q,
+            slip * 1e3,
+            slip_th * 1e3,
+            out * 1e6,
+            out_th * 1e6,
+            roots.len(),
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "{id}: {:?}", not_held_warnings(&summary));
+        assert!(f_err.abs() <= 0.02, "{id}: friction traction {f_err:+.4e} exceeds 2 %");
+        assert!(slip_err.abs() <= 0.02, "{id}: slip length {slip_err:+.4e} exceeds 2 %");
+        assert!(out_err.abs() <= 0.02, "{id}: pull-out {out_err:+.4e} exceeds 2 %");
+        assert!(springs <= 0.01, "{id}: the springs carry {springs:.4} of the pull, more than 1 %");
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }
 
@@ -6102,6 +6951,114 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         assert!(!html.contains("cfd-temperature-indicative"), "real-air CHT report must not carry the indicative-temperature note");
     }
 
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// Air at 20 °C, as the airflow accuracy tests use it: density (kg/m³) and viscosity (Pa·s).
+const AIRFLOW_DENSITY: f64 = 1.204;
+const AIRFLOW_VISCOSITY: f64 = 1.825e-5;
+
+/// Solve body `body` of `s` as an airflow study along +X, at the default step limit.
+fn solve_airflow(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f64, cell_size_m: f64, [wb, cd]: [&str; 2]) -> Value {
+    run(
+        s,
+        "sim.study.create",
+        json!({
+            "id": id,
+            "name": id,
+            "body": body,
+            "analysis": {
+                "kind": "cfd_flow",
+                "mode": mode,
+                "flow_axis": "plus_x",
+                "inlet_velocity_m_s": velocity,
+                "outlet_pressure_pa": 0.0,
+                "fluid_density_kg_m3": AIRFLOW_DENSITY,
+                "fluid_viscosity_pa_s": AIRFLOW_VISCOSITY,
+                "cell_size_m": cell_size_m,
+                "thermal_coupling": false
+            },
+            "material": {"name": "Aluminium", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0},
+            "constraints": [],
+            "loads": []
+        }),
+    );
+    run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))
+}
+
+/// The pressure drop along a 10 mm round bore, 100 mm long, drilled through a square bar:
+/// Hagen-Poiseuille's `64 x⁺` plus the entrance loss from a uniform inlet, in dynamic pressures
+/// at `x⁺ = L / (D Re)`. The sums, 14.049 at Re 50 and 4.424 at Re 200, come from marching the
+/// boundary-layer equations for this test (converged to 0.05 %). The automatic grid must read
+/// within 8 % (10 cells' wall error 4 %, the reference's neglect of axial diffusion at the inlet
+/// 2 %, one cell of length 1 to 2 %, the steady rule 0.4 %) and so must 12 cells across.
+#[test]
+fn analytical_round_bore_airflow_pressure_drop() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("airflow-bore");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 100, "width": 15, "height": 15, "corner": [0, 0, 0], "body_name": "Pipe"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 7.5, 7.5], "axis": "X", "radius": 5, "height": 100, "operation": "cut", "targets": ["Pipe"]}));
+    for (id, reynolds, cell_size_m, drop_in_dynamic_pressures) in
+        [("bore-50", 50.0, 0.0, 14.049), ("bore-50-fine", 50.0, 0.01 / 12.0, 14.049), ("bore-200", 200.0, 0.0, 4.424)]
+    {
+        let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.01;
+        let res = solve_airflow(&mut s, id, "Pipe", "internal", velocity, cell_size_m, [&wb, &cd]);
+        let cfd = &res["summary"]["cfd"];
+        let expected = drop_in_dynamic_pressures * 0.5 * AIRFLOW_DENSITY * velocity * velocity;
+        let ratio = cfd["pressure_drop_pa"].as_f64().unwrap() / expected;
+        let cell = cfd["cell_size_m"].as_f64().unwrap();
+        eprintln!(
+            "round bore Re {reynolds}, {:.1} cells across: pressure drop {:+.2} % of theory, steps {}",
+            0.01 / cell,
+            100.0 * (ratio - 1.0),
+            cfd["steps_run"]
+        );
+        assert!((ratio - 1.0).abs() <= 0.08, "{id}: the pressure drop is {ratio} of {expected} Pa");
+        assert!(0.01 / cell >= 10.0, "{id}: only {} cells across the bore", 0.01 / cell);
+        // The Reynolds number is the bore's.
+        let re = cfd["reynolds_number"].as_f64().unwrap();
+        assert!((re / reynolds - 1.0).abs() < 0.05, "{id}: Reynolds number {re}");
+        let warnings = res["summary"]["warnings"].as_array().unwrap();
+        assert!(
+            !warnings.iter().filter_map(Value::as_str).any(|w| w.contains("is turbulent") || w.contains("cells are coarse for this flow")),
+            "{warnings:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// The drag of a 20 mm sphere on the automatic grid against the standard drag curve
+/// `24/Re (1 + 0.1935 Re^0.6305)` (Clift, Grace and Weber): 2.735 at Re 20 and 1.087 at Re 100.
+/// A wind tunnel blocks part of the flow and a coarse grid thickens the body, so the reading must
+/// lie above the curve, by at most 14 % (tunnel 6 %, 12 cells across 8 %); and the run must stop
+/// settled and name its cells and its tunnel. At Re 200 the reading is 14.5 % high, outside
+/// that limit: see "Airflow" in docs/fx-fea-verification.md.
+#[test]
+fn experimental_sphere_drag_curve_default_wind_tunnel() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("airflow-sphere");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    for (id, reynolds, curve) in [("sphere-20", 20.0, 2.735), ("sphere-100", 100.0, 1.087)] {
+        let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.02;
+        let res = solve_airflow(&mut s, id, "Ball", "external", velocity, 0.0, [&wb, &cd]);
+        let cfd = &res["summary"]["cfd"];
+        let frontal = std::f64::consts::PI * 0.01 * 0.01;
+        let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * frontal);
+        eprintln!("sphere Re {reynolds}: Cd {drag:.4}, {:+.2} % of the standard curve, steps {}", 100.0 * (drag / curve - 1.0), cfd["steps_run"]);
+        assert!((1.0..=1.14).contains(&(drag / curve)), "{id}: drag coefficient {drag} against {curve}");
+        assert_eq!(cfd["steady_converged"], true, "{id}: {}", res["summary"]["warnings"]);
+        let warnings = res["summary"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: 12 cells across the body")), "{warnings:?}");
+        assert!(!warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Not converged")), "{warnings:?}");
+    }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 

@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twelve tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and two nonlinear benchmarks (elastoplastic bending and Hertz line contact). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twenty tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **seventeen tests passed, zero failed, zero ignored**. The three filters select eleven `analytical_` tests, the quarter cylinder and five `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **twenty-six tests passed, zero failed, zero ignored**. The three filters select nineteen `analytical_` tests, the quarter cylinder and six `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -128,7 +128,7 @@ Require summary life and damage within 0.1%. For each positive factor n, scale t
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the seventeen tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the twenty-six tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -146,7 +146,7 @@ Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by s
 
 ## Nonlinear analytical benchmarks
 
-The two `analytical_` tests below run the worker's nonlinear static solver. Their limits are fixed in the test code.
+The `analytical_` tests below run the worker's nonlinear static solver. Their limits are fixed in the test code.
 
 ### Elastoplastic bending of a bilinear cantilever
 
@@ -158,7 +158,7 @@ M(κ) = 2b [E κ c³/3 + A (h²/8 − c²/2) + Et κ (h³/24 − c³/3)], with E
 
 The outer-fibre plastic strain is εp = (Et κ h/2 + A − σy)/H. In the elastic control the tip deflects w = M L²/(2EI) with I = bh³/12. The outer fibres also move w h/L along the bar, so the largest displacement is w√(1 + (h/L)²).
 
-Measurement: κ = |s_top − s_bot|/h, where s is the slope of axial displacement against x over mid-span on the top and bottom faces. Outer PEEQ and core half-depth come from a linear fit of side-face PEEQ against distance from the neutral axis. The fit uses nodes within 0.6 mesh sizes of mid-span, outside the core, with positive plastic strain. It is extrapolated to the outer fibre, and the core is its zero crossing.
+Measurement: κ = |s_top − s_bot|/h, where s is the slope of axial displacement against x over mid-span on the top and bottom faces. Outer PEEQ is the mean of the nodal values on the top and bottom faces within 0.6 mesh sizes of mid-span. Core half-depth comes from a linear fit of side-face PEEQ against distance from the neutral axis, over nodes in the same band, outside the core and with positive plastic strain. The core is its zero crossing, and its value at the outer fibre is held to the same PEEQ limits.
 
 | Check | Limit |
 |---|---|
@@ -166,20 +166,96 @@ Measurement: κ = |s_top − s_bot|/h, where s is the slope of axial displacemen
 | Elastic tip displacement | 0.1 % |
 | κ at 1.5 κy and 3 κy, 1.0 mm mesh | 1 % |
 | κ at 1.5 κy, 1.5 mm mesh | 2 % |
-| Outer-fibre PEEQ, 1.0 mm mesh | 15 % |
-| Outer-fibre PEEQ error at 1.0 mm against 1.5 mm | not larger |
+| Outer-fibre PEEQ, on the faces and by fit, 1.0 mm mesh | 5 % |
+| Outer-fibre PEEQ, on the faces and by fit, 1.5 mm mesh | 8 % |
+| Summary maximum PEEQ against the largest surface value | not lower |
 | Core half-depth error, 1.0 mm and 1.5 mm | 0.5 mm and 0.75 mm |
 | Moment equilibrium, every solve | 10⁻⁶ |
 
-The PEEQ limit reflects the mesh rather than the solver tolerance. Across one 1 mm element, εp changes by about h Et κ/H, comparable with the outer value, so nodal averaging biases the outer fit by tens of per cent. The limit is what this discretisation supports. The mesh-pair check confirms that refinement does not make the error worse.
+The outer-fibre strain is (E/(E + H))(κh/2 − σy/E), so a curvature error δ becomes 3δ in PEEQ at 1.5 κy. The curvature limits of 1 % and 2 % give 3 % and 6 %, with 2 % left for strain jumps between elements.
 
-Not verified: stresses beyond plane sections, the stress state at the clamp and tip, unloading and reversed bending, hardening other than bilinear, and convergence on more than two meshes.
+The worker extrapolates plastic strain linearly from each element's four integration points to its nodes, as the solver does for stress. It sets negative values to zero, then averages over the elements around each node of a body. A linear strain field is reproduced exactly. Earlier workers spread each element's mean over its nodes, which pulled surface values inwards:
+
+| Case | Integration points, outermost 0.5 mm (RMS error / outer value) | Earlier field, outer face | Field now, outer face |
+|---|---|---|---|
+| 1.5 κy, 1.0 mm | 2.0 % | −17.2 % | −2.2 % |
+| 1.5 κy, 1.5 mm | 2.2 % | −25.9 % | −2.2 % |
+| 3 κy, 1.0 mm | 0.6 % | −8.3 % | −0.6 % |
+
+The summary's maximum PEEQ is the larger of the integration-point maximum and the nodal maximum. Integration points lie inside the elements, so on their own they miss a surface peak: by 1 % at the bore of the sphere below, and with steep gradients by more.
+
+Not verified: stresses beyond plane sections, the stress state at the clamp and tip, and convergence on more than two meshes.
+
+### Unloading and reversed bending of the bilinear cantilever
+
+Set-up: the same beam under a couple M = M(3 κy) = 21.145 N·m as a preload. A second couple on the same face then ramps to −M (full unload) or −2M (net −M). The preload reaches full value at half the step and the solver always ends an increment there.
+
+Reference: the section divided into 2,000 layers over the half-depth, each a uniaxial fibre with isotropic hardening (yield stress σy + H·PEEQ in both directions). Bisection finds the curvature that carries each moment. After unloading this agrees with κr = κ − M/(EI) = 1.4141 κy. Unloading is elastic, because its outer-fibre change of 1.59 σy is below σy plus the peak stress, 2.18 σy.
+
+| Quantity | Theory | 1.0 mm | 1.5 mm | Limit (1.0 / 1.5 mm) |
+|---|---|---|---|---|
+| Curvature at full preload | 3 κy | −0.33 % | −0.39 % | 1 % / 2 % |
+| Residual curvature | 1.4141 κy | −0.69 % | −0.82 % | 2 % / 4 % |
+| Residual outer-fibre stress | −80.74 MPa | −79.78 MPa | −79.83 MPa | 2 % of σy |
+| Residual stress over the depth, RMS error | piecewise linear | 2.1 % of σy | 2.7 % of σy | 3 % / 5 % of σy |
+| Outer PEEQ after unloading | 1.8175 × 10⁻³ | −0.54 % | −0.64 % | 5 % / 8 % |
+| Curvature after −2M | −1.2970 κy | – | +0.90 % | 4 % |
+| Outer stress after −2M | −271.48 MPa | – | −271.70 MPa | 2 % of σy |
+| Outer PEEQ after −2M | 3.5742 × 10⁻³ | – | −0.37 % | 8 % |
+
+The residual curvature is a difference, so its limit is the curvature limit times κ/κr = 2.12. The depth limit allows for the kink in the profile at the edge of the elastic core, which linear recovery rounds off. Single nodes at the kink were up to 12 % of σy out at 1.0 mm and 19 % at 1.5 mm in scratch runs.
+
+### Permanent strain and the enlarged yield surface of a bar
+
+Set-up: a 40 × 10 × 10 mm bar on rollers, ν = 0.3, pulled to 1.25 σy as a preload and then taken to a second stress. Stress is uniform, so theory is exact and every limit is 10⁻⁴. Lateral strain is −νσ/E − εp/2, because plastic flow keeps the volume.
+
+| Final stress | Theory | Largest error |
+|---|---|---|
+| 0 | permanent strain 2.5 × 10⁻³, PEEQ 2.5 × 10⁻³ | 3 × 10⁻⁸ |
+| −1.2 σy | no new yielding, PEEQ 2.5 × 10⁻³ | 3 × 10⁻⁸ |
+| −1.5 σy | permanent strain 0, PEEQ 5 × 10⁻³ | 3 × 10⁻⁸ |
+
+A fourth case bonds the bar to one that stays elastic. The elastic bar must show exactly zero PEEQ at every surface node, so recovery never mixes bodies across a joint. The far face of the yielding bar must be within 1 % of 2.5 × 10⁻³ (measured 0.002 %).
+
+### Perfectly plastic spherical shell under internal pressure
+
+Set-up: one octant of a shell, a = 10 mm, b = 20 mm, E = 200 GPa, ν = 0.3, σy = 200 MPa and no hardening, with symmetry supports on the three cut planes. The pressure makes it plastic out to c = 14 mm.
+
+Reference (Hill, *The Mathematical Theory of Plasticity*, 1950, ch. V). By symmetry the equivalent stress is |σθ − σr| for Mises and Tresca alike, so the solution is exact for the worker's Mises law:
+
+p = 2σy ln(c/a) + (2σy/3)(1 − c³/b³) = 222.19 MPa.
+
+For r ≤ c, σr = −2σy[ln(c/r) + (1 − c³/b³)/3] and σθ = σr + σy. Outside c, Lamé's solution applies with yield just reached at c. The volume change is elastic, which gives PEEQ = 2(1 − ν)(σy/E)(c³/r³ − 1) and u(b) = (1 − ν)σy c³/(E b²).
+
+The third run applies p as a preload and then −p. Since p is below twice the first-yield pressure, 233.3 MPa, unloading is elastic and the residual state is the loaded one less Lamé's stresses at p.
+
+| Quantity | Theory | 2 mm | 1.25 mm | Limit (2 / 1.25 mm) |
+|---|---|---|---|---|
+| Bore radial stress | −222.19 MPa | −221.86 | −221.80 | 2 % of σy |
+| Bore hoop stress | −22.19 MPa | −21.14 | −21.39 | 2 % of σy |
+| Outer hoop stress | 68.60 MPa | 68.65 | 68.62 | 2 % of σy |
+| Both stresses, all surface nodes, RMS error | – | 0.53 % of σy | 0.32 % of σy | 3 % / 2 % of σy |
+| Plastic radius from the PEEQ field | 14 mm | 14.022 | 14.013 | 2 % |
+| Outer displacement | 4.802 µm | −0.04 % | −0.01 % | 2 % |
+| Bore PEEQ | 2.442 × 10⁻³ | −0.59 % | −0.41 % | 10 % / 5 % |
+| Unloaded: bore hoop stress | −180.90 MPa | −180.77 | – | 2 % of σy |
+| Unloaded: RMS stress error | – | 0.47 % of σy | – | 3 % of σy |
+| Unloaded: outer displacement | 1.469 µm | −0.10 % | – | 3 % |
+
+The bore PEEQ limits come from the error of linear interpolation of c³/r³ at the bore, 2.4 % × (mesh size/mm)².
+
+### Plasticity: not verified, and known limits
+
+- Kinematic or mixed hardening (the Bauschinger effect), curved hardening, large strain, and more than one load reversal.
+- Plastic strain in intermediate frames: the solver keeps it for the final state only.
+- Plastic strain peaks at clamps, corners and loaded edges depend on the mesh, as stresses do there.
+- With perfect plasticity the nodal von Mises stress can exceed σy near the elastic-plastic boundary (7 % at 2 mm and 4 % at 1.25 mm in the sphere), because it is extrapolated from the integration points.
 
 ### Plane-strain Hertz line contact
 
 Set-up: a steel cylinder segment (R = 40 mm, E = 200 GPa, ν = 0.3), cut to y ≥ 2.5 mm, is pressed by a prescribed approach of 150 µm or 75 µm onto a polymer block (E = 3 GPa, ν = 0.3, 40 × 20 mm). Both bodies are 0.7 mm thick in plane strain. The block base is fixed, and contact is frictionless penalty contact. Two approaches run on a 0.7 mm mesh and one on a 1.0 mm mesh.
 
-Reference (Johnson, *Contact Mechanics*, §4.3): with F' = F/t per unit thickness and 1/E* = (1 − ν₁²)/E₁ + (1 − ν₂²)/E₂,
+Reference (Johnson, *Contact Mechanics*, §4.2): with F' = F/t per unit thickness and 1/E* = (1 − ν₁²)/E₁ + (1 − ν₂²)/E₂,
 
 b = √(4F'R/(πE*)), p0 = 2F'/(πb).
 
@@ -197,7 +273,48 @@ The approach is an input, so F(δ) is not checked against a closed form, because
 
 The 1.0 mm run is limited only through H1 and H5. Its fitted width scattered by about 2 % against theory in prototype runs.
 
-Not verified: finite-depth and finite-width half-space effects beyond what H2–H4 capture, friction, three-dimensional (sphere) contact, the force–approach law, subsurface stress, and convergence on more than two meshes.
+Not verified: finite-depth and finite-width half-space effects beyond what H2–H4 capture, the force–approach law, subsurface stress, and convergence on more than two meshes.
+
+### Bodies held by contact under a force
+
+These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use small-displacement kinematics and quadratic tetrahedra.
+
+**Hertz line contact, force control.** A steel cylinder (R = 40 mm, E = 200 GPa) is pressed onto a 40 × 20 mm polymer block (E = 3 GPa), ν = 0.3, plane strain, frictionless. Theory: b² = 4F′R/(πE\*), p₀ = 2F′/(πb) (Johnson, *Contact Mechanics*, 1985, §4.2). The load, 255.10 N on 1 mm thickness, is chosen for b = 2 mm.
+
+**Hertz sphere on a flat, force control.** A quarter of a steel cap (R = 20 mm) is pressed onto a quarter polymer block, 10 contact radii wide and deep. Theory: a³ = 3FR/(4E\*), p₀ = 3F/(2πa²) (same source). The full load, 216.53 N, is chosen for a = 1 mm.
+
+**Block with friction.** An 8 × 8 mm slider (E = 70 GPa, μ = 0.3) is pressed onto a fixed base by N = 1000 N. A push T = 0.7 μN must be returned by the base (stick). A 20 µm drag must take μN (slip). A push of 1.3 μN has no equilibrium and must not converge, or must carry a warning that contact does not hold the body. The force is read from the stretch of a bar on the slider, because the result has no tangential contact force.
+
+**Strip held by friction.** A strip of thickness t (E = 2 GPa, ν = 0) lies on a stiff base under a uniform pressure q = 0.1 MPa and is pulled at one end by P = μN/2. It slips over a length ℓ and sticks beyond it. With constant friction in the slip zone, the axial force falls linearly and the displacement is u = μq(x − xₛ)²/(2Et), as in the constant-shear model of fibre pull-out. The pull acts t/2 above the friction, and its couple presses the pulled end down, so ℓ = P/(μqw) − μt/2 and the pull-out is μqℓ²/(2Et). This correction is 0.75 % of ℓ and 1.5 % of the pull-out here. It was derived after the first trial runs showed the difference. It contains no fitted constant.
+
+| Case | Quantity | Theory | Result | Error | Limit |
+|---|---|---:|---:|---:|---:|
+| Line, 0.6 mm mesh | largest pressure (MPa) | 81.20 | 80.47 | −0.90 % | 3 % |
+| | fitted p₀ (MPa) | 81.20 | 80.08 | −1.39 % | 3 % |
+| | b (mm) | 2.000 | 2.017 | +0.83 % | 3 % |
+| Sphere, 0.40 mm mesh | p₀ (MPa) | 103.39 | 102.69 | −0.68 % | 5 % change to the finer mesh |
+| | a (mm) | 1.000 | 0.977 | −2.30 % | 5 % change to the finer mesh |
+| Sphere, 0.25 mm mesh | p₀ (MPa) | 103.39 | 103.27 | −0.12 % | 5 % |
+| | a (mm) | 1.000 | 0.9996 | −0.04 % | 5 % |
+| Block, stick | force in the bar (N) | 210 | 209.97 | −0.02 % | 2 % |
+| Block, slip | friction force (N) | 300 | 299.90 | −0.03 % | 2 % |
+| Block, 1.3 μN | outcome | no equilibrium | did not converge | | must not look valid |
+| Strip, t = 2 mm, 2 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.44 % | 2 % |
+| | slip length (mm) | 39.70 | 39.80 | +0.24 % | 2 % |
+| | pull-out (µm) | 5.910 | 5.915 | +0.07 % | 2 % |
+| Strip, t = 1 mm, 1.5 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.42 % | 2 % |
+| | slip length (mm) | 19.85 | 19.90 | +0.23 % | 2 % |
+| | pull-out (µm) | 2.955 | 2.958 | +0.09 % | 2 % |
+
+The springs carry less than 0.001 % of the load in every converged case. An earlier worker that kept its springs left 26.9 % of the line-contact load in them, and both p₀ and b came out 12 to 16 % low. The line test fails on that worker.
+
+**Not verified:**
+
+- Belt friction has no automatic test. One manual run (1 × 2 mm band, 90° around a drum of R = 20 mm, μ = 0.3, 1 mm mesh) gave T₂/T₁ = 1.5934. Theory for the friction acting at the drum surface, exp(μθR/(R + t/2)), gives 1.5837 (+0.6 %); the thin-belt formula exp(μθ) gives 1.6020 (−0.5 %). The run took 6 minutes and warns that the contact slid about 9 µm while it was closed without friction. The contact pressure along the belt is not verified: the slope of its logarithm was 0.37 instead of 0.29. A band half as wide did not finish in 15 minutes, so there is no second mesh.
+- Pushes close to the friction limit. At 0.98 μN an earlier worker candidate did not converge, although equilibrium exists. Non-convergence near μN therefore does not prove that a body slides.
+- Friction on finer meshes. The block has one mesh size, and strip runs with smaller elements were stopped before they finished.
+- Partial slip under a curved contact, unloading or reversed sliding, different static and kinetic coefficients, and friction with large sliding or large deformation.
+- The approach of the bodies in the two Hertz cases.
 
 ## Cantilever bending in two directions
 
@@ -228,6 +345,58 @@ At 0° pitch, [NASA-CR-137968, Table I, p. 45](https://ntrs.nasa.gov/api/citatio
 For the first clamped-free bending mode let β = 1.8751040687, k = β/L and C = (cosh β + cos β)/(sinh β + sin β). Use the Euler–Bernoulli shape w(x) = cosh(kx) − cos(kx) − C[sinh(kx) − sin(kx)] with axial displacement −s dw/dx at signed distance s from the centroid along the bending direction. For section depth d in that direction, f = k²√(Ed²/(12ρ))/(2π). The edgewise to flatwise ratio is 4 in this model. The common factor √(E/ρ) cancels.
 
 Require four elastic modes with four matching surface frames, no rigid modes, mass within 0.1% of ρAL for section area A, and more elements on refinement. Identify the two directions by full surface vectors before comparing frequencies. Require exactly one match per shape at MAC ≥ 0.98 and distinct modes. On both meshes require both frequencies and their ratio within 1% of theory and shifts between meshes below 0.5% of theory. Check each of the four readings and the paired ratio within 3%. Frequency agreement cannot establish fixture stiffness or resolve the static discrepancies.
+
+## Airflow
+
+Air is at 20 °C (ρ = 1.204 kg/m³, μ = 1.825 × 10⁻⁵ Pa·s). "Default" means the automatic cell size and the 10,000-step limit. The tests are `analytical_round_bore_airflow_pressure_drop` and `experimental_sphere_drag_curve_default_wind_tunnel`; the other rows were run once with the same worker.
+
+### Pressure drop in ducts and bores
+
+The reference for a square duct is Shah and London's developing-flow correlation, as printed in [arXiv:2502.07678](https://arxiv.org/abs/2502.07678), Eq. 20. For a round bore it is Hagen-Poiseuille plus the entrance loss from marching the boundary-layer equations from a uniform inlet. The total is 14.049, 7.648 and 4.424 dynamic pressures at L/(D Re) = 0.2, 0.1 and 0.05. Neither reference includes axial diffusion at the inlet, which raises the true drop slightly at low Reynolds numbers.
+
+| Passage, default grid | Re | L/D | Earlier worker | Now |
+|---|---:|---:|---:|---:|
+| Round bore in a part | 50 | 10 | +18% | +0.4% |
+| Round bore in a part | 200 | 10 | +15% | +4.0% |
+| Round bore in a part | 400 | 10 | +37% | +5.5% |
+| Round air volume | 50 | 10 | +9% | −0.7% |
+| Round air volume | 400 | 10 | +24% | +3.4% |
+| Square bore in a part | 50 | 10 | −8.4% | −0.4% |
+| Square bore in a part | 100 | 5 | +7.2% | **+8.3%** |
+| Square air volume | 50 | 10 | +1.7% | +1.9% |
+| Square air volume | 100 | 5 | −1.6% | +5.7% |
+
+The limit is 8%. The square bore at Re 100 misses it and is a point worse than before. The square air volume at Re 100 read closer before because its box was 11.5% too large.
+
+With 8, 12 and 16 cells across, the round bore at Re 50 reads −1.3, +3.9 and +3.3%. Allow about 5% for the grid. The flow through the middle of the round passages is within 1.3% of the inlet velocity times the true area. It was 4 to 9% low.
+
+The runs at Re 200 and 400 stop at the step limit and carry the "Not converged" warning. On coarse cells a longer run at Re 400 can diverge. Keep the cell Reynolds number U Δx/ν under about 13; the worker warns above that.
+
+**Turbulent ducts are not resolved.** At Re 10,000 the default grid reads 3.5 times (square air volume) and 4.7 times (round bore) the drop of a developed smooth pipe, with f = 1/(1.82 log₁₀ Re − 1.64)² = 0.0314 (Lienhard and Lienhard, *A Heat Transfer Textbook*, Eq. 7.42). The worker warns above Re 2300. Use a published friction factor instead.
+
+### Drag in the wind tunnel
+
+The curve is Cd = (24/Re)(1 + 0.1935 Re^0.6305) (Clift, Grace and Weber).
+
+| Body, default grid | Re | Published Cd | Earlier worker | Now |
+|---|---:|---:|---:|---:|
+| Sphere | 20 | 2.735 | +16% | +6.3% |
+| Sphere | 100 | 1.087 | +17% | +10.1% |
+| Sphere | 200 | 0.776 | +36% | **+14.5%** |
+| Cube | 300 | 0.804 to 0.855 | not run | 0.992 (**+19%**) |
+| Cube | 1000 | 0.883 to 0.984 | not run | 0.944, unsettled |
+
+The limit is 14%, so the sphere at Re 200 and the cube at Re 300 miss it. The cube values are tabulated in [arXiv:2512.17534](https://arxiv.org/abs/2512.17534), Table SI 5; most are simulations. The worker's self-test also checks a cube at Re 2639, which reads 0.932. Its accepted range is 0.780 to 1.230: from the 0.83 of Hölzer and Sommerfeld's correlation (2008) to Hoerner's 1.05, with tunnel blockage and 6% either side. The range used to start at 0.987, from Hoerner's value alone, which holds only above about Re 10⁴. Measurements by [Khan et al. (2018)](https://doi.org/10.1016/j.expthermflusci.2017.12.013) gave 0.63 to 0.89 between Re 500 and 55,000. For the sphere at Re 100:
+
+- **Grid:** 8, 12 and 16 cells across read +11.8, +10.1 and +7.9%.
+- **Tunnel:** a tunnel ten diameters wide instead of five, with 12 cells across, takes off another 4 points.
+- **Averaging:** less than 0.5%.
+
+Drag errors are therefore on the high side for these bodies. Compare designs on the same cell size, and refine before quoting an absolute value.
+
+### Heat from a sphere
+
+The mean Nusselt number on the default grid is −5, +6 and +8% from Ranz and Marshall's correlation at Re 20, 100 and 200, and +6, +18 and +18% from Whitaker's (both as given by [Duan, He and Duan, 2015](https://doi.org/10.1038/srep12304)). The two correlations differ by 11%.
 
 ## Experimental comparisons of free-free bending
 
