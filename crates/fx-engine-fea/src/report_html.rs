@@ -1118,7 +1118,7 @@ fn scatter_label(s: &WireFatigueScatter, measured: bool) -> String {
         );
     }
     let basis = match s.tests {
-        Some(n) => format!("with 95% confidence from {n} tests, inside the tested stresses only"),
+        Some(n) => format!("with 95% confidence from {n} tests spread evenly over the tested stresses, and inside those only"),
         None => "only if the curve were exactly known. No number of tests was given, which is the least safe setting".to_owned(),
     };
     format!("{share}% of parts survive, for a standard deviation of {sd} in log10(life), {basis}")
@@ -4417,7 +4417,7 @@ mod tests {
         .unwrap();
         let html = render_html_report(&input(&with_scatter, &designed, None, &info));
         for needle in [
-            "97.7% of parts survive, for a standard deviation of 0.2 in log10(life), with 95% confidence from 12 tests, inside the tested stresses only",
+            "97.7% of parts survive, for a standard deviation of 0.2 in log10(life), with 95% confidence from 12 tests spread evenly over the tested stresses, and inside those only",
             "Min Life Cycles (design curve)</th><td>250000 cycles",
             "Min Life Cycles (median curve)</th><td>750000 cycles",
             "Infinite (≥10⁹), with 0.93 of the stress at the most damaged point, notch radius 1 mm. Not a safe life",
