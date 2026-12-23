@@ -4627,7 +4627,7 @@ fn analytical_bent_beam_unloading_and_reversal() {
 fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
     // Uniaxial bar (ν = 0.3, E = 200 GPa, σy = 200 MPa, H = 20 GPa) taken to 1.25 σy, then to a second
     // stress: 0 (B1), −1.2 σy (B2) and −1.5 σy (B3). Isotropic hardening moves yield to ±1.25 σy, so only
-    // B3 yields again. Uniform stress: strains 1e-4. B4: bonded to a bar that stays elastic.
+    // B3 yields again. Uniform stress: strains 1e-4, with large deformation off and on. B4: bonded to a bar that stays elastic.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("bar-unload");
@@ -4653,15 +4653,42 @@ fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
         surface_face_nodes(surface, face).into_iter().map(|i| f64::from(field.values[i as usize])).collect()
     };
 
-    for (id, second) in [("bar-unload", 0.0), ("bar-back", -1.2 * sy), ("bar-reyield", -1.5 * sy)] {
-        // Plastic flow on the way back starts past −1.25 σy and hardens from there.
-        let again = ((second.abs() - peak) / hm).max(0.0);
-        let (axial, peeq_th) = (first_strain - again, first_strain + again);
+    // The final (elongation, lateral motion, PEEQ). Small movement: strains add on the first shape.
+    // Large deformation (the default): the worker's law is linear hardening of the Kirchhoff stress
+    // τ = (F/A₀) λ over logarithmic strain, ln λ = τ/E + εp, plastic flow keeping the volume.
+    let exact = |second: f64, large: bool| -> (f64, f64, f64) {
+        let stretched = |nominal: f64, plastic: &dyn Fn(f64) -> f64| {
+            let mut log_strain = 0.0_f64;
+            for _ in 0..60 {
+                let tau = if large { nominal * log_strain.exp() } else { nominal };
+                log_strain = tau / young + plastic(tau);
+            }
+            let tau = if large { nominal * log_strain.exp() } else { nominal };
+            (tau, log_strain)
+        };
+        let (tau, _) = stretched(peak, &|tau| (tau - sy) / hm);
+        let first = (tau - sy) / hm;
+        // Plastic flow on the way back starts past the stress reached and hardens from there.
+        let again = |tau: f64| ((tau.abs() - (sy + hm * first)) / hm).max(0.0);
+        let (tau, axial) = stretched(second, &|tau| first - again(tau));
+        let across = -nu * tau / young - 0.5 * (first - again(tau));
+        let moved = |strain: f64| if large { strain.exp_m1() } else { strain };
+        (length * moved(axial), side * moved(across), first + again(tau))
+    };
+    for (id, second, large) in [
+        ("bar-unload", 0.0, false),
+        ("bar-back", -1.2 * sy, false),
+        ("bar-reyield", -1.5 * sy, false),
+        ("bar-unload-large", 0.0, true),
+        ("bar-back-large", -1.2 * sy, true),
+        ("bar-reyield-large", -1.5 * sy, true),
+    ] {
+        let (ux, uz, peeq_th) = exact(second, large);
         let (summary, surface) = solve(
             &mut s,
             json!({
                 "id": id, "name": id, "body": "Bar", "material": material, "mesh": mesh,
-                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60, "preload_loads": ["Pull"]},
+                "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 0.25, "max_increments": 60, "preload_loads": ["Pull"]},
                 "constraints": [
                     {"kind": "displacement", "name": "RollX", "face_names": ["F1:-x"], "values_m": [0.0, null, null]},
                     {"kind": "displacement", "name": "RollY", "face_names": ["F1:-y"], "values_m": [null, 0.0, null]},
@@ -4674,8 +4701,6 @@ fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
             }),
         );
         let reported = summary["nonlinear"]["max_plastic_strain"].as_f64().unwrap();
-        // Elongation L (σ/E + εp) and lateral motion side × (−ν σ/E − εp/2): plastic flow keeps volume.
-        let (ux, uz) = (length * (second / young + axial), side * (-nu * second / young - 0.5 * axial));
         let strain_scale = first_strain * length;
         let ux_err = on_face(&surface, "F1:+x", "disp_x").iter().map(|v| (v - ux).abs()).fold(0.0, f64::max) / strain_scale;
         let uz_err = on_face(&surface, "F1:+z", "disp_z").iter().map(|v| (v - uz).abs()).fold(0.0, f64::max) / (first_strain * side);
@@ -5079,6 +5104,8 @@ fn analytical_hertz_line_contact_under_force_control() {
     // strain), but the cylinder is pressed down by a force and held in y by the contact alone.
     // The force is the input, so p0 and b follow from Hertz with nothing measured:
     // F' = π E* b²/(4 R) for b = 2 mm. Limits: peak pressure 3 %, half-width 3 %, springs 1 % of the load.
+    // Run with large deformation off and on (the default). With it on, the half-width is that of the
+    // deformed surface, where the pressure acts: the polymer is squeezed sideways by about 1 %.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("hertz-line-force");
@@ -5101,38 +5128,44 @@ fn analytical_hertz_line_contact_under_force_control() {
         );
     }
     let (strip, arc) = ("F1:+y#[F4:split:-,F5:split:+]", "F2:side#[F6:split:-,F7:split:+]");
-    let study = json!({
-        "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Cyl", 200e9, 0.3, 1.5e-3)],
-        "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
-            {"name": "Strip", "face_refs": [{"body": 0, "face": strip}], "target_size_m": 0.6e-3},
-            {"name": "Arc", "face_refs": [{"body": 1, "face": arc}], "target_size_m": 0.6e-3}]},
-        "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0, "max_increments": 40},
-        "constraints": [
-            {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:-y"}]},
-            {"kind": "displacement", "name": "PlaneStrainBlock", "face_refs": [{"body": 0, "face": "F1:+z"}, {"body": 0, "face": "F1:-z"}], "values_m": [null, null, 0.0]},
-            {"kind": "displacement", "name": "PlaneStrainCyl", "face_refs": [{"body": 1, "face": "F2:top"}, {"body": 1, "face": "F2:bottom"}], "values_m": [null, null, 0.0]},
-            {"kind": "displacement", "name": "Upright", "face_refs": [{"body": 1, "face": "F3:-y"}], "values_m": [0.0, null, null]}],
-        "loads": [{"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F3:-y"}], "force_n": [0.0, -force, 0.0]}],
-        "contacts": [{"name": "Line", "main": [{"body": 1, "face": arc}], "secondary": [{"body": 0, "face": strip}], "friction": 0.0}]
-    });
-    let (summary, surface) = solve_contact_study(&mut s, "hz-line-force", study, &wb, &cd);
-    let points: Vec<(f64, f64)> = face_pressures(&surface, &format!("Block::{strip}")).into_iter().map(|(x, p)| (x[0] * x[0], p)).collect();
-    let pmax = points.iter().map(|p| p.1).fold(0.0, f64::max);
-    let (p0, b) = fit_hertz_ellipse(&points);
-    let (max_err, p0_err, b_err) = (pmax / p0_th - 1.0, p0 / p0_th - 1.0, b / b_th - 1.0);
-    let springs = spring_share(&summary, 1, force);
-    eprintln!(
-        "Hertz line, force {force:.2} N: p0 {:.3} MPa theory, largest {max_err:+.3e}, fitted {p0_err:+.3e}; b {:.3} mm theory, {b_err:+.3e}; \
+    for (id, large) in [("hz-line-force", false), ("hz-line-force-large", true)] {
+        let study = json!({
+            "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Cyl", 200e9, 0.3, 1.5e-3)],
+            "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
+                {"name": "Strip", "face_refs": [{"body": 0, "face": strip}], "target_size_m": 0.6e-3},
+                {"name": "Arc", "face_refs": [{"body": 1, "face": arc}], "target_size_m": 0.6e-3}]},
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 1.0, "max_increments": 40},
+            "constraints": [
+                {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:-y"}]},
+                {"kind": "displacement", "name": "PlaneStrainBlock", "face_refs": [{"body": 0, "face": "F1:+z"}, {"body": 0, "face": "F1:-z"}], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "PlaneStrainCyl", "face_refs": [{"body": 1, "face": "F2:top"}, {"body": 1, "face": "F2:bottom"}], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "Upright", "face_refs": [{"body": 1, "face": "F3:-y"}], "values_m": [0.0, null, null]}],
+            "loads": [{"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F3:-y"}], "force_n": [0.0, -force, 0.0]}],
+            "contacts": [{"name": "Line", "main": [{"body": 1, "face": arc}], "secondary": [{"body": 0, "face": strip}], "friction": 0.0}]
+        });
+        let (summary, surface) = solve_contact_study(&mut s, id, study, &wb, &cd);
+        // Face nodes come in the same order from both.
+        let face = format!("Block::{strip}");
+        let all_moves = moves_along_x(&surface);
+        let moves = surface_face_nodes(&surface, &face).into_iter().map(|i| if large { all_moves[i as usize].1 } else { 0.0 });
+        let points: Vec<(f64, f64)> = face_pressures(&surface, &face).into_iter().zip(moves).map(|((x, p), u)| ((x[0] + u).powi(2), p)).collect();
+        let pmax = points.iter().map(|p| p.1).fold(0.0, f64::max);
+        let (p0, b) = fit_hertz_ellipse(&points);
+        let (max_err, p0_err, b_err) = (pmax / p0_th - 1.0, p0 / p0_th - 1.0, b / b_th - 1.0);
+        let springs = spring_share(&summary, 1, force);
+        eprintln!(
+            "Hertz line {id}, force {force:.2} N: p0 {:.3} MPa theory, largest {max_err:+.3e}, fitted {p0_err:+.3e}; b {:.3} mm theory, {b_err:+.3e}; \
          springs {springs:.2e} of the load; solve {} ms",
-        p0_th / 1e6,
-        b_th * 1e3,
-        summary["solve_elapsed_ms"]
-    );
-    assert!(not_held_warnings(&summary).is_empty(), "{:?}", not_held_warnings(&summary));
-    assert!(springs <= 0.01, "the stabilizing springs carry {springs:.4} of the load, more than 1 %");
-    assert!(max_err.abs() <= 0.03, "largest pressure {max_err:+.4e} exceeds 3 %");
-    assert!(p0_err.abs() <= 0.03, "fitted peak pressure {p0_err:+.4e} exceeds 3 %");
-    assert!(b_err.abs() <= 0.03, "contact half-width {b_err:+.4e} exceeds 3 %");
+            p0_th / 1e6,
+            b_th * 1e3,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "{:?}", not_held_warnings(&summary));
+        assert!(springs <= 0.01, "{id}: the stabilizing springs carry {springs:.4} of the load, more than 1 %");
+        assert!(max_err.abs() <= 0.03, "{id}: largest pressure {max_err:+.4e} exceeds 3 %");
+        assert!(p0_err.abs() <= 0.03, "{id}: fitted peak pressure {p0_err:+.4e} exceeds 3 %");
+        assert!(b_err.abs() <= 0.03, "{id}: contact half-width {b_err:+.4e} exceeds 3 %");
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }
 
