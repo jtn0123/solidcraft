@@ -210,17 +210,22 @@ A wider comparison outside the test covers 495 failed specimens: aluminium 75S-T
 
 #### Small notches and scatter
 
-**Design curve.** Pull the bar of the sections above with ±150, ±60 and ±44 MPa on the curve N = 1000(450/S)³. A standard deviation of 0.2 on log₁₀ life, 97.7% survival and 12 tests divide every life by 4.567 (tolerance factor of the [NIST/SEMATECH e-Handbook](https://www.itl.nist.gov/div898/handbook/prc/section2/prc263.htm), 95% confidence). Require design life and damage within 0.2%, the safety factor within 0.1%, and an unchanged median life. 44 MPa lies below the endurance limit of the median curve, but gets a finite design life.
+**Design curve.** Pull the bar of the sections above with ±150, ±60 and ±44 MPa on the curve N = 1000(450/S)³. A standard deviation of 0.2 on log₁₀ life, 97.7% survival and 12 tests divide every life by 5.222 (tolerance factor of the [NIST/SEMATECH e-Handbook](https://www.itl.nist.gov/div898/handbook/prc/section2/prc263.htm), 95% confidence, worked out for the ends of the tested stresses, where a line is least certain). Require design life and damage within 0.2%, the safety factor within 0.1%, and an unchanged median life. 44 MPa lies below the endurance limit of the median curve, but gets a finite design life.
+
+On a curve that flattens out, a scatter in life takes almost nothing off the strength. The design curve therefore also lowers the strength at each life by the factor on life along the slope of the whole curve, and the endurance limit by at least 8% standard deviation. That is the value S. H. Loewenthal recommends without test data, from tests of 4340 and 4350 steel ([NASA RP-1123](https://ntrs.nasa.gov/citations/19840018973), p. 11 and Table III). For other metals it is an assumption. Unit tests of the worker check this rule.
 
 **Small notches.** NASA [TN D-111](https://ntrs.nasa.gov/citations/19980223991) tested sheets with two edge notches and a stress factor of 4. The test uses 75S-T6 with a notch radius of 0.071 in. The curve comes from nine smooth tests of the same stock. The allowance must match the published formula within 5% low and 15% high. The design life must stay below the measured one.
 
 | Largest net stress (ksi) | Measured life | Median life | Design life | Design life with the allowance |
 |---|---|---|---|---|
-| 10 | 257,000 | 23,800 | 1,100 | 6,030 |
-| 8.5 | 275,000 | 102,000 | 4,690 | 25,700 |
-| 8 | 1,920,000 | 175,000 | 8,060 | 44,200 |
+| 12.5 | 75,500 | 3,250 | 115 | 633 |
+| 10 | 257,000 | 23,800 | 845 | 4,640 |
+| 8.5 | 275,000 | 102,000 | 3,610 | 19,800 |
+| 8 | 1,920,000 | 175,000 | 6,200 | 34,000 |
 
 A wider comparison outside the test covers 157 failed specimens: notched round bars of 75S-T6 in rotating bending ([TN 3291](https://ntrs.nasa.gov/citations/19930084110)) and the sheets of TN D-111 in 24S-T3, 75S-T6 and SAE 4130 steel. Limits and the rule for the reported life were set before these lives were compared.
+
+The lives were compared blind only once. Reviews then found faults, and the code was changed twice: first the allowance at corners and on smooth parts, later the design curve and the choice of the line on which the allowance is read. No constant of the method and no limit was changed. The numbers below come from repeats with the changed code, which are checks and not second blind runs. The table did not change. The design curve is stricter than in the first comparison.
 
 | Predicted over measured life | Plain | With the allowance |
 |---|---|---|
@@ -232,7 +237,8 @@ A wider comparison outside the test covers 157 failed specimens: notched round b
 - **The allowance is closer on average and less safe.** It broke the rule, so the reported life stays without it.
 - **The plain life was up to 3.16 times too long**, just above the limit of 3. On 11 more bars, seen before the limits were set and left out of the table, it was up to 4.0 times too long.
 - **No notched specimen failed before its design life** without the allowance.
-- **Smooth sheet with a tensile mean stress:** 1 of 59 specimens of 75S-T6 failed before its design life, at 99% of it, and none of 34 of 4130 steel.
+- **With the allowance, 2 of 157 failed before their design life**, the worst at about half of it.
+- **Smooth sheet with a tensile mean stress:** none of 59 specimens of 75S-T6 and none of 34 of 4130 steel failed before the design life. This comparison was not blind. The shortest life was 1.3 times the design life. Without a number of tests, 7 of the 59 failed early.
 
 #### Sensitivity to the assumed fatigue curve
 

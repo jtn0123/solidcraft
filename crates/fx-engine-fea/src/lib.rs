@@ -305,7 +305,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests?}: design curve below the median one), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
@@ -5544,6 +5544,13 @@ mod tests {
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 4}})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 360e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7}})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "notch_material": "titanium"})),
+            // Misspelt settings are refused at every level, not dropped.
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scater": {"log_life_sd": 0.2, "survival_percent": 97.7}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "test": 9}})),
+            (
+                "fatigue",
+                json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6, "r": 0.1}]}),
+            ),
             ("shell", json!({"thickness_m": 0.0})),
             ("shell", json!({"thickness_m": -0.001})),
             ("shell", json!({"thickness_m": 11.0})),
@@ -5560,6 +5567,15 @@ mod tests {
         let both = s.execute("sim.study.update", &json!({"id": "fat", "shell": {"thickness_m": 0.001}, "clear_shell": true}));
         assert!(both.unwrap_err().to_string().contains("not both"));
         assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+        let misspelt = json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "test": 9}});
+        let err = s.execute("sim.study.create", &json!({"name": "Typo", "body": "Block", "fatigue": misspelt})).unwrap_err().to_string();
+        assert!(err.contains("`test`") && err.contains("`fatigue.scatter`") && err.contains("tests"), "{err}");
+        // A design saved with a field this version does not know still opens.
+        let mut newer = s.doc.metadata.get(FEA_METADATA_KEY).cloned().unwrap();
+        newer["studies"][0]["fatigue"] = misspelt;
+        newer["studies"][0]["fatigue"]["surface_finish"] = json!("ground");
+        let loaded: FeaDocumentData = serde_json::from_value(newer).unwrap();
+        assert_eq!(loaded.studies[0].fatigue.as_ref().and_then(|f| f.scatter).map(|sc| (sc.log_life_sd, sc.tests)), Some((0.2, None)));
         // A measured curve, its scatter and the notch material are kept as given.
         let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6}]);
         let scatter = json!({"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 12});

@@ -2,8 +2,8 @@
 
 use fx_fea_types::{
     ConvergenceReport, FeaBodyKey, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable,
-    SafetyAssessment, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireLimits, WireLoad,
-    WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireTie, WireTieSuggestion, WireWorkerInfo,
+    SafetyAssessment, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireFatigueScatter, WireLimits,
+    WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireSnPoint, WireTie, WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,30 @@ impl SimStudyBodyInput {
     }
 }
 
+/// The fatigue settings of a command. A field they do not have is refused at every level: a misspelt
+/// `tests` that is dropped would give a less safe design curve. Stored designs skip this check, so one saved by
+/// a newer version still opens.
+fn known_fatigue_fields<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<WireFatigueConfig>, D::Error> {
+    let Some(given) = Option::<serde_json::Value>::deserialize(input)? else { return Ok(None) };
+    let points = given.get("sn_curve").and_then(serde_json::Value::as_array);
+    let unknown = unknown_field::<WireFatigueConfig>("fatigue", &given)
+        .or_else(|| unknown_field::<WireFatigueScatter>("fatigue.scatter", given.get("scatter")?))
+        .or_else(|| points?.iter().find_map(|point| unknown_field::<WireSnPoint>("fatigue.sn_curve", point)));
+    if let Some(problem) = unknown {
+        return Err(serde::de::Error::custom(problem));
+    }
+    serde_json::from_value(given).map(Some).map_err(serde::de::Error::custom)
+}
+
+/// The first key of the object `given` that is no field of `T`, as a message with the fields it has.
+fn unknown_field<T: JsonSchema>(at: &str, given: &serde_json::Value) -> Option<String> {
+    let schema = schemars::schema_for!(T);
+    let known = schema.get("properties")?.as_object()?;
+    let key = given.as_object()?.keys().find(|key| !known.contains_key(*key))?;
+    let fields: Vec<&str> = known.keys().map(String::as_str).collect();
+    Some(format!("`{at}` has no field `{key}`; it takes {}", fields.join(", ")))
+}
+
 /// Parameters for `sim.study.create`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -160,7 +184,7 @@ pub struct SimStudyCreateParams {
     /// High-cycle fatigue (S–N) evaluation of the stress result (static, thermal stress or
     /// nonlinear static): `{ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?,
     /// design_cycles?, mean_stress?}`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_fatigue_fields")]
     pub fatigue: Option<WireFatigueConfig>,
     /// Thin-wall shell idealization of the single body: `{thickness_m, offset?, face_names?}`.
     #[serde(default)]
@@ -216,7 +240,7 @@ pub struct SimStudyUpdateParams {
     #[serde(default)]
     pub contacts: Option<Vec<WireContact>>,
     /// Turn on (or change) the fatigue (S–N) evaluation.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_fatigue_fields")]
     pub fatigue: Option<WireFatigueConfig>,
     /// `true` turns the fatigue evaluation off (not together with `fatigue`).
     #[serde(default)]

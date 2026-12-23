@@ -1108,10 +1108,20 @@ fn notch_row(out: &mut String, e: &WireFatigueNotchEstimate) {
     );
 }
 
-/// What lowers the curve to a design curve.
-fn scatter_label(s: &WireFatigueScatter) -> String {
-    let tests = s.tests.map(|n| format!(", from {n} tests with 95% confidence")).unwrap_or_default();
-    format!("{}% of parts survive, for a standard deviation of {} in log10(life){tests}", fmt_sig(s.survival_percent), fmt_sig(s.log_life_sd))
+/// What lowers the curve to a design curve, and how far the share of surviving parts can be relied on.
+fn scatter_label(s: &WireFatigueScatter, measured: bool) -> String {
+    let (share, sd) = (fmt_sig(s.survival_percent), fmt_sig(s.log_life_sd));
+    if !measured {
+        return format!(
+            "Lowered for a standard deviation of {sd} in log10(life) and a survival setting of {share}%. The curve is assumed, so no share of \
+             surviving parts holds"
+        );
+    }
+    let basis = match s.tests {
+        Some(n) => format!("with 95% confidence from {n} tests, inside the tested stresses only"),
+        None => "only if the curve were exactly known. No number of tests was given, which is the least safe setting".to_owned(),
+    };
+    format!("{share}% of parts survive, for a standard deviation of {sd} in log10(life), {basis}")
 }
 
 fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary, assessment: &SafetyAssessment) {
@@ -1252,7 +1262,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         };
         row(out, "Source of the curve", &source);
         if let Some(scatter) = &cfg.scatter {
-            row(out, "Design curve", &scatter_label(scatter));
+            row(out, "Design curve", &scatter_label(scatter, !cfg.sn_curve.is_empty()));
         }
     }
     if sf_withheld {
@@ -1368,10 +1378,13 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         );
     }
     if let Some(cfg) = input.study.fatigue.as_ref().filter(|cfg| !cfg.sn_curve.is_empty()) {
-        let meaning = if cfg.scatter.is_some() {
-            "The design curve allows for the scatter between specimens only, not for errors in the load, the stress or the curve itself."
-        } else {
-            "The life is a typical one: about half of all parts fail before a curve drawn through the middle of test results."
+        let meaning = match &cfg.scatter {
+            Some(scatter) => format!(
+                "The design curve allows for the scatter between specimens only, not for errors in the load, the stress or the curve itself{}. \
+                 Its endurance limit rests on the usual scatter of steels (8% standard deviation) at least, not on tests of it.",
+                if scatter.tests.is_some() { ", and its confidence does not hold outside the tested stresses" } else { "" }
+            ),
+            None => "The life is a typical one: about half of all parts fail before a curve drawn through the middle of test results.".to_owned(),
         };
         let _ = writeln!(
             out,
@@ -4404,15 +4417,32 @@ mod tests {
         .unwrap();
         let html = render_html_report(&input(&with_scatter, &designed, None, &info));
         for needle in [
-            "97.7% of parts survive, for a standard deviation of 0.2 in log10(life), from 12 tests with 95% confidence",
+            "97.7% of parts survive, for a standard deviation of 0.2 in log10(life), with 95% confidence from 12 tests, inside the tested stresses only",
             "Min Life Cycles (design curve)</th><td>250000 cycles",
             "Min Life Cycles (median curve)</th><td>750000 cycles",
             "Infinite (≥10⁹), with 0.93 of the stress at the most damaged point, notch radius 1 mm. Not a safe life",
             "The design curve allows for the scatter between specimens only",
+            "its confidence does not hold outside the tested stresses",
         ] {
             assert!(html.contains(needle), "design-curve report lacks `{needle}`");
         }
         assert!(!html.contains("about half of all parts fail"));
+        // Without a number of tests there is no confidence, and on an assumed curve no share of parts either.
+        if let Some(scatter) = with_scatter.fatigue.as_mut().and_then(|f| f.scatter.as_mut()) {
+            scatter.tests = None;
+        }
+        let html = render_html_report(&input(&with_scatter, &designed, None, &info));
+        assert!(html.contains("only if the curve were exactly known. No number of tests was given, which is the least safe setting"));
+        assert!(!html.contains("confidence"), "no tests, no confidence");
+        for tests in [None, Some(12)] {
+            if let Some(f) = with_scatter.fatigue.as_mut() {
+                f.sn_curve.clear();
+                f.scatter = Some(WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests });
+            }
+            let html = render_html_report(&input(&with_scatter, &designed, None, &info));
+            assert!(html.contains("The curve is assumed, so no share of surviving parts holds"), "{tests:?}");
+            assert!(!html.contains("of parts survive") && !html.contains("confidence"), "{tests:?}");
+        }
 
         // Infinite life, and no fatigue or shell at all.
         if let Some(f) = done.summary.fatigue.as_mut() {

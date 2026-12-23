@@ -4660,10 +4660,10 @@ fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
         let stretched = |nominal: f64, plastic: &dyn Fn(f64) -> f64| {
             let mut log_strain = 0.0_f64;
             for _ in 0..60 {
-                let tau = if large { nominal * log_strain.exp() } else { nominal };
+                let tau = if large { nominal * cad_geom::det::exp(log_strain) } else { nominal };
                 log_strain = tau / young + plastic(tau);
             }
-            let tau = if large { nominal * log_strain.exp() } else { nominal };
+            let tau = if large { nominal * cad_geom::det::exp(log_strain) } else { nominal };
             (tau, log_strain)
         };
         let (tau, _) = stretched(peak, &|tau| (tau - sy) / hm);
@@ -4672,7 +4672,7 @@ fn analytical_bar_permanent_strain_and_enlarged_yield_surface() {
         let again = |tau: f64| ((tau.abs() - (sy + hm * first)) / hm).max(0.0);
         let (tau, axial) = stretched(second, &|tau| first - again(tau));
         let across = -nu * tau / young - 0.5 * (first - again(tau));
-        let moved = |strain: f64| if large { strain.exp_m1() } else { strain };
+        let moved = |strain: f64| if large { cad_geom::det::exp_m1(strain) } else { strain };
         (length * moved(axial), side * moved(across), first + again(tau))
     };
     for (id, second, large) in [
@@ -5148,7 +5148,8 @@ fn analytical_hertz_line_contact_under_force_control() {
         let face = format!("Block::{strip}");
         let all_moves = moves_along_x(&surface);
         let moves = surface_face_nodes(&surface, &face).into_iter().map(|i| if large { all_moves[i as usize].1 } else { 0.0 });
-        let points: Vec<(f64, f64)> = face_pressures(&surface, &face).into_iter().zip(moves).map(|((x, p), u)| ((x[0] + u).powi(2), p)).collect();
+        let points: Vec<(f64, f64)> =
+            face_pressures(&surface, &face).into_iter().zip(moves).map(|((x, p), u)| (cad_geom::det::powi(x[0] + u, 2), p)).collect();
         let pmax = points.iter().map(|p| p.1).fold(0.0, f64::max);
         let (p0, b) = fit_hertz_ellipse(&points);
         let (max_err, p0_err, b_err) = (pmax / p0_th - 1.0, p0 / p0_th - 1.0, b / b_th - 1.0);
@@ -5897,12 +5898,13 @@ fn experimental_naca_notched_sheet_lives_from_the_smooth_curve() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
-/// A design curve is the measured one with every life divided by one factor: 12 tests with a standard
-/// deviation of 0.2 in log10(life) and 97.7% survival give k = 3.29809 by the formula of the
-/// NIST/SEMATECH e-Handbook, §7.2.6.3 (95% confidence, 10 degrees of freedom), so 10^(0.2 k) = 4.56687.
+/// The design curve of a straight measured one has every life divided by one factor: 12 tests with a
+/// standard deviation of 0.2 in log10(life) and 97.7% survival give k = 3.58932 by the formula of the
+/// NIST/SEMATECH e-Handbook, §7.2.6.3 (95% confidence, 10 degrees of freedom), so 10^(0.2 k) = 5.22232. The
+/// formula gets N = 12 · 13 / 46 = 3.391 tests, which makes it hold at the ends of the tested stresses.
 #[test]
 fn analytical_fatigue_design_curve_shortens_every_life_by_one_factor() {
-    const FACTOR: f64 = 4.566_867;
+    const FACTOR: f64 = 5.222_317;
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("design-curve");
@@ -6003,9 +6005,10 @@ fn experimental_nasa_small_notch_estimate_and_design_life() {
             "loads": pull(1.0)
         }),
     );
-    // Nominal net-section stress amplitude (ksi) of fully reversed tests, and the measured life. From
-    // 12.5 ksi the peak lies above the start of the design curve, where every life is one cycle.
-    for (largest, measured) in [(10.0, 257_000.0), (8.5, 275_000.0), (8.0, 1_920_000.0)] {
+    // Nominal net-section stress amplitude (ksi) of fully reversed tests, and the measured life. At 12.5
+    // ksi the peak lies above the first point of the curve, and from 15 ksi above its low-cycle end, where every
+    // life is one cycle.
+    for (largest, measured) in [(12.5, 75_500.0), (10.0, 257_000.0), (8.5, 275_000.0), (8.0, 1_920_000.0)] {
         run(
             &mut s,
             "sim.study.update",

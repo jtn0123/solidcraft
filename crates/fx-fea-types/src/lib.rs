@@ -1509,6 +1509,7 @@ pub enum WireMeanStressCorrection {
 /// One point of a measured S–N curve: the fully reversed (`R = -1`) stress amplitude that breaks a
 /// smooth specimen after `cycles` cycles.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct WireSnPoint {
     pub cycles: f64,
     pub amplitude_pa: f64,
@@ -1516,6 +1517,7 @@ pub struct WireSnPoint {
 
 /// Scatter of the tests behind an S–N curve and the share of parts that must outlive the result.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct WireFatigueScatter {
     /// Standard deviation of `log10` of the life about the curve.
     pub log_life_sd: f64,
@@ -1560,6 +1562,7 @@ pub fn default_design_cycles() -> f64 {
 /// High-cycle fatigue (S–N) settings: the constant-amplitude load cycle scales the solved
 /// stress between `R · σ` and `σ` (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct WireFatigueConfig {
     /// Load ratio `R`: the cycle runs between the solved load and `R` times it (`-1`: fully
     /// reversed, `0`: zero-based).
