@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **thirty-two tests passed, zero failed, zero ignored**. The three filters select twenty-three `analytical_` tests, the quarter cylinder and eight `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **forty tests passed, zero failed, zero ignored**. The three filters select thirty `analytical_` tests, the quarter cylinder and nine `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -242,7 +242,7 @@ The lives were compared blind only once. Reviews then found faults, and the code
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the thirty-two tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -257,6 +257,73 @@ Require contact and observed incoming speed within 1% of v = √(v₀² + 2gh) �
 Check initial kinetic energy against 0.128 J within 10⁻⁶ relative. Peak internal energy must occur within 3.2 µs of T. Both this peak and the kinetic energy at 72 µs must lie between 75% and 105% of the initial reference energy. Require relative energy imbalance below 5%.
 
 Request 49 frames at `dt_scale = 0.5`. Match each frame to its history time by sample index and require increasing times from 0 to 72 µs. Use the nearest frames to T and 56 µs, each within 1.6 µs. At T check mean free-end displacement against −v₀T − gT²/2 ≈ −48.003 µm within 0.2vτ. Check mean surface von Mises stress over the central half against ρcv ≈ 80.003 MPa within 5%. From the later frame to the last, require mean free-end velocity within 15% of +v. The wave and rebound estimates neglect further gravitational acceleration, which changes speed by less than 0.04% of v₀ over 72 µs. Sparse frames and spatial averages can miss local peaks. The impact safety factor must stay diagnostic.
+
+### Impact on a rigid floor
+
+Peak stress and floor force are the largest averages over `W = 3V/(A·c)` (volume, surface area, speed of a pressure wave). The limits were written down before the runs. A blind case had never been run when its limit was fixed. A seen case had been, so it shows consistency only. Quadratic elements throughout; the mesh at the contact is the worker's own.
+
+Against theory, a separate finite-difference program (FD) and measurements:
+
+| Case | Quantity | Difference | Limit | |
+|---|---|---|---|---|
+| Steel bar whose area doubles, struck at 2 m/s | Floor force before and after the echo | 0.0%, −0.2% | 5% | blind |
+| Yielding aluminium bar, 35 m/s, plastic wave theory | Force; plastic strain | −1.7%; −0.2% | 5%; 7% | blind |
+| Aluminium ball, 20 mm, 1 m/s, Hertz | Force; time; approach; peak stress | +1.0%; **−7.5%**; −0.4%; **+15.3%** | 5%; 5%; 5%; 15% | blind |
+| The same with finer elements at the contact | The same | +1.5%; −0.7%; −0.5%; +7.1% | The same | seen |
+| Steel ball, 14 mm, 3 m/s, Hertz | The same | +2.4%; −0.4%; −0.1%; +10.3% | The same | blind |
+| Titanium ball, 24 mm, 2 m/s, on a facet of its mesh, Hertz | The same | +1.9%; −0.3%; −0.1%; +10.0% | The same | blind |
+| Aluminium block 30 × 30 × 15 mm, 3 m/s, FD; 3 and 4 mm mesh | Force; peak stress | −1%; +5 to +7% | 10%; 15% | blind |
+| The same, 6 mm mesh | Force; peak stress | −6%; **+20%**, with a warning | 10%; 15% | blind |
+| Steel block 40 × 20 × 10 mm, 4 m/s, FD; 5, 3.5 and 2.5 mm mesh | Force; peak stress | −4.0 to −0.3%; −1.2 to +3.4% | 10%; 15% | blind |
+| Aluminium plate 80 × 50 × 3 mm, 3 m/s, FD; 20 µs run | Force | −3.4% | 5% | blind |
+| The same, 2 ms run | Force | −17%, with a warning whose range holds the FD value | A warning | blind |
+| Steel plate 100 × 60 × 2 mm, 4.4 m/s, FD; 20 µs run | Force | −3.2% | 5% | seen |
+| Two steel balls of 16 mm on a thin bar, 2 m/s, Hertz | Force; peak stress | +3.3%; +6.5% | 5%; 15% | blind |
+| Beam under a sudden load, Timoshenko | Bending stress; time of its peak | +2.3%; **+5.5%** | 5%; 5% | blind |
+| Steel bead dropped 5.1 mm, [measured by Falcon and others](https://labo.msc.u-paris.fr/~falcon/EPJB98b/EPJB98b.html) | Force; time | +1.6%; **−8.3%** | 5%; 5% | seen |
+| Steel bead dropped 3.1 mm, measured | Force | +0.8% | 5% | blind |
+
+Bold values missed their limit. The time of contact depends on how its ends are read. Read from straight lines through the flanks of `F^(2/3)`, it is within 1% for all the balls and 3.6% short for the bead. The bead's contact stiffness was taken from the paper, so force and time are predictions but stiffness is not.
+
+A tube of 6061 aluminium, 45 in long, fell 30 ft onto an unyielding target in [four tests at Sandia](https://www.osti.gov/servlets/purl/1973920). The limit was two standard deviations of the tests. Results for a flat landing and one tilted 0.2°:
+
+| Quantity | Measured | Flat | Tilted 0.2° |
+|---|---|---|---|
+| Rebound speed, ft/s | 9.5 ± 0.6 | **11.1** | **10.9** |
+| Peak deceleration, g | 3000 ± 800 | 2652 | 2723 |
+| Shortening, in | 0.170 ± 0.044 | 0.136 | 0.135 |
+| Hoop strain at 1 in and 3 in, µε | 4900 ± 1860, 4800 ± 2640 | 4024, 5230 | 4289, 5265 |
+| Axial strain at 1 in and 3 in, µε | −11500 ± 3020, −12600 ± 5280 | −10504, −10209 | −13058, −10564 |
+
+The model bounces 15 to 17% too fast, so too little energy goes into yielding. The friction, 0.05, is the value the paper's authors chose to match the radial movement, so the hoop strain is not a fully independent check. The strains are permanent ones. No published measurement of elastic stress during an impact was found, so the peak stress rests on theory and FD alone.
+
+The same part on three meshes, largest difference over the mean (limit 15%):
+
+| Part | Floor force | Peak stress |
+|---|---|---|
+| Aluminium block, flat, 6, 4 and 3 mm | 5% | 13% |
+| U-bracket with 4 mm walls, flat, 4, 3 and 2 mm | 1.8% | 5.0% |
+| L-bracket with 5 mm walls and a sharp inner corner, flat, 5, 3.5 and 2.5 mm, blind | 0.8% | 4.4% |
+| Block on a small pad, flat, automatic, 1 and 0.75 mm, blind | 0.5% | **17%**; no warning then, one now |
+| Aluminium shaft with a groove, on its side, 4, 3 and 2.5 mm, blind | 0.4% | Not claimed, with a warning |
+| Block on four sharp pyramid feet, 5, 4 and 3 mm, blind | 3.0% | Not claimed, with a warning |
+| Cylinder on its side, 4, 3 and 2 mm | 0.9% | **22.5%**, with a warning |
+| Cube on a 3 mm rounded edge, 5, 4 and 3 mm | 0.4% | **17.8%**, with a warning |
+| Yielding cube on a sharp edge, 6, 4 and 3 mm | 1.7% | Not claimed, with a warning |
+| Yielding cube on a corner, 6, 4 and 3 mm, first version | **41.6%** | Not claimed, with a warning |
+| The same with finer elements, run as first planned, which ends before the part stops | 12.3% | Not claimed, with a warning |
+| The same, run until it stops | 2.9% | Not claimed, with a warning |
+| Yielding steel block on a corner, 6, 4.5 and 3 mm, blind | 3.2% | Not claimed, with a warning |
+
+Three blind runs were wrong without a warning when they were first made:
+
+- The first ball, 20 mm, read a peak stress 15.3% above Hertz's, just past its limit, and nothing questioned it. The elements at the contact are finer now (+7.1%).
+- A steel cylinder on its side, 4 mm mesh, read a stress 22% above Hertz's line contact. The force was within 1%. The worker now always warns about the stress where a rounded surface touches along a line.
+- The block on a small pad read a stress 17% below that of a much finer mesh, with the force within 1%. The peak was at the sharp inner corner between pad and block, where theory gives no finite stress. The worker now warns when a peak is at such a corner.
+
+A second blow was checked with an aluminium cylinder that lands tilted by 3°: the slap of its far end, 0.46 ms after the first touch, is more than twice as hard as the first blow. The worker does not refine for it, and says so. A run that ends between two blows says that another follows. When the same cylinder was tilted by 30°, the warning about a second place also came, though the contact had only spread along the rim. That was not expected, and the wording now covers both.
+
+Not checked: friction against a measurement, drops of several bodies against theory, faces with free-form curvature, strain-rate effects, and floors that give.
 
 ## Nonlinear analytical benchmarks
 
@@ -393,7 +460,7 @@ Not verified: finite-depth and finite-width half-space effects beyond what H2–
 
 ### Bodies held by contact under a force
 
-These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use quadratic tetrahedra and small-displacement kinematics, except the line contact, which also runs with large deformation on.
+These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use quadratic tetrahedra. Every case runs with large deformation off and on; on is the default for new studies.
 
 **Hertz line contact, force control.** A steel cylinder (R = 40 mm, E = 200 GPa) is pressed onto a 40 × 20 mm polymer block (E = 3 GPa), ν = 0.3, plane strain, frictionless. Theory: b² = 4F′R/(πE\*), p₀ = 2F′/(πb) (Johnson, *Contact Mechanics*, 1985, §4.2). The load, 255.10 N on 1 mm thickness, is chosen for b = 2 mm.
 
@@ -403,36 +470,63 @@ These benchmarks press or pull bodies that only contact holds in at least one di
 
 **Strip held by friction.** A strip of thickness t (E = 2 GPa, ν = 0) lies on a stiff base under a uniform pressure q = 0.1 MPa and is pulled at one end by P = μN/2. It slips over a length ℓ and sticks beyond it. With constant friction in the slip zone, the axial force falls linearly and the displacement is u = μq(x − xₛ)²/(2Et), as in the constant-shear model of fibre pull-out. The pull acts t/2 above the friction, and its couple presses the pulled end down, so ℓ = P/(μqw) − μt/2 and the pull-out is μqℓ²/(2Et). This correction is 0.75 % of ℓ and 1.5 % of the pull-out here. It was derived after the first trial runs showed the difference. It contains no fitted constant.
 
-| Case | Quantity | Theory | Result | Error | Limit |
-|---|---|---:|---:|---:|---:|
-| Line, 0.6 mm mesh | largest pressure (MPa) | 81.20 | 80.47 | −0.90 % | 3 % |
-| | fitted p₀ (MPa) | 81.20 | 80.08 | −1.39 % | 3 % |
-| | b (mm) | 2.000 | 2.017 | +0.83 % | 3 % |
-| Line, large deformation on | largest pressure (MPa) | 81.20 | 78.93 | −2.79 % | 3 % |
-| | fitted p₀ (MPa) | 81.20 | 78.80 | −2.96 % | 3 % |
-| | b on the deformed surface (mm) | 2.000 | 2.053 | +2.66 % | 3 % |
-| Sphere, 0.40 mm mesh | p₀ (MPa) | 103.39 | 102.69 | −0.68 % | 5 % change to the finer mesh |
-| | a (mm) | 1.000 | 0.977 | −2.30 % | 5 % change to the finer mesh |
-| Sphere, 0.25 mm mesh | p₀ (MPa) | 103.39 | 103.27 | −0.12 % | 5 % |
-| | a (mm) | 1.000 | 0.9996 | −0.04 % | 5 % |
-| Block, stick | force in the bar (N) | 210 | 209.97 | −0.02 % | 2 % |
-| Block, slip | friction force (N) | 300 | 299.90 | −0.03 % | 2 % |
-| Block, 1.3 μN | outcome | no equilibrium | did not converge | | must not look valid |
-| Strip, t = 2 mm, 2 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.44 % | 2 % |
-| | slip length (mm) | 39.70 | 39.80 | +0.24 % | 2 % |
-| | pull-out (µm) | 5.910 | 5.915 | +0.07 % | 2 % |
-| Strip, t = 1 mm, 1.5 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.42 % | 2 % |
-| | slip length (mm) | 19.85 | 19.90 | +0.23 % | 2 % |
-| | pull-out (µm) | 2.955 | 2.958 | +0.09 % | 2 % |
+"Off" and "on" are large deformation. For the two Hertz cases with large deformation, positions are those of the deformed surface.
+
+| Case | Quantity | Theory | Off | Error | On | Error | Limit |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Line, 0.6 mm mesh | largest pressure (MPa) | 81.20 | 80.47 | −0.90 % | 78.93 | −2.80 % | 3 % |
+| | fitted p₀ (MPa) | 81.20 | 80.08 | −1.39 % | 78.80 | −2.96 % | 3 % |
+| | b (mm) | 2.000 | 2.017 | +0.83 % | 2.053 | +2.66 % | 3 % |
+| Sphere, 0.40 mm mesh | p₀ (MPa) | 103.39 | 102.69 | −0.68 % | 100.26 | −3.03 % | 5 % change to the finer mesh |
+| | a (mm) | 1.000 | 0.977 | −2.30 % | 0.984 | −1.64 % | 5 % change to the finer mesh |
+| Sphere, 0.25 mm mesh | p₀ (MPa) | 103.39 | 103.27 | −0.12 % | 100.35 | −2.94 % | 5 % |
+| | a (mm) | 1.000 | 0.9996 | −0.04 % | 1.0166 | +1.66 % | 5 % |
+| Block, stick | force in the bar (N) | 210 | 209.97 | −0.02 % | 209.84 | −0.07 % | 2 % |
+| Block, slip | friction force (N) | 300 | 299.90 | −0.03 % | 299.65 | −0.12 % | 2 % |
+| Block, 1.3 μN | outcome | no equilibrium | did not converge | | did not converge | | must not look valid |
+| Strip, t = 2 mm, 2 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.44 % | 29.86 | −0.47 % | 2 % |
+| | slip length (mm) | 39.70 | 39.80 | +0.24 % | 39.80 | +0.24 % | 2 % |
+| | pull-out (µm) | 5.910 | 5.915 | +0.07 % | 5.913 | +0.04 % | 2 % |
+| Strip, t = 1 mm, 1.5 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.42 % | 29.86 | −0.45 % | 2 % |
+| | slip length (mm) | 19.85 | 19.90 | +0.23 % | 19.90 | +0.23 % | 2 % |
+| | pull-out (µm) | 2.955 | 2.958 | +0.09 % | 2.957 | +0.06 % | 2 % |
 
 The springs carry less than 0.001 % of the load in every converged case. An earlier worker that kept its springs left 26.9 % of the line-contact load in them, and both p₀ and b came out 12 to 16 % low. The line test fails on that worker.
+
+**Large against small deformation.** The largest pressure was expected to agree within 3 %. It does for the line (−1.9 %), the coarse sphere (−2.7 %), the block (+0.3 %) and the strips (−0.1 %). **Two miss it: the fine sphere with −3.1 % and the 60 mm pin in a bore below with −3.6 %.** The pin's difference comes from the scatter with large deformation off described there. For the sphere, Hertz's theory assumes small strain and p₀/E is 3.4 %, so a difference of this size is plausible, but no exact large deformation solution was compared.
+
+**The block sticks with an offset.** With large deformation on, its contact could only be closed without friction, and the slider slid by 1.2 µm meanwhile. The study says so in a warning. Forces are not affected; the displacement is 0.9 µm (11 %) larger than with large deformation off.
+
+**What was wrong before.** Until this version the 0.25 mm sphere failed with large deformation on, with 99.9 % of the load in the springs. The solver then pairs the contact faces anew at every iteration and drops a pair that is deeper than half a mesh element. The first Newton correction pressed the ball in 0.37 mm, against a reach of about 0.035 mm, and all contact was lost. Each load increment without friction now starts from its small deformation solution and is then solved with the large deformation equations to the same tolerance. The two Hertz cases start with the whole load in one increment; at the default first increment of a quarter the largest pressure of the 0.25 mm sphere is the same within 0.02 %. The 1 mm strip gave the right numbers but the check that contact holds it failed: that check changes so little that the solver's residual was already at round-off, far below its tolerance, and a residual that does not fall there counts as a failed solve. It is now repeated with 100 times stiffer springs, whose effect is well above round-off.
+
+**Bodies inside each other.** A body with its own supports could also be pushed through another one in one increment, with no contact force and no warning. A state with one body inside another is now solved again in smaller increments and refused if that does not help.
+
+**Time.** The line contact takes 44 s with large deformation and 18 s without (2.4 times; it was about 11 times). The first corrections no longer fail, so there are no increments to repeat: 33 iterations instead of 336, not counting the small deformation solution that each increment starts from.
+
+**Pin in a bore (conforming contact).**
+
+Set-up: a stiff pin (E = 200 GPa) in a 10 mm radius hole of a soft plate (E = 0.2 GPa, ν = 0.3), radial clearance d = 10 µm, plane strain, frictionless, half of a 1 mm slab. The load on the half pin is 3.846 N, so P/(μd) = 10 with μ the shear modulus of the plate. The pin is held in the load direction by contact alone. The mesh is 0.5 mm on both arcs. Analysis settings are the defaults.
+
+Reference: the rigid frictionless pin with clearance in an infinite plate, as given by E. Radi, "Surface elasticity effects in pin-hole contact with radial clearance", *European Journal of Mechanics A/Solids*, 106294, equations 2.6 and 3.3 with no surface elasticity. The equations were solved numerically for this comparison and agree with the paper's curves as far as those can be read. For the 60 mm plate the same equations use the compliance of a plate clamped at 6 radii.
+
+| Plate, large deformation | Expected p₀ (MPa) | p₀ from 0–10° | Angle where p = 0.3 p₀ | RMS deviation over 0–60° |
+|---|---:|---:|---:|---:|
+| Limit | | 3 % | 3 % | 3 % of p₀ |
+| 150 mm, on | 0.5067 | +0.26 % | 63.70° (+0.01 %) | 0.73 % |
+| 60 mm, on | 0.5152 | −0.01 % | 62.73° (−0.03 %) | 0.54 % |
+| 60 mm, off | 0.5152 | +0.01 % | 63.91° (+1.86 %) | **5.5 % (miss)** |
+
+The 150 mm plate stands for the infinite one of the paper; its rim alone explains +0.28 % of p₀. It has 303 000 nodes and took 41 minutes on a busy machine, so the automatic test uses the 60 mm plate.
+
+**With large deformation off the pressure scatters.** The mean is right but single nodes are up to 21 % of p₀ off, more to the sides than at the bottom. The solver then keeps the direction of every contact facet as it was before the load. The pin moves by 3.6 times the clearance, and along the sides it slides over facets that are up to a degree out of the true direction. Elements of 0.25 mm on the pin alone bring the deviation down to 4.2 %. Use large deformation, the default, for a pin with clearance.
 
 **Not verified:**
 
 - Belt friction has no automatic test. One manual run (1 × 2 mm band, 90° around a drum of R = 20 mm, μ = 0.3, 1 mm mesh) gave T₂/T₁ = 1.5934. Theory for the friction acting at the drum surface, exp(μθR/(R + t/2)), gives 1.5837 (+0.6 %); the thin-belt formula exp(μθ) gives 1.6020 (−0.5 %). The run took 6 minutes and warns that the contact slid about 9 µm while it was closed without friction. The contact pressure along the belt is not verified: the slope of its logarithm was 0.37 instead of 0.29. A band half as wide did not finish in 15 minutes, so there is no second mesh.
-- Pushes close to the friction limit. At 0.98 μN an earlier worker candidate did not converge, although equilibrium exists. Non-convergence near μN therefore does not prove that a body slides.
+- Pushes close to the friction limit. At 0.98 μN the study does not converge, although equilibrium exists. With large deformation on it stops at 54 % of the load, with it off at the start. Push and pressing force rise together, so nearly every node is about to slip from the start, and the solver's iteration leaves out how the friction force follows the pressure. Non-convergence therefore does not prove that a body slides.
+- Two soft blocks with exactly the same outline, pressed together with large deformation until their edges bulge: may not converge.
 - Friction on finer meshes. The block has one mesh size, and strip runs with smaller elements were stopped before they finished.
-- Partial slip under a curved contact, unloading or reversed sliding, different static and kinetic coefficients, and friction with large sliding or large deformation.
+- Partial slip under a curved contact, unloading or reversed sliding, different static and kinetic coefficients, and friction with large sliding.
 - The approach of the bodies in the two Hertz cases.
 
 ## Cantilever bending in two directions

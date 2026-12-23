@@ -1856,6 +1856,9 @@ pub struct WireResultSummary {
     pub mesh_elapsed_ms: u64,
     pub solve_elapsed_ms: u64,
     pub warnings: Vec<String>,
+    /// Remarks that do not question a result (absent from older workers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Optional relative filename of the exterior surface result field (`surface_field.bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_field_file: Option<String>,
@@ -4224,6 +4227,7 @@ mod tests {
             strain_energy_j: 0.0025,
             mesh_elapsed_ms: 40,
             solve_elapsed_ms: 15,
+            notes: Vec::new(),
             warnings: vec!["Thin wall detected".into()],
             surface_field_file: Some("surface_field.bin".into()),
             surface_max_von_mises_pa: 10e6,

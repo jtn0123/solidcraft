@@ -5309,15 +5309,11 @@ fn draw_structured_error(ui: &mut egui::Ui, message: &str, wire_error: Option<&W
 }
 
 /// The element type a study's mesh uses, as the results footer names it: `Tri3` for a shell
-/// section, `Tet4` for a drop test (the explicit solver always meshes linear tetrahedra) or a
-/// linear mesh, else `Tet10`.
+/// section, `Tet4` for a linear mesh, else `Tet10`.
 #[must_use]
 pub fn mesh_element_label(study: &FeaStudy) -> &'static str {
     if study.shell.is_some() {
         return "Tri3";
-    }
-    if matches!(study.analysis, WireAnalysisType::DropTest { .. }) {
-        return "Tet4";
     }
     let quadratic = if study.bodies.is_empty() {
         study.mesh.quadratic
@@ -5418,11 +5414,18 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
                 }
             });
     }
+    if !res.summary.notes.is_empty() {
+        let heading = tr!("ui.fx_fea.notes_heading", count = &res.summary.notes.len().to_string());
+        egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.text_dim)).id_salt("fx_fea_notes_list").show(ui, |ui| {
+            for note in &res.summary.notes {
+                ui.add(egui::Label::new(RichText::new(format!("• {note}")).size(t.font_small).color(t.text_dim)).wrap());
+            }
+        });
+    }
 
     let sum = &res.summary;
     let element = match study {
         Some(study) => mesh_element_label(study),
-        None if sum.drop_test.is_some() => "Tet4",
         None => "Tet10",
     };
     let scrub_field = if is_up_to_date { res.surface_field.as_ref() } else { None };
@@ -12125,7 +12128,7 @@ mod tests {
         assert_eq!(mesh_element_label(&study), "Tet4");
         study.mesh.quadratic = true;
         study.analysis = WireAnalysisType::drop_test_default();
-        assert_eq!(mesh_element_label(&study), "Tet4", "the explicit solver always meshes Tet4");
+        assert_eq!(mesh_element_label(&study), "Tet10", "a drop test solves on the elements the study asks for");
         study.analysis = WireAnalysisType::Static;
         study.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 1e-3, offset: 0.0 });
         assert_eq!(mesh_element_label(&study), "Tri3");

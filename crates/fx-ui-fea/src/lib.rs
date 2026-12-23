@@ -4429,6 +4429,7 @@ pub(crate) mod tests_support {
                 strain_energy_j: 0.0025,
                 mesh_elapsed_ms: 10,
                 solve_elapsed_ms: 5,
+                notes: Vec::new(),
                 warnings: Vec::new(),
                 surface_field_file: Some("surface_field.bin".into()),
                 surface_max_von_mises_pa: 10e6,

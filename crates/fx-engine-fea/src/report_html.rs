@@ -949,6 +949,13 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
         }
         out.push_str("</ul>\n");
     }
+    if !sum.notes.is_empty() {
+        let _ = writeln!(out, "<h2>Notes ({})</h2>\n<ul>", sum.notes.len());
+        for note in &sum.notes {
+            let _ = writeln!(out, "<li>{}</li>", html_escape(note));
+        }
+        out.push_str("</ul>\n");
+    }
 
     // Screenshot.
     if let Some(png) = input.screenshot_png.filter(|b| b.starts_with(&PNG_MAGIC) && b.len() <= MAX_SCREENSHOT_BYTES) {
@@ -2127,13 +2134,14 @@ fn drop_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, d: &Wir
         "Within 5% limit"
     };
     row(out, "Energy balance error", &pct(d.energy_balance_rel));
-    row(out, "Energy balance status", energy_status);
+    row(out, "Time stepping (energy balance)", energy_status);
     row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
     out.push_str(
-        "<p class=\"sub\">Peak force is the highest time-weighted average over ten element wave transits. \
-         Saved frames show instantaneous force samples. Force and deceleration have no independent convergence check or physical validation.</p>\n",
+        "<p class=\"sub\">Peak stress and force are the largest averages over the part's own short time, three times its volume over its surface area \
+         and speed of sound, which does not change with the mesh. Saved frames show instantaneous samples. The energy balance counts what the floor \
+         takes, so a small error shows only that the time stepping was stable.</p>\n",
     );
     if d.energy_balance_rel.is_finite() && d.energy_balance_rel > DROP_ENERGY_BALANCE_WARN {
         out.push_str(
@@ -2179,7 +2187,7 @@ fn impact_results(out: &mut String, impact: &ImpactConvergence, assessment: &Saf
     out.push_str(
         "</table>\n<p class=\"sub\">Compare peak stress and displacement across time steps on each mesh, then across meshes at the smallest time step. \
          The 5% limit applies to each successive change in stress and displacement only. \
-         Peak force uses a mesh-dependent averaging window of ten element wave transits. Numerical convergence alone cannot validate impact safety.</p>\n\
+         Peak stress and force are averaged over the part's own short time, the same on every mesh. Numerical convergence alone cannot validate impact safety.</p>\n\
          <table class=\"grid num\" id=\"impact-runs\"><tr><th>Run</th><th>Mesh</th><th>Target size</th><th>Elements</th><th>Nodes</th>\
          <th>Time-step fraction</th><th>Increments</th><th>Min step (µs)</th><th>Duration</th><th>Floor contact</th><th>Peak force (window average, N)</th>\
          <th>Peak von Mises</th><th>Energy error</th></tr>\n",
@@ -3429,6 +3437,7 @@ mod tests {
             },
             inferred_face_warnings: vec!["Pull: bound to inferred face".into()],
             summary: WireResultSummary {
+                notes: Vec::new(),
                 stress_jump: Some(WireStressJumpStats {
                     max_jump_pa: 30e6,
                     max_jump_rel: 0.25,
@@ -4591,6 +4600,7 @@ mod tests {
             observed_impact_speed_m_s: Some(4.43),
             floor_contact_detected: true,
         });
+        done.summary.notes = vec!["Leaves the floor at <2 m/s".into()];
         (st, done)
     }
 
@@ -4607,16 +4617,17 @@ mod tests {
             "Safety status</th><td>Diagnostic",
             "Safety assessment reason",
             "Diagnostic safety factor</th><td>2.08",
-            "Energy balance status</th><td>Within 5% limit",
+            "Time stepping (energy balance)</th><td>Within 5% limit",
             "Peak von Mises stress</th><td>180 MPa",
             "Launch speed</th><td>4.429 m/s",
             "Observed impact speed</th><td>4.43 m/s",
             "Duration</th><td>2 ms",
             "Peak deceleration from averaged force</th><td>410 g",
             "Peak contact force (window average)</th><td>3200 N",
-            "highest time-weighted average over ten element wave transits",
-            "instantaneous force samples",
-            "no independent convergence check or physical validation",
+            "largest averages over the part's own short time",
+            "<h2>Notes (1)</h2>\n<ul>\n<li>Leaves the floor at &lt;2 m/s</li>",
+            "show instantaneous samples",
+            "shows only that the time stepping was stable",
             "Energy balance error</th><td>1.2%",
             "id=\"drop-energy\"",
             "class=\"kinetic\"",
@@ -4727,7 +4738,7 @@ mod tests {
             "Impact safety — Unresolved",
             "Impact convergence study",
             "Peak force (window average, N)",
-            "mesh-dependent averaging window of ten element wave transits",
+            "averaged over the part's own short time, the same on every mesh",
             "Numerical convergence alone cannot validate impact safety",
             "Mesh refinement</th><td>Unresolved",
             "Time-step refinement</th><td>Converged",

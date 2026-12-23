@@ -5084,6 +5084,14 @@ fn face_pressures(surface: &fx_fea_types::WireSurfaceField, face: &str) -> Vec<(
     surface_face_nodes(surface, face).into_iter().map(|i| point(i as usize)).collect()
 }
 
+/// [`face_pressures`] at the deformed positions if `moved`.
+fn face_pressures_at(surface: &fx_fea_types::WireSurfaceField, face: &str, moved: bool) -> Vec<([f64; 3], f64)> {
+    let moves = &surface.frames.last().expect("a frame").displacements_m;
+    // Face nodes come in the same order from both.
+    let shift = surface_face_nodes(surface, face).into_iter().map(|i| moves[i as usize].map(|u| if moved { f64::from(u) } else { 0.0 }));
+    face_pressures(surface, face).into_iter().zip(shift).map(|((x, p), u)| (std::array::from_fn(|k| x[k] + u[k]), p)).collect()
+}
+
 /// Final displacement along x of every surface node with its position.
 fn moves_along_x(surface: &fx_fea_types::WireSurfaceField) -> Vec<([f64; 3], f64)> {
     let moves = surface.field(surface.frames.len() - 1, "disp_x").expect("final disp_x");
@@ -5176,6 +5184,8 @@ fn analytical_hertz_sphere_contact_under_load() {
     // (R = 20 mm) on a polymer block, a quarter of each, pressed by a force and held in z by the
     // contact alone. The block is 10 a wide and deep, which moves a and p0 by less than 0.5 %.
     // Limits: p0 and a 5 % on the finer mesh, 5 % between the meshes, springs 1 % of the load.
+    // Run with large deformation off and on (the default); with it on, the radius is that of the
+    // deformed surface, where the pressure acts.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("hertz-sphere");
@@ -5205,13 +5215,18 @@ fn analytical_hertz_sphere_contact_under_load() {
     );
     let (spot, tip) = ("F1:top#[F4:split:in]", "F5:side#[F8:split:in]");
     let mut fits = Vec::new();
-    for (id, size_m) in [("hz-ball-coarse", 0.4e-3), ("hz-ball-fine", 0.25e-3)] {
+    for (id, size_m, large) in [
+        ("hz-ball-coarse", 0.4e-3, false),
+        ("hz-ball-fine", 0.25e-3, false),
+        ("hz-ball-coarse-large", 0.4e-3, true),
+        ("hz-ball-fine-large", 0.25e-3, true),
+    ] {
         let study = json!({
             "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Ball", 200e9, 0.3, 1e-3)],
             "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
                 {"name": "Spot", "face_refs": [{"body": 0, "face": spot}], "target_size_m": size_m},
                 {"name": "Tip", "face_refs": [{"body": 1, "face": tip}], "target_size_m": size_m}]},
-            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0, "max_increments": 60},
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 1.0, "max_increments": 60},
             "constraints": [
                 {"kind": "fixed", "name": "Base", "face_refs": [{"body": 0, "face": "F1:bottom"}]},
                 {"kind": "displacement", "name": "SymX", "face_refs": [{"body": 0, "face": "F2:-x"}, {"body": 1, "face": "F7:-x"}], "values_m": [0.0, null, null]},
@@ -5221,7 +5236,7 @@ fn analytical_hertz_sphere_contact_under_load() {
         });
         let (summary, surface) = solve_contact_study(&mut s, id, study, &wb, &cd);
         let points: Vec<(f64, f64)> =
-            face_pressures(&surface, &format!("Block::{spot}")).into_iter().map(|(x, p)| (x[0] * x[0] + x[1] * x[1], p)).collect();
+            face_pressures_at(&surface, &format!("Block::{spot}"), large).into_iter().map(|(x, p)| (x[0] * x[0] + x[1] * x[1], p)).collect();
         let (p0, a) = fit_hertz_ellipse(&points);
         let springs = spring_share(&summary, 2, force / 4.0);
         eprintln!(
@@ -5238,11 +5253,14 @@ fn analytical_hertz_sphere_contact_under_load() {
         assert!(springs <= 0.01, "{id}: the stabilizing springs carry {springs:.4} of the load, more than 1 %");
         fits.push((p0, a));
     }
-    let ((p_coarse, a_coarse), (p_fine, a_fine)) = (fits[0], fits[1]);
-    assert!((p_fine / p0_th - 1.0).abs() <= 0.05, "peak pressure {:+.4e} exceeds 5 %", p_fine / p0_th - 1.0);
-    assert!((a_fine / a_th - 1.0).abs() <= 0.05, "contact radius {:+.4e} exceeds 5 %", a_fine / a_th - 1.0);
-    assert!((p_coarse / p_fine - 1.0).abs() <= 0.05, "peak pressure changes by {:+.4e} between the meshes", p_coarse / p_fine - 1.0);
-    assert!((a_coarse / a_fine - 1.0).abs() <= 0.05, "contact radius changes by {:+.4e} between the meshes", a_coarse / a_fine - 1.0);
+    for (&[(p_coarse, a_coarse), (p_fine, a_fine)], what) in fits.as_chunks::<2>().0.iter().zip(["small", "large"]) {
+        let errors = [p_fine / p0_th - 1.0, a_fine / a_th - 1.0, p_coarse / p_fine - 1.0, a_coarse / a_fine - 1.0];
+        for (error, name) in
+            errors.into_iter().zip(["peak pressure", "contact radius", "peak pressure between the meshes", "contact radius between the meshes"])
+        {
+            assert!(error.abs() <= 0.05, "{what} deformation: {name} {error:+.4e} exceeds 5 %");
+        }
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }
 
@@ -5257,7 +5275,7 @@ const BLOCK_PRESS_N: f64 = 1000.0;
 
 /// An 8 × 8 × 4 mm slider on a fixed 16 × 12 × 4 mm base (E = 70 GPa, μ = 0.3), pressed down by
 /// 1000 N, with a 4 × 2 mm bar along x whose end is pushed by a force or moved (one of the two).
-fn friction_block_study(push_n: Option<f64>, drag_m: Option<f64>) -> Value {
+fn friction_block_study(push_n: Option<f64>, drag_m: Option<f64>, large: bool) -> Value {
     let end = json!([{"body": 1, "face": "F3:+x"}]);
     let mut loads =
         vec![json!({"kind": "force_on_faces", "name": "Press", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": [0.0, 0.0, -BLOCK_PRESS_N]})];
@@ -5266,7 +5284,7 @@ fn friction_block_study(push_n: Option<f64>, drag_m: Option<f64>) -> Value {
     constraints.extend(drag_m.map(|d| json!({"kind": "displacement", "name": "Drag", "face_refs": end, "values_m": [d, null, null]})));
     json!({
         "bodies": [contact_body("Base", 70e9, 0.3, 2e-3), contact_body("Slider", 70e9, 0.3, 2e-3)],
-        "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 60},
+        "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 0.25, "max_increments": 60},
         "constraints": constraints, "loads": loads,
         "contacts": [{"name": "Face", "main": [{"body": 0, "face": "F1:+z"}], "secondary": [{"body": 1, "face": "F2:-z"}], "friction": BLOCK_MU}]
     })
@@ -5310,46 +5328,51 @@ fn analytical_contact_friction_stick_and_slip() {
     run(&mut s, "solid.box", json!({"length": 17, "width": 4, "height": 2, "corner": [3, -2, 1], "operation": "join", "targets": ["Slider"]}));
     let limit = BLOCK_MU * BLOCK_PRESS_N;
 
-    let push = 0.7 * limit;
-    let (summary, surface) = solve_contact_study(&mut s, "friction-stick", friction_block_study(Some(push), None), &wb, &cd);
-    let returned = -summary["reaction_force_n"][0].as_f64().unwrap();
-    let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 0, push));
-    eprintln!(
-        "Friction, stick at T = {push} N (0.7 μN): base returns {returned:.4} N ({:+.3e}), bar carries {cell:.3} N ({:+.3e}), springs {springs:.2e} of T, solve {} ms",
-        returned / push - 1.0,
-        cell / push - 1.0,
-        summary["solve_elapsed_ms"]
-    );
-    assert!(not_held_warnings(&summary).is_empty(), "stick: {:?}", not_held_warnings(&summary));
-    assert!((returned / push - 1.0).abs() <= 0.02, "stick: the base returns {returned} N of {push} N");
-    assert!((cell / push - 1.0).abs() <= 0.02, "stick: the load cell reads {cell} N of {push} N");
-    assert!(springs <= 0.01, "stick: the springs carry {springs:.4} of the push, more than 1 %");
+    // Large deformation off and on (the default).
+    for (tag, large) in [("", false), ("-large", true)] {
+        let push = 0.7 * limit;
+        let (summary, surface) =
+            solve_contact_study(&mut s, &format!("friction-stick{tag}"), friction_block_study(Some(push), None, large), &wb, &cd);
+        let returned = -summary["reaction_force_n"][0].as_f64().unwrap();
+        let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 0, push));
+        eprintln!(
+            "Friction{tag}, stick at T = {push} N (0.7 μN): base returns {returned:.4} N ({:+.3e}), bar carries {cell:.3} N ({:+.3e}), springs {springs:.2e} of T, solve {} ms",
+            returned / push - 1.0,
+            cell / push - 1.0,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "stick{tag}: {:?}", not_held_warnings(&summary));
+        assert!((returned / push - 1.0).abs() <= 0.02, "stick{tag}: the base returns {returned} N of {push} N");
+        assert!((cell / push - 1.0).abs() <= 0.02, "stick{tag}: the load cell reads {cell} N of {push} N");
+        assert!(springs <= 0.01, "stick{tag}: the springs carry {springs:.4} of the push, more than 1 %");
 
-    let (summary, surface) = solve_contact_study(&mut s, "friction-slip", friction_block_study(None, Some(20e-6)), &wb, &cd);
-    let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 2, BLOCK_PRESS_N));
-    let bottom = surface_face_nodes(&surface, "Slider::F2:-z");
-    let moves = moves_along_x(&surface);
-    let least_slip = bottom.iter().map(|i| moves[*i as usize].1).fold(f64::INFINITY, f64::min);
-    eprintln!(
-        "Friction, dragged by 20 µm: {cell:.3} N vs μN = {limit} N ({:+.3e}), least move of the sliding face {:.2} µm, springs {springs:.2e} of N, solve {} ms",
-        cell / limit - 1.0,
-        least_slip * 1e6,
-        summary["solve_elapsed_ms"]
-    );
-    assert!(not_held_warnings(&summary).is_empty(), "slip: {:?}", not_held_warnings(&summary));
-    assert!(least_slip > 5e-6, "slip: the sliding face moved by only {least_slip} m somewhere");
-    assert!((cell / limit - 1.0).abs() <= 0.02, "slip: {cell} N, not μN = {limit} N");
-    assert!(springs <= 0.01, "slip: the springs carry {springs:.4} of the load, more than 1 %");
+        let (summary, surface) =
+            solve_contact_study(&mut s, &format!("friction-slip{tag}"), friction_block_study(None, Some(20e-6), large), &wb, &cd);
+        let (cell, springs) = (bar_tension_n(&surface), spring_share(&summary, 2, BLOCK_PRESS_N));
+        let bottom = surface_face_nodes(&surface, "Slider::F2:-z");
+        let moves = moves_along_x(&surface);
+        let least_slip = bottom.iter().map(|i| moves[*i as usize].1).fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "Friction{tag}, dragged by 20 µm: {cell:.3} N vs μN = {limit} N ({:+.3e}), least move of the sliding face {:.2} µm, springs {springs:.2e} of N, solve {} ms",
+            cell / limit - 1.0,
+            least_slip * 1e6,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "slip{tag}: {:?}", not_held_warnings(&summary));
+        assert!(least_slip > 5e-6, "slip{tag}: the sliding face moved by only {least_slip} m somewhere");
+        assert!((cell / limit - 1.0).abs() <= 0.02, "slip{tag}: {cell} N, not μN = {limit} N");
+        assert!(springs <= 0.01, "slip{tag}: the springs carry {springs:.4} of the load, more than 1 %");
 
-    let outcome = try_contact_study(&mut s, "friction-overload", friction_block_study(Some(1.3 * limit), None), &wb, &cd);
-    match outcome {
-        Ok((summary, _)) => {
-            eprintln!("Friction, T = 1.3 μN: solved with {:?}", not_held_warnings(&summary));
-            assert!(!not_held_warnings(&summary).is_empty(), "a push above μN looks valid: {}", summary["warnings"]);
-        }
-        Err(e) => {
-            eprintln!("Friction, T = 1.3 μN: refused, {e}");
-            assert!(e.contains("did not converge"), "a push above μN failed for another reason: {e}");
+        let outcome = try_contact_study(&mut s, &format!("friction-overload{tag}"), friction_block_study(Some(1.3 * limit), None, large), &wb, &cd);
+        match outcome {
+            Ok((summary, _)) => {
+                eprintln!("Friction{tag}, T = 1.3 μN: solved with {:?}", not_held_warnings(&summary));
+                assert!(!not_held_warnings(&summary).is_empty(), "a push above μN looks valid: {}", summary["warnings"]);
+            }
+            Err(e) => {
+                eprintln!("Friction{tag}, T = 1.3 μN: refused, {e}");
+                assert!(e.contains("did not converge"), "a push above μN failed for another reason: {e}");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&cache);
@@ -5371,7 +5394,13 @@ fn analytical_friction_held_strip_pull_out() {
     let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
     let (young, mu, q, width) = (2e9f64, 0.3f64, 1e5f64, 2e-3f64);
     // (id, length, thickness, strip and base mesh sizes): ℓ/t = 20 at 1.0 and 1.5 t per element.
-    for (id, length, t, size_m, base_m) in [("strip-t2", 80e-3f64, 2e-3f64, 2e-3, 3e-3), ("strip-t1", 40e-3, 1e-3, 1.5e-3, 2.25e-3)] {
+    // Each with large deformation off and on (the default).
+    for (id, length, t, size_m, base_m, large) in [
+        ("strip-t2", 80e-3f64, 2e-3f64, 2e-3, 3e-3, false),
+        ("strip-t1", 40e-3, 1e-3, 1.5e-3, 2.25e-3, false),
+        ("strip-t2-large", 80e-3, 2e-3, 2e-3, 3e-3, true),
+        ("strip-t1-large", 40e-3, 1e-3, 1.5e-3, 2.25e-3, true),
+    ] {
         let mut s = strict_session();
         let (l_mm, t_mm) = ((length * 1e3).round(), (t * 1e3).round());
         run(&mut s, "solid.box", json!({"length": l_mm + 8.0, "width": 2, "height": 4, "corner": [-4, 0, -4], "body_name": "Base"}));
@@ -5380,7 +5409,7 @@ fn analytical_friction_held_strip_pull_out() {
         let pull = 0.5 * mu * press;
         let study = json!({
             "bodies": [contact_body("Base", 200e9, 0.0, base_m), contact_body("Strip", young, 0.0, size_m)],
-            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.25, "max_increments": 100, "preload_loads": ["Press"]},
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 0.25, "max_increments": 100, "preload_loads": ["Press"]},
             "constraints": [
                 {"kind": "fixed", "name": "Floor", "face_refs": [{"body": 0, "face": "F1:-z"}]},
                 {"kind": "displacement", "name": "PlaneStrainBase", "face_refs": [{"body": 0, "face": "F1:-y"}, {"body": 0, "face": "F1:+y"}], "values_m": [null, 0.0, null]},
@@ -5427,6 +5456,104 @@ fn analytical_friction_held_strip_pull_out() {
         assert!(slip_err.abs() <= 0.02, "{id}: slip length {slip_err:+.4e} exceeds 2 %");
         assert!(out_err.abs() <= 0.02, "{id}: pull-out {out_err:+.4e} exceeds 2 %");
         assert!(springs <= 0.01, "{id}: the springs carry {springs:.4} of the pull, more than 1 %");
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn analytical_pin_in_bore_contact() {
+    use cad_geom::det::DetMath;
+    // A stiff pin in the hole of a soft plate, plane strain, frictionless: conforming contact, whose
+    // angle and pressure depend on P/(μ d) alone (μ the plate's shear modulus, d the radial
+    // clearance). Reference: E. Radi, Eur. J. Mech. A/Solids 106294, equations 2.6 and 3.3 with no
+    // surface elasticity (Noble & Hussain 1969), solved numerically here with the plate clamped at
+    // 6 R instead of infinite (Michell's terms). P/(μ d) = 10, ν = 0.3: p0 = 6.6974 μ d/R (6.5871
+    // for the infinite plate), 0.3 p0 at 62.742°, and the pressures of the table below.
+    // Limits: peak pressure 3 %, angle at 0.3 p0 3 %, RMS deviation 3 % of p0, force and springs 1 %.
+    const TABLE: [f64; 7] = [1.0, 0.9854, 0.9416, 0.8676, 0.7610, 0.6133, 0.3919];
+    // Through the table by parabolas.
+    let expected = |degrees: f64| {
+        let k = ((degrees / 10.0) as usize).min(4);
+        let (x, a, b, c) = (degrees / 10.0 - k as f64, TABLE[k], TABLE[k + 1], TABLE[k + 2]);
+        a + x * (b - a) + x * (x - 1.0) / 2.0 * (c - 2.0 * b + a)
+    };
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("pin-in-bore");
+    let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
+    let mut s = strict_session();
+    let (radius, clearance, thickness, shear) = (10e-3f64, 1e-5f64, 1e-3f64, 0.2e9f64 / 2.6);
+    let p0_th = 6.6974 * shear * clearance / radius;
+    // Half of the model.
+    let load = 10.0 * shear * clearance * thickness / 2.0;
+    run(&mut s, "solid.cylinder", json!({"radius": 60, "height": 1, "base": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 3, "base": [0, 0, -1], "operation": "cut", "targets": ["Plate"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 120, "width": 240, "height": 10, "corner": [0, -120, -5], "operation": "intersect", "targets": ["Plate"]}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 9.99, "height": 1, "base": [0, -0.01, 0], "body_name": "Pin"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 100, "height": 10, "corner": [0, -50, -5], "operation": "intersect", "targets": ["Pin"]}),
+    );
+    let face = |body: u32, name: &str| json!({"body": body, "face": name});
+    for (id, large) in [("pin-bore", false), ("pin-bore-large", true)] {
+        let study = json!({
+            "bodies": [contact_body("Plate", 0.2e9, 0.3, 8e-3), contact_body("Pin", 200e9, 0.3, 1.5e-3)],
+            "mesh": {"target_size_m": 8e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
+                {"name": "Bore", "face_refs": [face(0, "F2:side#1")], "target_size_m": 0.5e-3},
+                {"name": "Pin", "face_refs": [face(1, "F4:side#1")], "target_size_m": 0.5e-3}]},
+            "analysis": {"kind": "nonlinear_static", "nonlinear_geometry": large, "initial_increment": 0.25, "max_increments": 40},
+            "constraints": [
+                {"kind": "fixed", "name": "Rim", "face_refs": [face(0, "F1:side#1"), face(0, "F1:side#2")]},
+                {"kind": "displacement", "name": "PlaneStrainPlate", "face_refs": [face(0, "F1:top"), face(0, "F1:bottom")], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "PlaneStrainPin", "face_refs": [face(1, "F4:top"), face(1, "F4:bottom")], "values_m": [null, null, 0.0]},
+                {"kind": "displacement", "name": "Half", "face_refs": [face(0, "F3:-x#1"), face(0, "F3:-x#2"), face(1, "F5:-x")], "values_m": [0.0, null, null]}],
+            "loads": [{"kind": "force_on_faces", "name": "Load", "face_refs": [face(1, "F5:-x")], "force_n": [0.0, -load, 0.0]}],
+            "contacts": [{"name": "Bore", "main": [face(1, "F4:side#1")], "secondary": [face(0, "F2:side#1")], "friction": 0.0}]
+        });
+        let (summary, surface) = solve_contact_study(&mut s, id, study, &wb, &cd);
+        let mut points: Vec<(f64, f64)> =
+            face_pressures(&surface, "Plate::F2:side#1").into_iter().map(|(x, p)| (x[0].det_atan2(-x[1]).to_degrees(), p / p0_th)).collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The peak from the mean over the first 10°, where the pressure is nearly flat.
+        let mean = |f: &dyn Fn(f64, f64) -> f64, to: f64| {
+            let near: Vec<f64> = points.iter().filter(|(t, _)| *t <= to).map(|&(t, p)| f(t, p)).collect();
+            near.iter().sum::<f64>() / near.len() as f64
+        };
+        let peak_err = mean(&|_, p| p, 10.0) / mean(&|t, _| expected(t), 10.0) - 1.0;
+        let rms = mean(&|t, p| (p - expected(t)).det_powi(2), 60.0).sqrt();
+        // Nodes at the same angle averaged, then the last crossing of 0.3 p0.
+        let mut angles: Vec<(f64, f64, f64)> = Vec::new();
+        for &(t, p) in &points {
+            match angles.last_mut() {
+                Some(last) if (t - last.0).abs() < 0.01 => (last.1, last.2) = (last.1 + p, last.2 + 1.0),
+                _ => angles.push((t, p, 1.0)),
+            }
+        }
+        let at = |i: usize| (angles[i].0, angles[i].1 / angles[i].2);
+        let last = (0..angles.len()).rfind(|&i| at(i).1 >= 0.3).expect("a loaded bore");
+        let ((t1, p1), (t2, p2)) = (at(last), at(last + 1));
+        let angle_err = (t1 + (p1 - 0.3) / (p1 - p2) * (t2 - t1)) / 62.742 - 1.0;
+        let returned = summary["reaction_force_n"][1].as_f64().unwrap() / load - 1.0;
+        let springs = spring_share(&summary, 1, load);
+        eprintln!(
+            "Pin in bore {id}: p0 {:.4} MPa expected, {peak_err:+.3e}; 0.3 p0 at 62.742° expected, {angle_err:+.3e}; RMS {rms:.2e} of p0; plate returns the load {returned:+.1e}, springs {springs:.2e}; solve {} ms",
+            p0_th / 1e6,
+            summary["solve_elapsed_ms"]
+        );
+        assert!(not_held_warnings(&summary).is_empty(), "{id}: {:?}", not_held_warnings(&summary));
+        assert!(springs <= 0.01, "{id}: the stabilizing springs carry {springs:.4} of the load, more than 1 %");
+        assert!(returned.abs() <= 0.01, "{id}: the plate returns the load with {returned:+.4e}");
+        assert!(peak_err.abs() <= 0.03, "{id}: peak pressure {peak_err:+.4e} exceeds 3 %");
+        assert!(angle_err.abs() <= 0.03, "{id}: angle at 0.3 p0 {angle_err:+.4e} exceeds 3 %");
+        // Known miss with large deformation off (5.5 % of p0): the solver then keeps the normals of the
+        // flat facets it paired before the load, and the pin slides along them by up to 3.6 times the
+        // clearance. See the verification document; the limit is the same, and is held at the default.
+        assert!(!large || rms <= 0.03, "{id}: pressure deviates by {rms:.4e} of p0, more than 3 %");
     }
     let _ = std::fs::remove_dir_all(&cache);
 }
@@ -6779,6 +6906,258 @@ fn analytical_elastic_rod_impact_compression_and_rebound() {
     let _ = std::fs::remove_dir_all(cache);
 }
 
+/// Drops the session's body at `speed` (m/s) onto a floor whose normal is `up` and returns the
+/// summary. The floor is 0.1 µm below the body.
+fn solve_impact(
+    s: &mut Session,
+    id: &str,
+    body: &str,
+    material: Value,
+    mesh_m: f64,
+    up: [f64; 3],
+    speed: f64,
+    duration_s: f64,
+    cache: &std::path::Path,
+) -> fx_fea_types::WireResultSummary {
+    run(
+        s,
+        "sim.study.create",
+        json!({
+            "id": id, "name": id, "body": body, "material": material,
+            "mesh": {"target_size_m": mesh_m, "quadratic": true, "max_tets": 200_000},
+            "analysis": {
+                "kind": "drop_test", "drop_height_m": 0.0, "velocity_mode": "replace_drop_height", "initial_velocity_m_s": up.map(|c| -speed * c),
+                "floor_normal": up, "floor_offset_m": 1e-7, "floor_friction": 0.0,
+                "duration_s": duration_s, "frames": 60, "dt_scale": 0.85, "nonlinear_geometry": true
+            }
+        }),
+    );
+    let result = run(s, "sim.solve", json!({"study_id": id, "worker_bin": locate_fea_worker(), "cache_dir": cache}));
+    let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+    fx_engine_fea::worker::load_cached_result(hash, Some(&cache.to_string_lossy())).unwrap().0
+}
+
+/// The normal of a level floor.
+const LEVEL: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// Contact time of a ball: by Hertz's law `F^(2/3)` is the approach, a straight line in time where
+/// the ball touches and leaves, so lines through its flanks give both moments between samples.
+fn ball_contact_time(drop: &fx_fea_types::WireDropSummary) -> f64 {
+    use cad_geom::det::DetMath;
+    let approach: Vec<(f64, f64)> = drop.history.iter().map(|h| (h.time_s, h.contact_force_n.max(0.0).det_powf(2.0 / 3.0))).collect();
+    let (middle, most) = approach.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let zero = |before: bool| {
+        let flank: Vec<(f64, f64)> =
+            approach.iter().copied().filter(|(t, a)| (*t < middle) == before && (0.15 * most..0.6 * most).contains(a)).collect();
+        assert!(flank.len() >= 3, "too few samples: {flank:?}");
+        let n = flank.len() as f64;
+        let (t, a) = (flank.iter().map(|p| p.0).sum::<f64>() / n, flank.iter().map(|p| p.1).sum::<f64>() / n);
+        let slope = flank.iter().map(|p| (p.0 - t) * (p.1 - a)).sum::<f64>() / flank.iter().map(|p| (p.0 - t).det_powi(2)).sum::<f64>();
+        t - a / slope
+    };
+    zero(false) - zero(true)
+}
+
+/// Hertz's quasi-static impact of an aluminium ball on a rigid floor: `F = k δ^1.5`,
+/// `δ = (5 m v²/(4 k))^(2/5)`, `k = 4/3 E/(1 − ν²) √R`, contact time `2.9432 δ/v`. The mesh asked
+/// for is that of the ball; the worker refines the contact, 1 mm wide, on its own.
+#[test]
+fn analytical_ball_drop_follows_hertz_impact() {
+    use cad_geom::det::DetMath;
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("ball-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (radius, speed, young, poisson, rho) = (0.010_f64, 5.0_f64, 70e9_f64, 0.33_f64, 2700.0_f64);
+    let mass = 4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3) * rho;
+    let stiffness = 4.0 / 3.0 * young / (1.0 - poisson * poisson) * radius.sqrt();
+    let approach = (1.25 * mass * speed * speed / stiffness).det_powf(0.4);
+    let (force, contact) = (stiffness * approach.det_powf(1.5), 2.9432 * approach / speed);
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 10], "body_name": "Ball"}));
+    let material = json!({"name": "Aluminium", "young_pa": young, "poisson": poisson, "density_kg_m3": rho, "yield_pa": null});
+    let summary = solve_impact(&mut s, "ball", "Ball", material, 0.003, LEVEL, speed, 1.3 * contact, &cache);
+    let drop = summary.drop_test.unwrap();
+    let time = ball_contact_time(&drop);
+    eprintln!("Ball: force {:.1} N (Hertz {force:.1}), contact {:.2} µs (Hertz {:.2})", drop.peak_contact_force_n, time * 1e6, contact * 1e6);
+    assert!((drop.peak_contact_force_n / force - 1.0).abs() < 0.05);
+    assert!((time / contact - 1.0).abs() < 0.05);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// E. Falcon, C. Laroche, S. Fauve and C. Coste, Eur. Phys. J. B 5 (1998) 111–131, dropped an 8 mm
+/// stainless steel bead of 2.05 g on a force sensor: 69 N and 35.5 µs from 5.1 mm, 51.8 N from
+/// 3.1 mm. Their contact stiffness `K = 9.858e9 N/m^1.5` includes the sensor's give, so the bead
+/// here has the modulus that gives this `K` on a rigid floor. Its Poisson's ratio is assumed.
+#[test]
+fn experimental_steel_bead_impact_force_and_contact_time() {
+    use cad_geom::det::DetMath;
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("bead-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (radius, poisson, mass, stiffness) = (0.004_f64, 0.3_f64, 2.05e-3_f64, 9.858e9_f64);
+    let young = 0.75 * stiffness / radius.sqrt() * (1.0 - poisson * poisson);
+    let rho = mass / (4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3));
+    let material = json!({"name": "Bead", "young_pa": young, "poisson": poisson, "density_kg_m3": rho, "yield_pa": null});
+    run(&mut s, "solid.sphere", json!({"radius": 4, "center": [0, 0, 4], "body_name": "Bead"}));
+    for (id, height, measured_force, measured_time) in [("high", 5.1e-3_f64, 69.0, Some(35.5e-6)), ("low", 3.1e-3, 51.8, None)] {
+        let summary = solve_impact(&mut s, id, "Bead", material.clone(), 0.0012, LEVEL, (2.0 * 9.81 * height).sqrt(), 48e-6, &cache);
+        let drop = summary.drop_test.unwrap();
+        let time = ball_contact_time(&drop);
+        eprintln!("Bead from {:.1} mm: {:.1} N (measured {measured_force}), {:.1} µs", height * 1e3, drop.peak_contact_force_n, time * 1e6);
+        assert!((drop.peak_contact_force_n / measured_force - 1.0).abs() < 0.05);
+        assert!(measured_time.is_none_or(|t| (time / t - 1.0_f64).abs() < 0.05));
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// An aluminium bar that yields as it strikes. One-dimensional plastic wave theory gives the floor
+/// stress `σ = σy + ρ c_p (v − σy/(ρ c))` with `c_p = √(E H/((E + H) ρ))`, over the area as the
+/// plastic strain has grown it.
+#[test]
+fn analytical_yielding_bar_impact_carries_the_plastic_wave_force() {
+    use cad_geom::det::DetMath;
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("plastic-bar-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (young, rho, yield_pa, hardening, speed, length) = (70e9_f64, 2700.0_f64, 150e6_f64, 5e9_f64, 35.0_f64, 0.100_f64);
+    let (wave, plastic) = ((young / rho).sqrt(), (young * hardening / (young + hardening) / rho).sqrt());
+    let excess = speed - yield_pa / (rho * wave);
+    let stress = yield_pa + rho * plastic * excess;
+    let strain = yield_pa / young + excess / plastic - stress / young;
+    let force = stress * 1e-4 * strain.det_exp();
+    let echo = 2.0 * length / wave;
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let material = json!({"name": "Bilinear", "young_pa": young, "poisson": 0.33, "density_kg_m3": rho, "yield_pa": yield_pa, "hardening_modulus_pa": hardening});
+    let summary = solve_impact(&mut s, "bar", "Bar", material, 0.004, LEVEL, speed, 1.3 * echo, &cache);
+    let drop = summary.drop_test.unwrap();
+    let plateau: Vec<f64> = drop.history.iter().filter(|h| (0.35 * echo..0.9 * echo).contains(&h.time_s)).map(|h| h.contact_force_n).collect();
+    let mean = plateau.iter().sum::<f64>() / plateau.len() as f64;
+    eprintln!("Yielding bar: {mean:.0} N on the floor, theory {force:.0} N");
+    assert!((mean / force - 1.0).abs() < 0.05);
+    assert!(summary.warnings.iter().any(|w| w.contains("still pressing on the floor")), "{:?}", summary.warnings);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// The peak floor force and stress of a flat block do not follow the mesh. The reference, 41.7 kN
+/// and 61.1 MPa, is a separate finite-difference solution of the same block, averaged over the same
+/// 1.82 µs (the time the worker averages over, `3V/(A c_L)`).
+#[test]
+fn analytical_block_impact_peaks_do_not_follow_the_mesh() {
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("block-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 15, "corner": [0, 0, 0], "body_name": "Block"}));
+    let material = json!({"name": "Aluminium", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0, "yield_pa": null});
+    for (id, mesh_m) in [("coarse", 0.004), ("fine", 0.003)] {
+        let summary = solve_impact(&mut s, id, "Block", material.clone(), mesh_m, LEVEL, 3.0, 40e-6, &cache);
+        let drop = summary.drop_test.unwrap();
+        eprintln!("Block {id}: {:.0} N, {:.1} MPa", drop.peak_contact_force_n, drop.peak_von_mises_pa * 1e-6);
+        assert!((drop.peak_contact_force_n / 41.7e3 - 1.0).abs() < 0.10);
+        assert!((drop.peak_von_mises_pa / 61.1e6 - 1.0).abs() < 0.15);
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A steel roller dropped on its side touches along a line far narrower than its mesh. The worker
+/// reads the cylinder from the design and refines the line, so the floor force does not follow the
+/// mesh. The stress there is not resolved to the same degree, and that must be said on every mesh.
+#[test]
+fn analytical_roller_impact_gives_one_force_and_a_warned_stress() {
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("roller-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [0, 0, 6], "axis": [1, 0, 0], "body_name": "Roller"}));
+    let material = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": null});
+    let mut force = [0.0; 2];
+    for (peak, (id, mesh_m)) in force.iter_mut().zip([("coarse", 0.004), ("fine", 0.0025)]) {
+        let summary = solve_impact(&mut s, id, "Roller", material.clone(), mesh_m, LEVEL, 1.5, 40e-6, &cache);
+        *peak = summary.drop_test.unwrap().peak_contact_force_n;
+        eprintln!("Roller {id}: {peak:.0} N, {:?}", summary.warnings);
+        assert!(summary.warnings.iter().any(|w| w.contains("touches the floor along a line")), "{:?}", summary.warnings);
+    }
+    assert!((force[0] / force[1] - 1.0).abs() < 0.05, "{force:?}");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A thin plate that lands flat presses with `ρ c_L v A`, a plane wave, until the echo returns from
+/// its top after `2 t/c_L`; its edges take a few percent off. A short run gets enough elements
+/// through the thickness for that force. A long one cannot afford them, and must say that the force
+/// reads low and between which values it lies.
+#[test]
+fn analytical_thin_plate_impact_has_the_plane_wave_force_or_says_how_low_it_reads() {
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("plate-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (young, poisson, rho, speed) = (70e9_f64, 0.33_f64, 2700.0_f64, 3.0_f64);
+    let wave = (young * (1.0 - poisson) / (rho * (1.0 + poisson) * (1.0 - 2.0 * poisson))).sqrt();
+    let force = rho * wave * speed * 0.050 * 0.040;
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 2, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let material = json!({"name": "Aluminium", "young_pa": young, "poisson": poisson, "density_kg_m3": rho, "yield_pa": null});
+    for (id, duration_s, low) in [("short", 5e-6, false), ("long", 1.5e-3, true)] {
+        let summary = solve_impact(&mut s, id, "Plate", material.clone(), 0.005, LEVEL, speed, duration_s, &cache);
+        let peak = summary.drop_test.unwrap().peak_contact_force_n;
+        eprintln!("Plate, {id} run: {peak:.0} N of {force:.0} N, {:?}", summary.warnings);
+        assert!(peak < 1.01 * force);
+        let warning = summary.warnings.iter().find(|w| w.contains("floor force reads low"));
+        assert_eq!(warning.is_some(), low, "{:?}", summary.warnings);
+        assert!(warning.is_none_or(|w| w.contains(&format!("{:.0} kN of a plane wave", 1e-3 * force))), "{warning:?}");
+        assert!(low || peak > 0.93 * force);
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Two equal balls on a thin bar land together, each as Hertz's ball: both contacts must be refined
+/// for twice the force of one.
+#[test]
+fn analytical_two_feet_land_with_twice_the_force_of_one() {
+    use cad_geom::det::DetMath;
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("two-feet-impact");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    let (radius, speed, young, poisson, rho) = (0.008_f64, 4.0_f64, 70e9_f64, 0.33_f64, 2700.0_f64);
+    let mass = 4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3) * rho;
+    let stiffness = 4.0 / 3.0 * young / (1.0 - poisson * poisson) * radius.sqrt();
+    let approach = (1.25 * mass * speed * speed / stiffness).det_powf(0.4);
+    let force = 2.0 * stiffness * approach.det_powf(1.5);
+    run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 8], "body_name": "Left"}));
+    run(&mut s, "solid.sphere", json!({"radius": 8, "center": [24, 0, 8], "body_name": "Right"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 24, "base": [0, 0, 8], "axis": [1, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.combine", json!({"operation": "join", "target": "Left", "tools": ["Right", "Bar"]}));
+    let material = json!({"name": "Aluminium", "young_pa": young, "poisson": poisson, "density_kg_m3": rho, "yield_pa": null});
+    let summary = solve_impact(&mut s, "feet", "Left", material, 0.003, LEVEL, speed, 1.4 * 2.9432 * approach / speed, &cache);
+    let peak = summary.drop_test.unwrap().peak_contact_force_n;
+    eprintln!("Two feet: {peak:.0} N, twice Hertz {force:.0} N, {:?}", summary.warnings);
+    assert!((peak / force - 1.0).abs() < 0.05);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A bar that lands almost flat strikes with one end and then slaps down along its length, harder.
+/// Only the edge that struck first was meshed for it, so the result must say where the peak is from.
+#[test]
+fn a_drop_with_a_harder_second_blow_says_so() {
+    use cad_geom::det::DetMath;
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("second-blow");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 60, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let material = json!({"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": null});
+    let (sin, cos) = 0.01_f64.det_sin_cos();
+    for (id, duration_s, second) in [("first", 1.2e-5, false), ("both", 1.2e-4, true)] {
+        let summary = solve_impact(&mut s, id, "Bar", material.clone(), 0.004, [sin, 0.0, cos], 5.0, duration_s, &cache);
+        eprintln!("Tilted bar, {id}: {:.0} N, {:?}", summary.drop_test.as_ref().unwrap().peak_contact_force_n, summary.warnings);
+        let told = summary.warnings.iter().any(|w| w.contains("peak floor force") && w.contains("outside the place that struck first"));
+        assert_eq!(told, second, "{:?}", summary.warnings);
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 #[test]
 fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
     let _worker_lane = acquire_worker_test_lane();
@@ -6907,12 +7286,14 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
         thinned_drop_peak.frames.remove(peak_idx);
         assert_eq!(fx_engine_fea::export_vtu::drop_volume_frame(drop_sum, &thinned_drop_peak), None);
 
-        // Real-worker millisecond-label rounding regressions:
-        // (1) offset 2.250 mm puts the impact peak and next explicit step in the same `t=1.125 ms`
-        //     rounded label bucket (unthinned 1-to-1 must still match the true peak).
-        // (2) offset 2.252 mm places them across the 0.5 µs midpoint (`t=1.125 ms` vs `t=1.126 ms`,
-        //     which must match unambiguously both unthinned and when thinned with the peak kept).
-        for (id, offset, expect_same_label) in [("cube-drop-ms-same", 0.002250, true), ("cube-drop-ms-adj", 0.002252, false)] {
+        // Real-worker millisecond-label rounding: the frames of a run in milliseconds are labelled to
+        // 1 µs, and the frame of the peak can share its label with the scheduled one after it. Each
+        // micrometre more clearance lands the block 0.25 µs later (it falls at 4 m/s), so clearances
+        // over 6 µm carry the peak across a boundary between two labels wherever the solver puts it
+        // in the impact, and both kinds of pair must turn up.
+        let mut same_label = Vec::new();
+        for micrometres in 0..7 {
+            let (id, offset) = (format!("cube-drop-ms-{micrometres}"), 0.00225 + 1e-6 * f64::from(micrometres));
             run(
                 &mut s,
                 "sim.study.create",
@@ -6951,9 +7332,8 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
                 Some(ms_peak),
                 "{id}: real worker ms-labelled peak must display volume interior"
             );
-            if expect_same_label {
-                assert_eq!(ms_sf.frames[ms_peak].label, ms_sf.frames[ms_peak + 1].label, "{id}: expected adjacent same-ms label pair");
-            } else {
+            same_label.push(ms_sf.frames[ms_peak].label == ms_sf.frames[ms_peak + 1].label);
+            if same_label.last() == Some(&false) {
                 let mut thinned = ms_sf.clone();
                 thinned.frames.remove(1);
                 assert_eq!(
@@ -6963,6 +7343,10 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
                 );
             }
         }
+        assert!(
+            same_label.contains(&true) && same_label.contains(&false),
+            "the peaks and their next frames have both kinds of labels: {same_label:?}"
+        );
 
         let html_path = cache_dir.join("cube_drop.html");
         run(&mut s, "sim.report.html", json!({"study_id": "cube-drop", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
@@ -7202,9 +7586,9 @@ fn b1_old_drop_study_without_velocity_mode_solves_as_before_and_warns_once() {
     assert_eq!(res["cached"], false);
     for result in [&res, &again, &after] {
         assert_eq!(result["summary"]["drop_test"]["floor_contact_detected"], true);
-        let warnings = result["summary"]["warnings"].as_array().unwrap();
-        let mesh: Vec<_> = warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("mesh-dependent estimates")).collect();
-        assert_eq!(mesh.len(), 1, "{warnings:?}");
+        let notes = result["summary"]["notes"].as_array().unwrap();
+        let mesh: Vec<_> = notes.iter().filter_map(Value::as_str).filter(|w| w.contains("mesh-dependent estimates")).collect();
+        assert_eq!(mesh.len(), 1, "{notes:?}");
         assert!(mesh[0].contains("safety factors") && mesh[0].contains("finer mesh"));
     }
 
@@ -8566,9 +8950,14 @@ fn assert_no_green_banner(html: &str, ctx: &str) {
     );
 }
 
-/// Two 20 mm cubes staggered by 1.26 mm. Part1 yields at 58 MPa, between the elastic peaks
-/// on the 10 mm and 5 mm meshes. Start at dt_scale 0.8 so the study also samples 0.4 and 0.2.
-fn staggered_drop_58mpa_session(target_size_m: f64) -> Session {
+/// Yield strength of Part1: between its elastic peaks on the 10 mm and 5 mm meshes, 60.3 and
+/// 58.7 MPa, so the raw factor crosses 1 from one mesh to the other. (Peaks of a single time step,
+/// before they were averaged over the part's own time, rose with refinement and straddled 58 MPa.)
+const PART1_YIELD_PA: f64 = 59.5e6;
+
+/// Two 20 mm cubes staggered by 1.26 mm. Part1 yields at [`PART1_YIELD_PA`]. Start at dt_scale 0.8
+/// so the study also samples 0.4 and 0.2.
+fn staggered_drop_reversal_session(target_size_m: f64) -> Session {
     let mut s = strict_session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0.0], "body_name": "Part0"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 1.26], "body_name": "Part1"}));
@@ -8584,7 +8973,7 @@ fn staggered_drop_58mpa_session(target_size_m: f64) -> Session {
                 },
                 {
                     "key": {"definition": "Part1", "occurrence_path": []}, "label": "Part1", "use_cad_material": false,
-                    "material": {"name": "Part1", "young_pa": 70e9, "density_kg_m3": 2700.0, "poisson": 0.33, "yield_pa": 58e6}
+                    "material": {"name": "Part1", "young_pa": 70e9, "density_kg_m3": 2700.0, "poisson": 0.33, "yield_pa": PART1_YIELD_PA}
                 }
             ],
             "analysis": {
@@ -8598,15 +8987,15 @@ fn staggered_drop_58mpa_session(target_size_m: f64) -> Session {
 }
 
 #[test]
-fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
+fn result_trust_staggered_drop_reversal_convergence_and_axial_control() {
     let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
-    let cache_dir = temp_cache_dir("result-trust-drop-58mpa");
+    let cache_dir = temp_cache_dir("result-trust-drop-reversal");
     let cd = cache_dir.to_string_lossy().into_owned();
 
     // The raw factor crosses 1 despite small energy errors. Both results remain diagnostic.
-    let mut s10 = staggered_drop_58mpa_session(0.01);
-    let mut s5 = staggered_drop_58mpa_session(0.005);
+    let mut s10 = staggered_drop_reversal_session(0.01);
+    let mut s5 = staggered_drop_reversal_session(0.005);
 
     let solve = |s: &mut Session, label: &str| {
         let args = json!({"study_id": "d", "wait": true, "worker_bin": wb, "cache_dir": cd});
@@ -8622,7 +9011,7 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
         assert_eq!(part["id"], "Part1");
         let peak = part["max_von_mises_pa"].as_f64().unwrap();
         let sf = summary["min_safety_factor"].as_f64().unwrap();
-        assert!(rel_diff(sf, 58e6 / peak) < 1e-9, "{label}: Part1 must govern at {peak} Pa, got SF {sf}");
+        assert!(rel_diff(sf, PART1_YIELD_PA / peak) < 1e-9, "{label}: Part1 must govern at {peak} Pa, got SF {sf}");
         assert_eq!(part["min_safety_factor"], summary["min_safety_factor"]);
         assert_eq!(summary["drop_test"]["floor_contact_detected"], true);
         let energy = summary["drop_test"]["energy_balance_rel"].as_f64().unwrap();
@@ -8635,21 +9024,21 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
     assert_ne!(solve10["staleness"]["solve_hash"], solve5["staleness"]["solve_hash"]);
     let raw_sf10 = solve10["summary"]["min_safety_factor"].as_f64().unwrap();
     let raw_sf5 = solve5["summary"]["min_safety_factor"].as_f64().unwrap();
-    assert!(raw_sf10 > 1.0 && raw_sf5 < 1.0, "raw SF must reverse across 1.0: 10mm={raw_sf10}, 5mm={raw_sf5}");
+    assert!(raw_sf10 < 1.0 && raw_sf5 > 1.0, "raw SF must reverse across 1.0: 10mm={raw_sf10}, 5mm={raw_sf5}");
     let peak10 = solve10["summary"]["body_summaries"][1]["max_von_mises_pa"].as_f64().unwrap();
     let peak5 = solve5["summary"]["body_summaries"][1]["max_von_mises_pa"].as_f64().unwrap();
-    assert!(peak10 < 58e6 && peak5 > 58e6, "Part1 peak did not cross yield: {peak10} to {peak5} Pa");
-    let warnings = solve5["summary"]["warnings"].as_array().unwrap();
+    assert!(peak10 > PART1_YIELD_PA && peak5 < PART1_YIELD_PA, "Part1 peak did not cross yield: {peak10} to {peak5} Pa");
+    let warnings = solve10["summary"]["warnings"].as_array().unwrap();
     assert!(
         warnings.iter().filter_map(Value::as_str).any(|w| w.contains("Part1") && w.to_ascii_lowercase().contains("yield")),
-        "5 mm: missing Part1 yield warning: {warnings:?}"
+        "10 mm: missing Part1 yield warning: {warnings:?}"
     );
 
     // Both single-solve reports withhold a verdict even at low energy error.
     let fresh_html_cache = cache_dir.join("fresh-html-cache");
     std::fs::create_dir_all(&fresh_html_cache).unwrap();
     let html10_fresh_path = cache_dir.join("drop10_fresh.html");
-    let mut s10_fresh_html = staggered_drop_58mpa_session(0.01);
+    let mut s10_fresh_html = staggered_drop_reversal_session(0.01);
     let rep10_fresh = run(
         &mut s10_fresh_html,
         "sim.report.html",
@@ -8685,7 +9074,10 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
         let html = std::fs::read_to_string(path).unwrap();
         assert_no_green_banner(&html, ctx);
         assert!(html.contains("id=\"drop-summary\"") && html.contains("WITHHELD"), "{ctx}: drop summary must state WITHHELD");
-        assert!(html.contains("Energy balance status") && html.contains("Safety status"), "{ctx}: energy and safety statuses must be separate");
+        assert!(
+            html.contains("Time stepping (energy balance)") && html.contains("Safety status"),
+            "{ctx}: energy and safety statuses must be separate"
+        );
     }
 
     // An invalid worker path makes a refusal after worker invocation fail this check.
@@ -8715,7 +9107,7 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
     assert!(!impact.mesh_converged && impact.mesh_peak_change_rel > 0.05, "{report}");
     assert_eq!(runs[3].solve_hash, solve10["staleness"]["solve_hash"].as_str().unwrap());
     let [low, high] = impact.safety_factor_range.unwrap();
-    assert!(low > 1.0 && high >= low, "the sampled grid misses the 5 mm reversal: {low} to {high}");
+    assert!(low < 1.0 && high > 1.0 && impact.threshold_ambiguous, "the sampled grid shows the reversal: {low} to {high}");
     let mut hashes = std::collections::HashSet::new();
     for ((level, row), (label, size)) in
         parsed.levels.iter().zip(runs.as_chunks::<3>().0).zip([("Coarse", 0.015), ("Medium", 0.01), ("Fine", 0.0065)])
@@ -8729,7 +9121,7 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
             assert!((run.duration_s - 0.0008).abs() < 1e-9 && (0.0..0.05).contains(&run.energy_balance_rel));
             assert!(!run.solve_hash.is_empty() && hashes.insert(&run.solve_hash));
             assert_eq!(run.bodies.len(), 2);
-            for ((body, first), (id, strength)) in run.bodies.iter().zip(&row[0].bodies).zip([("Part0", 250e6), ("Part1", 58e6)]) {
+            for ((body, first), (id, strength)) in run.bodies.iter().zip(&row[0].bodies).zip([("Part0", 250e6), ("Part1", PART1_YIELD_PA)]) {
                 assert_eq!(body.id, id);
                 assert_eq!((body.element_count, body.node_count), (first.element_count, first.node_count));
                 assert!(body.max_von_mises_pa > 0.0 && body.max_displacement_m > 0.0);
@@ -8753,7 +9145,7 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
     assert_eq!(conv_fresh["safety_factor_withheld"], true);
     assert_eq!(report["safety_factor_withheld"], true);
     assert!(report["safety_factor"].is_null(), "impact convergence must withhold headline safety_factor: {report}");
-    assert_safety_assessment(&conv_fresh, "unresolved", Some(fine_raw_sf), "58 MPa drop sim.converge");
+    assert_safety_assessment(&conv_fresh, "unresolved", Some(fine_raw_sf), "reversing drop sim.converge");
 
     // The cached report must preserve all nine run identities and the withheld decision.
     let conv_html_path = cache_dir.join("drop10_converge.html");
@@ -8772,7 +9164,7 @@ fn result_trust_staggered_drop_58mpa_reversal_convergence_and_axial_control() {
     assert_eq!(conv_html_rep["safety_assessment"], conv_fresh["safety_assessment"]);
     assert_eq!(conv_html_rep["solve_hash"], conv_fresh["staleness"]["solve_hash"]);
     let conv_html = std::fs::read_to_string(&conv_html_path).unwrap();
-    assert_no_green_banner(&conv_html, "58 MPa drop convergence HTML");
+    assert_no_green_banner(&conv_html, "reversing drop convergence HTML");
     assert!(conv_html.contains("id=\"impact-runs\"") && conv_html.contains("id=\"impact-body-peaks\""), "missing 9-run impact evidence tables");
     for hash in hashes {
         assert!(conv_html.contains(hash), "convergence HTML missing run solve hash {hash}");

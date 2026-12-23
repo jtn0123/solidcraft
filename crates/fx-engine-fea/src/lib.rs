@@ -2673,15 +2673,13 @@ pub fn fallback_material_warning(body: &str, material: &WireMaterial) -> String 
 }
 
 fn add_drop_warnings(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy) {
-    let mut warnings: Vec<_> = study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect();
+    add_warnings(&mut summary.warnings, study.analysis.legacy_drop_velocity_warning(&study.id).into_iter().collect());
     if summary.drop_test.as_ref().is_some_and(|drop| drop.floor_contact_detected) {
-        warnings.push(
-            "Local impact stress peaks and their safety factors are mesh-dependent estimates. Repeat the drop test with a finer mesh and compare \
-             the results before relying on them."
-                .to_owned(),
-        );
+        // True of every drop that lands, so a note: the safety assessment withholds the verdict.
+        let note = "Local impact stress peaks and their safety factors are mesh-dependent estimates. Repeat the drop test with a finer mesh and compare \
+             the results before relying on them.";
+        add_warnings(&mut summary.notes, vec![note.to_owned()]);
     }
-    add_warnings(&mut summary.warnings, warnings);
 }
 
 /// Append each of `more` to `warnings` once.

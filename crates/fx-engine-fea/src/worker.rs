@@ -2082,8 +2082,8 @@ fn apply_body_renames(
     }
     text_renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
 
-    for warning in &mut summary.warnings {
-        *warning = replace_all_at_once(warning, &text_renames);
+    for text in summary.warnings.iter_mut().chain(&mut summary.notes) {
+        *text = replace_all_at_once(text, &text_renames);
     }
 
     if let Some(thermal) = summary.thermal.as_mut() {
@@ -2920,9 +2920,11 @@ mod tests {
         let mut swapped = summary.clone();
         swapped.body_summaries = vec![body("Block"), body("Block (2)")];
         swapped.warnings = vec!["bodies 'Block' and 'Block (2)' touch; `Block (2)` is free".into()];
+        swapped.notes = vec!["`Block` lands first".into()];
         relabel_cached_summary(&mut swapped, "study-s", &["Block (2)".into(), "Block".into()]);
         assert_eq!(swapped.body_summaries.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["Block (2)", "Block"]);
         assert_eq!(swapped.warnings[0], "bodies 'Block (2)' and 'Block' touch; `Block` is free");
+        assert_eq!(swapped.notes[0], "`Block (2)` lands first");
 
         // Per-body summaries that do not line up with the reader's bodies keep their ids.
         let mut c = summary.clone();
