@@ -5076,6 +5076,15 @@ fn spring_share(summary: &Value, k: usize, load_n: f64) -> f64 {
     ((sum("applied_force_n") + sum("reaction_force_n")) / load_n).abs()
 }
 
+/// The largest pressure with large deformation on must be within this of that with it off, by
+/// acceptance limit: strains are a few percent at most.
+const LARGE_AGAINST_SMALL: f64 = 0.03;
+
+/// Largest contact pressure of a study (Pa).
+fn largest_pressure(summary: &Value) -> f64 {
+    summary["nonlinear"]["contacts"][0]["max_pressure_pa"].as_f64().unwrap()
+}
+
 /// Final contact pressure of the nodes of `face` with their positions.
 fn face_pressures(surface: &fx_fea_types::WireSurfaceField, face: &str) -> Vec<([f64; 3], f64)> {
     let last = surface.frames.len() - 1;
@@ -5136,6 +5145,7 @@ fn analytical_hertz_line_contact_under_force_control() {
         );
     }
     let (strip, arc) = ("F1:+y#[F4:split:-,F5:split:+]", "F2:side#[F6:split:-,F7:split:+]");
+    let mut largest = Vec::new();
     for (id, large) in [("hz-line-force", false), ("hz-line-force-large", true)] {
         let study = json!({
             "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Cyl", 200e9, 0.3, 1.5e-3)],
@@ -5174,7 +5184,11 @@ fn analytical_hertz_line_contact_under_force_control() {
         assert!(max_err.abs() <= 0.03, "{id}: largest pressure {max_err:+.4e} exceeds 3 %");
         assert!(p0_err.abs() <= 0.03, "{id}: fitted peak pressure {p0_err:+.4e} exceeds 3 %");
         assert!(b_err.abs() <= 0.03, "{id}: contact half-width {b_err:+.4e} exceeds 3 %");
+        largest.push(largest_pressure(&summary));
     }
+    let change = largest[1] / largest[0] - 1.0;
+    eprintln!("Large against small deformation, Hertz line: largest pressure {change:+.3e}");
+    assert!(change.abs() <= LARGE_AGAINST_SMALL, "large deformation changes the largest pressure by {change:+.4e}, more than 3 %");
     let _ = std::fs::remove_dir_all(&cache);
 }
 
@@ -5214,7 +5228,7 @@ fn analytical_hertz_sphere_contact_under_load() {
         json!({"body": "Ball", "faces": [[2.4, 2.4, on_ball]], "sketch": "Spot", "direction": [0, 0, 1], "name": "ImprintBall"}),
     );
     let (spot, tip) = ("F1:top#[F4:split:in]", "F5:side#[F8:split:in]");
-    let mut fits = Vec::new();
+    let (mut fits, mut largest) = (Vec::new(), Vec::new());
     for (id, size_m, large) in [
         ("hz-ball-coarse", 0.4e-3, false),
         ("hz-ball-fine", 0.25e-3, false),
@@ -5252,7 +5266,16 @@ fn analytical_hertz_sphere_contact_under_load() {
         assert!(not_held_warnings(&summary).is_empty(), "{id}: {:?}", not_held_warnings(&summary));
         assert!(springs <= 0.01, "{id}: the stabilizing springs carry {springs:.4} of the load, more than 1 %");
         fits.push((p0, a));
+        largest.push(largest_pressure(&summary));
     }
+    let change = largest[2] / largest[0] - 1.0;
+    eprintln!("Large against small deformation, Hertz sphere, 0.4 mm: largest pressure {change:+.3e}");
+    assert!(change.abs() <= LARGE_AGAINST_SMALL, "large deformation changes the largest pressure by {change:+.4e}, more than 3 %");
+    // REGRESSION GUARD, not an acceptance limit. The finer mesh misses the 3 % by a little (-3.09 %):
+    // p0/E is 3.4 % here, and the change follows p0/E (see the verification document).
+    let change = largest[3] / largest[1] - 1.0;
+    eprintln!("Large against small deformation, Hertz sphere, 0.25 mm (known miss of 3 %): largest pressure {change:+.3e}");
+    assert!(change.abs() <= 0.035, "regression guard: the known change of -3.09 % is now {change:+.4e}");
     for (&[(p_coarse, a_coarse), (p_fine, a_fine)], what) in fits.as_chunks::<2>().0.iter().zip(["small", "large"]) {
         let errors = [p_fine / p0_th - 1.0, a_fine / a_th - 1.0, p_coarse / p_fine - 1.0, a_coarse / a_fine - 1.0];
         for (error, name) in
@@ -5328,6 +5351,7 @@ fn analytical_contact_friction_stick_and_slip() {
     run(&mut s, "solid.box", json!({"length": 17, "width": 4, "height": 2, "corner": [3, -2, 1], "operation": "join", "targets": ["Slider"]}));
     let limit = BLOCK_MU * BLOCK_PRESS_N;
 
+    let mut largest = Vec::new();
     // Large deformation off and on (the default).
     for (tag, large) in [("", false), ("-large", true)] {
         let push = 0.7 * limit;
@@ -5345,6 +5369,7 @@ fn analytical_contact_friction_stick_and_slip() {
         assert!((returned / push - 1.0).abs() <= 0.02, "stick{tag}: the base returns {returned} N of {push} N");
         assert!((cell / push - 1.0).abs() <= 0.02, "stick{tag}: the load cell reads {cell} N of {push} N");
         assert!(springs <= 0.01, "stick{tag}: the springs carry {springs:.4} of the push, more than 1 %");
+        largest.push(largest_pressure(&summary));
 
         let (summary, surface) =
             solve_contact_study(&mut s, &format!("friction-slip{tag}"), friction_block_study(None, Some(20e-6), large), &wb, &cd);
@@ -5362,6 +5387,7 @@ fn analytical_contact_friction_stick_and_slip() {
         assert!(least_slip > 5e-6, "slip{tag}: the sliding face moved by only {least_slip} m somewhere");
         assert!((cell / limit - 1.0).abs() <= 0.02, "slip{tag}: {cell} N, not μN = {limit} N");
         assert!(springs <= 0.01, "slip{tag}: the springs carry {springs:.4} of the load, more than 1 %");
+        largest.push(largest_pressure(&summary));
 
         let outcome = try_contact_study(&mut s, &format!("friction-overload{tag}"), friction_block_study(Some(1.3 * limit), None, large), &wb, &cd);
         match outcome {
@@ -5374,6 +5400,11 @@ fn analytical_contact_friction_stick_and_slip() {
                 assert!(e.contains("did not converge"), "a push above μN failed for another reason: {e}");
             }
         }
+    }
+    for (k, what) in ["block, stick", "block, slip"].into_iter().enumerate() {
+        let change = largest[k + 2] / largest[k] - 1.0;
+        eprintln!("Large against small deformation, {what}: largest pressure {change:+.3e}");
+        assert!(change.abs() <= LARGE_AGAINST_SMALL, "{what}: large deformation changes the largest pressure by {change:+.4e}, more than 3 %");
     }
     let _ = std::fs::remove_dir_all(&cache);
 }
@@ -5393,6 +5424,7 @@ fn analytical_friction_held_strip_pull_out() {
     let cache = temp_cache_dir("friction-strip");
     let (wb, cd) = (worker.to_string_lossy().into_owned(), cache.to_string_lossy().into_owned());
     let (young, mu, q, width) = (2e9f64, 0.3f64, 1e5f64, 2e-3f64);
+    let mut largest = Vec::new();
     // (id, length, thickness, strip and base mesh sizes): ℓ/t = 20 at 1.0 and 1.5 t per element.
     // Each with large deformation off and on (the default).
     for (id, length, t, size_m, base_m, large) in [
@@ -5456,6 +5488,12 @@ fn analytical_friction_held_strip_pull_out() {
         assert!(slip_err.abs() <= 0.02, "{id}: slip length {slip_err:+.4e} exceeds 2 %");
         assert!(out_err.abs() <= 0.02, "{id}: pull-out {out_err:+.4e} exceeds 2 %");
         assert!(springs <= 0.01, "{id}: the springs carry {springs:.4} of the pull, more than 1 %");
+        largest.push(largest_pressure(&summary));
+    }
+    for (k, what) in ["strip, t = 2 mm", "strip, t = 1 mm"].into_iter().enumerate() {
+        let change = largest[k + 2] / largest[k] - 1.0;
+        eprintln!("Large against small deformation, {what}: largest pressure {change:+.3e}");
+        assert!(change.abs() <= LARGE_AGAINST_SMALL, "{what}: large deformation changes the largest pressure by {change:+.4e}, more than 3 %");
     }
     let _ = std::fs::remove_dir_all(&cache);
 }
@@ -5500,6 +5538,7 @@ fn analytical_pin_in_bore_contact() {
         json!({"length": 100, "width": 100, "height": 10, "corner": [0, -50, -5], "operation": "intersect", "targets": ["Pin"]}),
     );
     let face = |body: u32, name: &str| json!({"body": body, "face": name});
+    let mut largest = Vec::new();
     for (id, large) in [("pin-bore", false), ("pin-bore-large", true)] {
         let study = json!({
             "bodies": [contact_body("Plate", 0.2e9, 0.3, 8e-3), contact_body("Pin", 200e9, 0.3, 1.5e-3)],
@@ -5554,7 +5593,13 @@ fn analytical_pin_in_bore_contact() {
         // flat facets it paired before the load, and the pin slides along them by up to 3.6 times the
         // clearance. See the verification document; the limit is the same, and is held at the default.
         assert!(!large || rms <= 0.03, "{id}: pressure deviates by {rms:.4e} of p0, more than 3 %");
+        largest.push(largest_pressure(&summary));
     }
+    // REGRESSION GUARD, not an acceptance limit. The change of the largest pressure misses the 3 %
+    // (-3.64 %), as the pressure with large deformation off scatters (see above).
+    let change = largest[1] / largest[0] - 1.0;
+    eprintln!("Large against small deformation, pin in a bore (known miss of 3 %): largest pressure {change:+.3e}");
+    assert!(change.abs() <= 0.045, "regression guard: the known change of -3.64 % is now {change:+.4e}");
     let _ = std::fs::remove_dir_all(&cache);
 }
 

@@ -493,15 +493,36 @@ These benchmarks press or pull bodies that only contact holds in at least one di
 
 The springs carry less than 0.001 % of the load in every converged case. An earlier worker that kept its springs left 26.9 % of the line-contact load in them, and both p₀ and b came out 12 to 16 % low. The line test fails on that worker.
 
-**Large against small deformation.** The largest pressure was expected to agree within 3 %. It does for the line (−1.9 %), the coarse sphere (−2.7 %), the block (+0.3 %) and the strips (−0.1 %). **Two miss it: the fine sphere with −3.1 % and the 60 mm pin in a bore below with −3.6 %.** The pin's difference comes from the scatter with large deformation off described there. For the sphere, Hertz's theory assumes small strain and p₀/E is 3.4 %, so a difference of this size is plausible, but no exact large deformation solution was compared.
+**Large against small deformation.** The largest pressure must agree within 3 %. The tests check it for the line (−1.9 %), the 0.4 mm sphere (−2.7 %), the block (+0.3 %) and the strips (−0.1 %). **Two cases miss it: the 0.25 mm sphere with −3.1 % and the 60 mm pin in a bore below with −3.6 %.** The limit stays at 3 %. For these two the tests only guard the known value (3.5 % and 4.5 %), so they notice a change; that is not an acceptance.
+
+The sphere's difference is an effect of strain and not an error of the contact. With large deformation the solver makes the second Piola–Kirchhoff stress proportional to the Green–Lagrange strain (the St. Venant–Kirchhoff law). In compression that law is softer than Hooke's, by about 1.5 times the strain for a bar. The difference must then shrink in proportion to p₀/E. It does, at the same contact size and mesh:
+
+| Case | p₀/E | Large against small | Expected from the first row | Limit |
+|---|---:|---:|---:|---:|
+| Sphere, R = 20 mm | 3.4 % | −3.09 % | | |
+| Sphere, R = 40 mm | 1.7 % | −1.56 % | −1.55 % | ±0.39 % |
+| Sphere, R = 80 mm | 0.86 % | −0.77 % | −0.77 % | ±0.19 % |
+| Line, R = 40 mm | 2.7 % | −1.92 % | | |
+| Line, R = 160 mm | 0.68 % | −0.44 % | −0.48 % | ±0.12 % |
+
+The pin's difference has another cause: with large deformation off its pressure scatters, as described there. Real polymers follow neither law exactly. At several percent strain the choice of law matters as much as the difference above.
 
 **The block sticks with an offset.** With large deformation on, its contact could only be closed without friction, and the slider slid by 1.2 µm meanwhile. The study says so in a warning. Forces are not affected; the displacement is 0.9 µm (11 %) larger than with large deformation off.
 
-**What was wrong before.** Until this version the 0.25 mm sphere failed with large deformation on, with 99.9 % of the load in the springs. The solver then pairs the contact faces anew at every iteration and drops a pair that is deeper than half a mesh element. The first Newton correction pressed the ball in 0.37 mm, against a reach of about 0.035 mm, and all contact was lost. Each load increment without friction now starts from its small deformation solution and is then solved with the large deformation equations to the same tolerance. The two Hertz cases start with the whole load in one increment; at the default first increment of a quarter the largest pressure of the 0.25 mm sphere is the same within 0.02 %. The 1 mm strip gave the right numbers but the check that contact holds it failed: that check changes so little that the solver's residual was already at round-off, far below its tolerance, and a residual that does not fall there counts as a failed solve. It is now repeated with 100 times stiffer springs, whose effect is well above round-off.
+**What was wrong before.** Until this version the 0.25 mm sphere failed with large deformation on, with 99.9 % of the load in the springs. The solver then pairs the contact faces anew at every iteration and drops a pair that is deeper than half a mesh element. The first Newton correction pressed the ball in 0.37 mm, against a reach of about 0.035 mm, and all contact was lost. Each load increment can now start from its small deformation solution. It is then solved with the large deformation equations to the same tolerance. This is done only if all of these hold: a body is held by contact alone, no contact has friction, there is no preload, moving support, temperature load or arc-length control, and the first increment is at least 1/20 of the load. All other studies start each increment from the last state, as before. For them only the check described under "Bodies inside each other" was added. The two Hertz cases start with the whole load in one increment; at the default first increment of a quarter the largest pressure of the 0.25 mm sphere is the same within 0.02 %. The 1 mm strip gave the right numbers but the check that contact holds it failed: that check changes so little that the solver's residual was already at round-off, far below its tolerance, and a residual that does not fall there counts as a failed solve. Only if the solver stops for this reason is the check now repeated with 100 times stiffer springs, whose effect is well above round-off. After any other failure it is not, because stiffer springs could hide that a body is loose.
 
-**Bodies inside each other.** A body with its own supports could also be pushed through another one in one increment, with no contact force and no warning. A state with one body inside another is now solved again in smaller increments and refused if that does not help.
+**Bodies inside each other.** With large deformation on, one body could also be pushed through another in one increment, with no contact force and no warning. Every converged increment is now checked. If the surfaces of a contact are inside each other, or went through each other, the study is solved again in smaller increments. If that does not help it stops with an error that names the contact.
 
-**Time.** The line contact takes 44 s with large deformation and 18 s without (2.4 times; it was about 11 times). The first corrections no longer fail, so there are no increments to repeat: 33 iterations instead of 336, not counting the small deformation solution that each increment starts from.
+The check does not see everything:
+
+- Parts that overlap before the load by more than half the thickness of a mesh element. The solver leaves these places out, so contact force is missing there. The result carries a warning.
+- A thin part that is passed by only some of the surface while the rest of the contact still holds.
+- Bodies whose edges cross with no mesh node of either inside the other.
+- Places where bodies meet on faces that are not in a contact. The solver does not know about those either.
+
+On a block of 354 000 elements with 200 contacts the check takes 0.1 s per increment and 120 MB (first version: 0.9 s and 2 GB), after 1.5 s of preparation.
+
+**Time.** The line contact takes 39 s with large deformation and 17 s without (2.4 times; it was about 11 times). The first corrections no longer fail, so there are no increments to repeat. The iteration number in the results counts every solve that ended, also those that only gave a starting guess or whose state was dropped: 60 for this case, of which 33 belong to the states that were kept. The solver reports no number for a solve that failed, so those are missing in the count.
 
 **Pin in a bore (conforming contact).**
 
