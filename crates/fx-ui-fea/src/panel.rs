@@ -15,7 +15,9 @@ use fx_fea_types::{
 use fx_fea_types::{ImpactConvergence, SafetyAssessment, SafetyStatus};
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
 use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode, WireSymmetryAxis};
-use fx_fea_types::{WireFatigueConfig, WireFatigueSummary, WireMeanStressCorrection, WireShellSection};
+use fx_fea_types::{
+    WireFatigueConfig, WireFatigueScatter, WireFatigueSummary, WireMeanStressCorrection, WireNotchMaterial, WireShellSection, WireSnPoint,
+};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -992,6 +994,9 @@ fn describe_load_in(l: &WireLoad, labels: &[String]) -> String {
 /// numeric controls (stored on [`State::drag_drafts`]).
 type DragDrafts = BTreeMap<(String, String), f64>;
 
+/// Typed S–N points that are no usable curve yet, by study id (stored on [`State::sn_drafts`]).
+type SnDrafts = BTreeMap<String, Vec<WireSnPoint>>;
+
 /// Run a deferred-commit numeric widget (`DragValue` or slider) backed by `drafts` keyed by
 /// `(study_id, control_id)`.
 ///
@@ -1795,7 +1800,7 @@ fn show_study_editor(
     }
     if fx_engine_fea::supports_fatigue(&study.analysis) {
         ui.add_space(t.space_4);
-        show_fatigue_section(&mut st.drag_drafts, study, ui, actions);
+        show_fatigue_section(&mut st.drag_drafts, &mut st.sn_drafts, study, ui, actions);
     }
     if study.bodies.len() >= 2 {
         ui.add_space(t.space_4);
@@ -2732,6 +2737,8 @@ pub fn default_fatigue(material: &WireMaterial) -> WireFatigueConfig {
         design_cycles: fx_fea_types::default_design_cycles(),
         mean_stress: WireMeanStressCorrection::Goodman,
         sn_curve: Vec::new(),
+        scatter: None,
+        notch_material: None,
     }
 }
 
@@ -2754,9 +2761,162 @@ pub fn fatigue_update(study: &FeaStudy, next: &WireFatigueConfig) -> Option<(Str
     (valid && study.fatigue.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "fatigue": next})))
 }
 
+/// The scatter a design curve starts with: the widest of the three sheet alloys of NACA TN 2324
+/// and the usual two standard deviations.
+const DEFAULT_SCATTER: WireFatigueScatter = WireFatigueScatter { log_life_sd: 0.36, survival_percent: 97.7, tests: None };
+/// Rows of a measured S–N curve shown at once; the list scrolls past them.
+const SN_ROWS_SHOWN: usize = 8;
+
+/// The typed `points` in order of life, if the engine accepts them as the measured curve of `cfg`.
+fn usable_sn_curve(cfg: &WireFatigueConfig, points: &[WireSnPoint]) -> Option<Vec<WireSnPoint>> {
+    let mut sn_curve = points.to_vec();
+    sn_curve.sort_by(|a, b| a.cycles.total_cmp(&b.cycles));
+    let with_curve = WireFatigueConfig { sn_curve, ..cfg.clone() };
+    fx_engine_fea::fatigue_problem(&with_curve).is_none().then_some(with_curve.sn_curve)
+}
+
+/// The measured S–N curve: one row of cycles and amplitude (MPa) per point, or a note that the
+/// curve is assumed. Points that do not form a curve yet wait in `sn_drafts` with a warning, so a
+/// new row starts empty instead of with an invented value.
+fn show_sn_curve(drafts: &mut DragDrafts, sn_drafts: &mut SnDrafts, study_id: &str, next: &mut WireFatigueConfig, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let small = |text: &str| RichText::new(text).size(t.font_small).color(t.text_dim);
+    let mut points = sn_drafts.get(study_id).cloned().unwrap_or_else(|| next.sn_curve.clone());
+    ui.horizontal_wrapped(|ui| {
+        let title = if points.is_empty() {
+            tr!("ui.fx_fea.sn_curve_assumed").to_owned()
+        } else {
+            tr!("ui.fx_fea.sn_curve", count = &points.len().to_string())
+        };
+        ui.label(small(&title)).backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
+        if points.len() < fx_engine_fea::MAX_SN_POINTS && ui.small_button(tr!("ui.fx_fea.sn_curve_add")).clicked() {
+            points.push(WireSnPoint { cycles: 0.0, amplitude_pa: 0.0 });
+        }
+        if !points.is_empty() && ui.small_button(tr!("ui.fx_fea.sn_curve_remove")).clicked() {
+            points.clear();
+        }
+    });
+    if !points.is_empty() {
+        let mut removed = None;
+        let row_height = ui.spacing().interact_size.y;
+        let list = egui::ScrollArea::vertical()
+            .id_salt(("fx_fea_sn_curve", study_id))
+            .max_height((row_height + ui.spacing().item_spacing.y) * SN_ROWS_SHOWN as f32)
+            .auto_shrink([false, true]);
+        list.show_rows(ui, row_height, points.len(), |ui, rows| {
+            for i in rows {
+                let Some(point) = points.get_mut(i) else { continue };
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        let control = format!("fatigue:sn_cycles:{i}");
+                        if let Some(n) = deferred_number_edit(drafts, study_id, &control, point.cycles, ui, |ui, v| {
+                            let speed = (v.abs() * 0.01).max(1.0);
+                            let field = egui::DragValue::new(v).speed(speed).range(0.0..=1e12).update_while_editing(false);
+                            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(format!(" {}", tr!("ui.fx_fea.sn_curve_cycles")));
+                            unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+                        }) {
+                            point.cycles = n;
+                        }
+                        let control = format!("fatigue:sn_mpa:{i}");
+                        if let Some(mpa) = deferred_number_edit(drafts, study_id, &control, point.amplitude_pa * 1e-6, ui, |ui, v| {
+                            let field = egui::DragValue::new(v).speed(1.0).range(0.0..=1e5).max_decimals(3).update_while_editing(false);
+                            unit_drag_value(ui, field.suffix(" MPa"), Some(FeaUnit::PressureMPa), None)
+                        }) {
+                            point.amplitude_pa = mpa * 1e6;
+                        }
+                        if ui.small_button("×").backing_on_hover_text(tr!("ui.fx_fea.sn_curve_point_remove")).clicked() {
+                            removed = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(i) = removed {
+            points.remove(i);
+        }
+    }
+    if points.is_empty() {
+        next.sn_curve.clear();
+        sn_drafts.remove(study_id);
+    } else if let Some(curve) = usable_sn_curve(next, &points) {
+        next.sn_curve = curve;
+        sn_drafts.remove(study_id);
+    } else {
+        sn_drafts.insert(study_id.to_owned(), points);
+        let text = RichText::new(tr!("ui.fx_fea.sn_curve_pending")).size(t.font_small).color(t.warning);
+        ui.add(egui::Label::new(text).wrap());
+    }
+}
+
+/// A cycle count to six digits, short enough for a field: `1300`, `5.8868e6`.
+fn fmt_cycles_exact(cycles: f64) -> String {
+    if cycles.abs() < 1e5 {
+        return format!("{}", (cycles * 10.0).round() / 10.0);
+    }
+    let rounded = format!("{cycles:.5e}");
+    rounded.parse::<f64>().map_or(rounded, |v| format!("{v:e}"))
+}
+
+/// The design curve (scatter of the tests, share of surviving parts, number of tests) and the
+/// material group of the estimate for small notches; both are off unless set.
+fn show_fatigue_options(drafts: &mut DragDrafts, study_id: &str, next: &mut WireFatigueConfig, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let small = |text: &str| RichText::new(text).size(t.font_small).color(t.text_dim);
+    ui.horizontal_wrapped(|ui| {
+        let mut on = next.scatter.is_some();
+        // A flat assumed curve has no design curve below it: the engine refuses the setting.
+        let with_scatter = WireFatigueConfig { scatter: Some(DEFAULT_SCATTER), ..next.clone() };
+        let allowed = on || fx_engine_fea::fatigue_problem(&with_scatter).is_none();
+        let toggle = ui.add_enabled(allowed, egui::Checkbox::new(&mut on, small(tr!("ui.fx_fea.scatter"))));
+        if toggle.backing_on_hover_text(tr!("ui.fx_fea.scatter_tip")).changed() {
+            next.scatter = on.then_some(DEFAULT_SCATTER);
+        }
+        let Some(scatter) = next.scatter.as_mut() else { return };
+        ui.label(small(tr!("ui.fx_fea.scatter_sd"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_sd_tip"));
+        if let Some(sd) = deferred_number_edit(drafts, study_id, "fatigue:scatter_sd", scatter.log_life_sd, ui, |ui, v| {
+            let field = egui::DragValue::new(v).speed(0.005).range(0.01..=fx_engine_fea::MAX_LOG_LIFE_SD).max_decimals(3);
+            unit_drag_value(ui, field.update_while_editing(false), Some(FeaUnit::Scalar), None)
+        }) {
+            scatter.log_life_sd = sd;
+        }
+        ui.label(small(tr!("ui.fx_fea.scatter_survival"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_survival_tip"));
+        let (lo, hi) = fx_engine_fea::SURVIVAL_PERCENT_RANGE;
+        if let Some(percent) = deferred_number_edit(drafts, study_id, "fatigue:survival", scatter.survival_percent, ui, |ui, v| {
+            let field = egui::DragValue::new(v).speed(0.1).range(lo..=hi).max_decimals(2).suffix(" %");
+            unit_drag_value(ui, field.update_while_editing(false), Some(FeaUnit::Percent), None)
+        }) {
+            scatter.survival_percent = percent;
+        }
+        ui.label(small(tr!("ui.fx_fea.scatter_tests"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_tests_tip"));
+        let saved_tests = f64::from(scatter.tests.unwrap_or_default());
+        if let Some(n) = deferred_number_edit(drafts, study_id, "fatigue:scatter_tests", saved_tests, ui, |ui, v| {
+            let field = egui::DragValue::new(v).speed(0.2).range(0.0..=1e5).max_decimals(0).update_while_editing(false);
+            let field = field.custom_formatter(|x, _| if x < 0.5 { "—".to_owned() } else { format!("{x:.0}") });
+            unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+        }) {
+            // Fewer tests than the engine takes are refused, not rounded up to more than were run.
+            scatter.tests = Some(n.round() as u32).filter(|n| *n > 0);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(small(tr!("ui.fx_fea.notch"))).backing_on_hover_text(tr!("ui.fx_fea.notch_tip"));
+        for (label, material) in [
+            (tr!("ui.fx_fea.notch_off"), None),
+            (tr!("ui.fx_fea.notch_steel"), Some(WireNotchMaterial::Steel)),
+            (tr!("ui.fx_fea.notch_aluminium_t"), Some(WireNotchMaterial::AluminiumHeatTreated)),
+            (tr!("ui.fx_fea.notch_aluminium_h"), Some(WireNotchMaterial::AluminiumStrainHardened)),
+        ] {
+            if ui.selectable_label(next.notch_material == material, RichText::new(label).size(t.font_small)).clicked() {
+                next.notch_material = material;
+            }
+        }
+    });
+}
+
 /// The fatigue (S–N) evaluation, folded: an enable toggle, the load ratio, the mean stress
-/// correction, the ultimate strength and endurance limit (MPa) and the design life (cycles).
-fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+/// correction, the ultimate strength and endurance limit (MPa), the measured curve, the design
+/// curve, the notch material and the design life (cycles).
+fn show_fatigue_section(drafts: &mut DragDrafts, sn_drafts: &mut SnDrafts, study: &FeaStudy, ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     egui::CollapsingHeader::new(RichText::new("Fatigue (S–N)").strong().size(t.font_small).color(t.text_dim))
         .id_salt(("fx_fea_fatigue", &study.id))
@@ -2771,8 +2931,16 @@ fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui
                 };
                 actions.push(("sim.study.update".to_owned(), params));
             }
-            let Some(current) = &study.fatigue else { return };
+            let Some(current) = &study.fatigue else {
+                sn_drafts.remove(&study.id);
+                return;
+            };
             let mut next = current.clone();
+            // A measured curve must stay between S_e and S_ut.
+            let (curve_low, curve_high) = match (current.sn_curve.last(), current.sn_curve.first()) {
+                (Some(last), Some(first)) => (last.amplitude_pa, first.amplitude_pa),
+                _ => (f64::INFINITY, 0.0),
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Load ratio:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("R = minimum / maximum load over one cycle: -1 fully reversed, 0 on and off");
@@ -2807,9 +2975,9 @@ fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui
                 let labels = MEAN_STRESS_CHOICES.map(|(label, _)| label);
                 let mut idx = MEAN_STRESS_CHOICES.iter().position(|(_, m)| *m == next.mean_stress).unwrap_or(0);
                 let segments = solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() };
-                if solidcraft_ui_kit::segmented(ui, &mut idx, &labels, segments)
-                    && let Some((_, m)) = MEAN_STRESS_CHOICES.get(idx)
-                {
+                // Its own id: segments are told apart by their place only, as those of the load ratio are.
+                let changed = ui.push_id("mean_stress", |ui| solidcraft_ui_kit::segmented(ui, &mut idx, &labels, segments)).inner;
+                if changed && let Some((_, m)) = MEAN_STRESS_CHOICES.get(idx) {
                     next.mean_stress = *m;
                 }
             });
@@ -2817,43 +2985,25 @@ fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui
                 ui.label(RichText::new("S_ut:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Ultimate tensile strength");
                 let saved_ult = next.ultimate_pa * 1e-6;
                 if let Some(ult) = deferred_number_edit(drafts, &study.id, "fatigue:sut_mpa", saved_ult, ui, |ui, v| {
-                    let field = egui::DragValue::new(v).speed(1.0).range(1.0..=1e5).max_decimals(1).suffix(" MPa");
+                    let field = egui::DragValue::new(v).speed(1.0).range((curve_high * 1e-6).max(1.0)..=1e5).max_decimals(1).suffix(" MPa");
                     unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
                 }) {
-                    next.ultimate_pa = ult * 1e6;
+                    next.ultimate_pa = (ult * 1e6).max(curve_high);
                     next.endurance_pa = next.endurance_pa.min(next.ultimate_pa);
                 }
                 ui.label(RichText::new("S_e:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("Endurance limit: the alternating stress the part survives forever");
                 let saved_se = next.endurance_pa * 1e-6;
-                let max_se = next.ultimate_pa * 1e-6;
+                let max_se = next.ultimate_pa.min(curve_low) * 1e-6;
                 if let Some(se) = deferred_number_edit(drafts, &study.id, "fatigue:se_mpa", saved_se, ui, |ui, v| {
                     let field = egui::DragValue::new(v).speed(1.0).range(0.1..=max_se).max_decimals(1).suffix(" MPa");
                     unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
                 }) {
-                    next.endurance_pa = se * 1e6;
+                    next.endurance_pa = (se * 1e6).min(curve_low);
                 }
             });
-            if let (Some(first), Some(last)) = (next.sn_curve.first(), next.sn_curve.last()) {
-                let text = tr!(
-                    "ui.fx_fea.sn_curve",
-                    count = &next.sn_curve.len().to_string(),
-                    low = &fmt_num(last.amplitude_pa * 1e-6),
-                    high = &fmt_num(first.amplitude_pa * 1e-6)
-                );
-                let clear = ui
-                    .horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(text).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
-                        ui.small_button(tr!("ui.fx_fea.sn_curve_remove")).clicked()
-                    })
-                    .inner;
-                if clear {
-                    next.sn_curve.clear();
-                }
-            } else {
-                ui.label(RichText::new(tr!("ui.fx_fea.sn_curve_assumed")).size(t.font_small).color(t.text_dim))
-                    .backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
-            }
+            show_sn_curve(drafts, sn_drafts, &study.id, &mut next, ui);
+            show_fatigue_options(drafts, &study.id, &mut next, ui);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Design N:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Load cycles the part must survive");
                 if let Some(n) = deferred_number_edit(drafts, &study.id, "fatigue:design_cycles", next.design_cycles, ui, |ui, v| {
@@ -2873,20 +3023,25 @@ fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui
 /// The fatigue results' text lines and whether each is a warning: the shortest life, the
 /// largest damage (past 1: fails before the design life), the design-life fatigue safety factor
 /// (evaluated at `design_cycles`), and — when present — the separate infinite-life endurance
-/// safety factor.
+/// safety factor. With a design curve the shortest life says so and the median one follows it; the
+/// estimate for small notches comes last.
 #[must_use]
 pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
+    const CAP: f64 = fx_engine_fea::report_html::INFINITE_LIFE_CYCLES;
     // Only the worker's flag says a life is infinite: `min_life_cycles` is capped at 10⁹ for
     // display, so a finite life at the cap is "at least" that many cycles.
-    let life = if f.infinite_life {
-        "Infinite (≥10⁹)".to_owned()
-    } else if !f.min_life_cycles.is_finite() {
-        "Unknown".to_owned()
-    } else if f.min_life_cycles >= fx_engine_fea::report_html::INFINITE_LIFE_CYCLES {
-        format!("≥{:.2e} cycles", fx_engine_fea::report_html::INFINITE_LIFE_CYCLES)
-    } else {
-        format!("{:.2e} cycles", f.min_life_cycles)
+    let cycles = |n: f64, infinite: bool| {
+        if infinite {
+            "Infinite (≥10⁹)".to_owned()
+        } else if !n.is_finite() {
+            "Unknown".to_owned()
+        } else if n >= CAP {
+            format!("≥{CAP:.2e} cycles")
+        } else {
+            format!("{n:.2e} cycles")
+        }
     };
+    let life = cycles(f.min_life_cycles, f.infinite_life);
     let damage_warn = !f.max_damage.is_finite() || f.max_damage > 1.0;
     let sf_warn = !f.min_fatigue_sf.is_finite() || f.min_fatigue_sf < 1.0;
     let design_label = if f.design_cycles.is_finite() && f.design_cycles > 0.0 {
@@ -2894,16 +3049,19 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     } else {
         format!("Min Design-Life SF: {}", fmt_value(f.min_fatigue_sf as f32))
     };
-    let mut lines = vec![
-        (format!("Min Life: {life}"), damage_warn),
-        (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn),
-        (design_label, sf_warn),
-    ];
+    let shortest = if f.median_life_cycles.is_some() { tr!("ui.fx_fea.fatigue_design_life", life = &life) } else { format!("Min Life: {life}") };
+    let mut lines = vec![(shortest, damage_warn), (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn), (design_label, sf_warn)];
     if let Some(end_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
         lines.push((format!("Endurance Limit SF (∞ life): {}", fmt_value(end_sf as f32)), false));
     }
     if let Some(g) = f.governing.as_ref().filter(|g| !f.infinite_life && g.life_at_110_percent_cycles.is_finite()) {
         lines.push((tr!("ui.fx_fea.fatigue_110", cycles = &format!("{:.2e}", g.life_at_110_percent_cycles)), false));
+    }
+    if let Some(n) = f.median_life_cycles {
+        lines.insert(1, (tr!("ui.fx_fea.fatigue_median_life", life = &cycles(n, n == CAP)), false));
+    }
+    if let Some(n) = f.notch_estimate.as_ref().map(|e| e.life_cycles) {
+        lines.push((tr!("ui.fx_fea.fatigue_notch_life", life = &cycles(n, n == CAP)), false));
     }
     lines
 }
@@ -10417,7 +10575,7 @@ mod tests {
         let mut drafts = DragDrafts::new();
         let (actions, texts) = body_frame(|ui, actions| {
             show_shell_section(&mut drafts, &study, &picks, ui, actions);
-            show_fatigue_section(&mut drafts, &study, ui, actions);
+            show_fatigue_section(&mut drafts, &mut SnDrafts::new(), &study, ui, actions);
         });
         assert!(actions.is_empty(), "{actions:?}");
         for needle in [
@@ -10432,6 +10590,10 @@ mod tests {
             "Gerber",
             "SWT",
             "ui.fx_fea.sn_curve_assumed",
+            "ui.fx_fea.sn_curve_add",
+            "ui.fx_fea.scatter",
+            "ui.fx_fea.notch",
+            "ui.fx_fea.notch_steel",
             "S_ut:",
             "S_e:",
             "Design N:",
@@ -10474,6 +10636,119 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_curve_and_its_scatter_are_entered_in_the_panel() {
+        let mut s = bar_session();
+        let bc = vec![named_bc(0, "F1:-x")];
+        let fatigue = json!({"ultimate_pa": 500e6, "endurance_pa": 100e6});
+        s.execute("sim.study.create", &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc, "fatigue": fatigue})).unwrap();
+        let ctx = egui::Context::default();
+        let (mut drafts, mut sn) = (DragDrafts::new(), SnDrafts::new());
+        // One frame of the section; the actions run at once, like the panel's.
+        let mut frame = |s: &mut Session, sn: &mut SnDrafts, events: Vec<egui::Event>| {
+            let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1400.0, 900.0));
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.set_width(PANEL_WIDTH - 40.0);
+                show_fatigue_section(&mut drafts, sn, &study, ui, &mut actions);
+            });
+            out.textures_delta.clear();
+            for (cmd, params) in &actions {
+                s.execute(cmd, params).unwrap();
+            }
+            let texts = painted_texts(&out);
+            let clash = texts.iter().find(|(t, _)| t.contains("use of widget ID"));
+            assert!(clash.is_none(), "{clash:?}");
+            (actions.len(), texts)
+        };
+        // Clicks the `nth` text that reads `label` and types `text` into the field it opens.
+        let mut enter = |s: &mut Session, sn: &mut SnDrafts, label: &str, nth: usize, text: &str| {
+            let (_, texts) = frame(s, sn, Vec::new());
+            let at = texts.iter().filter(|(t, _)| t.trim() == label).nth(nth).unwrap_or_else(|| panic!("no `{label}`: {texts:?}")).1.center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let mut sent = 0;
+            for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], Vec::new()] {
+                sent += frame(s, sn, events).0;
+            }
+            if !text.is_empty() {
+                let key = |pressed| egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                };
+                for events in [vec![egui::Event::Text(text.to_owned())], vec![key(true)], vec![key(false)], Vec::new()] {
+                    sent += frame(s, sn, events).0;
+                }
+            }
+            (sent, frame(s, sn, Vec::new()).1.into_iter().map(|(t, _)| t).collect::<Vec<_>>())
+        };
+        let saved = |s: &Session| fx_engine_fea::load_studies(&s.doc).studies.remove(0).fatigue.unwrap();
+        let pending = |texts: &[String]| texts.iter().any(|t| t == "ui.fx_fea.sn_curve_pending");
+
+        // New rows start empty and nothing reaches the study until two of them form a curve. The
+        // rows may be typed in any order.
+        for _ in 0..2 {
+            let (sent, texts) = enter(&mut s, &mut sn, "ui.fx_fea.sn_curve_add", 0, "");
+            assert!(sent == 0 && pending(&texts), "{texts:?}");
+        }
+        for text in ["2e6", "150", "1e4"] {
+            // A field reads `0` only while it is empty, so the next empty one is always the first.
+            let (sent, texts) = enter(&mut s, &mut sn, "0", 0, text);
+            assert!(sent == 0 && pending(&texts), "{text}: {texts:?}");
+        }
+        assert!(saved(&s).sn_curve.is_empty(), "an unfinished curve stays out of the study");
+        let typed = sn["fat"].clone();
+        assert_eq!(typed.iter().map(|p| (p.cycles, p.amplitude_pa)).collect::<Vec<_>>(), [(2e6, 150e6), (1e4, 0.0)]);
+        sn.get_mut("fat").unwrap()[1].amplitude_pa = 400e6;
+        let (_, texts) = enter(&mut s, &mut sn, "ui.fx_fea.notch_steel", 0, "");
+        assert!(!pending(&texts) && sn.is_empty(), "{texts:?}");
+        let cfg = saved(&s);
+        assert_eq!(cfg.sn_curve.iter().map(|p| (p.cycles, p.amplitude_pa)).collect::<Vec<_>>(), [(1e4, 400e6), (2e6, 150e6)], "sorted by life");
+        assert_eq!(cfg.notch_material, Some(WireNotchMaterial::Steel));
+
+        // A point above its neighbour waits with a warning, and the study keeps its curve.
+        let (sent, texts) = enter(&mut s, &mut sn, "150", 0, "450");
+        assert!(sent == 0 && pending(&texts), "{texts:?}");
+        assert_eq!(saved(&s).sn_curve, cfg.sn_curve);
+        // Taking a row away leaves one point, which is no curve either; removing the curve is explicit.
+        let (sent, texts) = enter(&mut s, &mut sn, "×", 0, "");
+        assert!(sent == 0 && pending(&texts), "{texts:?}");
+        assert_eq!((sn["fat"].len(), saved(&s).sn_curve.len()), (1, 2));
+        let (sent, texts) = enter(&mut s, &mut sn, "ui.fx_fea.sn_curve_remove", 0, "");
+        assert!(sent == 1 && texts.iter().any(|t| t == "ui.fx_fea.sn_curve_assumed"), "{texts:?}");
+        assert!(saved(&s).sn_curve.is_empty() && sn.is_empty());
+
+        // The design curve is off until asked for; fewer tests than the engine takes are refused.
+        assert_eq!(saved(&s).scatter, None);
+        enter(&mut s, &mut sn, "ui.fx_fea.scatter", 0, "");
+        assert_eq!(saved(&s).scatter, Some(DEFAULT_SCATTER));
+        enter(&mut s, &mut sn, "0.360", 0, "0.2");
+        enter(&mut s, &mut sn, "—", 0, "3");
+        assert_eq!(saved(&s).scatter, Some(WireFatigueScatter { log_life_sd: 0.2, ..DEFAULT_SCATTER }));
+        enter(&mut s, &mut sn, "—", 0, "12");
+        assert_eq!(saved(&s).scatter.unwrap().tests, Some(12));
+        enter(&mut s, &mut sn, "ui.fx_fea.scatter", 0, "");
+        assert_eq!(saved(&s).scatter, None);
+        // The load ratio and the mean-stress correction do not answer to each other's clicks.
+        for (label, ratio, model) in [
+            ("R = 0", 0.0, WireMeanStressCorrection::Goodman),
+            ("SWT", 0.0, WireMeanStressCorrection::SmithWatsonTopper),
+            ("R = -1", -1.0, WireMeanStressCorrection::SmithWatsonTopper),
+        ] {
+            enter(&mut s, &mut sn, label, 0, "");
+            assert_eq!((saved(&s).load_ratio, saved(&s).mean_stress), (ratio, model), "{label}");
+        }
+        assert_eq!([1300.0, 5_886_800.0, 1e4, 1e6, 0.0].map(fmt_cycles_exact), ["1300", "5.8868e6", "10000", "1e6", "0"]);
+    }
+
+    #[test]
     fn fatigue_results_card_shows_life_damage_and_safety_factor() {
         let mut f = WireFatigueSummary {
             load_ratio: -1.0,
@@ -10486,6 +10761,8 @@ mod tests {
             endurance_safety_factor: Some(0.65),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         };
         let lines = fatigue_result_lines(&f);
         assert_eq!(
@@ -10509,6 +10786,21 @@ mod tests {
             yield_relaxed_life_cycles: None,
         });
         assert_eq!(fatigue_result_lines(&sensitive)[4], ("ui.fx_fea.fatigue_110".to_owned(), false));
+        // With a design curve the median life follows the shortest one; the notch estimate is last
+        // and never a verdict.
+        sensitive.median_life_cycles = Some(9e5);
+        sensitive.notch_estimate = Some(fx_fea_types::WireFatigueNotchEstimate {
+            life_cycles: 1e9,
+            safety_factor: 1.1,
+            position_m: [0.0; 3],
+            stress_factor: 0.9,
+            notch_radius_m: Some(1e-3),
+        });
+        let design = fatigue_result_lines(&sensitive);
+        assert_eq!(design[0], ("ui.fx_fea.fatigue_design_life".to_owned(), true));
+        assert_eq!(design[1], ("ui.fx_fea.fatigue_median_life".to_owned(), false));
+        assert_eq!(design[6], ("ui.fx_fea.fatigue_notch_life".to_owned(), false));
+        assert_eq!(design.len(), 7);
         let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, Color32::WHITE));
         assert!(actions.is_empty());
         for needle in [

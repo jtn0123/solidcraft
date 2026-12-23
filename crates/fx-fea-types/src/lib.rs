@@ -37,6 +37,12 @@ pub const CAP_FATIGUE_SIGNED_STRESS: &str = "fatigue_signed_stress";
 /// Capability: fatigue accepts a measured S–N curve ([`WireFatigueConfig::sn_curve`]) and the
 /// Smith–Watson–Topper correction.
 pub const CAP_FATIGUE_MEASURED_CURVE: &str = "fatigue_measured_curve";
+/// Capability: fatigue estimates the life with Neuber's allowance for small notches
+/// ([`WireFatigueConfig::notch_material`]) beside the reported one.
+pub const CAP_FATIGUE_NOTCH_SUPPORT: &str = "fatigue_notch_support";
+/// Capability: fatigue reads lives from a design curve below the median one
+/// ([`WireFatigueConfig::scatter`]).
+pub const CAP_FATIGUE_SCATTER: &str = "fatigue_scatter";
 /// Capability: offset shell end loads preserve the physical line of action via balancing moments.
 pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
 /// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
@@ -50,7 +56,9 @@ pub const WORKER_CAPABILITIES: &[&str] = &[
     CAP_DROP_VELOCITY_MODE,
     CAP_FATIGUE_DESIGN_LIFE_SF,
     CAP_FATIGUE_MEASURED_CURVE,
+    CAP_FATIGUE_NOTCH_SUPPORT,
     CAP_FATIGUE_PER_BODY,
+    CAP_FATIGUE_SCATTER,
     CAP_FATIGUE_SIGNED_STRESS,
     CAP_SHELL_OFFSET_END_LOAD,
     CAP_THERMAL_BOUNDARY_HEAT,
@@ -1506,6 +1514,31 @@ pub struct WireSnPoint {
     pub amplitude_pa: f64,
 }
 
+/// Scatter of the tests behind an S–N curve and the share of parts that must outlive the result.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueScatter {
+    /// Standard deviation of `log10` of the life about the curve.
+    pub log_life_sd: f64,
+    /// Share of parts that must reach the design life, in percent (50 to 99.99).
+    pub survival_percent: f64,
+    /// Number of failures behind the curve and its standard deviation. When given, the design curve
+    /// also allows for so few tests, with 95% confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<u32>,
+}
+
+/// Material group whose published Neuber lengths a notch allowance uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireNotchMaterial {
+    /// Carbon and low-alloy steel.
+    Steel,
+    /// Wrought aluminium alloy, heat treated (T tempers).
+    AluminiumHeatTreated,
+    /// Wrought aluminium alloy, annealed or strain hardened (O and H tempers).
+    AluminiumStrainHardened,
+}
+
 /// Default load ratio `R = σmin / σmax` of a fatigue evaluation: fully reversed.
 #[must_use]
 pub fn default_load_ratio() -> f64 {
@@ -1550,6 +1583,13 @@ pub struct WireFatigueConfig {
     /// below `endurance_pa` still live for ever, and `endurance_cycles` is not used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sn_curve: Vec<WireSnPoint>,
+    /// Lowers the curve, a median one, to a design curve that a chosen share of parts outlives.
+    /// Every result then comes from the design curve, with the median life beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter: Option<WireFatigueScatter>,
+    /// Also estimate the life with Neuber's allowance for small notches in this material group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notch_material: Option<WireNotchMaterial>,
 }
 
 /// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
@@ -1599,6 +1639,24 @@ pub struct WireFatigueGoverning {
     pub yield_relaxed_life_cycles: Option<f64>,
 }
 
+/// The shortest life when small notches count for less than their elastic peak stress (Neuber's
+/// length with the constants of NASA TM X-54535). An estimate beside [`WireFatigueSummary::min_life_cycles`],
+/// never used for the verdict.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueNotchEstimate {
+    /// Shortest life over the surface (`1e9` = infinite).
+    pub life_cycles: f64,
+    /// Design-life safety factor at that point.
+    pub safety_factor: f64,
+    /// Where it is, in metres.
+    pub position_m: [f64; 3],
+    /// Stress used over elastic stress at the most damaged point of the plain evaluation.
+    pub stress_factor: f64,
+    /// Notch radius read from the stress gradient there; absent without a notch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notch_radius_m: Option<f64>,
+}
+
 /// Fatigue (S–N) results of a solve with [`WireJob::fatigue`] (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireFatigueSummary {
@@ -1629,6 +1687,14 @@ pub struct WireFatigueSummary {
     /// The most damaged point; absent from workers without [`CAP_FATIGUE_SIGNED_STRESS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governing: Option<WireFatigueGoverning>,
+    /// Shortest life on the median curve, when [`WireFatigueConfig::scatter`] made
+    /// `min_life_cycles` a design life (`1e9` = infinite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_life_cycles: Option<f64>,
+    /// Life with the allowance for small notches, when [`WireFatigueConfig::notch_material`] asked
+    /// for it and the solved stress allows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notch_estimate: Option<WireFatigueNotchEstimate>,
 }
 
 /// Thin-wall shell idealization of a body (Phase 5C): the listed faces (one skin or the
@@ -5474,6 +5540,8 @@ mod phase5c_tests {
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         }
     }
 
@@ -5509,10 +5577,13 @@ mod phase5c_tests {
         gerber.load_ratio = 0.1;
         let back: WireFatigueConfig = serde_json::from_str(&serde_json::to_string(&gerber).unwrap()).unwrap();
         assert_eq!(back, gerber);
-        // A study saved before measured curves existed reads and writes as it did.
-        assert!(!serde_json::to_string(&back).unwrap().contains("sn_curve"));
+        // A study saved before measured curves, scatter and notch materials existed reads and writes as it did.
+        let text = serde_json::to_string(&back).unwrap();
+        assert!(!["sn_curve", "scatter", "notch_material"].iter().any(|key| text.contains(key)), "{text}");
         let curve = vec![WireSnPoint { cycles: 1e4, amplitude_pa: 300e6 }, WireSnPoint { cycles: 1e6, amplitude_pa: 210e6 }];
-        let measured = WireFatigueConfig { sn_curve: curve, ..fatigue() };
+        let scatter = Some(WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: None });
+        let measured = WireFatigueConfig { sn_curve: curve, scatter, notch_material: Some(WireNotchMaterial::AluminiumHeatTreated), ..fatigue() };
+        assert!(serde_json::to_string(&measured).unwrap().ends_with(r#""notch_material":"aluminium_heat_treated"}"#));
         assert_eq!(serde_json::from_str::<WireFatigueConfig>(&serde_json::to_string(&measured).unwrap()).unwrap(), measured);
         assert!(serde_json::from_str::<WireMeanStressCorrection>("\"walker\"").is_err());
         assert!(serde_json::from_str::<WireFatigueConfig>(r#"{"ultimate_pa": 4e8}"#).is_err(), "Se is required");
@@ -5536,6 +5607,14 @@ mod phase5c_tests {
                 life_at_110_percent_cycles: 41_000.0,
                 unaveraged_life_cycles: Some(70_000.0),
                 yield_relaxed_life_cycles: None,
+            }),
+            median_life_cycles: Some(9e5),
+            notch_estimate: Some(WireFatigueNotchEstimate {
+                life_cycles: 4e5,
+                safety_factor: 0.9,
+                position_m: [0.01, 0.0, 0.002],
+                stress_factor: 0.93,
+                notch_radius_m: Some(1e-3),
             }),
         };
         let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();

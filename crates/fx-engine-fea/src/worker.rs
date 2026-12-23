@@ -9,10 +9,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use fx_fea_types::{
-    CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_PER_BODY,
-    CAP_FATIGUE_SIGNED_STRESS, CAP_SHELL_OFFSET_END_LOAD, CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys,
-    WireAnalysisType, WireBody, WireDropVelocityMode, WireError, WireErrorCode, WireJob, WireMeanStressCorrection, WireProgress, WireResultSummary,
-    WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion, WireVolumeField, WireWorkerInfo,
+    CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_NOTCH_SUPPORT,
+    CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS, CAP_SHELL_OFFSET_END_LOAD, CAP_THERMAL_BOUNDARY_HEAT,
+    CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireDropVelocityMode, WireError, WireErrorCode, WireJob,
+    WireMeanStressCorrection, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion, WireVolumeField,
+    WireWorkerInfo,
 };
 
 /// What to do about a worker in another protocol version or missing a required solver capability.
@@ -1621,8 +1622,14 @@ pub fn required_capabilities(job: &WireJob) -> Vec<&'static str> {
         if !fatigue.sn_curve.is_empty() || fatigue.mean_stress == WireMeanStressCorrection::SmithWatsonTopper {
             caps.push(CAP_FATIGUE_MEASURED_CURVE);
         }
+        if fatigue.notch_material.is_some() {
+            caps.push(CAP_FATIGUE_NOTCH_SUPPORT);
+        }
         if job.bodies.len() > 1 {
             caps.push(CAP_FATIGUE_PER_BODY);
+        }
+        if fatigue.scatter.is_some() {
+            caps.push(CAP_FATIGUE_SCATTER);
         }
         // Older workers read a compressed point as a pulled one, and give it no mean stress when
         // the other end of the cycle pulls it.
@@ -4318,6 +4325,8 @@ exit 1",
                 },
             ],
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
         summary.thermal = Some(fx_fea_types::WireThermalSummary {
             min_temperature_c: 20.0,
@@ -4515,11 +4524,22 @@ exit 1",
             design_cycles: 1e5,
             mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         });
         assert_eq!(required_capabilities(&fat), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_SIGNED_STRESS]);
         let mut topper = fat.clone();
         topper.fatigue.as_mut().unwrap().mean_stress = WireMeanStressCorrection::SmithWatsonTopper;
         assert_eq!(required_capabilities(&topper), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_SIGNED_STRESS]);
+        let mut extras = fat.clone();
+        if let Some(f) = extras.fatigue.as_mut() {
+            f.scatter = Some(fx_fea_types::WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: None });
+            f.notch_material = Some(fx_fea_types::WireNotchMaterial::Steel);
+        }
+        assert_eq!(
+            required_capabilities(&extras),
+            [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_NOTCH_SUPPORT, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS]
+        );
         fat.bodies = vec![
             WireBody { id: "A".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },
             WireBody { id: "B".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },

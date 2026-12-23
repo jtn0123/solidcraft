@@ -30,8 +30,8 @@ use fx_fea_exchange::{ExchangeAdaptError, adapt_snapshot_body};
 use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
     PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact,
-    WireDropVelocityMode, WireError, WireErrorCode, WireFaceRef, WireFatigueConfig, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings,
-    WireShellSection, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    WireDropVelocityMode, WireError, WireErrorCode, WireFaceRef, WireFatigueConfig, WireFatigueScatter, WireJob, WireLimits, WireLoad, WireMaterial,
+    WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -134,6 +134,14 @@ pub const FATIGUE_LOAD_RATIO_RANGE: (f64, f64) = (-2.0, 0.99);
 pub const MIN_ENDURANCE_CYCLES: f64 = 1e3;
 /// Most points a measured S–N curve can hold.
 pub const MAX_SN_POINTS: usize = 1000;
+/// Largest standard deviation of log10(life) a design curve takes (100 times the life).
+pub const MAX_LOG_LIFE_SD: f64 = 2.0;
+/// Smallest and largest share of parts, in percent, that must reach the design life.
+pub const SURVIVAL_PERCENT_RANGE: (f64, f64) = (50.0, 99.99);
+/// Fewest failed specimens a scatter is taken from.
+pub const MIN_SCATTER_TESTS: u32 = 5;
+/// The worker's assumed curve starts at this share of `ultimate_pa` (at 10³ cycles).
+const ASSUMED_CURVE_START: f64 = 0.9;
 /// Message a fatigue evaluation on a study without a static stress result returns.
 pub const FATIGUE_NEEDS_STRESS: &str = "fatigue (S–N) needs a stress result: use a Static, Thermal Stress or Nonlinear Static study";
 /// Largest thin-wall shell thickness (m).
@@ -297,7 +305,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests?}: design curve below the median one), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
@@ -1358,8 +1366,8 @@ pub fn supports_fatigue(analysis: &WireAnalysisType) -> bool {
 }
 
 /// What is wrong with a fatigue (S–N) evaluation, if anything: `R` in `[-2, 0.99]`,
-/// `0 < Se <= Sut`, the S–N knee past 10³ cycles and a positive design life, all finite, and a
-/// measured curve that falls from point to point between `Sut` and `Se`.
+/// `0 < Se <= Sut`, the S–N knee past 10³ cycles and a positive design life, all finite, a
+/// measured curve that falls from point to point between `Sut` and `Se`, and a scatter in range.
 #[must_use]
 pub fn fatigue_problem(fatigue: &WireFatigueConfig) -> Option<String> {
     let (lo, hi) = FATIGUE_LOAD_RATIO_RANGE;
@@ -1382,7 +1390,16 @@ pub fn fatigue_problem(fatigue: &WireFatigueConfig) -> Option<String> {
         return Some("`fatigue.design_cycles` must be finite and positive".into());
     }
     let curve = &fatigue.sn_curve;
-    let (Some(first), Some(last)) = (curve.first(), curve.last()) else { return None };
+    if let Some(scatter) = &fatigue.scatter
+        && let Some(problem) = scatter_problem(scatter)
+    {
+        return Some(problem);
+    }
+    let (Some(first), Some(last)) = (curve.first(), curve.last()) else {
+        // Without a falling curve no stress reduction stands for a shorter life.
+        return (fatigue.scatter.is_some() && fatigue.endurance_pa >= ASSUMED_CURVE_START * fatigue.ultimate_pa)
+            .then(|| "`fatigue.scatter` needs a measured curve, or an `endurance_pa` below 0.9 of `ultimate_pa`".into());
+    };
     if !(2..=MAX_SN_POINTS).contains(&curve.len()) {
         return Some(format!("`fatigue.sn_curve` needs 2 to {MAX_SN_POINTS} points"));
     }
@@ -1394,6 +1411,21 @@ pub fn fatigue_problem(fatigue: &WireFatigueConfig) -> Option<String> {
     }
     if first.amplitude_pa > fatigue.ultimate_pa || last.amplitude_pa < fatigue.endurance_pa {
         return Some("`fatigue.sn_curve` amplitudes must lie between `fatigue.endurance_pa` and `fatigue.ultimate_pa`".into());
+    }
+    None
+}
+
+/// What is wrong with the scatter of a fatigue evaluation, if anything.
+fn scatter_problem(scatter: &WireFatigueScatter) -> Option<String> {
+    let (lo, hi) = SURVIVAL_PERCENT_RANGE;
+    if !(scatter.log_life_sd.is_finite() && scatter.log_life_sd > 0.0 && scatter.log_life_sd <= MAX_LOG_LIFE_SD) {
+        return Some(format!("`fatigue.scatter.log_life_sd` must be above 0 and at most {MAX_LOG_LIFE_SD}"));
+    }
+    if !(lo..=hi).contains(&scatter.survival_percent) {
+        return Some(format!("`fatigue.scatter.survival_percent` must be in [{lo}, {hi}]"));
+    }
+    if scatter.tests.is_some_and(|n| n < MIN_SCATTER_TESTS) {
+        return Some(format!("`fatigue.scatter.tests` must be at least {MIN_SCATTER_TESTS}"));
     }
     None
 }
@@ -5505,6 +5537,13 @@ mod tests {
                 "fatigue",
                 json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 0.0, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6}]}),
             ),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.0, "survival_percent": 97.7}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 2.1, "survival_percent": 97.7}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 49.0}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 100.0}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 4}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 360e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "notch_material": "titanium"})),
             ("shell", json!({"thickness_m": 0.0})),
             ("shell", json!({"thickness_m": -0.001})),
             ("shell", json!({"thickness_m": 11.0})),
@@ -5521,11 +5560,15 @@ mod tests {
         let both = s.execute("sim.study.update", &json!({"id": "fat", "shell": {"thickness_m": 0.001}, "clear_shell": true}));
         assert!(both.unwrap_err().to_string().contains("not both"));
         assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
-        // A measured curve is kept as given.
+        // A measured curve, its scatter and the notch material are kept as given.
         let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6}]);
-        let measured = json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "mean_stress": "smith_watson_topper", "sn_curve": curve});
+        let scatter = json!({"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 12});
+        let measured = json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "mean_stress": "smith_watson_topper", "sn_curve": curve,
+                              "scatter": scatter, "notch_material": "aluminium_heat_treated"});
         let kept = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": measured})).unwrap();
         assert_eq!(kept["study"]["fatigue"]["sn_curve"], curve);
+        assert_eq!(kept["study"]["fatigue"]["scatter"], scatter);
+        assert_eq!(kept["study"]["fatigue"]["notch_material"], "aluminium_heat_treated");
         s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap();
         assert_eq!(studies(&s)[0], study);
 
@@ -6470,6 +6513,8 @@ mod tests {
             endurance_safety_factor: Some(0.999_999_999_999_752),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         };
         let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
         let other = format!("{failure} on another body");
@@ -6538,6 +6583,8 @@ mod tests {
             endurance_safety_factor: Some(sf),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         };
         let check = |f: &fx_fea_types::WireFatigueSummary| {
             let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
@@ -7773,6 +7820,8 @@ mod tests {
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         };
         let mut fine_summary: fx_fea_types::WireResultSummary = serde_json::from_value(json!({
             "protocol_version": PROTOCOL_VERSION,

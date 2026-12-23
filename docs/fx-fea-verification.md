@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twenty tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twenty-one tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 ## Reproduce the checks
 
@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **thirty tests passed, zero failed, zero ignored**. The three filters select twenty-two `analytical_` tests, the quarter cylinder and seven `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **thirty-two tests passed, zero failed, zero ignored**. The three filters select twenty-three `analytical_` tests, the quarter cylinder and eight `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -208,9 +208,35 @@ A wider comparison outside the test covers 495 failed specimens: aluminium 75S-T
 - **Most lives were far too short**, and missed the limits set for them. The median ratio for fully reversed load was 0.23 to 0.44 for aluminium with factor 1.5, 0.07 to 0.18 for 75S-T6 with factor 2, and below 0.1 for 4130 steel. At factors 4 and 5 most lives were too short by more than a factor of 10, many by 1000 or more. The elastic peak stress covers a very small volume, and no notch-sensitivity factor is applied.
 - **Smooth sheet with a tensile mean stress was less safe.** With Smith–Watson–Topper, 8 of 59 lives of 75S-T6 were more than 5 times too long, and the worst 22 times. This missed the limit of 5%. With Goodman it was 6 of 59, and one failed specimen was given infinite life. The worker therefore says that a life from a measured curve is typical, not safe.
 
+#### Small notches and scatter
+
+**Design curve.** Pull the bar of the sections above with ±150, ±60 and ±44 MPa on the curve N = 1000(450/S)³. A standard deviation of 0.2 on log₁₀ life, 97.7% survival and 12 tests divide every life by 4.567 (tolerance factor of the [NIST/SEMATECH e-Handbook](https://www.itl.nist.gov/div898/handbook/prc/section2/prc263.htm), 95% confidence). Require design life and damage within 0.2%, the safety factor within 0.1%, and an unchanged median life. 44 MPa lies below the endurance limit of the median curve, but gets a finite design life.
+
+**Small notches.** NASA [TN D-111](https://ntrs.nasa.gov/citations/19980223991) tested sheets with two edge notches and a stress factor of 4. The test uses 75S-T6 with a notch radius of 0.071 in. The curve comes from nine smooth tests of the same stock. The allowance must match the published formula within 5% low and 15% high. The design life must stay below the measured one.
+
+| Largest net stress (ksi) | Measured life | Median life | Design life | Design life with the allowance |
+|---|---|---|---|---|
+| 10 | 257,000 | 23,800 | 1,100 | 6,030 |
+| 8.5 | 275,000 | 102,000 | 4,690 | 25,700 |
+| 8 | 1,920,000 | 175,000 | 8,060 | 44,200 |
+
+A wider comparison outside the test covers 157 failed specimens: notched round bars of 75S-T6 in rotating bending ([TN 3291](https://ntrs.nasa.gov/citations/19930084110)) and the sheets of TN D-111 in 24S-T3, 75S-T6 and SAE 4130 steel. Limits and the rule for the reported life were set before these lives were compared.
+
+| Predicted over measured life | Plain | With the allowance |
+|---|---|---|
+| Within a factor 3 | 28 | 61 |
+| Within a factor 10 | 69 | 106 |
+| More than 3 times too long | 1 | 22 |
+| Infinite, but failed | 0 | 1 |
+
+- **The allowance is closer on average and less safe.** It broke the rule, so the reported life stays without it.
+- **The plain life was up to 3.16 times too long**, just above the limit of 3. On 11 more bars, seen before the limits were set and left out of the table, it was up to 4.0 times too long.
+- **No notched specimen failed before its design life** without the allowance.
+- **Smooth sheet with a tensile mean stress:** 1 of 59 specimens of 75S-T6 failed before its design life, at 99% of it, and none of 34 of 4130 steel.
+
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the thirty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the thirty-two tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -297,6 +323,8 @@ Set-up: a 40 × 10 × 10 mm bar on rollers, ν = 0.3, pulled to 1.25 σy as a pr
 | −1.2 σy | no new yielding, PEEQ 2.5 × 10⁻³ | 3 × 10⁻⁸ |
 | −1.5 σy | permanent strain 0, PEEQ 5 × 10⁻³ | 3 × 10⁻⁸ |
 
+**With large deformation on (the default).** The same three cases run again. The worker then hardens linearly in Kirchhoff stress τ = (F/A₀) λ over logarithmic strain, so ln λ = τ/E + εp gives the exact answer by iteration. The bar after unloading has PEEQ 2.5476 × 10⁻³, 1.9 % more than with small movement, because the bar thins. Elongation, lateral motion and PEEQ agree within 5 × 10⁻⁸, against the same limit of 10⁻⁴.
+
 A fourth case bonds the bar to one that stays elastic. The elastic bar must show exactly zero PEEQ at every surface node, so recovery never mixes bodies across a joint. The far face of the yielding bar must be within 1 % of 2.5 × 10⁻³ (measured 0.002 %).
 
 ### Perfectly plastic spherical shell under internal pressure
@@ -359,7 +387,7 @@ Not verified: finite-depth and finite-width half-space effects beyond what H2–
 
 ### Bodies held by contact under a force
 
-These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use small-displacement kinematics and quadratic tetrahedra.
+These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use quadratic tetrahedra and small-displacement kinematics, except the line contact, which also runs with large deformation on.
 
 **Hertz line contact, force control.** A steel cylinder (R = 40 mm, E = 200 GPa) is pressed onto a 40 × 20 mm polymer block (E = 3 GPa), ν = 0.3, plane strain, frictionless. Theory: b² = 4F′R/(πE\*), p₀ = 2F′/(πb) (Johnson, *Contact Mechanics*, 1985, §4.2). The load, 255.10 N on 1 mm thickness, is chosen for b = 2 mm.
 
@@ -374,6 +402,9 @@ These benchmarks press or pull bodies that only contact holds in at least one di
 | Line, 0.6 mm mesh | largest pressure (MPa) | 81.20 | 80.47 | −0.90 % | 3 % |
 | | fitted p₀ (MPa) | 81.20 | 80.08 | −1.39 % | 3 % |
 | | b (mm) | 2.000 | 2.017 | +0.83 % | 3 % |
+| Line, large deformation on | largest pressure (MPa) | 81.20 | 78.93 | −2.79 % | 3 % |
+| | fitted p₀ (MPa) | 81.20 | 78.80 | −2.96 % | 3 % |
+| | b on the deformed surface (mm) | 2.000 | 2.053 | +2.66 % | 3 % |
 | Sphere, 0.40 mm mesh | p₀ (MPa) | 103.39 | 102.69 | −0.68 % | 5 % change to the finer mesh |
 | | a (mm) | 1.000 | 0.977 | −2.30 % | 5 % change to the finer mesh |
 | Sphere, 0.25 mm mesh | p₀ (MPa) | 103.39 | 103.27 | −0.12 % | 5 % |

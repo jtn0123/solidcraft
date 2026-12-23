@@ -38,9 +38,10 @@ use std::path::Path;
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, WireAnalysisType,
     WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueGoverning,
-    WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial,
-    WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline,
-    WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
+    WireFatigueNotchEstimate, WireFatigueScatter, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary,
+    WireIncrementPoint, WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo,
+    WireNonlinearSummary, WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary,
+    WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -1093,6 +1094,26 @@ fn governing_rows(out: &mut String, g: &WireFatigueGoverning) {
     }
 }
 
+/// The life with the allowance for small notches, which decides nothing.
+fn notch_row(out: &mut String, e: &WireFatigueNotchEstimate) {
+    let life = cycles_label(e.life_cycles, e.life_cycles == INFINITE_LIFE_CYCLES);
+    let radius = e.notch_radius_m.map(|r| format!(", notch radius {} mm", fmt_sig(r * 1e3))).unwrap_or_default();
+    row(
+        out,
+        "Estimate with an allowance for small notches",
+        &format!(
+            "{life}, with {} of the stress at the most damaged point{radius}. Not a safe life, and not used for the verdict",
+            fmt_sig(e.stress_factor)
+        ),
+    );
+}
+
+/// What lowers the curve to a design curve.
+fn scatter_label(s: &WireFatigueScatter) -> String {
+    let tests = s.tests.map(|n| format!(", from {n} tests with 95% confidence")).unwrap_or_default();
+    format!("{}% of parts survive, for a standard deviation of {} in log10(life){tests}", fmt_sig(s.survival_percent), fmt_sig(s.log_life_sd))
+}
+
 fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary, assessment: &SafetyAssessment) {
     const YIELD_TOL: f64 = 1.0 + 1e-6;
     let sf_withheld = !matches!(assessment.status, SafetyStatus::Converged | SafetyStatus::Diagnostic);
@@ -1230,6 +1251,9 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             _ => "Assumed from S_ut and S_e, not measured".to_owned(),
         };
         row(out, "Source of the curve", &source);
+        if let Some(scatter) = &cfg.scatter {
+            row(out, "Design curve", &scatter_label(scatter));
+        }
     }
     if sf_withheld {
         row(out, "Min Life Cycles", withheld_label(assessment.status));
@@ -1240,7 +1264,11 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             row(out, "Infinite-life endurance SF", withheld_label(assessment.status));
         }
     } else {
-        row(out, "Min Life Cycles", &cycles_label(f.min_life_cycles, f.infinite_life));
+        let shortest = if f.median_life_cycles.is_some() { "Min Life Cycles (design curve)" } else { "Min Life Cycles" };
+        row(out, shortest, &cycles_label(f.min_life_cycles, f.infinite_life));
+        if let Some(cycles) = f.median_life_cycles {
+            row(out, "Min Life Cycles (median curve)", &cycles_label(cycles, cycles == INFINITE_LIFE_CYCLES));
+        }
         row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
         row(out, "Max Damage D", &fmt_sig(f.max_damage));
         row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
@@ -1249,6 +1277,9 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         }
         if let Some(g) = &f.governing {
             governing_rows(out, g);
+        }
+        if let Some(e) = &f.notch_estimate {
+            notch_row(out, e);
         }
     }
     out.push_str("</table>\n");
@@ -1336,11 +1367,16 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
              and endurance cycles) is shared from the study&#39;s fatigue settings across all bodies.</p>\n",
         );
     }
-    if input.study.fatigue.as_ref().is_some_and(|cfg| !cfg.sn_curve.is_empty()) {
-        out.push_str(
-            "<p class=\"sub\" id=\"fatigue-model-limits\">Model scope: high-cycle stress-life on a measured curve, using elastic stresses. The life \
-             is a typical one: about half of all parts fail before a curve drawn through the middle of test results. It does not model static \
-             yielding or low-cycle plastic fatigue: verify static yield margins separately.</p>\n",
+    if let Some(cfg) = input.study.fatigue.as_ref().filter(|cfg| !cfg.sn_curve.is_empty()) {
+        let meaning = if cfg.scatter.is_some() {
+            "The design curve allows for the scatter between specimens only, not for errors in the load, the stress or the curve itself."
+        } else {
+            "The life is a typical one: about half of all parts fail before a curve drawn through the middle of test results."
+        };
+        let _ = writeln!(
+            out,
+            "<p class=\"sub\" id=\"fatigue-model-limits\">Model scope: high-cycle stress-life on a measured curve, using elastic stresses. \
+             {meaning} It does not model static yielding or low-cycle plastic fatigue: verify static yield margins separately.</p>"
         );
         return;
     }
@@ -4326,6 +4362,8 @@ mod tests {
             endurance_safety_factor: Some(0.8),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
@@ -4345,6 +4383,36 @@ mod tests {
         ] {
             assert!(html.contains(needle), "report lacks `{needle}`");
         }
+
+        // A design curve names both lives, and the allowance for small notches says what it is.
+        let mut designed = done.clone();
+        if let Some(f) = designed.summary.fatigue.as_mut() {
+            f.median_life_cycles = Some(7.5e5);
+            f.notch_estimate = Some(WireFatigueNotchEstimate {
+                life_cycles: INFINITE_LIFE_CYCLES,
+                safety_factor: 0.9,
+                position_m: [0.0; 3],
+                stress_factor: 0.93,
+                notch_radius_m: Some(1e-3),
+            });
+        }
+        let mut with_scatter = st.clone();
+        with_scatter.fatigue = serde_json::from_value(serde_json::json!({
+            "ultimate_pa": 400e6, "endurance_pa": 100e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 12},
+            "sn_curve": [{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 120e6}]
+        }))
+        .unwrap();
+        let html = render_html_report(&input(&with_scatter, &designed, None, &info));
+        for needle in [
+            "97.7% of parts survive, for a standard deviation of 0.2 in log10(life), from 12 tests with 95% confidence",
+            "Min Life Cycles (design curve)</th><td>250000 cycles",
+            "Min Life Cycles (median curve)</th><td>750000 cycles",
+            "Infinite (≥10⁹), with 0.93 of the stress at the most damaged point, notch radius 1 mm. Not a safe life",
+            "The design curve allows for the scatter between specimens only",
+        ] {
+            assert!(html.contains(needle), "design-curve report lacks `{needle}`");
+        }
+        assert!(!html.contains("about half of all parts fail"));
 
         // Infinite life, and no fatigue or shell at all.
         if let Some(f) = done.summary.fatigue.as_mut() {
@@ -5409,6 +5477,8 @@ mod tests {
                 },
             ],
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
@@ -5504,6 +5574,8 @@ mod tests {
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         });
         let mut done = completed();
         done.summary.fatigue = Some(WireFatigueSummary {
@@ -5517,6 +5589,8 @@ mod tests {
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
 
         // 1. Singular L-bracket: must withhold positive fatigue verdict and all fatigue margins,
@@ -5634,6 +5708,8 @@ mod tests {
                 endurance_safety_factor: Some(endurance),
                 body_results: Vec::new(),
                 governing: None,
+                median_life_cycles: None,
+                notch_estimate: None,
             });
             let html = render_html_report(&input(&st, &done, Some(&converged), &info));
             assert!(html.contains("Fatigue at the endurance limit") && html.contains("numerically indistinguishable from 1"));
@@ -5670,6 +5746,8 @@ mod tests {
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Soderberg,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         });
 
         // 1. Multi-body yielded polymer under steel S–N curve (07_mb_fat_yielded_polymer):
@@ -5711,6 +5789,8 @@ mod tests {
                 },
             ],
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
         let yielded_html = render_html_report(&input(&st, &done, None, &info));
         assert!(!yielded_html.contains("banner ok\" id=\"fatigue-summary\""), "yielded assembly must not get green fatigue banner");
@@ -5761,6 +5841,8 @@ mod tests {
             design_cycles: 500.0,
             mean_stress: WireMeanStressCorrection::Goodman,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         });
         let mut lc_done = completed();
         lc_done.summary.max_von_mises_pa = 450e6;
@@ -5776,6 +5858,8 @@ mod tests {
             endurance_safety_factor: Some(0.4444),
             body_results: Vec::new(),
             governing: None,
+            median_life_cycles: None,
+            notch_estimate: None,
         });
         let lc_html = render_html_report(&input(&lc_st, &lc_done, None, &info));
         assert!(lc_html.contains("id=\"fatigue-low-cycle-note\""));

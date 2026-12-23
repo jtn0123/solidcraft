@@ -127,7 +127,9 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             "drop_velocity_mode",
             "fatigue_design_life_sf",
             "fatigue_measured_curve",
+            "fatigue_notch_support",
             "fatigue_per_body",
+            "fatigue_scatter",
             "fatigue_signed_stress",
             "shell_offset_end_load",
             "thermal_boundary_heat",
@@ -212,6 +214,8 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             uts_pa: Some(400e6),
         }],
         governing: None,
+        median_life_cycles: None,
+        notch_estimate: None,
     };
     let text = serde_json::to_string(&fatigue).expect("fatigue");
     assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);

@@ -434,6 +434,9 @@ pub struct State {
     /// Per-`(study_id, control_id)` numeric drag drafts held across frames until release/commit
     /// so deferred-commit `DragValue` and slider widgets never revert on pointer release (C4).
     pub drag_drafts: BTreeMap<(String, String), f64>,
+    /// Per study id, the points of a measured S–N curve as typed, while they do not form a usable
+    /// curve yet. They outlive a document change, so setting `S_ut` meanwhile keeps them.
+    pub sn_drafts: BTreeMap<String, Vec<fx_fea_types::WireSnPoint>>,
     /// [`ScaleMode::Custom`]: highlight values past the scale.
     pub custom_highlight: bool,
     /// Iso-Clip: dim the safe region so only the critical one stays coloured.
@@ -1103,6 +1106,7 @@ impl Default for State {
             custom_scale_limits: BTreeMap::new(),
             custom_scale_owner: None,
             drag_drafts: BTreeMap::new(),
+            sn_drafts: BTreeMap::new(),
             custom_highlight: true,
             iso_clip: false,
             solid_threshold: overlay::DEFAULT_SOLID_THRESHOLD,
@@ -2468,6 +2472,7 @@ impl State {
         self.glyph_key = None;
         self.reset_custom_scales();
         self.drag_drafts.clear();
+        self.sn_drafts.clear();
         self.bump_revision();
     }
 

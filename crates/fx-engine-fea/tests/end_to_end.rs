@@ -5897,6 +5897,150 @@ fn experimental_naca_notched_sheet_lives_from_the_smooth_curve() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// A design curve is the measured one with every life divided by one factor: 12 tests with a standard
+/// deviation of 0.2 in log10(life) and 97.7% survival give k = 3.29809 by the formula of the
+/// NIST/SEMATECH e-Handbook, §7.2.6.3 (95% confidence, 10 degrees of freedom), so 10^(0.2 k) = 4.56687.
+#[test]
+fn analytical_fatigue_design_curve_shortens_every_life_by_one_factor() {
+    const FACTOR: f64 = 4.566_867;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("design-curve");
+    let mut s = axial_bar_session();
+    // The curve (10³, 450 MPa) to (10⁶, 45 MPa) gives N = 1000 (450 / S)³. 44 MPa is below its endurance
+    // limit, but not below that of the design curve.
+    let median_life = |stress: f64| 1000.0 * (450.0 / stress) * (450.0 / stress) * (450.0 / stress);
+    for stress in [150.0, 60.0, 44.0] {
+        let mut fatigue = json!({
+            "load_ratio": -1.0, "ultimate_pa": 500e6, "endurance_pa": 45e6, "endurance_cycles": 1e6, "design_cycles": 1e4,
+            "mean_stress": "smith_watson_topper", "sn_curve": [{"cycles": 1e3, "amplitude_pa": 450e6}, {"cycles": 1e6, "amplitude_pa": 45e6}]
+        });
+        let loads = json!([{"kind": "force_on_faces", "name": "Axial", "face_names": ["F1:+x"], "force_n": [stress * 100.0, 0.0, 0.0]}]);
+        let mut solve = |fatigue: &Value| {
+            run(&mut s, "sim.study.update", json!({"id": "trust-bar", "loads": loads, "fatigue": fatigue}));
+            let result = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+            result["summary"]["fatigue"].clone()
+        };
+        let plain = solve(&fatigue);
+        assert!(plain.get("median_life_cycles").is_none() && plain.get("notch_estimate").is_none(), "{plain}");
+        fatigue["scatter"] = json!({"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 12});
+        let design = solve(&fatigue);
+        let value = |result: &Value, key: &str| result[key].as_f64().unwrap();
+        let exact = median_life(stress) / FACTOR;
+        let life = value(&design, "min_life_cycles");
+        eprintln!("{stress} MPa: design life {life:.1} (exact {exact:.1}), median {}", value(&design, "median_life_cycles"));
+        assert!((life / exact - 1.0).abs() < 2e-3, "{stress} MPa: life {life}, exact {exact}");
+        assert!((value(&design, "median_life_cycles") / value(&plain, "min_life_cycles") - 1.0).abs() < 1e-6);
+        assert!((value(&design, "max_damage") * exact / 1e4 - 1.0).abs() < 2e-3);
+        // The safety factor times this stress has a design life of 10⁴ cycles: 0.1% on the factor is 0.3% on life.
+        let at_factor = median_life(value(&design, "min_fatigue_sf") * stress) / FACTOR;
+        assert!((at_factor / 1e4 - 1.0).abs() < 3e-3, "{design}");
+        assert_eq!((design["infinite_life"].clone(), plain["infinite_life"].clone()), (json!(false), json!(stress < 45.0)));
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// Measured lives of a sheet with small edge notches (75S-T6, radius 0.071 in., Kt 4: NASA TN D-111)
+/// predicted from the smooth lives of the same stock (NACA TN 2324). The allowance for small notches
+/// brings the estimate nearer and leaves the reported life, damage and safety factor as they were. The
+/// design life for 97.7% survival stays below every measured life.
+#[test]
+fn experimental_nasa_small_notch_estimate_and_design_life() {
+    const KSI: f64 = 6.894757293168e6;
+    const INCH: f64 = 25.4;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("nasa-notch");
+    let mut s = strict_session();
+    // A quarter of the sheet and half its thickness. The notch is a slot with a round end.
+    let (length, width, half_net, radius, half_thickness) = (7.125 * INCH, 2.05 * INCH, 0.748 * INCH, 0.071 * INCH, 0.045 * INCH);
+    let centre = half_net + radius;
+    run(&mut s, "solid.box", json!({"length": length, "width": width, "height": half_thickness, "corner": [0, 0, 0], "body_name": "Sheet"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": radius, "height": half_thickness, "base": [0, centre, 0], "operation": "cut", "targets": ["Sheet"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": radius, "width": width - centre, "height": half_thickness, "corner": [0, centre, 0], "operation": "cut", "targets": ["Sheet"]}),
+    );
+    let doc = s.doc.to_json();
+    let snap =
+        solidcraft_exchange::snapshot(doc.as_bytes(), &Options::default().with_mass(true).with_bodies(vec![BodyName("Sheet".into())])).unwrap();
+    let faces = adapt_snapshot_body(&snap, Some("Sheet")).unwrap().geometry.faces;
+    let notch = faces.iter().find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Cylinder { .. }))).unwrap().persistent_name.clone();
+    // The outermost plane face with this normal: the slot has one along the sheet's end too.
+    let plane = |n: [f64; 3]| {
+        let place = |f: &fx_fea_types::WireFace| match f.analytic {
+            Some(WireAnalyticSurface::Plane { normal, point_m }) if normal.iter().zip(n).all(|(a, b)| (a - b).abs() < 1e-6) => {
+                Some(point_m.iter().zip(n).map(|(p, n)| p * n).sum::<f64>())
+            }
+            _ => None,
+        };
+        let outer = faces.iter().filter_map(|f| Some((place(f)?, f))).max_by(|a, b| a.0.total_cmp(&b.0));
+        outer.unwrap().1.persistent_name.clone()
+    };
+    let end = plane([1.0, 0.0, 0.0]);
+    let net_area_m2 = half_net * half_thickness * 1e-6;
+    let pull = |ksi: f64| json!([{"kind": "force_on_faces", "name": "Pull", "face_names": [&end], "force_n": [ksi * KSI * net_area_m2, 0.0, 0.0]}]);
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "nasa", "name": "Small notch", "body": "Sheet",
+            "material": {"name": "75S-T6", "young_pa": 72.05e9, "poisson": 0.33, "yield_pa": 76.0 * KSI},
+            "mesh": {
+                "target_size_m": 0.02, "quadratic": true, "max_tets": 150000,
+                "local_sizes": [{"name": "Notch", "face_names": [&notch], "target_size_m": 0.00036}]
+            },
+            "constraints": [
+                {"kind": "symmetry", "name": "X", "face_names": [plane([-1.0, 0.0, 0.0])]},
+                {"kind": "symmetry", "name": "Y", "face_names": [plane([0.0, -1.0, 0.0])]},
+                {"kind": "symmetry", "name": "Z", "face_names": [plane([0.0, 0.0, -1.0])]}
+            ],
+            "loads": pull(1.0)
+        }),
+    );
+    // Nominal net-section stress amplitude (ksi) of fully reversed tests, and the measured life. From
+    // 12.5 ksi the peak lies above the start of the design curve, where every life is one cycle.
+    for (largest, measured) in [(10.0, 257_000.0), (8.5, 275_000.0), (8.0, 1_920_000.0)] {
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "nasa", "loads": pull(largest),
+                "fatigue": {
+                    "load_ratio": -1.0, "ultimate_pa": 82.5 * KSI, "endurance_pa": 24.0 * KSI, "endurance_cycles": 1e8,
+                    "design_cycles": 1e5, "mean_stress": "smith_watson_topper", "notch_material": "aluminium_heat_treated",
+                    "scatter": {"log_life_sd": 0.359, "survival_percent": 97.7, "tests": 9},
+                    "sn_curve": [{"cycles": 13_000.0, "amplitude_pa": 47.619 * KSI}, {"cycles": 5_886_800.0, "amplitude_pa": 24.0 * KSI}]
+                }
+            }),
+        );
+        let result = run(&mut s, "sim.solve", json!({"study_id": "nasa", "worker_bin": worker, "cache_dir": cache}));
+        let fatigue = &result["summary"]["fatigue"];
+        let (median, design) = (fatigue["median_life_cycles"].as_f64().unwrap(), fatigue["min_life_cycles"].as_f64().unwrap());
+        let estimate = &fatigue["notch_estimate"];
+        let (factor, with_allowance) = (estimate["stress_factor"].as_f64().unwrap(), estimate["life_cycles"].as_f64().unwrap());
+        let kt = fatigue["governing"]["amplitude_pa"].as_f64().unwrap() / (largest * KSI);
+        eprintln!(
+            "{largest} ksi: Kt {kt:.3}, stress with the allowance {factor:.3}, median life {median:.0}, design life {design:.0}, with the allowance \
+             {with_allowance:.0}, measured {measured}"
+        );
+        // Kuhn's formula with the true radius and √ρ′ = 0.127 √in, at most 5% low and 15% high.
+        let published = (1.0 + (kt - 1.0) / (1.0 + 0.127 / 0.071_f64.sqrt())) / kt;
+        assert!((0.95..1.15).contains(&(factor / published)), "factor {factor}, published {published}");
+        assert!(design < with_allowance && with_allowance < measured && median < measured, "{fatigue}");
+        // The verdict does not use the allowance.
+        assert!((fatigue["max_damage"].as_f64().unwrap() * design / 1e5 - 1.0).abs() < 1e-9);
+        let warnings = result["summary"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.contains("allowance for small notches")), "{warnings:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn fatigue_at_endurance_knee_flags_roundoff_on_fresh_and_cached_results() {
     // With zero Poisson ratio the uniform axial solution gives 1000 N / 100 mm² = 10 MPa.
