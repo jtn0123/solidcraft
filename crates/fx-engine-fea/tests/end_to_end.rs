@@ -5200,6 +5200,8 @@ fn analytical_hertz_sphere_contact_under_load() {
     // Limits: p0 and a 5 % on the finer mesh, 5 % between the meshes, springs 1 % of the load.
     // Run with large deformation off and on (the default); with it on, the radius is that of the
     // deformed surface, where the pressure acts.
+    // The last study changes only the law of the block, to tell what of the large against small
+    // difference comes from the law and what from the rest, the contact among it.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
     let cache = temp_cache_dir("hertz-sphere");
@@ -5229,14 +5231,22 @@ fn analytical_hertz_sphere_contact_under_load() {
     );
     let (spot, tip) = ("F1:top#[F4:split:in]", "F5:side#[F8:split:in]");
     let (mut fits, mut largest) = (Vec::new(), Vec::new());
-    for (id, size_m, large) in [
-        ("hz-ball-coarse", 0.4e-3, false),
-        ("hz-ball-fine", 0.25e-3, false),
-        ("hz-ball-coarse-large", 0.4e-3, true),
-        ("hz-ball-fine-large", 0.25e-3, true),
+    for (id, size_m, large, log) in [
+        ("hz-ball-coarse", 0.4e-3, false, false),
+        ("hz-ball-fine", 0.25e-3, false, false),
+        ("hz-ball-coarse-large", 0.4e-3, true, false),
+        ("hz-ball-fine-large", 0.25e-3, true, false),
+        ("hz-ball-coarse-log", 0.4e-3, true, true),
     ] {
+        let mut block = contact_body("Block", 3.0e9, 0.3, 2e-3);
+        if log {
+            // With a yield stress far above any stress the block stays elastic, but in the solver's
+            // plasticity law: stress linear in the logarithmic strain, not in the Green strain.
+            block["material"]["yield_pa"] = json!(1e12);
+            block["material"]["hardening_modulus_pa"] = json!(1e9);
+        }
         let study = json!({
-            "bodies": [contact_body("Block", 3.0e9, 0.3, 2e-3), contact_body("Ball", 200e9, 0.3, 1e-3)],
+            "bodies": [block, contact_body("Ball", 200e9, 0.3, 1e-3)],
             "mesh": {"target_size_m": 2e-3, "quadratic": true, "max_tets": 200000, "local_sizes": [
                 {"name": "Spot", "face_refs": [{"body": 0, "face": spot}], "target_size_m": size_m},
                 {"name": "Tip", "face_refs": [{"body": 1, "face": tip}], "target_size_m": size_m}]},
@@ -5271,11 +5281,20 @@ fn analytical_hertz_sphere_contact_under_load() {
     let change = largest[2] / largest[0] - 1.0;
     eprintln!("Large against small deformation, Hertz sphere, 0.4 mm: largest pressure {change:+.3e}");
     assert!(change.abs() <= LARGE_AGAINST_SMALL, "large deformation changes the largest pressure by {change:+.4e}, more than 3 %");
-    // REGRESSION GUARD, not an acceptance limit. The finer mesh misses the 3 % by a little (-3.09 %):
-    // p0/E is 3.4 % here, and the change follows p0/E (see the verification document).
+    // In compression the Green strain law is softer than Hooke's by about 1.5 times the strain, the
+    // logarithmic one stiffer by as much. Half the difference between them is the part of the law;
+    // their mean is all the rest: geometry, true instead of original area, and the contact.
+    let logarithmic = largest[4] / largest[0] - 1.0;
+    let (law, rest) = ((logarithmic - change) / 2.0, (logarithmic + change) / 2.0);
+    eprintln!("Hertz sphere, 0.4 mm: with the logarithmic law {logarithmic:+.3e}, so {law:.3e} from the law and {rest:+.3e} from the rest");
+    assert!(logarithmic > 0.0 && (0.015..=0.045).contains(&law), "part of the law {law:+.4e}, logarithmic {logarithmic:+.4e}");
+    assert!(rest.abs() <= law / 2.0, "the change is not mostly the law's: {rest:+.4e} beside {law:.4e}");
+    // REGRESSION GUARD, not an acceptance limit. The finer mesh misses the 3 % by a little (-3.09 %),
+    // most of it an effect of the law (see the verification document).
     let change = largest[3] / largest[1] - 1.0;
     eprintln!("Large against small deformation, Hertz sphere, 0.25 mm (known miss of 3 %): largest pressure {change:+.3e}");
     assert!(change.abs() <= 0.035, "regression guard: the known change of -3.09 % is now {change:+.4e}");
+    // The logarithmic study is the odd one out here.
     for (&[(p_coarse, a_coarse), (p_fine, a_fine)], what) in fits.as_chunks::<2>().0.iter().zip(["small", "large"]) {
         let errors = [p_fine / p0_th - 1.0, a_fine / a_th - 1.0, p_coarse / p_fine - 1.0, a_coarse / a_fine - 1.0];
         for (error, name) in
