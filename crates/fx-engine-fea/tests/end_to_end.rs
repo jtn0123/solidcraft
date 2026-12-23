@@ -2998,6 +2998,116 @@ fn analytical_flexure_support_transfers_translation_and_rotation() {
     let _ = std::fs::remove_dir_all(cache);
 }
 
+/// The warnings a study gives about the stress at its bonded joints.
+fn joint_warnings(summary: &Value) -> Vec<&str> {
+    summary["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.starts_with("Bonded joint '")).collect()
+}
+
+/// A post covering part of a plate's top: the joint carries a pull with bending in balance, on
+/// whichever side is main, and its stress needs no warning.
+#[test]
+fn analytical_partly_covered_joint_balances_force_and_moment() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("partial-bond");
+    let body = |name: &str, young: f64, poisson: f64, size: f64| {
+        json!({
+            "key": {"definition": name, "occurrence_path": []}, "label": name, "use_cad_material": false,
+            "material": {"name": name, "young_pa": young, "poisson": poisson, "yield_pa": 250e6},
+            "mesh": {"target_size_m": size, "quadratic": true, "max_tets": 80000}
+        })
+    };
+    let load = [100.0, 40.0, 300.0_f64];
+    let gross = load.iter().map(|f| f * f).sum::<f64>().sqrt();
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 15, "corner": [14, 16, 5], "body_name": "Post"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "post", "name": "Post on a plate",
+            "bodies": [body("Plate", 70e9, 0.33, 0.004), body("Post", 200e9, 0.3, 0.003)],
+            "ties": [{"name": "Foot", "main": [{"body": 0, "face": "F1:+z"}], "secondary": [{"body": 1, "face": "F2:-z"}]}],
+            "constraints": [{"name": "Clamp", "kind": "fixed", "face_refs": [{"body": 0, "face": "F1:-x"}, {"body": 0, "face": "F1:+x"}]}],
+            "loads": [{"name": "Tip", "kind": "force_on_faces", "face_refs": [{"body": 1, "face": "F2:+z"}], "force_n": load}]
+        }),
+    );
+    let result = run(&mut s, "sim.solve", json!({"study_id": "post", "worker_bin": worker, "cache_dir": cache, "max_threads": 1}));
+    let sum = &result["summary"];
+    for (axis, load) in load.into_iter().enumerate() {
+        let reaction = sum["reaction_force_n"][axis].as_f64().unwrap();
+        assert!((reaction + load).abs() < 1e-8 * gross, "axis {axis}: F={load}, R={reaction}");
+    }
+    // Lever arm of the load about the plate's corner: at most the assembly's 40 mm.
+    let force_err = sum["equilibrium_force_residual_n"].as_f64().unwrap() / gross;
+    let moment_err = sum["moment_equilibrium_residual_n_m"].as_f64().unwrap() / (gross * 0.040);
+    eprintln!("post on a plate: F err={force_err:e}, M err={moment_err:e}");
+    assert!((0.0..1e-8).contains(&force_err) && (0.0..1e-8).contains(&moment_err), "F err={force_err}, M err={moment_err}");
+    assert_eq!(joint_warnings(sum), Vec::<&str>::new());
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// A bent joint whose secondary side is meshed much coarser than its main side: a linear static
+/// study gets the beam stress at the joint right, a nonlinear one says that it does not.
+#[test]
+fn analytical_flexure_with_a_coarse_secondary_side_is_accurate_or_warned_about() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("coarse-bond");
+    let (a, b, h, force) = (0.04_f64, 0.16, 0.006, -10.0_f64);
+    let inertia = 0.010 * h * h * h / 12.0;
+    // The beam stress at the joint: |F| b z / I with the shear's parabola (ν = 0).
+    let outer = force.abs() * b * h / (2.0 * inertia);
+    let body = |name: &str, young: f64, size: f64| {
+        json!({
+            "key": {"definition": name, "occurrence_path": []}, "label": name, "use_cad_material": false,
+            "material": {"name": name, "young_pa": young, "poisson": 0.0, "yield_pa": 250e6},
+            "mesh": {"target_size_m": size, "quadratic": true, "max_tets": 80000}
+        })
+    };
+    let solve = |analysis: Option<Value>| {
+        let mut s = strict_session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 6, "corner": [0, 0, 0], "body_name": "Flexure"}));
+        run(&mut s, "solid.box", json!({"length": 160, "width": 10, "height": 6, "corner": [40, 0, 0], "body_name": "Beam"}));
+        let mut study = json!({
+            "id": "coarse", "name": "Coarse secondary side",
+            "bodies": [body("Flexure", 50e9, 0.002), body("Beam", 200e9, 0.005)],
+            "ties": [{"name": "Bond", "main": [{"body": 0, "face": "F1:+x"}], "secondary": [{"body": 1, "face": "F2:-x"}]}],
+            "constraints": [{"name": "Clamp", "kind": "fixed", "face_refs": [{"body": 0, "face": "F1:-x"}]}],
+            "loads": [{"name": "Tip", "kind": "force_on_faces", "face_refs": [{"body": 1, "face": "F2:+x"}], "force_n": [0, 0, force]}]
+        });
+        if let Some(analysis) = analysis {
+            study["analysis"] = analysis;
+        }
+        run(&mut s, "sim.study.create", study);
+        let result = run(&mut s, "sim.solve", json!({"study_id": "coarse", "worker_bin": worker, "cache_dir": cache, "max_threads": 1}));
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+        // The last frame carries the full load.
+        let vm = surface.field(surface.frames.len() - 1, fx_fea_types::FIELD_VON_MISES_AVG).unwrap();
+        let mut worst = 0.0_f64;
+        for i in ["Flexure::F1:+x", "Beam::F2:-x"].into_iter().flat_map(|face| surface_face_nodes(&surface, face)) {
+            let p = surface.positions_m[i as usize].map(f64::from);
+            assert!((p[0] - a).abs() < 1e-7);
+            let depth = 2.0 * p[2] / h - 1.0;
+            let (bending, shear) = (outer * depth, 1.5 * force / (0.010 * h) * (1.0 - depth * depth));
+            worst = worst.max((f64::from(vm.values[i as usize]) - (bending * bending + 3.0 * shear * shear).sqrt()).abs() / outer);
+        }
+        let warnings: Vec<String> = joint_warnings(&result["summary"]).into_iter().map(str::to_owned).collect();
+        eprintln!("coarse secondary side: joint VM error {:.2}% of the outer-fibre stress, {warnings:?}", 100.0 * worst);
+        (worst, warnings)
+    };
+
+    let (error, warnings) = solve(None);
+    assert!(error < 0.05 && warnings.is_empty(), "linear: {error} {warnings:?}");
+
+    let (_, warnings) = solve(Some(json!({"kind": "nonlinear_static", "nonlinear_geometry": false})));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("Bonded joint 'Bond':") && warnings[0].contains("safety factor"), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn phase3c_solidcraft_tied_multibody_and_reordered_assembly_gates() {
     let _worker_lane = acquire_worker_test_lane();
@@ -5627,6 +5737,133 @@ fn analytical_fatigue_high_mean_stress_at_finite_design_life() {
     let _ = std::fs::remove_dir_all(cache_dir);
 }
 
+/// A pushed bar is not a pulled one: only the tensile part of the mean stress shortens the life, a
+/// push gets no credit beyond that, and the end that was solved does not matter.
+#[test]
+fn analytical_fatigue_tells_a_pushed_bar_from_a_pulled_one() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("signed-fatigue");
+    let mut s = axial_bar_session();
+    // The curve (10³, 450 MPa) to (10⁶, 45 MPa) gives N = 1000 (450 / S)³. 100 mm² of section.
+    // Columns: solved axial stress, R, amplitude and mean stress of the cycle (MPa).
+    let cases = [
+        (200.0, 0.0, 100.0, 100.0),
+        (-200.0, 0.0, 100.0, -100.0),
+        (100.0, -2.0, 150.0, -50.0),
+        (-100.0, -2.0, 150.0, 50.0),
+        // The last cycle again, solved at its other end.
+        (200.0, -0.5, 150.0, 50.0),
+    ];
+    for model in ["goodman", "smith_watson_topper"] {
+        for (solved, ratio, amplitude, mean) in cases {
+            run(
+                &mut s,
+                "sim.study.update",
+                json!({
+                    "id": "trust-bar",
+                    "loads": [{"kind": "force_on_faces", "name": "Axial", "face_names": ["F1:+x"], "force_n": [solved * 100.0, 0.0, 0.0]}],
+                    "fatigue": {
+                        "load_ratio": ratio, "ultimate_pa": 500e6, "endurance_pa": 45e6, "endurance_cycles": 1e6,
+                        "design_cycles": 1e4, "mean_stress": model,
+                        "sn_curve": [{"cycles": 1e3, "amplitude_pa": 450e6}, {"cycles": 1e6, "amplitude_pa": 45e6}]
+                    }
+                }),
+            );
+            let result = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+            let fatigue = &result["summary"]["fatigue"];
+            let pulled = f64::max(mean, 0.0);
+            let equivalent = if model == "goodman" { amplitude / (1.0 - pulled / 500.0) } else { (amplitude * (amplitude + pulled)).sqrt() };
+            let below = 450.0 / equivalent;
+            let exact = 1000.0 * below * below * below;
+            let life = fatigue["min_life_cycles"].as_f64().unwrap();
+            eprintln!("{model} {solved} MPa, R = {ratio}: life {life:.1} (exact {exact:.1})");
+            assert!((life / exact - 1.0).abs() < 1e-3, "{model} {solved} MPa, R = {ratio}: life {life}, exact {exact}");
+            let governing = &fatigue["governing"];
+            for (key, exact) in [("amplitude_pa", amplitude), ("mean_pa", pulled), ("mean_trace_pa", mean), ("equivalent_pa", equivalent)] {
+                let value = governing[key].as_f64().unwrap() * 1e-6;
+                assert!((value - exact).abs() < 1e-3 * 150.0, "{model} {solved} MPa, R = {ratio}: {key} = {value}, exact {exact}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// Measured lives of a notched aluminium sheet (75S-T6, 0.09 in. thick, 4.5 in. wide with a hole of
+/// 3 in.: NACA TN 2389, specimen of Kt 2) predicted from the smooth sheet's fully reversed lives alone
+/// (NACA TN 2324, table 3: the least-squares line through the failures of smooth specimens).
+/// Lives must stay below three times the measured ones. Shorter lives are expected: a notch this
+/// small weakens a part less than its peak stress says.
+#[test]
+fn experimental_naca_notched_sheet_lives_from_the_smooth_curve() {
+    const KSI: f64 = 6.894757293168e6;
+    const INCH: f64 = 25.4;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("naca-notch");
+    let mut s = strict_session();
+    // A quarter of the sheet and half its thickness.
+    let (length, width, radius, half_thickness) = (8.5 * INCH, 2.25 * INCH, 1.5 * INCH, 0.045 * INCH);
+    run(&mut s, "solid.box", json!({"length": length, "width": width, "height": half_thickness, "corner": [0, 0, 0], "body_name": "Sheet"}));
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": half_thickness, "base": [0, 0, 0], "operation": "cut", "targets": ["Sheet"]}));
+    let doc = s.doc.to_json();
+    let snap =
+        solidcraft_exchange::snapshot(doc.as_bytes(), &Options::default().with_mass(true).with_bodies(vec![BodyName("Sheet".into())])).unwrap();
+    let faces = adapt_snapshot_body(&snap, Some("Sheet")).unwrap().geometry.faces;
+    let hole = faces.iter().find(|f| matches!(f.analytic, Some(WireAnalyticSurface::Cylinder { .. }))).unwrap().persistent_name.clone();
+    let plane = |n: [f64; 3]| {
+        let along = |f: &&fx_fea_types::WireFace| matches!(f.analytic, Some(WireAnalyticSurface::Plane { normal, .. }) if normal.iter().zip(n).all(|(a, b)| (a - b).abs() < 1e-6));
+        faces.iter().find(along).unwrap().persistent_name.clone()
+    };
+    let end = plane([1.0, 0.0, 0.0]);
+    let net_area_m2 = 0.75 * INCH * half_thickness * 1e-6;
+    let pull = |ksi: f64| json!([{"kind": "force_on_faces", "name": "Pull", "face_names": [&end], "force_n": [ksi * KSI * net_area_m2, 0.0, 0.0]}]);
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "naca", "name": "Notched sheet", "body": "Sheet",
+            "material": {"name": "75S-T6", "young_pa": 72.05e9, "poisson": 0.33, "yield_pa": 76.0 * KSI},
+            "mesh": {
+                "target_size_m": 0.02, "quadratic": true, "max_tets": 150000,
+                "local_sizes": [{"name": "Hole", "face_names": [&hole], "target_size_m": 0.0038}]
+            },
+            "constraints": [
+                {"kind": "symmetry", "name": "X", "face_names": [plane([-1.0, 0.0, 0.0])]},
+                {"kind": "symmetry", "name": "Y", "face_names": [plane([0.0, -1.0, 0.0])]},
+                {"kind": "symmetry", "name": "Z", "face_names": [plane([0.0, 0.0, -1.0])]}
+            ],
+            "loads": pull(1.0)
+        }),
+    );
+    // Nominal net-section mean and largest stress (ksi), and the measured life.
+    for (mean, largest, measured) in
+        [(0.0, 28.0, 14_000.0), (0.0, 18.0, 412_400.0), (10.0, 25.0, 60_700.0), (10.0, 22.0, 227_700.0), (20.0, 32.0, 46_000.0)]
+    {
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "naca", "loads": pull(largest),
+                "fatigue": {
+                    "load_ratio": (2.0 * mean - largest) / largest, "ultimate_pa": 82.5 * KSI, "endurance_pa": 24.0 * KSI,
+                    "endurance_cycles": 1e8, "design_cycles": 1e5, "mean_stress": "smith_watson_topper",
+                    "sn_curve": [{"cycles": 13_000.0, "amplitude_pa": 47.619 * KSI}, {"cycles": 5_886_800.0, "amplitude_pa": 24.0 * KSI}]
+                }
+            }),
+        );
+        let result = run(&mut s, "sim.solve", json!({"study_id": "naca", "worker_bin": worker, "cache_dir": cache}));
+        let fatigue = &result["summary"]["fatigue"];
+        let (life, amplitude) = (fatigue["min_life_cycles"].as_f64().unwrap(), fatigue["governing"]["amplitude_pa"].as_f64().unwrap());
+        let factor = amplitude / ((largest - mean) * KSI);
+        eprintln!("mean {mean} ksi, largest {largest} ksi: Kt {factor:.3}, life {life:.0}, measured {measured}, ratio {:.2}", life / measured);
+        assert!((factor / 2.109 - 1.0).abs() < 0.02, "stress factor {factor}");
+        assert!((0.05..3.0).contains(&(life / measured)), "mean {mean} ksi, largest {largest} ksi: life {life}, measured {measured}");
+        assert_eq!(fatigue["infinite_life"], false);
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn fatigue_at_endurance_knee_flags_roundoff_on_fresh_and_cached_results() {
     // With zero Poisson ratio the uniform axial solution gives 1000 N / 100 mm² = 10 MPa.
@@ -6912,7 +7149,7 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         // so the solid's rise above the 20 °C inlet is a physical estimate, not an indicative one.
         // Band: at least 25 K (real-air forced convection, ~55 K in the worker's self-test gate) and
         // at most 120 K (the worker's cap, well below the ~1.5 kK still-air conduction ceiling for
-        // this cube). This coarser gate lands near 37.8 K (57.8 °C).
+        // this cube). This coarser gate lands near 46.8 K (66.8 °C).
         assert!(
             (20.0 + 25.0..=20.0 + 120.0).contains(&t_solid),
             "heated solid rise out of the real-air band (25–120 K above the 20 °C inlet): {t_solid} C"
@@ -7032,11 +7269,10 @@ fn analytical_round_bore_airflow_pressure_drop() {
 }
 
 /// The drag of a 20 mm sphere on the automatic grid against the standard drag curve
-/// `24/Re (1 + 0.1935 Re^0.6305)` (Clift, Grace and Weber): 2.735 at Re 20 and 1.087 at Re 100.
-/// A wind tunnel blocks part of the flow and a coarse grid thickens the body, so the reading must
-/// lie above the curve, by at most 14 % (tunnel 6 %, 12 cells across 8 %); and the run must stop
-/// settled and name its cells and its tunnel. At Re 200 the reading is 14.5 % high, outside
-/// that limit: see "Airflow" in docs/fx-fea-verification.md.
+/// `24/Re (1 + 0.1935 Re^0.6305)` (Clift, Grace and Weber): 2.735, 1.087 and 0.776 at Re 20, 100
+/// and 200, each to 5 %: 0.5 % for the tunnel's size, 2 % for the cells, 0.5 % for the steady rule
+/// and 2 % for the curve. The run must stop settled and name its cells and its tunnel. See "Drag in
+/// the wind tunnel" in docs/fx-fea-verification.md.
 #[test]
 fn experimental_sphere_drag_curve_default_wind_tunnel() {
     let _worker_lane = acquire_worker_test_lane();
@@ -7046,17 +7282,17 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
-    for (id, reynolds, curve) in [("sphere-20", 20.0, 2.735), ("sphere-100", 100.0, 1.087)] {
+    for (id, reynolds, curve) in [("sphere-20", 20.0, 2.735), ("sphere-100", 100.0, 1.087), ("sphere-200", 200.0, 0.776)] {
         let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.02;
         let res = solve_airflow(&mut s, id, "Ball", "external", velocity, 0.0, [&wb, &cd]);
         let cfd = &res["summary"]["cfd"];
         let frontal = std::f64::consts::PI * 0.01 * 0.01;
         let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * frontal);
         eprintln!("sphere Re {reynolds}: Cd {drag:.4}, {:+.2} % of the standard curve, steps {}", 100.0 * (drag / curve - 1.0), cfd["steps_run"]);
-        assert!((1.0..=1.14).contains(&(drag / curve)), "{id}: drag coefficient {drag} against {curve}");
+        assert!((drag / curve - 1.0).abs() <= 0.05, "{id}: drag coefficient {drag} against {curve}");
         assert_eq!(cfd["steady_converged"], true, "{id}: {}", res["summary"]["warnings"]);
         let warnings = res["summary"]["warnings"].as_array().unwrap();
-        assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: 12 cells across the body")), "{warnings:?}");
+        assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: 32 cells across the body")), "{warnings:?}");
         assert!(!warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Not converged")), "{warnings:?}");
     }
     let _ = std::fs::remove_dir_all(&cache_dir);

@@ -31,6 +31,12 @@ pub const CAP_DROP_VELOCITY_MODE: &str = "drop_velocity_mode";
 pub const CAP_FATIGUE_DESIGN_LIFE_SF: &str = "fatigue_design_life_sf";
 /// Capability: fatigue evaluates per-body material limits and populates `body_results`.
 pub const CAP_FATIGUE_PER_BODY: &str = "fatigue_per_body";
+/// Capability: fatigue takes amplitude and mean from the stress tensor, so compression is not read
+/// as tension, and reports the most damaged point ([`WireFatigueSummary::governing`]).
+pub const CAP_FATIGUE_SIGNED_STRESS: &str = "fatigue_signed_stress";
+/// Capability: fatigue accepts a measured S–N curve ([`WireFatigueConfig::sn_curve`]) and the
+/// Smith–Watson–Topper correction.
+pub const CAP_FATIGUE_MEASURED_CURVE: &str = "fatigue_measured_curve";
 /// Capability: offset shell end loads preserve the physical line of action via balancing moments.
 pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
 /// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
@@ -43,7 +49,9 @@ pub const WORKER_CAPABILITIES: &[&str] = &[
     CAP_CFD_BODY_PORTS,
     CAP_DROP_VELOCITY_MODE,
     CAP_FATIGUE_DESIGN_LIFE_SF,
+    CAP_FATIGUE_MEASURED_CURVE,
     CAP_FATIGUE_PER_BODY,
+    CAP_FATIGUE_SIGNED_STRESS,
     CAP_SHELL_OFFSET_END_LOAD,
     CAP_THERMAL_BOUNDARY_HEAT,
     CAP_VOLUME_ALIGNED_FIELDS,
@@ -388,6 +396,7 @@ pub enum WireAnalysisType {
         #[serde(default = "default_cfd_specific_heat")]
         fluid_specific_heat_j_kg_k: f64,
         /// Grid cell size in metres (`<= 0.0` lets the worker pick one; default `0.0`).
+        /// Results and heat use this grid; a wind tunnel solves its air at the bodies on finer cells.
         #[serde(default)]
         cell_size_m: f64,
         /// Most pseudo-time steps toward the steady state.
@@ -1485,6 +1494,16 @@ pub enum WireMeanStressCorrection {
     Gerber,
     /// Soderberg line against the yield strength (`σa/Se + σm/Sy = 1`).
     Soderberg,
+    /// Smith–Watson–Topper: `σeq = √(σa (σa + σm))`. Needs no strength value.
+    SmithWatsonTopper,
+}
+
+/// One point of a measured S–N curve: the fully reversed (`R = -1`) stress amplitude that breaks a
+/// smooth specimen after `cycles` cycles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSnPoint {
+    pub cycles: f64,
+    pub amplitude_pa: f64,
 }
 
 /// Default load ratio `R = σmin / σmax` of a fatigue evaluation: fully reversed.
@@ -1509,7 +1528,8 @@ pub fn default_design_cycles() -> f64 {
 /// stress between `R · σ` and `σ` (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireFatigueConfig {
-    /// Load ratio `R = σmin / σmax` (`-1`: fully reversed, `0`: zero-based).
+    /// Load ratio `R`: the cycle runs between the solved load and `R` times it (`-1`: fully
+    /// reversed, `0`: zero-based).
     #[serde(default = "default_load_ratio")]
     pub load_ratio: f64,
     /// Ultimate tensile strength `Sut` (Pa).
@@ -1525,6 +1545,11 @@ pub struct WireFatigueConfig {
     /// Mean-stress correction.
     #[serde(default)]
     pub mean_stress: WireMeanStressCorrection,
+    /// A measured fully reversed S–N curve, cycles ascending and amplitude descending. When not
+    /// empty it replaces the line assumed from `ultimate_pa` and `endurance_pa`; amplitudes at or
+    /// below `endurance_pa` still live for ever, and `endurance_cycles` is not used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sn_curve: Vec<WireSnPoint>,
 }
 
 /// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
@@ -1546,6 +1571,32 @@ pub struct WireFatigueBodySummary {
     pub yield_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uts_pa: Option<f64>,
+}
+
+/// The most damaged point of a fatigue evaluation. Lives use the display cap `1e9` for an infinite
+/// life, like [`WireFatigueSummary::min_life_cycles`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueGoverning {
+    /// Where it is, in metres.
+    pub position_m: [f64; 3],
+    /// Von Mises stress of the cycle's amplitude tensor.
+    pub amplitude_pa: f64,
+    /// Tensile mean stress the correction used: the larger of the mean tensor's trace and its
+    /// largest principal stress, `0` when both are compressive.
+    pub mean_pa: f64,
+    /// Trace of the mean stress tensor (negative: compressive on balance, which earns no credit).
+    pub mean_trace_pa: f64,
+    /// Equivalent fully reversed amplitude read on the S–N curve.
+    pub equivalent_pa: f64,
+    /// Life if every stress were 10% higher.
+    pub life_at_110_percent_cycles: f64,
+    /// Shortest life from the unaveraged stresses of any element of this body (solids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unaveraged_life_cycles: Option<f64>,
+    /// Life with the mean stress lowered by local yielding, when the cycle's elastic peak exceeds
+    /// the yield strength. An estimate beside the elastic life, never used for the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_relaxed_life_cycles: Option<f64>,
 }
 
 /// Fatigue (S–N) results of a solve with [`WireJob::fatigue`] (Phase 5C).
@@ -1575,6 +1626,9 @@ pub struct WireFatigueSummary {
     /// Per-body fatigue results evaluated with each body's own material properties (protocol v4+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_results: Vec<WireFatigueBodySummary>,
+    /// The most damaged point; absent from workers without [`CAP_FATIGUE_SIGNED_STRESS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governing: Option<WireFatigueGoverning>,
 }
 
 /// Thin-wall shell idealization of a body (Phase 5C): the listed faces (one skin or the
@@ -1839,7 +1893,8 @@ pub struct WireCfdSummary {
     pub lift_force_n: f64,
     /// Total fluid force on the part in newtons.
     pub total_force_n: [f64; 3],
-    /// Reynolds number of the flow based on the part's length along the flow.
+    /// Reynolds number of the flow: on a duct's hydraulic diameter, or on the widest extent across
+    /// the flow of the largest body or group of bodies close together.
     pub reynolds_number: f64,
     /// Coldest fluid temperature in degrees Celsius (thermal coupling only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5418,6 +5473,7 @@ mod phase5c_tests {
             endurance_cycles: 1e6,
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
+            sn_curve: Vec::new(),
         }
     }
 
@@ -5443,6 +5499,7 @@ mod phase5c_tests {
             (WireMeanStressCorrection::Goodman, "\"goodman\""),
             (WireMeanStressCorrection::Gerber, "\"gerber\""),
             (WireMeanStressCorrection::Soderberg, "\"soderberg\""),
+            (WireMeanStressCorrection::SmithWatsonTopper, "\"smith_watson_topper\""),
         ] {
             assert_eq!(serde_json::to_string(&m).unwrap(), text);
             assert_eq!(serde_json::from_str::<WireMeanStressCorrection>(text).unwrap(), m);
@@ -5452,6 +5509,11 @@ mod phase5c_tests {
         gerber.load_ratio = 0.1;
         let back: WireFatigueConfig = serde_json::from_str(&serde_json::to_string(&gerber).unwrap()).unwrap();
         assert_eq!(back, gerber);
+        // A study saved before measured curves existed reads and writes as it did.
+        assert!(!serde_json::to_string(&back).unwrap().contains("sn_curve"));
+        let curve = vec![WireSnPoint { cycles: 1e4, amplitude_pa: 300e6 }, WireSnPoint { cycles: 1e6, amplitude_pa: 210e6 }];
+        let measured = WireFatigueConfig { sn_curve: curve, ..fatigue() };
+        assert_eq!(serde_json::from_str::<WireFatigueConfig>(&serde_json::to_string(&measured).unwrap()).unwrap(), measured);
         assert!(serde_json::from_str::<WireMeanStressCorrection>("\"walker\"").is_err());
         assert!(serde_json::from_str::<WireFatigueConfig>(r#"{"ultimate_pa": 4e8}"#).is_err(), "Se is required");
 
@@ -5465,6 +5527,16 @@ mod phase5c_tests {
             infinite_life: false,
             endurance_safety_factor: Some(0.8),
             body_results: Vec::new(),
+            governing: Some(WireFatigueGoverning {
+                position_m: [0.01, 0.0, 0.002],
+                amplitude_pa: 75e6,
+                mean_pa: 60e6,
+                mean_trace_pa: -20e6,
+                equivalent_pa: 90e6,
+                life_at_110_percent_cycles: 41_000.0,
+                unaveraged_life_cycles: Some(70_000.0),
+                yield_relaxed_life_cycles: None,
+            }),
         };
         let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(back, summary);

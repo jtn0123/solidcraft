@@ -41,6 +41,15 @@ Set `CARGO_TARGET_DIR` explicitly if Cargo config redirects the app target.
 other writers can consume more space during a step. Monitor free space and
 stop if it approaches the reserve.
 
+After an update Cargo keeps the previous build setup and never uses it again.
+`scripts/fx-build-cache.py` shows what fills the target folder, and `--clean`
+deletes old setups only: outputs from before the last change to `Cargo.lock` or
+`rust-toolchain.toml` (or older than 14 days) that nothing newer uses and that
+the new setup has built again. It sets no size limit. `scripts/fx-local-ci.sh` runs it
+with `--clean` before it builds. After a merge checked by hand, run it once the
+new build has finished. Keep build settings such as `CARGO_PROFILE_*` and
+`CARGO_INCREMENTAL` the same between runs: each combination keeps its own copy.
+
 For manual merge checks and the required pre-push `cargo xtask ci`, set these
 limits in the same shell first. Script exports only apply to child processes.
 

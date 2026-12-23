@@ -23,7 +23,7 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **twenty-six tests passed, zero failed, zero ignored**. The three filters select nineteen `analytical_` tests, the quarter cylinder and six `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **thirty tests passed, zero failed, zero ignored**. The three filters select twenty-two `analytical_` tests, the quarter cylinder and seven `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
 
 ## Analytical acceptance matrix
 
@@ -80,7 +80,7 @@ For each mesh and modulus, swapping the main and secondary faces must change tip
 
 **Stress jump.** At each surface vertex the worker measures the spread of unaveraged von Mises stresses from adjacent elements and divides the largest by the peak averaged surface value. Require less than 5%. This measures disagreement between elements and cannot by itself quantify the stress error.
 
-Workers up to `b63ecc97` used a dual mortar tie here, which carries uniform but not linear tractions exactly on nonnested meshes. With the 50 GPa flexure on the finer mesh, the table compares it with the standard mortar tie that isolated, flat, fully overlapping joints in linear static studies now use.
+Workers up to `b63ecc97` used a dual mortar tie here, which carries uniform but not linear tractions exactly on nonnested meshes. With the 50 GPa flexure on the finer mesh, the table compares it with the standard mortar tie that flat Tet10 joints in linear static studies now use.
 
 | Finer mesh, 50 GPa flexure | Dual tie, flexure / beam as main | Standard tie, flexure / beam as main |
 |---|---:|---:|
@@ -88,7 +88,65 @@ Workers up to `b63ecc97` used a dual mortar tie here, which carries uniform but 
 | Largest joint von Mises error | 10.7% / 8.6% | 0.6% / 0.6% |
 | Tip travel | −1.826433 / −1.825822 mm | −1.825808 / −1.825808 mm |
 
-This check covers ν = 0 only. When the solids differ in stiffness and lateral contraction, real stress peaks form along the joint's edges and no reference here verifies them. Other studies and other joints still use the dual tie.
+This check covers ν = 0 only. The next section covers unequal lateral contraction. The real stress peaks along the edges of a joint between unlike materials have no reference here.
+
+### Stress transfer across nonmatching joints
+
+These checks run in the worker's own tests, on the assembled model without the CAD steps.
+
+**Which joints use the standard tie.** A linear static study without contact uses it for every joint whose faces are flat, whose elements are Tet10 and whose secondary face lies wholly on the main one. The outline may be round, and the main face may be larger. The joint may touch supports along the model's axes, remote loads and other joints. The dual tie remains for curved faces, linear elements, joints whose secondary nodes belong to two joints, supports at an angle to the axes on the joint, and every other study.
+
+The standard tie's equations are solved by iteration, which is slow where the main side is much softer than a coarser secondary side. If the main side is more than 10 times softer, the worker swaps the two roles and says so, provided that two single faces cover each other fully, the joint touches no support or other joint and the study has no remote load. Otherwise a joint whose equations do not converge falls back to the dual tie, with a warning. This was seen where the main side was 1000 times softer. A joint that needs more memory than the study allows also falls back, and the warning gives that reason.
+
+**Exact cases.** Tie two blocks of nonnested Tet10 cells into a beam and apply the exact displacement at its root and the exact traction elsewhere. The cases are uniform tension, bending about both axes, a beam turned in space, a second body cut into two or more strips that each cover part of the main face, and supports on one, two or all sides of the joint. Each runs with either side as the main one. Displacement, energy, stress at the integration points and at the joint's nodes, and force and moment balance must agree with the exact solution within 10⁻⁸.
+
+**Round outlines.** Along a round edge the two meshes follow the circle with different curved element edges, so a mesh cannot carry the traction exactly. The nodal values of a known displacement field are made the solution of the assembled model: the forces are the stiffness times those values, less the traction over the joint. The test integrates that traction itself and takes only the list of faces and the Gauss points from the worker's libraries. Whatever the solved stress then differs by is the tie's error. The fields are a uniform stress with all six components and bending. A round boss on a plate must stay within 0.1% of the joint's highest von Mises stress, and two round bars or quarter tubes end to end within 0.5%, with either side as the main one. The largest errors are 0.017% and 0.30%.
+
+**Unequal moduli and Poisson ratios.** Let both bodies carry σxx = cz, and let body i also carry σyy = bᵢz, with no other stress. Equilibrium holds without body forces, and the strains are linear, so they are compatible within each body. In the joint's plane εyy = (bᵢ − νᵢc)z/Eᵢ and εzz = −νᵢ(c + bᵢ)z/Eᵢ. Requiring both to agree on the two sides gives one pair b₁, b₂, and the displacement follows by integration. Three material pairs are used: 70 and 200 GPa with ν = 0.22 and 0.30, the same pair reversed, and 110 and 45 GPa with ν = 0.26 and 0.35. This solution is derived here. No published reference for it was found or read. The limit is again 10⁻⁸; the largest error is 8 × 10⁻¹⁰, against 0.5 to 7.6% of the bending stress with the dual tie.
+
+**The warning.** Where the dual tie remains and the two meshes are not nested, the worker solves for the correction the standard tie would make in the two layers of elements around the joint. It warns when the von Mises stress at a node of the joint would change by more than 4.5% of the highest there. The threshold is below 5% because the estimate can read a little low.
+
+The first table compares the estimate with the dual tie's error against exact solutions. The first row uses the exact solution for unequal materials above, with material pairs chosen so that the error shows. The others use the method for round outlines, with one material and, on the curved joint, a stress that varies along it as well. Only errors of at least 1% are counted. The estimate must be within 3% of the error for unequal materials and within 0.85 to 1.25 times the error for the rest.
+
+| Joint | Cases | Error against the exact solution | Estimate / error |
+|---|---:|---:|---:|
+| Beam of unequal materials | 8 | 1.3 to 24.8% | 0.99 to 1.00 |
+| Flat with a round outline | 12 | 1.2 to 5.7% | 0.93 to 1.22 |
+| Quarter tubes on a curved joint | 4 | 1.8 to 5.6% | 0.95 to 1.01 |
+| Post and block of linear elements | 2 | 3.4 and 13.3% | 1.09 and 1.23 |
+
+The second table is a consistency check, not an independent one. It solves whole models with each tie in turn and compares their difference with the estimate, which rests on the same standard tie. It tests that two layers of elements are enough. Joints with a support on the secondary side have no other reference.
+
+| Joint | Difference between the ties | Estimate |
+|---|---:|---:|
+| Bent beam, one material, 4.4/3.1 mm, clamped part main | 4.4% | 4.4% |
+| Bent beam, one material, 4.4/3.1 mm, loaded part main | 8.5% | 8.0%, warns |
+| Bent beam, 50 and 200 GPa, 2.2/3.1 mm, clamped part main | 29.4% | 26.0%, warns |
+| Bent beam, 50 and 200 GPa, 2.2/3.1 mm, loaded part main | 2.0% | 2.0% |
+| Bent beam, 50 and 200 GPa, 2.1/4.5 mm, clamped part main | 12.5% | 11.9%, warns |
+| Bent beam, 50 and 200 GPa, 2.1/4.5 mm, loaded part main | 1.1% | 1.1% |
+| Post on part of a plate, 4.5/3.2 mm, pulled | 4.8% | 4.9%, warns |
+| Post on part of a plate, 4.5/3.2 mm, pushed, soft plate | 6.7% | 6.9%, warns |
+| Post on part of a plate, 2.8/3.6 mm, pulled | 4.8% | 4.9%, warns |
+| Post on part of a plate, 2.8/3.6 mm, pushed, soft plate | 7.5% | 8.0%, warns |
+| Lapped strips, 3.5/2.6 mm, support beside the main side | 2.8% | 2.8% |
+| Lapped strips, 3.5/2.6 mm, support on the secondary side | 28.8% | 34.4%, warns |
+| Lapped strips, 3.5/2.6 mm, support on both | 11.0% | 11.4%, warns |
+| Lapped strips, 2.4/3.4 mm, support on both | 15.7% | 14.8%, warns |
+| Quarter tubes on a curved joint, 3.5/2.5 mm, inner tube main | 1.1% | 1.1% |
+| Quarter tubes on a curved joint, 3.5/2.5 mm, outer tube main | 15.2% | 16.6%, warns |
+| Quarter tubes on a curved joint, 2.5/3.6 mm, inner tube main | 2.2% | 2.2% |
+| Bent beam, linear elements, 3/2.2 mm, clamped part main | 4.2% | 4.1% |
+| Bent beam, linear elements, 3/2.2 mm, loaded part main | 7.6% | 6.6%, warns |
+| Post on part of a plate, linear elements, 2.8/2.3 mm, pushed, soft plate | 9.5% | 9.0%, warns |
+
+For flat joints without a support on the secondary side the estimate must be within 0.85 to 1.25 times the difference, and for the others within 0.7 to 1.5 times. In both tables every value above 6% must warn and none below 3% may.
+
+An end-to-end case bonds the 50 GPa flexure at 2 mm to the beam at 5 mm, with the beam as the secondary side. The joint's von Mises stress is within 0.6% of the outer-fibre stress in a linear static study, which gives no warning. In a nonlinear study it is off by 24%, and the warning says 23%.
+
+The estimate covers the tie only. It does not include the error of the mesh itself, which the stress jump and `sim.converge` show, nor stress peaks at the joint's edges. It assumes elastic material, so it overstates the error of a joint that yields. Where two joints or a closed contact share a joint's nodes, the estimate is not available and the warning says so.
+
+**Other studies.** Nonlinear static, thermal stress and random vibration studies use the dual tie with this check. In a random vibration study it adds the squares of the modes' stresses at each node, with and without the correction, taking for each joint the modes that stress that joint. If artificial springs still hold a body at the end of a nonlinear study, no estimate is made and a warning names the joints. Modal, buckling and harmonic studies use the dual tie too but report no stress. Drop tests, topology optimisation and shell models refuse bonded faces.
 
 ### Mode shapes and reporting
 
@@ -126,9 +184,33 @@ With stresses in MPa, set g(m) to m/500 for Goodman, (m/500)² for Gerber or m/4
 
 Require summary life and damage within 0.1%. For each positive factor n, scale the entire cycle and require |n·37.5/S + g(n·337.5) − 1| < 0.001. Use S = 150 for the design factor and 45 for the endurance factor. At every surface and volume node, repeat the design factor check and require stress and damage within 0.1% and log₁₀ life within 0.001. Fatigue factors leave static yielding to a separate assessment.
 
+#### Push, pull and the solved end of the cycle
+
+Load the same bar with ±200 MPa at R = 0 and ±100 MPa at R = −2, and with 200 MPa at R = −0.5. The curve N = 1000(450/S)³ is entered as two measured points. A pushed bar at R = 0 must have the life of its amplitude alone. The cycle −100 MPa at R = −2 and the cycle 200 MPa at R = −0.5 are the same, and must give the same life. Require life within 0.1% for Goodman and Smith–Watson–Topper.
+
+#### Notched aluminium sheet
+
+NACA tested smooth and notched sheets of the same stock. [TN 2324](https://ntrs.nasa.gov/citations/19930083007) gives the smooth lives, [TN 2389](https://ntrs.nasa.gov/citations/19930083340), [TN 2390](https://ntrs.nasa.gov/citations/19930083075) and [TN 2639](https://ntrs.nasa.gov/citations/19930083512) the notched ones. The only fatigue input is a line through the smooth failures at R = −1. The worker solves the notch.
+
+The test uses 75S-T6 sheet with a 3 in. hole in a 4.5 in. width. Five specimens must have a solved stress factor within 2% of 2.109, and lives between 0.05 and 3 times the measured ones.
+
+| Mean, largest net stress (ksi) | Measured life | Smith–Watson–Topper life | Ratio |
+|---|---|---|---|
+| 0, 28 | 14,000 | 1,930 | 0.14 |
+| 0, 18 | 412,400 | 99,700 | 0.24 |
+| 10, 25 | 60,700 | 51,800 | 0.85 |
+| 10, 22 | 227,700 | 247,900 | 1.09 |
+| 20, 32 | 46,000 | 46,500 | 1.01 |
+
+A wider comparison outside the test covers 495 failed specimens: aluminium 75S-T6 and SAE 4130 steel with stress factors 1.5, 2, 4 and 5, and aluminium 24S-T3 with 1.5 and 5. Limits were set before these lives were read.
+
+- **No notched life was dangerously long.** The largest ratio of predicted to measured life was 1.15 with Goodman and 2.21 with Smith–Watson–Topper. No failed specimen was given infinite life.
+- **Most lives were far too short**, and missed the limits set for them. The median ratio for fully reversed load was 0.23 to 0.44 for aluminium with factor 1.5, 0.07 to 0.18 for 75S-T6 with factor 2, and below 0.1 for 4130 steel. At factors 4 and 5 most lives were too short by more than a factor of 10, many by 1000 or more. The elastic peak stress covers a very small volume, and no notch-sensitivity factor is applied.
+- **Smooth sheet with a tensile mean stress was less safe.** With Smith–Watson–Topper, 8 of 59 lives of 75S-T6 were more than 5 times too long, and the worst 22 times. This missed the limit of 5%. With Goodman it was 6 of 59, and one failed specimen was given infinite life. The worker therefore says that a life from a measured curve is typical, not safe.
+
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the twenty-six tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration is outside the thirty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -361,12 +443,16 @@ The reference for a square duct is Shah and London's developing-flow correlation
 | Round bore in a part | 400 | 10 | +37% | +5.5% |
 | Round air volume | 50 | 10 | +9% | −0.7% |
 | Round air volume | 400 | 10 | +24% | +3.4% |
-| Square bore in a part | 50 | 10 | −8.4% | −0.4% |
+| Square bore in a part | 50 | 10 | −8.4% | +6.4% |
 | Square bore in a part | 100 | 5 | +7.2% | **+8.3%** |
 | Square air volume | 50 | 10 | +1.7% | +1.9% |
 | Square air volume | 100 | 5 | −1.6% | +5.7% |
 
 The limit is 8%. The square bore at Re 100 misses it and is a point worse than before. The square air volume at Re 100 read closer before because its box was 11.5% too large.
+
+With a named inlet, the cells are sized by the smallest passage its faces open, not by every bore on that side. A slot counts by its width, and openings under a tenth of the largest one's area are left out. This moved the square bore at Re 50 from −0.4 to +6.4%. The matching air volume on 16 cells reads +5.1%, so the earlier figure owed its closeness to chance.
+
+Below about seven cells across, results are not reliable. A round bore at Re 20 and 50 (L/D 5) on 3 cells carried 82 and 83% of the requested flow, and read 29 and 38% low. On 4 to 6 cells, the three runs at Re 50 went unstable, and the three at Re 20 lost 12 to 29% of the flow along the bore. The worker warns about a passage under seven cells across, about a flow more than 3% off the study's, and about an air volume whose walls follow the cells in steps.
 
 With 8, 12 and 16 cells across, the round bore at Re 50 reads −1.3, +3.9 and +3.3%. Allow about 5% for the grid. The flow through the middle of the round passages is within 1.3% of the inlet velocity times the true area. It was 4 to 9% low.
 
@@ -376,27 +462,77 @@ The runs at Re 200 and 400 stop at the step limit and carry the "Not converged" 
 
 ### Drag in the wind tunnel
 
-The curve is Cd = (24/Re)(1 + 0.1935 Re^0.6305) (Clift, Grace and Weber).
+The sphere's reference is the curve Cd = (24/Re)(1 + 0.1935 Re^0.6305) of Clift, Grace and Weber.
 
-| Body, default grid | Re | Published Cd | Earlier worker | Now |
-|---|---:|---:|---:|---:|
-| Sphere | 20 | 2.735 | +16% | +6.3% |
-| Sphere | 100 | 1.087 | +17% | +10.1% |
-| Sphere | 200 | 0.776 | +36% | **+14.5%** |
-| Cube | 300 | 0.804 to 0.855 | not run | 0.992 (**+19%**) |
-| Cube | 1000 | 0.883 to 0.984 | not run | 0.944, unsettled |
+| Body, default grid | Re | Published Cd | Earlier worker | Now | Difference | Limit |
+|---|---:|---:|---:|---:|---:|---:|
+| Sphere | 20 | 2.735 | 2.907 (+6.3%) | 2.735 | 0.0% | 5% |
+| Sphere | 50 | 1.574 | 1.683 (+6.9%) | 1.587 | +0.8% | 5% |
+| Sphere | 100 | 1.087 | 1.197 (+10.1%) | 1.098 | +1.0% | 5% |
+| Sphere | 150 | 0.889 | 1.015 (+14.1%) | 0.898 | +1.0% | 5% |
+| Sphere | 200 | 0.776 | 0.888 (+14.5%) | 0.782 | +0.8% | 5% |
+| Cube, face-on | 100 | 1.354 | 1.394 (+3.0%) | 1.325 | −2.1% | 8% |
+| Cube, face-on | 200 | 0.983 | 1.125 (+14.4%) | 0.964 | −1.9% | 8% |
+| Cube, face-on | 300 | 0.831 (0.804 to 0.855) | 0.992 (+19.3%) | 0.872 | +5.0% | 8% |
+| Cube, face-on | 1000 | 0.945 (0.883 to 0.984) | 0.944, unsettled | 0.973 | +3.0% | 8% |
+| Cylinder along the flow, length 3 diameters | 100 | 1.768 | 1.925 (+8.9%) | 1.773 | +0.3% | 8% |
+| Cylinder along the flow, length 3 diameters | 200 | 1.214 | 1.386 (+14.2%) | 1.197 | −1.4% | 8% |
 
-The limit is 14%, so the sphere at Re 200 and the cube at Re 300 miss it. The cube values are tabulated in [arXiv:2512.17534](https://arxiv.org/abs/2512.17534), Table SI 5; most are simulations. The worker's self-test also checks a cube at Re 2639, which reads 0.932. Its accepted range is 0.780 to 1.230: from the 0.83 of Hölzer and Sommerfeld's correlation (2008) to Hoerner's 1.05, with tunnel blockage and 6% either side. The range used to start at 0.987, from Hoerner's value alone, which holds only above about Re 10⁴. Measurements by [Khan et al. (2018)](https://doi.org/10.1016/j.expthermflusci.2017.12.013) gave 0.63 to 0.89 between Re 500 and 55,000. For the sphere at Re 100:
+The limits were written down before these runs. The spheres at Re 50 and 150, the cubes at Re 100 and 200 and both cylinders had not been run with any version of the solver when their limits were set. Neither had a sphere at Re 100 with the air blowing along −Z on cells that do not fit it, which reads +1.0%. Every run settled before the 10,000-step limit.
 
-- **Grid:** 8, 12 and 16 cells across read +11.8, +10.1 and +7.9%.
-- **Tunnel:** a tunnel ten diameters wide instead of five, with 12 cells across, takes off another 4 points.
-- **Averaging:** less than 0.5%.
+The cube values at Re 300 and 1000 are tabulated in [arXiv:2512.17534](https://arxiv.org/abs/2512.17534), Table SI 5; most are simulations, and the figure used is the mean of three. The cube at Re 100 and 200 uses Saha's correlation as printed in [arXiv:2308.05272](https://arxiv.org/abs/2308.05272), Eq. 38. The cylinder uses the fit to resolved simulations in [arXiv:2103.07385](https://arxiv.org/abs/2103.07385), Eqs. 6 to 9.
 
-Drag errors are therefore on the high side for these bodies. Compare designs on the same cell size, and refine before quoting an absolute value.
+The earlier worker read high for two reasons:
+
+- **Cells at the body** were the larger part. Twelve cells across are too few for the thin layer of slowed air that carries the drag.
+- **The tunnel** was five sizes wide and squeezed the flow. That added about 4 points for the sphere at Re 100.
+
+The wind tunnel now has its own solver on nested grids. On the default grid it puts 32 cells across a compact body and doubles the cell size away from it, in a tunnel 17 sizes wide with the inlet 8 sizes ahead and the outlet 12 behind. No correction factor is applied. What is left:
+
+- **Cells:** in prototype runs, the sphere at Re 200 read 0.797, 0.788 and 0.782 with 16, 24 and 32 cells across. The cube at Re 300 read 0.885 and 0.875 with 24 and 32.
+- **Tunnel:** one 1.75 times larger changed the drag by 0.3% or less.
+- **Averaging:** when the wake sheds eddies, the forces, the flow and any temperatures are time means over the last 50 to 75 body lengths of flow, all over the same stretch. A warning says so and gives the time. For the cube at Re 1000, averaging over 55 lengths instead of 30 moved the drag by 0.7%.
+
+A step is one step of the coarsest grid, so 10,000 steps carry the air 100 lengths past a cube instead of 33. The cube at Re 1000 settles at step 9500, close to the limit. Raise the limit if a run reports "Not converged".
+
+**Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines, exports and the heat-transfer solve use. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells, a coarser one is used, and a warning gives both sizes.
+
+**Several bodies.** Cells are counted across the thinnest section of each body that meets the air, measured on its surface, and bodies that stand apart get their own fine grids. Bodies that touch count as one.
+
+| Case | Before | Now | Limit |
+|---|---:|---:|---:|
+| Two 20 mm spheres 283 mm apart, Re 50, mean Cd against the curve | +36.6% on 3 cells, reported as 32 | +0.5% | 5% |
+| 20 mm and 10 mm spheres 250 mm apart, 20 mm one at Re 100 | not run | +0.8% | 5% |
+| The same, 10 mm one at Re 50 | not run | +0.5% | 5% |
+| Cube cut into two touching halves, Re 300, against the whole cube | not run | 0.0% | 1% |
+| Rod 400 × 5 × 5 mm along the flow, drag at the stop against three times the steps | not run | 0.0% | 2% |
+
+These checks cover bodies far apart, where each has a known drag. No published value was compared for bodies close together, in line with each other, or for the rod.
+
+**When the accuracy is unproven.** The "Drag accuracy" warning quotes the checks above only for one compact body with at least 28 cells across at Re 20 to 1000. In every other case (several bodies, a thin, long or open shape, fewer cells, a faster flow) it says "Unproven" and gives the cells the thinnest section really gets. A sink with 1.2 mm fins, for example, gets 1.2 cells across a fin on the automatic size.
+
+**Narrow gaps.** A gap between bodies less than 3 cells wide gives a warning with its width and the cell size to ask for. A gap under about one cell can close altogether. If no allowed size resolves it, the warning says that too. Gaps between parts of one body, such as fins, are not measured.
+
+**Time.** On two threads the default grid takes 75 to 90 seconds for the spheres at Re 20 to 100, 225 for the cube at Re 300 and 285 at Re 1000. Two spheres far apart take 2.3 to 2.5 times as long as one. The rod takes about 390 seconds. A 200 × 20 × 20 mm bar across the stream took 570 seconds on a busy machine: it has 13 cells across its thin side, in a tunnel 796 times its frontal area.
+
+**What is not checked.** Below Re 20 the drag has no limit here; a sphere at Re 1 read 4% high and did not settle in 10,000 steps. Above about Re 1300 on the default grid the solver switches on a turbulence model and the thin layers are not resolved, so take the drag as an estimate. For a long bar across the stream (13 cells across its thin side for 200 × 20 mm) there is no published value here either.
+
+The worker's self-test checks the sphere at Re 100 to 5% and the cube at Re 300 to 8%. It also runs a heated cube at Re 2639, which reads 1.04. Published values there run from 0.63 to 1.05 (Khan et al., [2018](https://doi.org/10.1016/j.expthermflusci.2017.12.013); Hölzer and Sommerfeld's correlation, 0.83; Hoerner, 1.05, which holds only above about Re 10⁴), so its accepted range of 0.780 to 1.230 only guards against regressions. It is not an accuracy check.
 
 ### Heat from a sphere
 
-The mean Nusselt number on the default grid is −5, +6 and +8% from Ranz and Marshall's correlation at Re 20, 100 and 200, and +6, +18 and +18% from Whitaker's (both as given by [Duan, He and Duan, 2015](https://doi.org/10.1038/srep12304)). The two correlations differ by 11%.
+The mean Nusselt number on the default grid is −6, +4 and +15% from Ranz and Marshall's correlation at Re 20, 100 and 200, and +4, +16 and +26% from Whitaker's (both as given by [Duan, He and Duan, 2015](https://doi.org/10.1038/srep12304)). The two correlations differ by 11%. No limit is set.
+
+The heat-transfer solve covers a box around the body on the uniform grid. It now takes the air's flow through the box's sides from the wind tunnel; before, the sides were closed, which squeezed the flow. That moved the Nusselt number by only 1 to 1.5 points, so it was not the main cause of the high reading at Re 200. The likely cause is the uniform grid, with 12 cells across and the body in steps, but this is not shown. An earlier check on 18 cells still read +15%.
+
+The heated 20 mm cube (5 W, 2 m/s, Re 2639) shows how far to trust a temperature. Its rise over the inlet does not settle as the grid is refined:
+
+| Cells across the cube | Rise (K) | Cd | Settled |
+|---:|---:|---:|---|
+| 8 | 36.7 | 0.98 | yes |
+| 12 (default) | 51.8 | 1.04 | yes |
+| 16 | 62.0 | 1.12 | no, at the 10,000-step limit |
+| 20 | 65.7 | 1.06 | yes |
 
 ## Experimental comparisons of free-free bending
 

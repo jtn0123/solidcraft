@@ -132,6 +132,8 @@ pub const CONTACTS_NEED_NONLINEAR: &str = "contact pairs need a multi-body Nonli
 pub const FATIGUE_LOAD_RATIO_RANGE: (f64, f64) = (-2.0, 0.99);
 /// Fewest cycles the S–N knee (endurance limit) may sit at (exclusive).
 pub const MIN_ENDURANCE_CYCLES: f64 = 1e3;
+/// Most points a measured S–N curve can hold.
+pub const MAX_SN_POINTS: usize = 1000;
 /// Message a fatigue evaluation on a study without a static stress result returns.
 pub const FATIGUE_NEEDS_STRESS: &str = "fatigue (S–N) needs a stress result: use a Static, Thermal Stress or Nonlinear Static study";
 /// Largest thin-wall shell thickness (m).
@@ -295,7 +297,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
@@ -1355,29 +1357,53 @@ pub fn supports_fatigue(analysis: &WireAnalysisType) -> bool {
     analysis.is_static() || analysis.is_thermal_stress() || analysis.is_nonlinear()
 }
 
-/// A fatigue (S–N) evaluation: `R` in `[-2, 0.99]`, `0 < Se <= Sut`, the S–N knee past 10³
-/// cycles and a positive design life, all finite, on a study with a stress result.
+/// What is wrong with a fatigue (S–N) evaluation, if anything: `R` in `[-2, 0.99]`,
+/// `0 < Se <= Sut`, the S–N knee past 10³ cycles and a positive design life, all finite, and a
+/// measured curve that falls from point to point between `Sut` and `Se`.
+#[must_use]
+pub fn fatigue_problem(fatigue: &WireFatigueConfig) -> Option<String> {
+    let (lo, hi) = FATIGUE_LOAD_RATIO_RANGE;
+    if !fatigue.load_ratio.is_finite() || !(lo..=hi).contains(&fatigue.load_ratio) {
+        return Some(format!(
+            "`fatigue.load_ratio` must be finite and in [{lo}, {hi}]. For a ratio outside it, solve the end of the cycle with the larger load \
+             and give 1/R"
+        ));
+    }
+    if !fatigue.ultimate_pa.is_finite() || fatigue.ultimate_pa <= 0.0 {
+        return Some("`fatigue.ultimate_pa` must be a finite positive stress (Pa)".into());
+    }
+    if !fatigue.endurance_pa.is_finite() || fatigue.endurance_pa <= 0.0 || fatigue.endurance_pa > fatigue.ultimate_pa {
+        return Some("`fatigue.endurance_pa` must be finite, positive and at most `fatigue.ultimate_pa`".into());
+    }
+    if !fatigue.endurance_cycles.is_finite() || fatigue.endurance_cycles <= MIN_ENDURANCE_CYCLES {
+        return Some(format!("`fatigue.endurance_cycles` must be finite and above {MIN_ENDURANCE_CYCLES}"));
+    }
+    if !fatigue.design_cycles.is_finite() || fatigue.design_cycles <= 0.0 {
+        return Some("`fatigue.design_cycles` must be finite and positive".into());
+    }
+    let curve = &fatigue.sn_curve;
+    let (Some(first), Some(last)) = (curve.first(), curve.last()) else { return None };
+    if !(2..=MAX_SN_POINTS).contains(&curve.len()) {
+        return Some(format!("`fatigue.sn_curve` needs 2 to {MAX_SN_POINTS} points"));
+    }
+    if curve.iter().any(|p| !(p.cycles.is_finite() && p.cycles >= 1.0 && p.amplitude_pa.is_finite() && p.amplitude_pa > 0.0)) {
+        return Some("each `fatigue.sn_curve` point needs at least one cycle and a positive amplitude (Pa)".into());
+    }
+    if !curve.is_sorted_by(|a, b| a.cycles < b.cycles && a.amplitude_pa > b.amplitude_pa) {
+        return Some("`fatigue.sn_curve` must go up in cycles and down in amplitude".into());
+    }
+    if first.amplitude_pa > fatigue.ultimate_pa || last.amplitude_pa < fatigue.endurance_pa {
+        return Some("`fatigue.sn_curve` amplitudes must lie between `fatigue.endurance_pa` and `fatigue.ultimate_pa`".into());
+    }
+    None
+}
+
+/// Refuses bad fatigue settings ([`fatigue_problem`]) and studies without a stress result.
 fn validate_fatigue(cmd: &str, fatigue: &WireFatigueConfig, analysis: &WireAnalysisType) -> Result<()> {
     if !supports_fatigue(analysis) {
         return Err(bad(cmd, FATIGUE_NEEDS_STRESS));
     }
-    let (lo, hi) = FATIGUE_LOAD_RATIO_RANGE;
-    if !fatigue.load_ratio.is_finite() || !(lo..=hi).contains(&fatigue.load_ratio) {
-        return Err(bad(cmd, format!("`fatigue.load_ratio` must be finite and in [{lo}, {hi}]")));
-    }
-    if !fatigue.ultimate_pa.is_finite() || fatigue.ultimate_pa <= 0.0 {
-        return Err(bad(cmd, "`fatigue.ultimate_pa` must be a finite positive stress (Pa)"));
-    }
-    if !fatigue.endurance_pa.is_finite() || fatigue.endurance_pa <= 0.0 || fatigue.endurance_pa > fatigue.ultimate_pa {
-        return Err(bad(cmd, "`fatigue.endurance_pa` must be finite, positive and at most `fatigue.ultimate_pa`"));
-    }
-    if !fatigue.endurance_cycles.is_finite() || fatigue.endurance_cycles <= MIN_ENDURANCE_CYCLES {
-        return Err(bad(cmd, format!("`fatigue.endurance_cycles` must be finite and above {MIN_ENDURANCE_CYCLES}")));
-    }
-    if !fatigue.design_cycles.is_finite() || fatigue.design_cycles <= 0.0 {
-        return Err(bad(cmd, "`fatigue.design_cycles` must be finite and positive"));
-    }
-    Ok(())
+    fatigue_problem(fatigue).map_or(Ok(()), |problem| Err(bad(cmd, problem)))
 }
 
 /// A thin-wall shell section: thickness in `(0, 10]` m, offset in `[-0.5, 0.5]`, at most
@@ -5462,6 +5488,23 @@ mod tests {
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "design_cycles": -5.0})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "mean_stress": "walker"})),
             ("fatigue", json!({"ultimate_pa": nan, "endurance_pa": 200e6})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 1e4, "amplitude_pa": 300e6}]})),
+            (
+                "fatigue",
+                json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 300e6}]}),
+            ),
+            (
+                "fatigue",
+                json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 1e6, "amplitude_pa": 300e6}, {"cycles": 1e4, "amplitude_pa": 210e6}]}),
+            ),
+            (
+                "fatigue",
+                json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 190e6}]}),
+            ),
+            (
+                "fatigue",
+                json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "sn_curve": [{"cycles": 0.0, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6}]}),
+            ),
             ("shell", json!({"thickness_m": 0.0})),
             ("shell", json!({"thickness_m": -0.001})),
             ("shell", json!({"thickness_m": 11.0})),
@@ -5478,6 +5521,13 @@ mod tests {
         let both = s.execute("sim.study.update", &json!({"id": "fat", "shell": {"thickness_m": 0.001}, "clear_shell": true}));
         assert!(both.unwrap_err().to_string().contains("not both"));
         assert_eq!(studies(&s)[0], study, "refused updates leave the study unchanged");
+        // A measured curve is kept as given.
+        let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 210e6}]);
+        let measured = json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "mean_stress": "smith_watson_topper", "sn_curve": curve});
+        let kept = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": measured})).unwrap();
+        assert_eq!(kept["study"]["fatigue"]["sn_curve"], curve);
+        s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap();
+        assert_eq!(studies(&s)[0], study);
 
         // Fatigue needs a stress result: a modal study refuses it until it is cleared.
         let err = s.execute("sim.study.update", &json!({"id": "fat", "analysis": {"kind": "modal", "modes": 4}})).unwrap_err().to_string();
@@ -6419,6 +6469,7 @@ mod tests {
             infinite_life: false,
             endurance_safety_factor: Some(0.999_999_999_999_752),
             body_results: Vec::new(),
+            governing: None,
         };
         let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
         let other = format!("{failure} on another body");
@@ -6486,6 +6537,7 @@ mod tests {
             infinite_life: false,
             endurance_safety_factor: Some(sf),
             body_results: Vec::new(),
+            governing: None,
         };
         let check = |f: &fx_fea_types::WireFatigueSummary| {
             let failure = "Fatigue: the part fails before its design life (1.000e7 cycles): the shortest life is 1.000e7 cycles (damage 1.000)";
@@ -7720,6 +7772,7 @@ mod tests {
             infinite_life: true,
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
+            governing: None,
         };
         let mut fine_summary: fx_fea_types::WireResultSummary = serde_json::from_value(json!({
             "protocol_version": PROTOCOL_VERSION,

@@ -37,8 +37,8 @@ use std::path::Path;
 
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, WireAnalysisType,
-    WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueSummary,
-    WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial,
+    WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueGoverning,
+    WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial,
     WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline,
     WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
 };
@@ -1059,6 +1059,7 @@ fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
         WireMeanStressCorrection::Goodman => "Goodman",
         WireMeanStressCorrection::Gerber => "Gerber",
         WireMeanStressCorrection::Soderberg => "Soderberg",
+        WireMeanStressCorrection::SmithWatsonTopper => "Smith–Watson–Topper",
     }
 }
 
@@ -1073,6 +1074,22 @@ fn cycles_label(cycles: f64, infinite: bool) -> String {
         format!("≥{} cycles", fmt_sig(INFINITE_LIFE_CYCLES))
     } else {
         format!("{} cycles", fmt_sig(cycles))
+    }
+}
+
+/// The most damaged point: where it is, its cycle, and how far its life moves with the stress.
+fn governing_rows(out: &mut String, g: &WireFatigueGoverning) {
+    let life = |cycles: f64| cycles_label(cycles, cycles == INFINITE_LIFE_CYCLES);
+    let [x, y, z] = g.position_m.map(|v| fmt_sig(v * 1e3));
+    row(out, "Most damaged point", &format!("({x}, {y}, {z}) mm"));
+    let mean = if g.mean_trace_pa < 0.0 && g.mean_pa <= 0.0 { "compressive (no credit taken)".to_owned() } else { mpa(g.mean_pa) };
+    row(out, "Stress there", &format!("amplitude {}, tensile mean {mean}, equivalent {}", mpa(g.amplitude_pa), mpa(g.equivalent_pa)));
+    row(out, "Life if the stress is 10% higher", &life(g.life_at_110_percent_cycles));
+    if let Some(cycles) = g.unaveraged_life_cycles {
+        row(out, "Life from the highest single element", &life(cycles));
+    }
+    if let Some(cycles) = g.yield_relaxed_life_cycles {
+        row(out, "Estimate if only a small zone yields", &life(cycles));
     }
 }
 
@@ -1201,6 +1218,18 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             curve_label,
             &format!("S_ut = {}, S_e = {} at {} cycles", mpa(cfg.ultimate_pa), mpa(cfg.endurance_pa), fmt_sig(cfg.endurance_cycles)),
         );
+        let source = match (cfg.sn_curve.first(), cfg.sn_curve.last()) {
+            (Some(first), Some(last)) => format!(
+                "Measured, {} points: {} at {} cycles to {} at {} cycles",
+                cfg.sn_curve.len(),
+                mpa(first.amplitude_pa),
+                fmt_sig(first.cycles),
+                mpa(last.amplitude_pa),
+                fmt_sig(last.cycles)
+            ),
+            _ => "Assumed from S_ut and S_e, not measured".to_owned(),
+        };
+        row(out, "Source of the curve", &source);
     }
     if sf_withheld {
         row(out, "Min Life Cycles", withheld_label(assessment.status));
@@ -1217,6 +1246,9 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
         if let Some(endurance_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
             row(out, "Infinite-life endurance SF", &fmt_sig(endurance_sf));
+        }
+        if let Some(g) = &f.governing {
+            governing_rows(out, g);
         }
     }
     out.push_str("</table>\n");
@@ -1242,7 +1274,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     }
     let low_cycle = (f.design_cycles.is_finite() && f.design_cycles <= FATIGUE_LOW_CYCLE_ANCHOR)
         || (!sf_withheld && !f.infinite_life && f.min_life_cycles.is_finite() && f.min_life_cycles <= FATIGUE_LOW_CYCLE_ANCHOR);
-    if low_cycle {
+    if low_cycle && input.study.fatigue.as_ref().is_none_or(|cfg| cfg.sn_curve.is_empty()) {
         out.push_str(
             "<p class=\"sub\" id=\"fatigue-low-cycle-note\">Low-cycle regime (≤ 10³ cycles): this Basquin stress-life model caps allowable \
              alternating stress at 0.9 S_ut and drops predicted life discontinuously to 1 cycle at σ_eq ≥ 0.9 S_ut. Treat lives near or \
@@ -1303,6 +1335,14 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
              Soderberg mean-stress correction and static yield checks), while the S–N strength curve (ultimate strength, endurance limit \
              and endurance cycles) is shared from the study&#39;s fatigue settings across all bodies.</p>\n",
         );
+    }
+    if input.study.fatigue.as_ref().is_some_and(|cfg| !cfg.sn_curve.is_empty()) {
+        out.push_str(
+            "<p class=\"sub\" id=\"fatigue-model-limits\">Model scope: high-cycle stress-life on a measured curve, using elastic stresses. The life \
+             is a typical one: about half of all parts fail before a curve drawn through the middle of test results. It does not model static \
+             yielding or low-cycle plastic fatigue: verify static yield margins separately.</p>\n",
+        );
+        return;
     }
     out.push_str(
         "<p class=\"sub\" id=\"fatigue-model-limits\">Model scope: high-cycle stress-life (Basquin S–N anchored at 10³ cycles / 0.9 S_ut \
@@ -4285,6 +4325,7 @@ mod tests {
             infinite_life: false,
             endurance_safety_factor: Some(0.8),
             body_results: Vec::new(),
+            governing: None,
         });
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
@@ -5367,6 +5408,7 @@ mod tests {
                     uts_pa: Some(60e6),
                 },
             ],
+            governing: None,
         });
         let html = render_html_report(&input(&st, &done, None, &info));
         for needle in [
@@ -5461,6 +5503,7 @@ mod tests {
             endurance_cycles: 1e6,
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
+            sn_curve: Vec::new(),
         });
         let mut done = completed();
         done.summary.fatigue = Some(WireFatigueSummary {
@@ -5473,6 +5516,7 @@ mod tests {
             infinite_life: true,
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
+            governing: None,
         });
 
         // 1. Singular L-bracket: must withhold positive fatigue verdict and all fatigue margins,
@@ -5589,6 +5633,7 @@ mod tests {
                 infinite_life: infinite,
                 endurance_safety_factor: Some(endurance),
                 body_results: Vec::new(),
+                governing: None,
             });
             let html = render_html_report(&input(&st, &done, Some(&converged), &info));
             assert!(html.contains("Fatigue at the endurance limit") && html.contains("numerically indistinguishable from 1"));
@@ -5624,6 +5669,7 @@ mod tests {
             endurance_cycles: 1e6,
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Soderberg,
+            sn_curve: Vec::new(),
         });
 
         // 1. Multi-body yielded polymer under steel S–N curve (07_mb_fat_yielded_polymer):
@@ -5664,6 +5710,7 @@ mod tests {
                     uts_pa: Some(500e6),
                 },
             ],
+            governing: None,
         });
         let yielded_html = render_html_report(&input(&st, &done, None, &info));
         assert!(!yielded_html.contains("banner ok\" id=\"fatigue-summary\""), "yielded assembly must not get green fatigue banner");
@@ -5713,6 +5760,7 @@ mod tests {
             endurance_cycles: 1e6,
             design_cycles: 500.0,
             mean_stress: WireMeanStressCorrection::Goodman,
+            sn_curve: Vec::new(),
         });
         let mut lc_done = completed();
         lc_done.summary.max_von_mises_pa = 450e6;
@@ -5727,6 +5775,7 @@ mod tests {
             infinite_life: false,
             endurance_safety_factor: Some(0.4444),
             body_results: Vec::new(),
+            governing: None,
         });
         let lc_html = render_html_report(&input(&lc_st, &lc_done, None, &info));
         assert!(lc_html.contains("id=\"fatigue-low-cycle-note\""));

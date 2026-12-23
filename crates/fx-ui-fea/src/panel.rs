@@ -2731,16 +2731,18 @@ pub fn default_fatigue(material: &WireMaterial) -> WireFatigueConfig {
         endurance_cycles: fx_fea_types::default_endurance_cycles(),
         design_cycles: fx_fea_types::default_design_cycles(),
         mean_stress: WireMeanStressCorrection::Goodman,
+        sn_curve: Vec::new(),
     }
 }
 
 /// The load ratio choices: fully reversed (`R = -1`), zero-based (`R = 0`) or a custom ratio.
 const LOAD_RATIO_CHOICES: [&str; 3] = ["R = -1", "R = 0", "Custom"];
 /// The mean stress corrections, in the selector's order.
-const MEAN_STRESS_CHOICES: [(&str, WireMeanStressCorrection); 4] = [
+const MEAN_STRESS_CHOICES: [(&str, WireMeanStressCorrection); 5] = [
     ("Goodman", WireMeanStressCorrection::Goodman),
     ("Gerber", WireMeanStressCorrection::Gerber),
     ("Soderberg", WireMeanStressCorrection::Soderberg),
+    ("SWT", WireMeanStressCorrection::SmithWatsonTopper),
     ("None", WireMeanStressCorrection::None),
 ];
 
@@ -2748,16 +2750,7 @@ const MEAN_STRESS_CHOICES: [(&str, WireMeanStressCorrection); 4] = [
 /// the engine would accept it.
 #[must_use]
 pub fn fatigue_update(study: &FeaStudy, next: &WireFatigueConfig) -> Option<(String, Value)> {
-    let (lo, hi) = fx_engine_fea::FATIGUE_LOAD_RATIO_RANGE;
-    let finite = [next.load_ratio, next.ultimate_pa, next.endurance_pa, next.endurance_cycles, next.design_cycles].iter().all(|v| v.is_finite());
-    let valid = finite
-        && (lo..=hi).contains(&next.load_ratio)
-        && next.ultimate_pa > 0.0
-        && next.endurance_pa > 0.0
-        && next.endurance_pa <= next.ultimate_pa
-        && next.endurance_cycles > fx_engine_fea::MIN_ENDURANCE_CYCLES
-        && next.design_cycles > 0.0
-        && fx_engine_fea::supports_fatigue(&study.analysis);
+    let valid = fx_engine_fea::fatigue_problem(next).is_none() && fx_engine_fea::supports_fatigue(&study.analysis);
     (valid && study.fatigue.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "fatigue": next})))
 }
 
@@ -2841,6 +2834,26 @@ fn show_fatigue_section(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui
                     next.endurance_pa = se * 1e6;
                 }
             });
+            if let (Some(first), Some(last)) = (next.sn_curve.first(), next.sn_curve.last()) {
+                let text = tr!(
+                    "ui.fx_fea.sn_curve",
+                    count = &next.sn_curve.len().to_string(),
+                    low = &fmt_num(last.amplitude_pa * 1e-6),
+                    high = &fmt_num(first.amplitude_pa * 1e-6)
+                );
+                let clear = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(text).size(t.font_small).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
+                        ui.small_button(tr!("ui.fx_fea.sn_curve_remove")).clicked()
+                    })
+                    .inner;
+                if clear {
+                    next.sn_curve.clear();
+                }
+            } else {
+                ui.label(RichText::new(tr!("ui.fx_fea.sn_curve_assumed")).size(t.font_small).color(t.text_dim))
+                    .backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Design N:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Load cycles the part must survive");
                 if let Some(n) = deferred_number_edit(drafts, &study.id, "fatigue:design_cycles", next.design_cycles, ui, |ui, v| {
@@ -2888,6 +2901,9 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     ];
     if let Some(end_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
         lines.push((format!("Endurance Limit SF (∞ life): {}", fmt_value(end_sf as f32)), false));
+    }
+    if let Some(g) = f.governing.as_ref().filter(|g| !f.infinite_life && g.life_at_110_percent_cycles.is_finite()) {
+        lines.push((tr!("ui.fx_fea.fatigue_110", cycles = &format!("{:.2e}", g.life_at_110_percent_cycles)), false));
     }
     lines
 }
@@ -10414,6 +10430,8 @@ mod tests {
             "Load ratio:",
             "Custom",
             "Gerber",
+            "SWT",
+            "ui.fx_fea.sn_curve_assumed",
             "S_ut:",
             "S_e:",
             "Design N:",
@@ -10467,6 +10485,7 @@ mod tests {
             infinite_life: false,
             endurance_safety_factor: Some(0.65),
             body_results: Vec::new(),
+            governing: None,
         };
         let lines = fatigue_result_lines(&f);
         assert_eq!(
@@ -10478,6 +10497,18 @@ mod tests {
                 ("Endurance Limit SF (∞ life): 0.650".to_owned(), false),
             ]
         );
+        let mut sensitive = f.clone();
+        sensitive.governing = Some(fx_fea_types::WireFatigueGoverning {
+            position_m: [0.0; 3],
+            amplitude_pa: 250e6,
+            mean_pa: 0.0,
+            mean_trace_pa: 0.0,
+            equivalent_pa: 250e6,
+            life_at_110_percent_cycles: 8.0e4,
+            unaveraged_life_cycles: None,
+            yield_relaxed_life_cycles: None,
+        });
+        assert_eq!(fatigue_result_lines(&sensitive)[4], ("ui.fx_fea.fatigue_110".to_owned(), false));
         let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, Color32::WHITE));
         assert!(actions.is_empty());
         for needle in [

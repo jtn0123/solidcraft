@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.fx_fea.fatigue_110": "With 10% more stress: {cycles} cycles",
+    "ui.fx_fea.sn_curve": "S–N curve: {count} measured points, {low} to {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "S–N curve: assumed from S_ut and S_e",
+    "ui.fx_fea.sn_curve_remove": "Remove",
+    "ui.fx_fea.sn_curve_tip": "A measured curve gives far better lives. Set it with the study's fatigue `sn_curve`: cycles and amplitude at R = -1."
+  },
+  "ar": {
+    "ui.fx_fea.fatigue_110": "عند إجهاد أعلى بنسبة 10%: ‏{cycles} دورة",
+    "ui.fx_fea.sn_curve": "منحنى S–N: ‏{count} نقاط مقيسة، من {low} إلى {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "منحنى S–N: مُفترض من S_ut و S_e",
+    "ui.fx_fea.sn_curve_remove": "إزالة",
+    "ui.fx_fea.sn_curve_tip": "يعطي المنحنى المقيس أعمارًا أدق بكثير. حدّده في إعداد `sn_curve` لكلال الدراسة: الدورات والسعة عند R = -1."
+  },
+  "de": {
+    "ui.fx_fea.fatigue_110": "Bei 10 % mehr Spannung: {cycles} Zyklen",
+    "ui.fx_fea.sn_curve": "Wöhlerlinie: {count} Messpunkte, {low} bis {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "Wöhlerlinie: aus S_ut und S_e angenommen",
+    "ui.fx_fea.sn_curve_remove": "Entfernen",
+    "ui.fx_fea.sn_curve_tip": "Eine gemessene Linie liefert deutlich bessere Lebensdauern. Sie wird in der Studie unter `sn_curve` angegeben: Zyklen und Amplitude bei R = -1."
+  },
+  "he": {
+    "ui.fx_fea.fatigue_110": "במאמץ גבוה ב־10%: ‏{cycles} מחזורים",
+    "ui.fx_fea.sn_curve": "עקומת S–N: ‏{count} נקודות מדודות, {low} עד {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "עקומת S–N: משוערת לפי S_ut ו־S_e",
+    "ui.fx_fea.sn_curve_remove": "הסרה",
+    "ui.fx_fea.sn_curve_tip": "עקומה מדודה נותנת אורך חיים מדויק בהרבה. מגדירים אותה ב־`sn_curve` של ההתעייפות במחקר: מחזורים ואמפליטודה ב־R = -1."
+  },
+  "ja": {
+    "ui.fx_fea.fatigue_110": "応力が 10% 高い場合: {cycles} サイクル",
+    "ui.fx_fea.sn_curve": "S–N 曲線: 測定点 {count} 個、{low}～{high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "S–N 曲線: S_ut と S_e から仮定",
+    "ui.fx_fea.sn_curve_remove": "削除",
+    "ui.fx_fea.sn_curve_tip": "測定した曲線を使うと寿命の精度が大きく上がります。スタディの疲労設定 `sn_curve` に、R = -1 での繰返し数と応力振幅を指定します。"
+  },
+  "ko": {
+    "ui.fx_fea.fatigue_110": "응력이 10% 높을 때: {cycles} 사이클",
+    "ui.fx_fea.sn_curve": "S–N 곡선: 측정점 {count}개, {low}~{high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "S–N 곡선: S_ut와 S_e로 가정함",
+    "ui.fx_fea.sn_curve_remove": "제거",
+    "ui.fx_fea.sn_curve_tip": "측정한 곡선을 쓰면 수명이 훨씬 정확합니다. 스터디의 피로 설정 `sn_curve`에 R = -1에서의 사이클 수와 응력 진폭을 지정하세요."
+  },
+  "vi": {
+    "ui.fx_fea.fatigue_110": "Khi ứng suất cao hơn 10%: {cycles} chu kỳ",
+    "ui.fx_fea.sn_curve": "Đường cong S–N: {count} điểm đo, từ {low} đến {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "Đường cong S–N: giả định từ S_ut và S_e",
+    "ui.fx_fea.sn_curve_remove": "Xóa",
+    "ui.fx_fea.sn_curve_tip": "Đường cong đo được cho tuổi thọ chính xác hơn nhiều. Đặt trong `sn_curve` của phần mỏi trong nghiên cứu: số chu kỳ và biên độ tại R = -1."
+  },
+  "zh": {
+    "ui.fx_fea.fatigue_110": "应力提高 10% 时：{cycles} 次循环",
+    "ui.fx_fea.sn_curve": "S–N 曲线：{count} 个实测点，{low} 至 {high} MPa",
+    "ui.fx_fea.sn_curve_assumed": "S–N 曲线：由 S_ut 和 S_e 假定",
+    "ui.fx_fea.sn_curve_remove": "移除",
+    "ui.fx_fea.sn_curve_tip": "使用实测曲线得到的寿命准确得多。在算例疲劳设置的 `sn_curve` 中填写 R = -1 时的循环次数和应力幅。"
+  }
+}

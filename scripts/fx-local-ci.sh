@@ -336,6 +336,8 @@ step_seam_and_linters() {
     fi
   fi
 
+  python3 "$ROOT/scripts/fx-build-cache-test.py"
+
   local fx_workflows=()
   local w
   for w in "$ROOT"/.github/workflows/fx-*.yml; do
@@ -662,6 +664,10 @@ step_clippy_ui_egui() {
   )
 }
 
+step_clear_old_builds() {
+  python3 "$ROOT/scripts/fx-build-cache.py" --clean --target "$APP_TARGET"
+}
+
 step_full_macos_bundle() {
   (
     cd "$ROOT"
@@ -675,6 +681,7 @@ echo "SolidCraft FEA local CI (mode=$MODE, jobs=$JOBS, worker=$WORKER_DIR)"
 
 echo "Test binaries=$SOLIDCRAFT_TEST_JOBS threads=$RUST_TEST_THREADS Rayon=$RAYON_NUM_THREADS disk reserve=${RESERVE_GIB}GiB build allowance=${GROWTH_GIB}GiB"
 run_step "Seam ledger & script/workflow linters" step_seam_and_linters
+run_step "Clear old build setups" step_clear_old_builds
 run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
 run_step "Repo checks (layers, lists, translations, licences, skills)" step_repo_checks
 run_step "Rustfmt check (FEA crates)" step_rustfmt_check
