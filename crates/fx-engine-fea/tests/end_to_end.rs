@@ -5066,7 +5066,12 @@ fn try_contact_study(s: &mut Session, id: &str, mut study: Value, wb: &str, cd: 
 }
 
 fn solve_contact_study(s: &mut Session, id: &str, study: Value, wb: &str, cd: &str) -> (Value, fx_fea_types::WireSurfaceField) {
-    try_contact_study(s, id, study, wb, cd).unwrap_or_else(|e| panic!("{id}: {e}"))
+    let solved = try_contact_study(s, id, study, wb, cd).unwrap_or_else(|e| panic!("{id}: {e}"));
+    // These parts touch only on the faces of their contacts.
+    let stray = ["presses into a face that is not in the contact", "overlap before the load"];
+    let warnings = solved.0["warnings"].as_array().unwrap();
+    assert!(!warnings.iter().filter_map(Value::as_str).any(|w| stray.iter().any(|s| w.contains(s))), "{id}: {warnings:?}");
+    solved
 }
 
 /// Component `k` of the force the supports do not return, over `load_n`: what the grounded

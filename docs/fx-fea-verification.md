@@ -523,7 +523,7 @@ The pin's difference has another cause: with large deformation off its pressure 
 - The surfaces of a contact are inside each other, or went through each other.
 - A body that contact held has left its contact, and more than 1 % of its load is in the stabilizing springs.
 
-In both cases the load is solved again in smaller increments, down to 1/16 of the study's own. After that every other way to solve the study is tried once at most. If none works, the study stops with an error that says which contact was passed or which body came loose. At most five solves are lost this way. (Bodies that a contact never held are reported as before, with the warning that contact alone does not hold them.)
+In both cases the load is solved again in smaller increments, down to 1/16 of the study's own. After that every other way to solve the study is tried once at most. If none works, the study stops with an error that says which contact was passed or which body came loose. At most five solves of the load are lost this way, besides short checks while the springs are released. (Bodies that a contact never held are reported as before, with the warning that contact alone does not hold them.)
 
 A mesh node that touches another body is not inside it. The limit is 5 % of V/A, the volume of the mesh element over the area of its face, or about 1/60 of the element's height. This matters where a body also rests on faces that are not in the contact.
 
@@ -532,7 +532,7 @@ The check does not see everything:
 - Parts that overlap before the load by more than half of V/A, which is a sixth of the height of a mesh element, or on faces that are not in the contact. The solver finds no contact there, so contact force is missing. The result carries a warning. A smaller overlap is taken out without any strain or pressure, so an overlap in the model never acts as a press fit.
 - A thin part that is passed by only some of the surface while the rest of the contact still holds.
 - Bodies whose edges cross with no mesh node of either inside the other.
-- Places where bodies meet on faces that are not in any contact. The solver lets them pass into each other there. Only where a surface of a contact also rests on such a face does the check see it: the study stops if the surface goes in deeper than the limit above.
+- Places where bodies meet on faces that are not in any contact. The solver lets them pass into each other there. Only where a surface of a contact also rests on such a face does the check see it. The result then carries a warning from 0.1 % of V/A on, and the study stops if the surface goes in deeper than the limit above.
 
 On a block of 354 000 elements with 200 contacts the check takes 0.1 s per increment and 120 MB (first version: 0.9 s and 2 GB), after 1.5 s of preparation.
 
