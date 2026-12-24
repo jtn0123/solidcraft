@@ -64,19 +64,35 @@ pub struct MissingBody {
     /// Its stored label (or definition when it has none), for messages.
     pub label: String,
     pub key: FeaBodyKey,
+    /// Where the design does have a body of this definition (never bound to in its place).
+    pub elsewhere: Vec<Vec<u64>>,
 }
 
 impl MissingBody {
-    /// A message naming the missing body and the instance it was.
+    /// A message naming the missing body and the instance it was, and any other placement of it.
     #[must_use]
     pub fn describe(&self) -> String {
-        if self.key.occurrence_path.is_empty() {
+        let named = if self.key.occurrence_path.is_empty() {
             format!("body `{}` no longer exists", self.label)
         } else {
-            let path: Vec<String> = self.key.occurrence_path.iter().map(u64::to_string).collect();
-            format!("body `{}` (instance path {}) no longer exists", self.label, path.join("/"))
+            format!("body `{}` (instance path {}) no longer exists", self.label, path_label(&self.key.occurrence_path))
+        };
+        if self.elsewhere.is_empty() {
+            return named;
         }
+        let paths: Vec<String> = self.elsewhere.iter().map(|path| path_label(path)).collect();
+        format!("{named} there (the design has `{}` at instance path {})", self.key.definition, paths.join(" and "))
     }
+}
+
+/// An occurrence path as messages show it.
+fn path_label(path: &[u64]) -> String {
+    if path.is_empty() { "[] (the design itself)".into() } else { path.iter().map(u64::to_string).collect::<Vec<_>>().join("/") }
+}
+
+/// The placements in `live` of the body definition `key` names.
+fn placements(live: &[LiveBodyEntry], key: &FeaBodyKey) -> Vec<Vec<u64>> {
+    live.iter().filter(|e| e.key.definition == key.definition).map(|e| e.key.occurrence_path.clone()).collect()
 }
 
 /// The label a study body is shown with: its stored label, else its definition name.
@@ -99,7 +115,12 @@ pub fn resolve_study_bodies(live: &[LiveBodyEntry], study: &FeaStudy) -> Result<
     for (index, body) in study.bodies.iter().enumerate() {
         match resolve_in(live, &body.key) {
             Some(name) => names.push(name),
-            None => missing.push(MissingBody { index, label: study_body_label(study, index), key: body.key.clone() }),
+            None => missing.push(MissingBody {
+                index,
+                label: study_body_label(study, index),
+                key: body.key.clone(),
+                elsewhere: placements(live, &body.key),
+            }),
         }
     }
     if missing.is_empty() { Ok(names) } else { Err(missing) }
@@ -192,7 +213,7 @@ pub fn resolve_single_body_from_json(doc_json: &str, study: &FeaStudy) -> Result
     let mut model = Model::new();
     model.evaluate(&doc);
     let live = list_live_bodies(&doc, &model.state());
-    Ok(resolve_in(&live, &key).ok_or(MissingBody { index: 0, label: study.body.clone(), key }))
+    Ok(resolve_in(&live, &key).ok_or_else(|| MissingBody { index: 0, label: study.body.clone(), elsewhere: placements(&live, &key), key }))
 }
 
 /// What removing or replacing a multi-body study's bodies leaves of it ([`without_body`],

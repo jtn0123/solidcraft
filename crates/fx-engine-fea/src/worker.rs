@@ -114,7 +114,8 @@ impl fmt::Display for SolveFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(we) = &self.wire_error {
             write!(f, "{}", we.message)?;
-            if !we.free_motions.is_empty() {
+            // The worker's own message names them already.
+            if !we.free_motions.iter().all(|motion| we.message.contains(motion.as_str())) {
                 write!(f, " (free motions: {})", we.free_motions.join(", "))?;
             }
             if let Some(hint) = &we.hint {
@@ -2599,6 +2600,24 @@ mod tests {
     /// A solve-hash-shaped entry name: 64 hex digits ending in `i`.
     fn hash_name(i: u32) -> String {
         format!("{i:064x}")
+    }
+
+    #[test]
+    fn free_motions_are_named_once() {
+        let failure = |message: &str| {
+            let motions = vec!["free to slide along X".to_owned(), "free to rotate about Y".to_owned()];
+            let wire = WireError {
+                protocol_version: fx_fea_types::PROTOCOL_VERSION,
+                code: fx_fea_types::WireErrorCode::UnderConstrained,
+                message: message.into(),
+                owner: None,
+                hint: None,
+                free_motions: motions,
+            };
+            SolveFailure { message: String::new(), wire_error: Some(Box::new(wire)) }.to_string()
+        };
+        assert_eq!(failure("loose: free to slide along X; free to rotate about Y"), "loose: free to slide along X; free to rotate about Y");
+        assert_eq!(failure("loose"), "loose (free motions: free to slide along X, free to rotate about Y)");
     }
 
     #[test]

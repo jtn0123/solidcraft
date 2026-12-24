@@ -507,3 +507,23 @@ If a measured elastic stress is found and met, a factor could be shown when all 
 convergence study passes in time and mesh; no warning concerns the peak stress; the part has left
 the floor; the material is elastic; and the factor stays above 1 with the stress raised by 15 %.
 
+
+## Heavier smallest elements (added 2026-12-24)
+
+Two real printed parts (a clock's front shell and rear pod, about 85 mm long with 2.4 mm walls) were
+refused at the automatic mesh: elements of a few µm set steps of 1.8 and 0.4 ns, for 8.7e10 and
+5.2e11 updates over 2 ms. A run above 2e9 updates now gets its smallest elements made heavier, by at
+most 0.5 % of the part's mass, which brings these two to 3.0e9 and 3.6e9.
+
+To see what that does to a result, it was forced on two parts of the same clock that also run
+without it, dropped from 0.75 m, with the whole 0.5 % added:
+
+| Part | Steps | Peak stress | Peak floor force |
+|---|---|---|---|
+| Head, on a corner | 51 160 → 21 405 | 833.8 → 836.2 MPa (+0.3 %) | 232 → 234 N (+0.9 %) |
+| Base, flat | 42 089 → 17 849 | 48.1 → 47.3 MPa (−1.7 %) | 4204 → 4222 N (+0.4 %) |
+
+The validation parts above take at most 6 minutes on two threads at the automatic mesh, which is well
+below 2e9 updates, so it does not touch them. The caps table above is from before this change. The energy note used to overstate friction, because a node that sticks to the floor was charged
+for sliding at every step (175 % of the blow for the head's corner; now 21 %). Forces, stresses and
+motion never depended on that number.

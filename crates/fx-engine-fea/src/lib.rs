@@ -4511,6 +4511,7 @@ mod tests {
         match names(&s) {
             Err(BodyLoadFailure::Missing(message)) => {
                 assert!(message.contains("`Block`") && message.contains(&format!("instance path {first}")), "{message}");
+                assert!(message.contains(&format!("(the design has `Block` at instance path {second})")), "{message}");
             }
             _ => panic!("a deleted instance must be reported missing"),
         }
