@@ -1,0 +1,17 @@
+# Accuracy limits and results of the FEA checks
+
+Working records behind [fx-fea-verification.md](../fx-fea-verification.md). Each file lists the cases of one area, what they were
+compared with, the limit written down before the run, and what came out, misses included. Limits are not changed after a miss.
+
+They are kept as written while the work was done, so they name scripts, outputs and solver builds that are not in this
+repository, and earlier results that a later version changed. Where a record and the verification page differ, the page
+describes the current version.
+
+| File | Area |
+|---|---|
+| [airflow.md](airflow.md), [drag.md](drag.md) | Pressure drop in ducts; drag on bodies in a stream |
+| [contact.md](contact.md) | Contact, with friction and large deformation |
+| [drop.md](drop.md) | Drop test |
+| [fatigue.md](fatigue.md) | Fatigue life, notches and design curves |
+| [joints.md](joints.md) | Bonded joints |
+| [nonlinear.md](nonlinear.md), [yield.md](yield.md) | Large deformation; yielding |

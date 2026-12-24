@@ -1,0 +1,207 @@
+# Contact at the default settings (large deformation on): cases, references and limits
+
+Written on 2026-12-23 before the first run of the pin-in-bore case and before the final validation runs.
+Prototype runs of the older cases (ball, line, block, strip) had been read while the cause was being traced; their
+limits are not new, they are those already in `crates/fx-engine-fea/tests/end_to_end.rs`, unchanged.
+A miss is reported as a miss. No limit below is changed afterwards.
+
+Every case runs with `nonlinear_geometry` true (the default) and false. For all cases a warning that contact does not hold
+a body, or could not be confirmed, counts as a failure (except where the case has no equilibrium).
+
+## 1. Cases that exist already
+
+| Case | Reference | Limit |
+|---|---|---|
+| Sphere on a flat, 0.4 and 0.25 mm at the contact | Hertz: p0 103.39 MPa, a 1 mm | p0 and a 5 % on the finer mesh, 5 % between the meshes, springs 1 % of the load |
+| Line contact under force, 1 mm slab | Hertz: p0 81.20 MPa, b 2 mm | largest pressure, fitted p0, b 3 %, springs 1 % |
+| Block, stick at 0.7 mu N | T = 210 N | returned force 2 %, springs 1 % |
+| Block, dragged | mu N = 300 N | 2 %, springs 1 % |
+| Block, 1.3 mu N and 1.02 mu N | no equilibrium | must be refused or carry a "not held" warning |
+| Strip held by friction, t = 2 and 1 mm | constant-shear model with the couple of the pull | traction, slip length, pull-out 2 %, springs 1 % |
+
+Large against small deformation: on each case the largest contact pressure must agree within 3 %. Reason: strains are at most
+a few percent (line contact: 2 %), so a larger difference would be a solver error and not physics.
+Results with large deformation off must equal those of the unmodified worker to 1e-6 (relative), unless the study was refused before.
+
+Cost of the line contact: the aim is at most 3 times the time with small deformation. A large deformation iteration costs
+about twice a small one (new pairs and stress stiffness each time), and there should be no more iterations.
+This is an aim and not a correctness limit; the measured ratio is reported either way.
+
+## 2. New: pin in a bore (conforming contact)
+
+Reference, read at source: E. Radi, "Surface elasticity effects in pin-hole contact with radial clearance", European Journal of
+Mechanics A/Solids, art. 106294 (open access). Rigid frictionless pin of radius R - d in a hole of radius R in an infinite plane;
+with zero surface elasticity it is the classical problem (Noble & Hussain 1969, Hou & Hills 2001 in the paper's references).
+The paper gives the integral equation (its 2.6 and 3.3) and curves of contact angle, pressure and pin displacement against
+P/(mu d). The values used here are my own numerical solution of those equations (`py/pinref.py`, residual 1e-7 of d);
+they agree with the paper's curves as far as these can be read (contact angle/pi 0.37, peak pR/(2 mu d) 3.30 at P/(mu d) = 10),
+and tend to Hertz's line contact for small loads.
+
+For plane strain, nu = 0.3 and P/(mu d) = 10 (mu = shear modulus, P = load per length, d = radial clearance):
+
+- half the contact angle: alpha = 67.204 degrees
+- peak pressure: p0 = 6.5871 mu d/R
+- pressure over p0 at 0, 10, 20, 30, 40, 50, 60 degrees: 1, 0.9869, 0.9472, 0.8795, 0.7799, 0.6392, 0.4251; it is 0.3 at 63.696 degrees
+
+Model: R = 10 mm, d = 10 um, 1 mm slab in plane strain, half of it by symmetry. Plate E = 0.2 GPa, nu = 0.3 (mu = 76.92 MPa), outer
+radius 150 mm, clamped there. Pin E = 200 GPa (1000 times the plate, stands for rigid). Load on the half pin 3.8462 N.
+Expected: p0 = 0.50670 MPa. Element size 0.5 mm on both arcs (2.9 degrees), 8 mm far away. Analysis at the defaults: large deformation,
+first increment 0.25, at most 40 increments. The pin is held in the load direction by contact alone.
+
+What the model leaves out:
+
+- Clamped rim at 15 R instead of an infinite plane: p0 +0.28 %, alpha -0.17 % (Michell's terms, same script).
+- Pin 1000 times stiffer: about 0.1 %.
+- Large deformation: the strain is about p0/E = 0.25 %, so an effect of that order.
+
+**Smaller variant** (added while the first run was still in its first load increment, before any result; the 150 mm plate needs most of its mesh
+far from the contact and takes too long for a test that runs every time): outer radius 60 mm, everything else the same. A rim that near changes the
+answer, so the reference is the same equations with the compliance of the plate clamped at 6 R (Michell's terms, same script):
+p0 = 6.6974 mu d/R, alpha 66.517 degrees, 0.3 p0 at 62.742 degrees, pressures over p0 at 0 to 60 degrees: 1, 0.9854, 0.9416, 0.8676, 0.7610, 0.6133, 0.3919.
+Compared with the published infinite plane directly the rim alone makes p0 +1.7 %.
+Same limits. The 150 mm plate is the comparison with the published problem.
+
+Limits: peak pressure 3 %, angle at which the pressure falls to 0.3 p0 3 % (the edge itself falls between two nodes 2.9 degrees apart, the pressure there
+rises like a square root and gives a sharp measure), root mean square of the pressure's deviation from the reference over 0 to 60 degrees 3 % of p0,
+force returned by the plate 1 % of the load, springs 1 %. Reason: the errors above add up to 0.5 %, and the line contact with a similar
+number of elements across the contact showed 1.4 %; 3 % is the limit of that case.
+
+## 3. Unit cases in the worker
+
+| Case | Expectation |
+|---|---|
+| Soft block on its own supports pushed 3 mm into another (would pass through in one increment) | contact carries the push: total force within 10 % of the small deformation result, or a plain refusal. Never a result with no contact |
+| Body held by contact, first correction deeper than the solver's pairing limit | full load through the contact, springs below 1 %, no "not held" warning |
+| Release check whose change is at round-off | contact confirmed; a sideways load that nothing holds is still reported |
+
+---
+
+# Second round (after an independent review), written before its runs
+
+Nothing above is changed. Misses recorded in the first round: 60 mm pin with large deformation off, RMS 5.5 % (limit 3 %); large against small
+largest pressure of the 0.25 mm sphere −3.1 % and of the 60 mm pin −3.6 % (limit 3 %).
+
+## 4. Is the sphere's difference between large and small deformation a strain effect?
+
+With large deformation the elastic law is St Venant–Kirchhoff (second Piola–Kirchhoff stress linear in the Green–Lagrange strain; read in FieldCraft
+`crates/fem/src/constitutive.rs`). In compression it is softer than Hooke's law by 3/2 of the strain (uniaxial, nominal stress), so to first order the
+largest pressure must fall by a fraction in proportion to p0/E. An error of the contact method would not follow p0/E.
+Test: the same contact radius (a = 1 mm, so the same mesh across the contact) with the ball's radius 20, 40 and 80 mm. p0 = 2 E* a/(π R), so p0/E is
+3.4, 1.7 and 0.86 %. The sphere has the fine 0.25 mm mesh. The same for the line with R = 40 and 160 mm (b = 2 mm, p0/E 2.7 and 0.68 %).
+Expected: difference large/small of the largest pressure in proportion to p0/E. Limit: each within 25 % of the value scaled from the first
+(ball: −3.09 % → −1.55 ± 0.39 % and −0.77 ± 0.19 %; line: −1.92 % → −0.48 ± 0.12 %). If met, it is a strain effect and no error of the contact.
+The 3 % limit of the first round stays, and the miss at R = 20 mm stays a miss.
+
+## 5. Large against small in the tests
+
+| Case | Limit on the difference of the largest pressure | Kind |
+|---|---|---|
+| Sphere 0.4 mm, line, block stick and slip, strips | 3 % | acceptance, as in section 1 |
+| Sphere 0.25 mm (−3.09 % measured) | 3.5 % | regression guard on a known miss, not an acceptance limit |
+| Pin 60 mm (−3.64 % measured) | 4.5 % | regression guard on a known miss, not an acceptance limit |
+
+## 6. Unit cases of this round
+
+| Case | Expectation |
+|---|---|
+| Study that needs the seat factor 0.1 (gap) with an initial increment 0.05 and 0.1 | load factors of the history rise strictly, last is 1; no repeated stage of zero span |
+| Fine pin moving in a coarse concave bore (0.3 mm in 2 mm, R = 10 mm; facet sagitta 0.05 mm) | never refused |
+| Real pass-through (bodies pushed into each other without contact) | still found, also with a degenerate face in the pair, and through a thin plate |
+| Refusal | reaches the caller as an error with the reason |
+| Many pairs (200 contact pairs between a finely meshed block and small ones) | the watch's memory grows with the contact surfaces, not with pairs × elements; time and memory reported before and after |
+
+---
+
+# Results of the second round (written after the runs; no limit above changed)
+
+**Large deformation off against the unmodified worker (95c1b84), limit 1e-6.** Rerun with the worker of this round on eight cases (line, sphere 0.4 and
+0.25 mm, block stick and slip, strips 2 and 1 mm, 60 mm pin). `surface_field.bin` and `volume_field.bin` are the same byte for byte, the largest pressure and
+displacement differ by 0, and the warnings are the same. Only `summary.json` differs (times, and iterations now counted for dropped solves too:
+29 → 30 for the 0.4 mm sphere, 50 → 59 for the 1 mm strip). Same machine, so byte equality says nothing about other platforms; no digits are pinned in a test.
+
+**Strain test (section 4).** Ball R = 20, 40, 80 mm: −3.09 %, −1.56 %, −0.77 %. Line R = 40, 160 mm: −1.92 %, −0.44 %. All inside the limits: met.
+
+**Many pairs (section 6).** 200 small blocks on one block, 354 271 elements, 523 412 nodes, one state: preparation 1.48 s → 1.53 s, check 0.88 s → 0.11 s,
+memory 2044 MB → 120 MB.
+
+**Fine body in a coarse hollow (section 6).** 0.9 mm mesh against 4 mm elements bent to R = 10 mm, touching: the detector of the first round refuses it,
+the new one does not. This is a hand-bent mesh. The full study with a 0.3 mm pin in a 2 mm bore was stopped after 800 s, still in its first seating
+stage, and gives no result.
+
+**App tests with this worker** (`tests-2.rs` in a private copy of the app). Large against small, largest pressure: line −1.92 %, sphere 0.4 mm −2.69 %,
+block stick +0.27 % and slip +0.09 %, strips −0.06 % and −0.06 % (limit 3 %, met); sphere 0.25 mm −3.09 % (miss of 3 %, guard 3.5 %). Pin 60 mm −3.64 % (miss of 3 %, guard 4.5 %).
+All five tests pass.
+
+---
+
+# Third round (written before any run of this round)
+
+## 7. Law or contact: is the large/small difference an effect of strain?
+
+The series of section 4 cannot tell: p0/E is proportional to a/R, so an error of the contact of first order in a/R would shrink in the same way.
+New experiment: same geometry, mesh, load; only the law of the 3 GPa block changes. A yield stress of 1e12 Pa with a hardening modulus of 1e9 Pa makes
+FieldCraft use its finite strain plasticity below yield: Kirchhoff stress linear in logarithmic strain (elastoplastic.rs). Without them it uses
+St. Venant-Kirchhoff (constitutive.rs). Bar in compression e: St. Venant-Kirchhoff softer by 1.5 e, logarithmic law stiffer by 1.5 e (both to first order).
+In general W(StVK) - W(log) = eps:D:eps^2, so half way between them lies, to second order, the law that is linear in the engineering strain (Biot).
+
+Definitions: d = large/small - 1 of the largest pressure; s = (d_log - d_StVK)/2, the part of the law; g = (d_log + d_StVK)/2, everything else: geometry, true
+instead of original area, contact, and any error of the contact. g need not be zero for a right contact; it is of the order of the strain.
+
+| Quantity | Expectation | Limit |
+|---|---|---|
+| small deformation with the logarithmic body against elastic | same | 1e-6 |
+| sign of d_log, all three cases | positive | d_log > 0 |
+| s, sphere 0.4 and 0.25 mm (p0/E = 3.4 %, strain about 0.5 p0/E, p0 goes with stiffness^(2/3)) | 2 to 3 % | 1.5 % to 4.5 % |
+| s, line (p0/E = 2.7 %, p0 goes with stiffness^(1/2)) | 1 to 2 % | 0.7 % to 3 % |
+| g | small beside s | abs(g) <= s/2 in each case; above that "an effect of the law" is not supported and the cause of g is to be found |
+
+## 8. Unit and solve cases
+
+| Case | Expectation / limit |
+|---|---|
+| Secondary resting on a main-body face of which only part is in the contact, solved under load, that face moved by 0 and by +-1e-12 m | same decision for all; pressed in less than the tolerance: accepted, no overlap warning |
+| The same node pressed in by more than the tolerance | refused, for all three |
+| Tolerance | 0.05 V/A of the face's element: penalty depth is p V/A / (30 G), so above it for every pressure below 1.5 G; a tenth of the solver's own depth |
+| All detections of the tests so far | still found |
+| Refused study with springs | at most 5 solves lost to a pass-through or a lifted contact in all: 3 guided, 1 staged, 1 whole; at most 3 without springs |
+| Pass-through found while the springs are released | the warning names the contact and says so |
+| Mesh node of no element, large deformation | solves, no internal error |
+| Pin moving in a coarser bore as a whole solve: pin mesh 0.3 mm, bore 2 mm, R = 10 mm, clearance 0.1 mm (thinpin, or smaller if that cannot be finished, with the same two sizes and radius) | ends; not refused; no "could not confirm"; contact force = load within 0.1 %; largest pressure within 10 % of small deformation |
+| Guard "off equals old": quick case, values recorded with the unmodified worker 95c1b84 | 1e-6 relative on largest pressure and contact force |
+
+---
+
+# Results of the third round (written after the runs; no limit above changed)
+
+**Section 7.** d = large/small of the largest pressure, small deformation the same with both laws (2e-13 relative).
+
+| Case | d, StVK | d, log | s (law) | g (rest) | limits |
+|---|---:|---:|---:|---:|---|
+| Sphere 0.4 mm | −2.693 % | +1.805 % | 2.249 % | −0.444 % | met |
+| Sphere 0.25 mm | −3.094 % | +1.886 % | 2.490 % | −0.604 % | met |
+| Line | −1.916 % | +1.059 % | 1.488 % | −0.429 % | met |
+
+The law makes about four fifths of the difference. The rest has the size expected of the geometry, but is not told apart from an error of the contact.
+
+**Pin moving in a coarser bore (thinpin, 82 109 nodes, round 2's worker).** Ends after 1214 s (4 increments, 284 iterations of about 4 s; 703 s and 201 iterations with small
+deformation), not refused, springs 0.000 % of the load, no "could not confirm". Force returned 15.38384 N of 15.38462 N (−0.005 %, limit 0.1 %). Largest pressure
+5.638 against 6.044 MPa: −6.7 % (limit 10 %). Met. It was never stuck in its first stage, as the second round said: every load increment is a solve of its own that counts from 0,
+so the progress line stayed at "Load factor 0.000". That is fixed.
+
+**The other cases of section 8.**
+
+| Case | Result |
+|---|---|
+| Face partly in the contact, offsets 0 and +-1e-12 m, 5 kN | accepted all three times without a warning, though pressed in by more than 5 µm; with the tolerance set to 0 the same test fails (wrongly refused) |
+| The same node 0.2 mm deep | refused all three times |
+| Detections of the earlier tests | all found |
+| Lost solves of a refused study | 4 with springs and no friction, 3 with springs and friction, 3 without springs (limits 5, 4, 3) |
+| Pass-through while the springs are released | the warning names the contact and says that its surfaces pushed through each other |
+| Mesh node of no element | solves; the old code stopped with an internal error, so the suspicion was right |
+| Off against unmodified worker, recorded values (unit test) | within 1e-6 |
+
+**Final worker of this round against the earlier ones.** Large deformation off, 8 cases (line, spheres, block, strips, 60 mm pin) against the unmodified worker: both field files identical byte for byte,
+warnings the same. On, the line, the 0.25 mm sphere and the 0.4 mm sphere with the logarithmic law against round 2: identical fields. The 60 mm pin and thinpin against round 1's
+worker: identical fields (only the iteration count differs; it now includes dropped solves). The thinpin ends in 1121 s, not refused, no "could not confirm" in any case.
+
+**App tests with the final worker** (`tests-3.rs` in a private copy of the app): sphere (189 s, now with the logarithmic law), line (66 s), stick and slip, strips and pin in a bore all pass.

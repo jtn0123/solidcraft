@@ -2,6 +2,8 @@
 
 The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twenty-one tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
+The limits as they were written before the runs, with every result, are in [fx-fea-limits](fx-fea-limits/README.md).
+
 ## Reproduce the checks
 
 Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at the [pinned revision](../crates/fx-engine-fea/fea-worker.rev) and both projects’ locked dependencies available offline.
