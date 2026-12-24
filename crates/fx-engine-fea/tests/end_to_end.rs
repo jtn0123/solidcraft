@@ -7153,8 +7153,9 @@ fn analytical_roller_impact_gives_one_force_and_a_warned_stress() {
 }
 
 /// A thin plate that lands flat presses with `ρ c_L v A`, a plane wave, until the echo returns from
-/// its top after `2 t/c_L`; its edges take a few percent off. A short run gets enough elements
-/// through the thickness for that force. A long one cannot afford them, and must say that the force
+/// its top after `2 t/c_L`; its edges take less than a percent off (a separate finite-difference solution
+/// of this plate gives 100.0 kN for the 100.4 kN of the wave). A short run gets enough elements through
+/// the thickness for that force within 5%. A long one cannot afford them, and must say that the force
 /// reads low and between which values it lies.
 #[test]
 fn analytical_thin_plate_impact_has_the_plane_wave_force_or_says_how_low_it_reads() {
@@ -7175,7 +7176,10 @@ fn analytical_thin_plate_impact_has_the_plane_wave_force_or_says_how_low_it_read
         let warning = summary.warnings.iter().find(|w| w.contains("floor force reads low"));
         assert_eq!(warning.is_some(), low, "{:?}", summary.warnings);
         assert!(warning.is_none_or(|w| w.contains(&format!("{:.0} kN of a plane wave", 1e-3 * force))), "{warning:?}");
-        assert!(low || peak > 0.93 * force);
+        assert!(low || peak > 0.95 * force);
+        // What questions no number is a note, and comes with it.
+        assert!(summary.notes.iter().any(|n| n.contains("quadratic elements")), "{:?}", summary.notes);
+        assert!(!summary.warnings.iter().any(|w| w.contains("quadratic elements, as")), "{:?}", summary.warnings);
     }
     let _ = std::fs::remove_dir_all(cache);
 }

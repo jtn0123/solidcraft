@@ -61,27 +61,32 @@ Read `safety_assessment.status` and `reason` in the completed result of `sim.sol
 
 #### Drop-test impact checks
 
-**What the two peaks are.** Peak stress and floor force are the largest averages over a short time, `3V/(A·c)`, where `V` is the part's volume, `A` its surface area and `c` its speed of sound. That is about 2 µs for a 25 mm steel cube. The time belongs to the part, so a finer mesh no longer changes what is being measured. A wave front can pass with a shorter and higher stress. A warning gives the average over an eighth of that time when it is more than 10% higher. Single instants can be higher still.
+**What the two peaks are.** Peak stress and floor force are the largest averages over a short time, `3V/(A·c)`, where `V` is the part's volume, `A` its surface area and `c` its speed of sound. That is about 2 µs for a 25 mm steel cube. The time belongs to the part, so a finer mesh no longer changes what is being measured. A wave front can pass with a shorter and higher stress; every flat landing has one. A note gives the average over an eighth of that time when it is more than 10% higher. It becomes a warning when only that short stress passes the yield strength. Single instants can be higher still.
 
-**Studies saved with an older version.** A drop test now uses the element type of the study's mesh settings, which is quadratic by default. Older versions used linear elements whatever the setting said. A saved study therefore gives other numbers when it is run again, usually closer ones, and takes 2 to 7 times as long. A very fine mesh chosen for linear elements may be refused as too large: use a larger element size or a shorter duration, or set the mesh to linear. Every result on quadratic elements carries a note about this.
+**Studies saved with an older version.** A drop test now uses the element type of the study's mesh settings, which is quadratic by default. Older versions used linear elements whatever the setting said. They also gave the highest stress and force of any single time step, which depended on the mesh. A saved study therefore gives other numbers when it is run again, on linear elements too, and a note with every result says so. On quadratic elements the numbers are usually closer and a run takes 2 to 7 times as long. A very fine mesh chosen for linear elements may be refused as too large: use a larger element size or a shorter duration, or set the mesh to linear.
+
+**Warnings and notes.** A warning says that the force, the stress or the safety factor may be wrong or is not settled yet. The gravest comes first. A note questions no number: rebound speed, element type, short stress spikes, and frames that are further apart than the impact lasts. At the default mesh and 2 ms, a 25 mm cube, a small bracket, a 100 mm block and a 100 mm ball give no warning as long as they do not yield. Without a warning the limits in the table below apply.
 
 **How far to trust them.** The worker makes the mesh finer at every place that lands first or together with it: a rounded surface, a corner, a yielding edge, a thin wall or a small pad. What it can resolve depends on what strikes:
 
 | What strikes the floor | Floor force | Peak stress |
 |---|---|---|
-| A flat face of a block or bracket | Within 7% | Within 13%; up to 20% high with fewer than three elements through the thickness, with a warning |
-| A flat face of a thin plate, short run | Within 5%, on the low side | Up to 23% high, with a warning |
+| A flat face of a block or bracket | Within 7% | Within 13%; up to 20% high with fewer than three elements through the wall, with a warning |
+| A flat face of a thin plate, short run | Within 5%, on the low side | 17 to 23% high with two elements through the plate, with a warning; within 3% with three |
 | A flat face of a thin plate, long run | Up to 18% low, with a warning that gives the range the force lies in | Not reliable, with the same warning |
+| A flat face a hair off level | As if level, or lower, with a warning | As the force |
 | A ball or other surface that touches at a point | Within 4% | Up to 11% high; more in a long run, with a warning |
-| A roller or other surface that touches along a line | Within 1% between meshes | Within about a quarter, always with a warning |
+| A roller or other surface that touches along a line | Within 1% between meshes | Along the line, within about a quarter. At its square ends the true stress is about 1.6 times higher than along it, which an ordinary mesh can miss. A warning says so until the mesh is fine enough for the stress |
 | A sharp edge or corner that yields | Within 4% between meshes once the part has stopped (12% in a run that ended earlier) | No settled value, always with a warning |
 | Any landing whose peak stress is at a sharp inner corner of the part | As above | No finite value, with a warning |
-| A sharp edge that cannot yield | Reads high and falls slowly as the mesh is refined, with a warning | No finite value, with a warning |
-| A curved surface that is not a sphere, cylinder or torus | Not refined for you, with a warning | As the force |
+| A sharp edge that cannot yield | Changes slowly as the mesh is refined, with a warning | No finite value, with a warning |
+| A curved surface that is not a sphere, cylinder or torus | Not refined for you. A warning until the flat facets that stand for the surface, and then the mesh, are fine enough for the patch that touched | As the force |
 
 A plate counts as thin when the mesh has fewer than two quadratic elements through it. With linear elements a wall is never refined, only warned about. These are the differences found with quadratic elements in the [checks](fx-fea-verification.md#impact-on-a-rigid-floor), not guarantees. Round the edge or corner that strikes, as the real part has a radius.
 
-**Keep `duration_s` short.** Make it a little longer than the impact itself. A long run cannot afford small elements at the contact or through a thin wall. If they become too coarse, a warning gives a duration that is short enough. For a very long line of contact no duration is, and the warning says that instead. With `floor_offset_m` small, no time is spent falling.
+**Almost level.** A flat face that lands exactly level gives its full force at once. A tilt far too small to see takes most of it away: the 100 mm steel plate of the checks gives 1226 kN level, 1204 kN at 0.0006° and 37 kN at 0.06°. A real drop is never exactly level, so a level one is the worst case. When a tilt lowers the force by more than 5%, a warning gives the angle and the force of a level landing.
+
+**Choose `duration_s` with care.** A long run cannot afford small elements at the contact or through a thin wall. If they become too coarse, a warning gives a duration that is short enough, or, where no shorter run will do, an element size to set by hand. That size is meant for the contact only: divide a large face with Split Face first, because a whole ball of such elements is refused as too large. But the highest stress can come long after the floor force, when an arm or a thin wall bends on after the blow. The warning then says that the shorter run is good for the force only. A run that ends before the part has bent and swung back, that ends near its highest stress, that is still pressing on the floor or that is falling for another blow has a warning. For a very long line of contact no duration is short enough, and the warning says that instead. With `floor_offset_m` small, no time is spent falling.
 
 **Second blows.** Only the places that land first get a finer mesh. A tilted part often strikes with one end and then slaps down harder with the other. When the peak force or stress comes from outside the first place, a warning says so and how long after the first touch. Refine the face that strikes there, or drop the part on that face in a study of its own.
 

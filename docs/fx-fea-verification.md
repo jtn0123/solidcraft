@@ -278,6 +278,11 @@ Against theory, a separate finite-difference program (FD) and measurements:
 | Aluminium plate 80 × 50 × 3 mm, 3 m/s, FD; 20 µs run | Force | −3.4% | 5% | blind |
 | The same, 2 ms run | Force | −17%, with a warning whose range holds the FD value | A warning | blind |
 | Steel plate 100 × 60 × 2 mm, 4.4 m/s, FD; 20 µs run | Force | −3.2% | 5% | seen |
+| The same, 2 ms run | Force | −16%, with a warning whose range, 1027 to 1222 kN, **ends 0.3% below the FD value** of 1226 kN | A warning that holds it | seen |
+| The two plates above, 20 µs run | Peak stress | **+22%** and **+17%** with two elements through the plate, with a warning; +3% on the first with three | 15% | seen |
+| The steel plate tilted by 0.0006° and 0.06°, FD | Force | **−6.6%** and **−9.0%**, with a warning about the angle | 5%, or a warning | seen |
+| The aluminium plate tilted by 0.0011° and 0.017°, FD | Force | **−7.7%** and −2.1%, with a warning about the angle | 5%, or a warning | blind |
+| Steel ball, 18 mm, 2.5 m/s, run for 1.4 to 100 contact times, Hertz | Force; peak stress | +0.2 to +5.0%; −2.9 to +13.5%, with a warning on the three longest | 5%; 15%, or a warning | blind |
 | Two steel balls of 16 mm on a thin bar, 2 m/s, Hertz | Force; peak stress | +3.3%; +6.5% | 5%; 15% | blind |
 | Beam under a sudden load, Timoshenko | Bending stress; time of its peak | +2.3%; **+5.5%** | 5%; 5% | blind |
 | Steel bead dropped 5.1 mm, [measured by Falcon and others](https://labo.msc.u-paris.fr/~falcon/EPJB98b/EPJB98b.html) | Force; time | +1.6%; **−8.3%** | 5%; 5% | seen |
@@ -285,15 +290,17 @@ Against theory, a separate finite-difference program (FD) and measurements:
 
 Bold values missed their limit. The time of contact depends on how its ends are read. Read from straight lines through the flanks of `F^(2/3)`, it is within 1% for all the balls and 3.6% short for the bead. The bead's contact stiffness was taken from the paper, so force and time are predictions but stiffness is not.
 
+The range in the warning of a thin plate ends at the force of a plane wave, `ρ·c·v·A`. No elastic plate can give more, because its edges only relieve the pressure. The FD value falls towards and below that force as its grid gets finer: 1241, 1226, 1221 and 1219 kN at 0.2, 0.1, 0.067 and 0.05 mm. So the range was left as it is, and the case is recorded as a miss because it was compared with the value at 0.1 mm.
+
 A tube of 6061 aluminium, 45 in long, fell 30 ft onto an unyielding target in [four tests at Sandia](https://www.osti.gov/servlets/purl/1973920). The limit was two standard deviations of the tests. Results for a flat landing and one tilted 0.2°:
 
 | Quantity | Measured | Flat | Tilted 0.2° |
 |---|---|---|---|
 | Rebound speed, ft/s | 9.5 ± 0.6 | **11.1** | **10.9** |
-| Peak deceleration, g | 3000 ± 800 | 2652 | 2723 |
-| Shortening, in | 0.170 ± 0.044 | 0.136 | 0.135 |
-| Hoop strain at 1 in and 3 in, µε | 4900 ± 1860, 4800 ± 2640 | 4024, 5230 | 4289, 5265 |
-| Axial strain at 1 in and 3 in, µε | −11500 ± 3020, −12600 ± 5280 | −10504, −10209 | −13058, −10564 |
+| Peak deceleration, g | 3000 ± 800 | 2655 | 2724 |
+| Shortening, in | 0.170 ± 0.044 | 0.136 | 0.136 |
+| Hoop strain at 1 in and 3 in, µε | 4900 ± 1860, 4800 ± 2640 | 4039, 5244 | 4302, 5282 |
+| Axial strain at 1 in and 3 in, µε | −11500 ± 3020, −12600 ± 5280 | −10465, −10191 | −13807, −9537 |
 
 The model bounces 15 to 17% too fast, so too little energy goes into yielding. The friction, 0.05, is the value the paper's authors chose to match the radial movement, so the hoop strain is not a fully independent check. The strains are permanent ones. No published measurement of elastic stress during an impact was found, so the peak stress rests on theory and FD alone.
 
@@ -315,13 +322,20 @@ The same part on three meshes, largest difference over the mean (limit 15%):
 | The same, run until it stops | 2.9% | Not claimed, with a warning |
 | Yielding steel block on a corner, 6, 4.5 and 3 mm, blind | 3.2% | Not claimed, with a warning |
 
-Three blind runs were wrong without a warning when they were first made:
+Four blind runs were wrong without a warning when they were first made:
 
 - The first ball, 20 mm, read a peak stress 15.3% above Hertz's, just past its limit, and nothing questioned it. The elements at the contact are finer now (+7.1%).
 - A steel cylinder on its side, 4 mm mesh, read a stress 22% above Hertz's line contact. The force was within 1%. The worker now always warns about the stress where a rounded surface touches along a line.
 - The block on a small pad read a stress 17% below that of a much finer mesh, with the force within 1%. The peak was at the sharp inner corner between pad and block, where theory gives no finite stress. The worker now warns when a peak is at such a corner.
+- A steel ball sent without its CAD shape read a force 12% low and a stress 2.2 times too high. The mesh at the contact was fine, but it followed flat facets wider than the contact. The worker now measures the facets. Its warning says how much smaller the chord tolerance must be. Followed twice, that advice brought force and stress within 2% and 5% of Hertz and the warning went.
 
 A second blow was checked with an aluminium cylinder that lands tilted by 3°: the slap of its far end, 0.46 ms after the first touch, is more than twice as hard as the first blow. The worker does not refine for it, and says so. A run that ends between two blows says that another follows. When the same cylinder was tilted by 30°, the warning about a second place also came, though the contact had only spread along the rim. That was not expected, and the wording now covers both.
+
+A late peak was checked with a steel foot that carries an upright and an overhanging arm. The arm bends on after the blow. In a 2 ms run the peak stress is 988 MPa. Runs of 0.5, 0.3 and 0.1 ms read 318, 373 and 285 MPa, and each has a warning that the highest stress or another blow may follow. The worker tells a user to shorten a run only when both peaks lie inside the shorter one.
+
+The stress along a line contact has a limit that no such check shows. A steel roller of 10 mm diameter and 3 mm length, with elements fine enough for the stress, read 1.03 times Hertz's stress for a long roller in the middle and 1.58 times at its square ends. An ordinary mesh can miss the ends, so the warning names them.
+
+At the default mesh and 2 ms, a 25 mm cube, a U-bracket, a 100 mm block and a 100 mm ball gave no warning, and two to four notes each.
 
 Not checked: friction against a measurement, drops of several bodies against theory, faces with free-form curvature, strain-rate effects, and floors that give.
 
