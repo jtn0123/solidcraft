@@ -319,7 +319,7 @@ jobs:
     needs: checks
     if: needs.checks.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: write # deletes this job's older compiler caches
@@ -403,7 +403,29 @@ jobs:
       # engine-app's "fea" family install, and `fx-engine-fea`'s `tests/end_to_end.rs`, which
       # drives the real `fea-worker` binary built above.
       - name: FEA, engine-app and cross-repo end-to-end tests
-        run: cargo test --locked -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app
+        # Four contact tests take two thirds of the time, so they run beside all the others, with two
+        # of the runner's four cores for each half.
+        env:
+          RAYON_NUM_THREADS: 2
+        run: |
+          tests=(cargo test --locked -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app)
+          slow=(
+            analytical_contact_friction_stick_and_slip
+            analytical_friction_held_strip_pull_out
+            analytical_hertz_sphere_contact_under_load
+            analytical_pin_in_bore_contact
+          )
+          "${tests[@]}" --no-run
+          "${tests[@]}" --test end_to_end -- --exact "${slow[@]}" > "$RUNNER_TEMP/slow.txt" 2>&1 &
+          beside=$!
+          others=0
+          "${tests[@]}" -- "${slow[@]/#/--skip=}" || others=$?
+          contact=0
+          wait "$beside" || contact=$?
+          cat "$RUNNER_TEMP/slow.txt"
+          # A test that was renamed would run in neither half.
+          grep -q "test result: ok. ${#slow[@]} passed" "$RUNNER_TEMP/slow.txt" || contact=1
+          exit $(( others || contact ))
 
       # Every command label (the FEA commands included) has an English catalog entry, read from
       # solidcraft-cli's command table. The cli needs five crates the tests above do not; the rest
