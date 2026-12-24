@@ -325,7 +325,7 @@ The same part on three meshes, largest difference over the mean (limit 15%):
 Four blind runs were wrong without a warning when they were first made:
 
 - The first ball, 20 mm, read a peak stress 15.3% above Hertz's, just past its limit, and nothing questioned it. The elements at the contact are finer now (+7.1%).
-- A steel cylinder on its side, 4 mm mesh, read a stress 22% above Hertz's line contact. The force was within 1%. The worker now always warns about the stress where a rounded surface touches along a line.
+- A steel cylinder on its side, 4 mm mesh, read a stress 22% above Hertz's line contact. The force was within 1%. The worker now warns about the stress where a rounded surface touches along a line, until the mesh there is fine enough for it.
 - The block on a small pad read a stress 17% below that of a much finer mesh, with the force within 1%. The peak was at the sharp inner corner between pad and block, where theory gives no finite stress. The worker now warns when a peak is at such a corner.
 - A steel ball sent without its CAD shape read a force 12% low and a stress 2.2 times too high. The mesh at the contact was fine, but it followed flat facets wider than the contact. The worker now measures the facets. Its warning says how much smaller the chord tolerance must be. Followed twice, that advice brought force and stress within 2% and 5% of Hertz and the warning went.
 
@@ -334,6 +334,8 @@ A second blow was checked with an aluminium cylinder that lands tilted by 3°: t
 A late peak was checked with a steel foot that carries an upright and an overhanging arm. The arm bends on after the blow. In a 2 ms run the peak stress is 988 MPa. Runs of 0.5, 0.3 and 0.1 ms read 318, 373 and 285 MPa, and each has a warning that the highest stress or another blow may follow. The worker tells a user to shorten a run only when both peaks lie inside the shorter one.
 
 The stress along a line contact has a limit that no such check shows. A steel roller of 10 mm diameter and 3 mm length, with elements fine enough for the stress, read 1.03 times Hertz's stress for a long roller in the middle and 1.58 times at its square ends. An ordinary mesh can miss the ends, so the warning names them.
+
+A roller that lands off level was compared with a stiff rod on an even row of springs. A steel roller of 12 mm diameter and 24 mm length, tilted by 0.0573°, has 54% of the force of a level one; the rod has 49%. At a hundredth of that angle nothing changes. The worker warns once one end is higher than the depth to which the blow would press a level roller, where the rod loses 4%.
 
 At the default mesh and 2 ms, a 25 mm cube, a U-bracket, a 100 mm block and a 100 mm ball gave no warning, and two to four notes each.
 
