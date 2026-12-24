@@ -1929,7 +1929,7 @@ def _check_drop_html(
         diagnostics.append(f"{label}: invalid energy balance error {energy!r}")
     else:
         energy_status = "Within 5% limit" if energy <= 0.05 else "Above 5% limit"
-        if cells.get("Energy balance status") != energy_status or cells.get("Energy balance error") != f"{energy:.1%}":
+        if cells.get("Time stepping (energy balance)") != energy_status or cells.get("Energy balance error") != f"{energy:.1%}":
             diagnostics.append(f"{label}: expected separate energy balance {energy:.1%} ({energy_status})")
 
     # fmt_sig rounds these MPa and SF values to four decimal places.
