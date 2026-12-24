@@ -11,6 +11,7 @@ describes the current version.
 |---|---|
 | [airflow.md](airflow.md), [drag.md](drag.md) | Pressure drop in ducts; drag on bodies in a stream |
 | [contact.md](contact.md) | Contact, with friction and large deformation |
+| [cooling.md](cooling.md) | Cooling by a stream of air |
 | [drop.md](drop.md) | Drop test |
 | [fatigue.md](fatigue.md) | Fatigue life, notches and design curves |
 | [joints.md](joints.md) | Bonded joints |

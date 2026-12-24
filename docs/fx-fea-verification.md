@@ -681,9 +681,9 @@ The wind tunnel now has its own solver on nested grids. On the default grid it p
 
 A step is one step of the coarsest grid, so 10,000 steps carry the air 100 lengths past a cube instead of 33. The cube at Re 1000 settles at step 9500, close to the limit. Raise the limit if a run reports "Not converged".
 
-**Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines, exports and the heat-transfer solve use. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells, a coarser one is used, and a warning gives both sizes.
+**Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines and exports use, and the grid of duct studies. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. The heat in external flow is solved on those cells. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells (about 4.5 GB), or 2 million with heat (up to about 4.5 GB), a coarser one is used, and a warning gives both sizes.
 
-**Several bodies.** Cells are counted across the thinnest section of each body that meets the air, measured on its surface, and bodies that stand apart get their own fine grids. Bodies that touch count as one.
+**Several bodies.** Cells are counted across the thinnest section of each body that meets the air, measured on its surface, and bodies that stand apart get their own fine grids. Bodies that touch count as one. A part much smaller than its neighbour no longer takes cells away from it. The larger part keeps its cells, and a warning names the small one and says how many cells it has. A 20 mm sphere at Re 100 with one 30 times smaller beside it reads Cd 1.106, against 1.101 alone and 1.087 published; the small sphere has 12 cells. That run took 940 s on a busy machine, against 120 s for one sphere.
 
 | Case | Before | Now | Limit |
 |---|---:|---:|---:|
@@ -697,28 +697,92 @@ These checks cover bodies far apart, where each has a known drag. No published v
 
 **When the accuracy is unproven.** The "Drag accuracy" warning quotes the checks above only for one compact body with at least 28 cells across at Re 20 to 1000. In every other case (several bodies, a thin, long or open shape, fewer cells, a faster flow) it says "Unproven" and gives the cells the thinnest section really gets. A sink with 1.2 mm fins, for example, gets 1.2 cells across a fin on the automatic size.
 
-**Narrow gaps.** A gap between bodies less than 3 cells wide gives a warning with its width and the cell size to ask for. A gap under about one cell can close altogether. If no allowed size resolves it, the warning says that too. Gaps between parts of one body, such as fins, are not measured.
+**Narrow gaps.** A gap between bodies less than 3 cells wide gives a warning with its width and the cell size to ask for. A gap under about one cell can close altogether. If no allowed size resolves it, the warning says that too. Gaps within one body, such as between fins, are measured too: a plate with 1 mm fins 1 mm apart is reported.
 
 **Time.** On two threads the default grid takes 75 to 90 seconds for the spheres at Re 20 to 100, 225 for the cube at Re 300 and 285 at Re 1000. Two spheres far apart take 2.3 to 2.5 times as long as one. The rod takes about 390 seconds. A 200 × 20 × 20 mm bar across the stream took 570 seconds on a busy machine: it has 13 cells across its thin side, in a tunnel 796 times its frontal area.
 
-**What is not checked.** Below Re 20 the drag has no limit here; a sphere at Re 1 read 4% high and did not settle in 10,000 steps. Above about Re 1300 on the default grid the solver switches on a turbulence model and the thin layers are not resolved, so take the drag as an estimate. For a long bar across the stream (13 cells across its thin side for 200 × 20 mm) there is no published value here either.
+**What is not checked.** Below Re 20 the drag has no limit here; a sphere at Re 1 read 4% high and did not settle in 10,000 steps. Below about Re 0.2 the run can end before the air has reached its speed. A warning then says how far it got and how many steps it needs. Above about Re 1300 on the default grid the solver switches on a turbulence model and the thin layers are not resolved, so take the drag as an estimate. For a long bar across the stream (13 cells across its thin side for 200 × 20 mm) there is no published value here either.
 
-The worker's self-test checks the sphere at Re 100 to 5% and the cube at Re 300 to 8%. It also runs a heated cube at Re 2639, which reads 1.04. Published values there run from 0.63 to 1.05 (Khan et al., [2018](https://doi.org/10.1016/j.expthermflusci.2017.12.013); Hölzer and Sommerfeld's correlation, 0.83; Hoerner, 1.05, which holds only above about Re 10⁴), so its accepted range of 0.780 to 1.230 only guards against regressions. It is not an accuracy check.
+The worker's self-test checks the sphere at Re 100 to 5% and the cube at Re 300 to 8%. It also runs a heated cube at Re 2639, which reads 1.03, with a rise of 94 K. Published values there run from 0.63 to 1.05 (Khan et al., [2018](https://doi.org/10.1016/j.expthermflusci.2017.12.013); Hölzer and Sommerfeld's correlation, 0.83; Hoerner, 1.05, which holds only above about Re 10⁴), so its accepted range of 0.780 to 1.230 only guards against regressions. It is not an accuracy check.
 
-### Heat from a sphere
+### Cooling in the wind tunnel
 
-The mean Nusselt number on the default grid is −6, +4 and +15% from Ranz and Marshall's correlation at Re 20, 100 and 200, and +4, +16 and +26% from Whitaker's (both as given by [Duan, He and Duan, 2015](https://doi.org/10.1038/srep12304)). The two correlations differ by 11%. No limit is set.
+The heat is solved on the wind tunnel's own cells, 32 across a compact body, with thinner ones added at the walls where the layer of warmed air needs them. Before, it was solved on the study's grid, 12 across. Where the wake stands still, the settled flow carries the heat. Where it sheds eddies, the heat is stepped along with the flow and the temperatures are time means over the same stretch as the forces. No constant was set to match a result.
 
-The heat-transfer solve covers a box around the body on the uniform grid. It now takes the air's flow through the box's sides from the wind tunnel; before, the sides were closed, which squeezed the flow. That moved the Nusselt number by only 1 to 1.5 points, so it was not the main cause of the high reading at Re 200. The likely cause is the uniform grid, with 12 cells across and the body in steps, but this is not shown. An earlier check on 18 cells still read +15%.
+Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k = 0.0257 W/(m·K) and c = 1007 J/(kg·K) (Pr 0.715). The bodies are aluminium, so nearly at one temperature. Every run went through a normal study (`cfd_flow`, `thermal_coupling`) on the automatic cell size with 10,000 steps, unless stated. The limits were written down before the final runs. "Blind" cases had never been run with any version of the solver.
 
-The heated 20 mm cube (5 W, 2 m/s, Re 2639) shows how far to trust a temperature. Its rise over the inlet does not settle as the grid is refined:
+| Body | Re | Reference Nu | Earlier worker | Now | Difference | Limit |
+|---|---:|---:|---:|---:|---:|---:|
+| 20 mm sphere | 20 | 4.17 | 4.12 | 4.04 | −3.1% | 10% |
+| 20 mm sphere | 100 | 6.99 | 7.66 | 6.90 | −1.2% | 10% |
+| 20 mm sphere | 200 | 9.14 | 11.03 | 9.06 | −0.9% | 10% |
+| 12.7 mm sphere, blind | 300 | 10.85 | not run | 10.58 | −2.5% | 10% |
+| 12.7 mm sphere | 500 | 13.6 | not run | 13.37 | −1.7% | 10% |
+| 12.7 mm sphere, measured | 885 | 18.7 | 20.5 | 16.73 | **−10.5%** | 10% |
+| 12.7 mm sphere, app's triangles | 1200 | 20.3 | not run | 19.01 | −6.4% | 10% |
+| 12.7 mm sphere, measured | 1760 | 26.6 | not run | 22.53 | **−15.3%** | 10% |
+| 12.7 mm sphere, app's triangles, blind | 2500 | 29.0 | not run | 26.39 | −9.0% | 10% |
+| 12.7 mm sphere, measured | 3540 | 33.6 | 108.8 | 30.07 | **−10.5%** | 10% |
+| 12.7 mm sphere, measured | 7050 | 49.2 | not run | 38.43 | **−21.9%** | 10% |
+| 20 mm cube face-on, simulated | 100 on the equal-volume sphere | 5.98 | not run | 5.99 | +0.1% | 10% |
+| 20 mm cube face-on, simulated | 200 on the equal-volume sphere | 7.58 | not run | 7.68 | +1.3% | 10% |
+| Round bore, L/D 3 | 100 | 5.25 | not run | 5.71 | +8.7% | 10% |
+| Round bore, L/D 5 | 200 | 5.54 | not run | 5.88 | +6.2% | 10% |
+| Round bore, L/D 10 | 200 | 4.62 | not run | 4.77 | +3.1% | none set |
+| Square bore, between L/D 5 and 10 | 100 | 2.976 | not run | 3.20 | +7.5% | 10% |
 
-| Cells across the cube | Rise (K) | Cd | Settled |
-|---:|---:|---:|---|
-| 8 | 36.7 | 0.98 | yes |
-| 12 (default) | 51.8 | 1.04 | yes |
-| 16 | 62.0 | 1.12 | no, at the 10,000-step limit |
-| 20 | 65.7 | 1.06 | yes |
+**Four misses.** All four spheres compared with Short's measurements lose too little heat, from Re 885 up, so the study reads too hot. The limit was not changed. At Re 7050 the rise in temperature is 28% too high. Up to Re 500 every case is within 4%. Against the two correlations the sphere at Re 885 is 5% low, at 1760 8%, at 3540 13% and at 7050 21%, so the shortfall grows with speed whichever reference is taken. On the default grid the turbulence model switches on above about Re 1300 (on finer cells, later). The warning then calls the result a rough estimate that is probably too hot, and does so too above Re 7050 and on finer cells, where nothing was compared.
+
+**An earlier version came closer, for a wrong reason.** It read −7.3% at Re 885, −10.3% at 1760 (blind), +2.0% at 3540 and −2.3% at 7050 (blind). Its rule for curved and slanted walls grew noise in thin air, which carries heat off the wall as real turbulence would. The same noise made the sphere at Re 885 blow up on the app's own triangles, as it also did in the worker before this work. The rule now has a cap on the weight that made the noise, set on 21 slanted bars and not on any heat loss. The spheres at Re 1760 and 7050 and the cubes were blind for that earlier version, the one at Re 1200 for a version between the two; the spheres at Re 300 and 2500 are blind for the final one.
+
+**References.**
+
+- *Spheres at Re 20 to 500, 1200 and 2500:* the mean of Ranz and Marshall's and Whitaker's correlations, both as given by [Duan, He and Duan (2015)](https://doi.org/10.1038/srep12304). They differ by up to 11%.
+- *Spheres at Re 885, 1760, 3540 and 7050:* measurements by W. W. Short, [*Effect of turbulence on local transport from spheres*](https://thesis.caltech.edu/253/), Ph.D. thesis, Caltech, 1958, part II, tables I and II (pp. 76–77). A heated 12.7 mm silver sphere stood on two thin tubes in air with 1.3% turbulence. At Re 888, for example, Nu was 18.60 with the air's properties in the stream and 15.96 with those at the surface. The solver keeps the properties constant, so both sets were carried in a straight line to no temperature difference, where they meet within 3%. Heat input is within 0.2% (p. 61) and surface temperature within 0.1 °F (p. 62). The extrapolation adds about 2%. The author puts the results about 10% below McAdams' correlation (p. 62). The solver has neither the tubes nor the turbulence.
+- *Cube:* resolved simulations by Richter and Nikrityuk (*Int. J. Heat Mass Transfer* 55, 1343, 2012), read off their figure to about 0.05 as reproduced on slide 3 of a [talk by He and Tafti](https://mfix.netl.doe.gov/workshop-files/2017/mfs/1020-1040%20He%20NETL_2017_workshop_Long_He.pdf). The slide does not state the length in Re and Nu; the diameter of the sphere of equal volume (1.241 edges) is assumed. On the edge, the study's own Re is 80.6 and 161.2 and its Nu 4.83 and 6.19. The paper itself was not read.
+- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. They leave out heat conducted along the air, which raises the true value in short passages at low Re. At Re 50 and L/D 3 the solver reads 16% above them, outside the checked range.
+- *Square bore:* 2.976 far down the duct (Shah and London, 1978).
+
+**Finer cells.** The limit on the change of the rise over the inlet is 5%. All four keep to it.
+
+| Case | Default rise (K) | Finer rise (K) | Change |
+|---|---:|---:|---:|
+| 20 mm sphere, Re 200, 32 to 43 cells | 10.25 | 10.20 | −0.5% |
+| 12.7 mm sphere, Re 885, 32 to 43 cells | 10.49 | 10.14 | −3.4% |
+| 20 mm cube, 5 W, 2 m/s (Re 2639), 32 to 43 cells | 95.9 | 94.2 | −1.8% |
+| Round bore, Re 100, 16 to 22 cells | 112.4 | 111.3 | −1.0% |
+
+That does not make the fast cases right: with the same wall rule, 43 cells at Re 1760 gave Nu 22.80 against 22.53, so finer cells within reach do not close the gap to the measurement. Drag moved as little (Cd 0.481 to 0.477 at Re 885).
+
+The cube on 43 cells settled at 15,698 steps, and its drag rose from Cd 1.04 to 1.11. The default run had not settled, so its small change combines the grid and the time (see below) and does not prove that the cube is grid-converged. The earlier worker gave 37, 52, 62 and 66 K for this cube on 8, 12, 16 and 20 cells.
+
+**The heated cube.** Its rise is 96 K, where the earlier worker gave 52 K. No measurement of a single cube in a stream of low turbulence could be found to read, so this value is unproven. Two things to know:
+
+- *It takes long to settle.* The default run stops at 10,000 steps with "Not converged": the wake itself is still developing. With 14,000 steps the rise was 100.3 K and still not settled. The self-test's run of the same cube settled before that, at 93.5 K. A development version carried on to 24,750 steps gave 101 K. So the rise is uncertain by about 4% from the averaging alone.
+- *It may be too hot.* Nu is 16 to 17 here. The correlation of Pasternak and Gauvin gives about 30, as quoted on a [course page](https://www.mhtlab.uwaterloo.ca/old/courses/me353/maple/fconv/fcexp11.html); their paper was not read, and their air stream is said to have been about 10% turbulent, which cools a body much better. The solver blows perfectly smooth air. Expect a real part in a fan's stream to run cooler than the study says.
+
+**What is refused.** Heat that spreads too fast for the time steps, as with a conductivity entered in mW/(m·K), stops the study with a message. It used to be able to pass for a result.
+
+**What the warnings say.** "Cooling accuracy" quotes the checks above only for a compact body (touching bodies count as one) on at least 28 cells, and otherwise says "unproven". For a thin part it gives the cells across the thinnest section and the cell size to try next. Further warnings appear when:
+
+- the warmed layer has fewer than 1.5 cells across it even on the added cells. In exact creeping flow the heat loss was within 1.4% of theory with two cells across the layer and 7.6% off with one;
+- the heat leaving with the air differs from the power by more than 2%. None of the runs above did, and the self-test's cube came within 0.15%;
+- warm air would climb by itself at more than about half the stream's speed. This was so for the spheres at Re 20 and 100 and for the two slow cubes;
+- a gap is under 3 cells wide, or a part is too thin for the cells or too small beside its neighbour.
+
+**Not modelled:** radiation, warm air rising by itself, and air properties that change with temperature. **Not verified:** several heated bodies, fins (a plate with 1 mm fins 3 mm apart gets 2.0 cells across a fin, rises 37.0 K and carries the "unproven" warning), contact resistance between parts, and turbulent ducts.
+
+**Time and memory,** two threads on a shared machine:
+
+| Case | Earlier worker | Now |
+|---|---|---|
+| Sphere, Re 20 | 72 s, 303 MB | 82 s, 1164 MB |
+| Sphere, Re 200 | 112 s, 317 MB | 129 s, 1165 MB |
+| Sphere, Re 885 | 337 s, 338 MB | 437 s, 1510 MB |
+| Cube, Re 2639 | 288 s, 330 MB (settled at 7000 steps) | 653 s, 1654 MB (10,000 steps) |
+| Sphere, Re 7050 | not run | 1064 s, 2453 MB |
+| Cube, 43 cells across | not run | 1945 s, 3013 MB (15,698 steps) |
+| Finned plate | not run | 1169 s, 2325 MB |
 
 ## Experimental comparisons of free-free bending
 

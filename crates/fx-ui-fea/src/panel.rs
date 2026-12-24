@@ -567,10 +567,10 @@ pub enum StudyTemplate {
 }
 
 /// The heatsink template's step limit. Its wind tunnel past a part a few centimetres across runs
-/// the subgrid model, so the steady rule judges running means; a 20 mm heated cube's settle near
-/// 9400 steps (the general default of 1500 stops long before), and this leaves room to spare.
+/// the subgrid model, so the steady rule judges running means; a 20 mm heated cube settled
+/// between 14 000 and 25 000 steps (the general default of 1500 stops long before).
 /// A strongly shedding fin array may still stop at the limit, and its results then say so.
-pub const HEATSINK_TEMPLATE_STEPS: u32 = 12_000;
+pub const HEATSINK_TEMPLATE_STEPS: u32 = 25_000;
 
 impl StudyTemplate {
     /// Every template, in the dropdown's order.

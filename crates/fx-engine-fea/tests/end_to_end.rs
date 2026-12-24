@@ -7784,9 +7784,9 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
         // Real coupled solid–fluid heat transfer: the air keeps its real conductivity (0.0257 W/(m·K)),
         // so the solid's rise above the 20 °C inlet is a physical estimate, not an indicative one.
-        // Band: at least 25 K (real-air forced convection, ~55 K in the worker's self-test gate) and
+        // Band: at least 25 K (real-air forced convection, ~94 K in the worker's self-test gate) and
         // at most 120 K (the worker's cap, well below the ~1.5 kK still-air conduction ceiling for
-        // this cube). This coarser gate lands near 46.8 K (66.8 °C).
+        // this cube). This shorter run lands near 85.6 K (105.6 °C).
         assert!(
             (20.0 + 25.0..=20.0 + 120.0).contains(&t_solid),
             "heated solid rise out of the real-air band (25–120 K above the 20 °C inlet): {t_solid} C"
@@ -7932,6 +7932,157 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
         assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: 32 cells across the body")), "{warnings:?}");
         assert!(!warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Not converged")), "{warnings:?}");
     }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// Air at 20 °C, as the cooling tests use it: conductivity (W/(m·K)) and specific heat (J/(kg·K)).
+const AIRFLOW_CONDUCTIVITY: f64 = 0.0257;
+const AIRFLOW_SPECIFIC_HEAT: f64 = 1007.0;
+
+/// Solve body `body` of `s`, aluminium that makes `power` W, as an airflow study with heat along +X.
+#[allow(clippy::too_many_arguments)]
+fn solve_cooling(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f64, power: f64, steps: u32, [wb, cd]: [&str; 2]) -> Value {
+    run(
+        s,
+        "sim.study.create",
+        json!({
+            "id": id,
+            "name": id,
+            "body": body,
+            "analysis": {
+                "kind": "cfd_flow",
+                "mode": mode,
+                "flow_axis": "plus_x",
+                "inlet_velocity_m_s": velocity,
+                "outlet_pressure_pa": 0.0,
+                "fluid_density_kg_m3": AIRFLOW_DENSITY,
+                "fluid_viscosity_pa_s": AIRFLOW_VISCOSITY,
+                "fluid_conductivity_w_m_k": AIRFLOW_CONDUCTIVITY,
+                "fluid_specific_heat_j_kg_k": AIRFLOW_SPECIFIC_HEAT,
+                "cell_size_m": 0.0,
+                "max_steps": steps,
+                "thermal_coupling": true,
+                "inlet_temp_c": 20.0,
+                "solid_heat_power_w": power
+            },
+            "material": {
+                "name": "Aluminium", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0,
+                "conductivity_w_m_k": 200.0, "specific_heat_j_kg_k": 900.0
+            },
+            "constraints": [],
+            "loads": []
+        }),
+    );
+    run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))
+}
+
+/// A heated sphere of `diameter_mm` at a Reynolds number: its mean Nusselt number on the automatic
+/// grid and the reference `published`, which it must read within 10 %, settled and with no warning
+/// about its heat.
+fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64, published: f64) {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir(name);
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.sphere", json!({"radius": 0.5 * diameter_mm, "center": [0, 0, 0], "body_name": "Ball"}));
+    let diameter = 1e-3 * diameter_mm;
+    let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
+    let res = solve_cooling(&mut s, name, "Ball", "external", velocity, power, 10_000, [&wb, &cd]);
+    let cfd = &res["summary"]["cfd"];
+    let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
+    let nusselt = power * diameter / (AIRFLOW_CONDUCTIVITY * std::f64::consts::PI * diameter * diameter * rise);
+    assert!((nusselt / published - 1.0).abs() <= 0.10, "{name}: Nusselt number {nusselt} against {published}, {rise} K");
+    assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
+    let warnings: Vec<&str> = res["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Cooling accuracy: ")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("does not balance") || w.contains("too coarse for the heat")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// 20 mm spheres in slow air, whose wake stands still, against the mean of Ranz and Marshall's and
+/// of Whitaker's correlation (Duan, He and Duan 2015, doi 10.1038/srep12304), which are up to 11 %
+/// apart: 4.17 at Re 20, 6.99 at 100, 9.14 at 200. See "Cooling in the wind tunnel" in
+/// docs/fx-fea-verification.md. The power warms them by some 10 K.
+#[test]
+fn published_sphere_cooling_re_20_default_wind_tunnel() {
+    assert_sphere_cooling("cooled-sphere-20", 20.0, 20.0, 0.065, 4.17);
+}
+
+#[test]
+fn published_sphere_cooling_re_100_default_wind_tunnel() {
+    assert_sphere_cooling("cooled-sphere-100", 20.0, 100.0, 0.11, 6.99);
+}
+
+#[test]
+fn published_sphere_cooling_re_200_default_wind_tunnel() {
+    assert_sphere_cooling("cooled-sphere-200", 20.0, 200.0, 0.15, 9.14);
+}
+
+/// A 12.7 mm sphere at Re 1200, whose wake sheds, so the heat is stepped along with the flow: 20.3
+/// by the same two correlations. With the app's own triangles this flow used to blow up. The longest
+/// of the cooling tests (6 minutes on two threads). At Re 885 and from 1760 to 7050 the solver misses
+/// its 10 % against W. W. Short's measurements (by 10.5 to 22 %); the document gives those numbers.
+#[test]
+fn published_sphere_cooling_re_1200_default_wind_tunnel() {
+    assert_sphere_cooling("cooled-sphere-1200", 12.7, 1200.0, 0.2, 20.3);
+}
+
+/// A 10 mm bore 30 mm long through a warm 16 mm bar at Re 100: the mean Nusselt number over its
+/// length against laminar flow and heat developing together from the inlet, 5.25 (the
+/// boundary-layer equations marched for this test, 3.657 far down the tube).
+#[test]
+fn analytical_round_bore_cooling() {
+    use cad_geom::det::DetMath;
+
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("cooled-bore");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 30, "width": 16, "height": 16, "corner": [0, 0, 0], "body_name": "Pipe"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 8, 8], "axis": "X", "radius": 5, "height": 30, "operation": "cut", "targets": ["Pipe"]}));
+    let velocity = 100.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.01;
+    let res = solve_cooling(&mut s, "cooled-bore", "Pipe", "internal", velocity, 1.0, 10_000, [&wb, &cd]);
+    let cfd = &res["summary"]["cfd"];
+    let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
+    let carried = AIRFLOW_DENSITY * AIRFLOW_SPECIFIC_HEAT * velocity * std::f64::consts::PI * 0.005 * 0.005;
+    let share = 1.0 / (carried * rise);
+    assert!(share < 1.0, "the air leaves warmer than the wall: {rise} K");
+    let nusselt = -(1.0 - share).det_ln() * carried * 0.01 / (std::f64::consts::PI * 0.01 * 0.03 * AIRFLOW_CONDUCTIVITY);
+    eprintln!("cooled bore Re 100: Nu {nusselt:.3}, {:+.1} % of theory, {rise:.2} K", 100.0 * (nusselt / 5.25 - 1.0));
+    assert!((nusselt / 5.25 - 1.0).abs() <= 0.10, "Nusselt number {nusselt}");
+    assert_eq!(cfd["steady_converged"], true, "{}", res["summary"]["warnings"]);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// What the cells cannot resolve is named: a plate with 1 mm fins 1 mm apart. A few steps are
+/// enough for the warnings, and the run says that it did not settle.
+#[test]
+fn cooling_on_too_few_cells_is_reported() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("cooled-fins");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 30, "width": 15, "height": 14, "corner": [0, 0, 0], "body_name": "Sink"}));
+    for slot in 0..7 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 30, "width": 1, "height": 12, "corner": [0, 1 + 2 * slot, 2], "operation": "cut", "targets": ["Sink"]}),
+        );
+    }
+    let res = solve_cooling(&mut s, "cooled-fins", "Sink", "external", 2.0, 5.0, 60, [&wb, &cd]);
+    let warnings: Vec<&str> = res["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let has = |start: &str, says: &str| warnings.iter().any(|w| w.starts_with(start) && w.contains(says));
+    assert!(has("Drag accuracy: ", "across the thinnest section exposed to the air (1 mm)"), "{warnings:?}");
+    assert!(has("Cooling accuracy: unproven", "has 2.1 across its thinnest section (1 mm). Use a cell size of"), "{warnings:?}");
+    assert!(has("The narrowest gap ", "too few for the air in it and the heat it carries off. Use a cell size of"), "{warnings:?}");
+    assert!(has("Not converged", ""), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
