@@ -37,11 +37,10 @@ use std::path::Path;
 
 use fx_fea_types::{
     ConvergenceReport, ConvergenceVerdict, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, WireAnalysisType,
-    WireBuckleModeInfo, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueGoverning,
-    WireFatigueNotchEstimate, WireFatigueScatter, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary,
-    WireIncrementPoint, WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo,
-    WireNonlinearSummary, WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary,
-    WireTransientThermalSummary, WireWorkerInfo,
+    WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueGoverning, WireFatigueNotchEstimate,
+    WireFatigueScatter, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint,
+    WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WirePsdSummary,
+    WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
@@ -3301,12 +3300,13 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
         );
     }
     out.push_str("</table>\n<p class=\"sub\">Buckling load factor by mode (the dashed line is λ = 1, the applied load):</p>\n");
-    out.push_str(&buckling_load_factor_svg(&buckling.modes));
+    out.push_str(&buckling_load_factor_svg(buckling));
 }
 
-/// Inline SVG bar chart of buckling load factors, with a dashed line at λ = 1.
+/// Inline SVG bar chart of buckling load factors, coloured like the table, with a dashed line at λ = 1.
 #[must_use]
-pub fn buckling_load_factor_svg(modes: &[WireBuckleModeInfo]) -> String {
+pub fn buckling_load_factor_svg(buckling: &WireBucklingSummary) -> String {
+    let modes = &buckling.modes;
     let (w, h, left, right, top, base) = (480.0_f64, 190.0_f64, 56.0_f64, 16.0_f64, 18.0_f64, 150.0_f64);
     let finite = |l: f64| if l.is_finite() { l.max(0.0) } else { 0.0 };
     let peak = modes.iter().map(|m| finite(m.load_factor)).fold(1.0_f64, f64::max);
@@ -3326,7 +3326,7 @@ pub fn buckling_load_factor_svg(modes: &[WireBuckleModeInfo]) -> String {
         let bar_h = (lambda / peak) * (base - top);
         let x = left + slot * i as f64 + slot * 0.15;
         let bw = slot * 0.7;
-        let fill = match load_factor_status(m.load_factor).0 {
+        let fill = match load_factor_status(m.load_factor, buckling.limited_by_yielding(m.load_factor)).0 {
             "critical" => "#c62828",
             "caution" => "#c77700",
             _ => "#1565c0",
@@ -3879,6 +3879,7 @@ mod tests {
         assert!(yields.contains("banner ok\" id=\"blf-headline\"") && yields.contains("expect about 2.4 instead"));
         let low = render(Some(1.5));
         assert!(low.contains("banner warn\" id=\"blf-headline\"") && low.contains("badge caution") && !low.contains("badge margin\""));
+        assert!(low.contains("fill=\"#c77700\"") && !low.contains("fill=\"#1565c0\""), "the chart is coloured like the table");
         let fails = render(Some(0.9));
         assert!(fails.contains("banner withheld\" id=\"blf-headline\"") && fails.contains("Yields at or below load"));
         for html in [&elastic, &yields, &low, &fails] {
@@ -3914,7 +3915,8 @@ mod tests {
         let html = render_html_report(&input(&st, &blank, None, &info));
         assert!(html.contains("real structures with imperfections usually buckle at a lower load"));
         assert!(!html.contains("NaN\"") && !html.contains("inf\""));
-        let svg = buckling_load_factor_svg(&[]);
+        let empty = buckling_completed(&[], Vec::new()).summary.buckling.unwrap();
+        let svg = buckling_load_factor_svg(&empty);
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
     }
 
@@ -4637,7 +4639,7 @@ mod tests {
         assert!(
             html.contains("Free to optimize") && html.contains("About the XZ plane (normal to Y)") && html.contains("id=\"topology-settings-note\"")
         );
-        assert!(html.contains("<td>Off (grey-edged result)</td>") && html.contains("<tr><th>Minimum member thickness</th><td>8 mm</td></tr>"));
+        assert!(html.contains("<td>Off (grey-edged result)</td>") && html.contains("<tr><th>Member thickness to aim for</th><td>8 mm</td></tr>"));
         assert!(html.contains("<tr><th>Grey measure (0 = all solid or void)</th><td>40.0%</td></tr>") && !html.contains("Edge sharpness β"));
         done.summary.topology = None;
         assert!(render_html_report(&input(&st, &done, None, &info)).contains("The worker reported no topology optimization results"));

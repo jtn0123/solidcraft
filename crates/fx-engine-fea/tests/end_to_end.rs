@@ -5802,7 +5802,9 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
         );
         assert!(f_err < 0.03, "harmonic resonance peak off by {:.2}%", f_err * 100.0);
         // 12/(β₁L)⁴ of the static F L³/(3EI) moves with this mode, which amplifies it 1/(2ζ) times.
-        let exact_amp = 12.0 / 1.875_104_07_f64.powi(4) * (0.2_f64.powi(3) * 12.0 / (3.0 * 200e9 * 0.01_f64.powi(4))) / (2.0 * 0.05);
+        let exact_amp = 12.0 / cad_geom::det::powi(1.875_104_07, 4)
+            * (cad_geom::det::powi(0.2, 3) * 12.0 / (3.0 * 200e9 * cad_geom::det::powi(0.01, 4)))
+            / (2.0 * 0.05);
         assert!((peak_amp / exact_amp - 1.0).abs() < 0.05, "harmonic peak {peak_amp:.4e} m, theory {exact_amp:.4e} m");
         // Every frequency asked for, and the resonance unless one of them is as good as on it.
         let swept: Vec<f64> = h["sweep"].as_array().unwrap().iter().map(|p| p["frequency_hz"].as_f64().unwrap()).collect();
@@ -6520,7 +6522,7 @@ fn shell_peaks_on_the_applications_own_mesh() {
     let pressure = json!({"kind": "pressure", "name": "Inside", "face_names": ["F1:side"], "pressure_pa": -1e5});
     let pull = json!({"kind": "force_on_faces", "name": "Pull", "face_names": ["F3:+x"], "force_n": [1000.0, 0.0, 0.0]});
     let tube_peak = 1.8157 * 1e5 * 0.05 / 0.001 * 0.79f64.sqrt();
-    let hole_peak = (2.0 + 0.98f64.powi(3)) * 1000.0 / (0.196 * 0.003);
+    let hole_peak = (2.0 + cad_geom::det::powi(0.98, 3)) * 1000.0 / (0.196 * 0.003);
     for (id, body, t, skin, held, load, expected) in [
         ("shell-tube", "Tube", 0.001, "F1:side", "F1:bottom", pressure.clone(), tube_peak),
         ("shell-hole", "Plate", 0.003, "F3:+z", "F3:-x", pull, hole_peak),
@@ -8149,7 +8151,7 @@ fn published_edge_on_cube_drag_default_wind_tunnel() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Cube"}));
     // The diameter of the sphere of the cube's volume.
-    let diameter = 0.02 * (6.0 / std::f64::consts::PI).cbrt();
+    let diameter = 0.02 * cad_geom::det::cbrt(6.0 / std::f64::consts::PI);
     let velocity = 200.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
     let res = solve_airflow(&mut s, "cube-edge-on", "Cube", "external", velocity, 0.0, [&wb, &cd]);
     let cfd = &res["summary"]["cfd"];
@@ -8232,7 +8234,7 @@ fn published_cube_cooling_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
-    let diameter = 0.02 * (6.0 / std::f64::consts::PI).cbrt();
+    let diameter = 0.02 * cad_geom::det::cbrt(6.0 / std::f64::consts::PI);
     let velocity = 200.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
     let res = solve_cooling(&mut s, "cooled-cube", "Cube", "external", velocity, 0.2, 10_000, [&wb, &cd]);
     let cfd = &res["summary"]["cfd"];
