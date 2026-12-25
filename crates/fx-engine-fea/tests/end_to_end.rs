@@ -7292,9 +7292,9 @@ fn analytical_roller_impact_gives_one_force_and_a_warned_stress() {
 
 /// A thin plate that lands flat presses with `ρ c_L v A`, a plane wave, until the echo returns from
 /// its top after `2 t/c_L`; its edges take less than a percent off (a separate finite-difference solution
-/// of this plate gives 100.0 kN for the 100.4 kN of the wave). A short run gets enough elements through
-/// the thickness for that force within 5%. A long one cannot afford them: the worker solves its landing on a
-/// finer mesh for the same force, and a note that says so must reach the result.
+/// of this plate gives 100.0 kN for the 100.4 kN of the wave). The study's own mesh has two elements
+/// through the thickness, too few for the stress: the worker solves the landing on a finer mesh, in a run
+/// that ends just after it as in a long one. The force must come within 5%, and a note must say so.
 #[test]
 fn analytical_thin_plate_impact_has_the_plane_wave_force_in_a_short_and_a_long_run() {
     let _worker_lane = acquire_worker_test_lane();
@@ -7306,13 +7306,13 @@ fn analytical_thin_plate_impact_has_the_plane_wave_force_in_a_short_and_a_long_r
     let force = rho * wave * speed * 0.050 * 0.040;
     run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 2, "corner": [0, 0, 0], "body_name": "Plate"}));
     let material = json!({"name": "Aluminium", "young_pa": young, "poisson": poisson, "density_kg_m3": rho, "yield_pa": null});
-    for (id, duration_s, finer) in [("short", 5e-6, false), ("long", 1.5e-3, true)] {
+    for (id, duration_s) in [("short", 5e-6), ("long", 1.5e-3)] {
         let summary = solve_impact(&mut s, id, "Plate", material.clone(), 0.005, LEVEL, speed, duration_s, &cache);
         let peak = summary.drop_test.unwrap().peak_contact_force_n;
         eprintln!("Plate, {id} run: {peak:.0} N of {force:.0} N, {:?}", summary.warnings);
         assert!(peak > 0.95 * force && peak < 1.01 * force);
         assert!(!summary.warnings.iter().any(|w| w.contains("floor force reads low")), "{:?}", summary.warnings);
-        assert_eq!(summary.notes.iter().any(|n| n.contains("was solved on a finer mesh")), finer, "{:?}", summary.notes);
+        assert!(summary.notes.iter().any(|n| n.contains("was solved on a finer mesh")), "{:?}", summary.notes);
         // What questions no number is a note, and comes with it.
         assert!(summary.notes.iter().any(|n| n.contains("quadratic elements")), "{:?}", summary.notes);
         assert!(!summary.warnings.iter().any(|w| w.contains("quadratic elements, as")), "{:?}", summary.warnings);

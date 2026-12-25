@@ -684,7 +684,8 @@ Tests of the worker, on a strip 100 × 10 × 2 mm (70 GPa, ν = 0) with the sett
 | Force at 40 or 50 mm from the face | end against the elastica with an arm, of the length | up to 0.02 % | 1 % |
 | End moment, 45°, with a contact in the study | end against the arc, of the length | 0.01 % | 1 % |
 | Square bar 5 × 5 × 100 mm, twisted by 90°, 2 mm elements | turn against Saint-Venant | −1.8 % | 3 % |
-| The same on its own mesh | the same | **−11.5 %, a known miss** | recorded, ±3 % |
+| The same on its own mesh | the same | −0.9 % | 3 % |
+| Bars 5 × 5, 10 × 10 and 10 × 3 × 100, 10 × 5 × 200 and 5 × 5 × 400 mm on their own mesh, small twist | the same | −1.0 to −3.9 % | 4 % |
 | Strip 150 × 12 × 3 mm, 120° (one blind run by hand, not a test) | end against the arc, of the length | 0.05 % | 1 % |
 
 Where the moment does not stay right, the result says so, with its size:
@@ -693,7 +694,7 @@ Where the moment does not stay right, the result says so, with its size:
 - **With contact** the moment is put right at the full load only. The points before it stay too weak, and the message names the worst.
 - If the solve with the full moment does not finish, the message says not to use the result.
 
-The twisted bar is not a fault of the moment: the solver's own elements for so slender a bar are as large as it is thick, and it twists too little by the same share at 2°. Give such a bar elements of at most two fifths of its thickness. A bearing load on a bore that turns is checked in a unit test of its forces only, not in a solved study. More than half a turn is not tested.
+The solver's own elements for so slender a bar used to be as large as it is thick, and it twisted 4 to 12 % too little; it now makes up to about 5,000 smaller ones. Studies with contact do not get them. A bearing load on a bore that turns is checked in a unit test of its forces only, not in a solved study. More than half a turn is not tested.
 
 **Elastic parts past 5 % strain.** A bar of a 3 GPa polymer squeezed by 25.65 kN shortens by 4.000 mm with the law of elastic materials and by 3.039 mm with that of yielding ones. Both are the closed forms of their law, to 0.01 %. Real materials lie nearer the second. The result warns past 5 % strain, says on which side the error lies, and gives its size as 1.5 to 3 times the strain. A bar squeezed by 3 % gets no warning.
 
