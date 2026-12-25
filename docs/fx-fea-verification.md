@@ -207,6 +207,39 @@ T(x,t) − 21 = 80 Σ [2 sin(λx) exp(−αλ²t) / (λL)].
 
 Let Tₙ be the reported maximum at 64 s after n steps. Each Tₙ must exceed the exact insulated-end temperature. Require (T₆₄ − T₁₂₈)/(T₁₂₈ − T₂₅₆) between 1.8 and 2.2 inclusive. The ratio approaches 2 for first-order time convergence. This check leaves spatial convergence and the initial cooling transient unverified.
 
+### Time steps too long for the part
+
+A 20 mm slab at 100 °C cools from both faces in a fluid of 20 °C, Biot number 1, up to Fourier number 4. The exact series is the reference (Incropera, *Fundamentals of Heat and Mass Transfer*, §5.5.1). The error is the largest at the middle or the face after any step.
+
+| Steps | θ | Largest error (K) | Warning |
+|---:|---:|---:|---|
+| 3 | 1 | 11.0 | up to about 15 °C |
+| 5 | 1 | 7.8 | up to about 13 °C |
+| 20 | 1 | 3.4 | none |
+| 50 | 1 | 2.6 | none |
+| 5 | 0.5 | 17.5 | swings by up to about 26 °C |
+| 20 | 0.5 | 10.0 | swings by up to about 13 °C |
+| 400 | 0.5 | 2.3 | none |
+| 60 steps of 10 s (new study), slab that settles in 6 s | 1 | 16.6 | up to about 17 °C |
+
+Limits: without a warning at most 4 K, 5 % of the first difference; with one, between half of the size it gives and that size. The size comes from how much less the temperatures change from step to step. In the first two or three steps after a sudden change at a surface, places close to it are off by about 12 % of the change at any step length. The warning leaves this out once a study has more than about 12 steps before it settles.
+
+### Heat stress
+
+Tests of the worker at its own mesh. All parts are steel (200 GPa, ν = 0.3) unless noted.
+
+| Case | Reference | Result | Error | Limit |
+|---|---:|---:|---:|---:|
+| Strip, 80 K through 5 mm, free: curvature αΔT/h | 0.1920 1/m | 0.1920 | −0.00 % | 2 % |
+| The same: stress away from the clamp | 0 | 0.00 % of the held plate's | | 2 % |
+| Plate held from bending: EαΔT/(2(1 − ν)) on each side | ∓137.1 MPa | ∓137.1 | 0.00 % | 2 % |
+| Steel and aluminium strip, warmed by 100 K: curvature (Timoshenko 1925) | 0.38356 1/m | 0.38352 | −0.01 % | 3 % |
+| Pipe, bore 100 K hotter: stress in the bore | −209.8 MPa | −215.1 | +2.51 % | 5 % |
+| The same: stress outside | +133.0 MPa | +137.0 | +2.98 % | 5 % |
+| The same: temperature, heat flow | | | 0.03 %, 0.00 % | 1 % |
+
+Theory: Timoshenko and Goodier, *Theory of Elasticity*, §148–151. **Not verified:** stress at the ends of the bonded layers, where theory has no finite value; materials that change with temperature; heat stress with yielding.
+
 ## Pressure, fatigue and impact
 
 ### Pressurised quarter cylinder
@@ -557,9 +590,35 @@ The bore PEEQ limits come from the error of linear interpolation of c³/r³ at t
 ### Plasticity: not verified, and known limits
 
 - Kinematic or mixed hardening (the Bauschinger effect), curved hardening, large strain, and more than one load reversal.
+- Unloading under pressure with large deformation on: a pressure cannot follow a preload there, and such a study is refused.
 - Plastic strain in intermediate frames: the solver keeps it for the final state only.
 - Plastic strain peaks at clamps, corners and loaded edges depend on the mesh, as stresses do there.
 - With perfect plasticity the nodal von Mises stress can exceed σy near the elastic-plastic boundary (7 % at 2 mm and 4 % at 1.25 mm in the sphere), because it is extrapolated from the integration points.
+
+### Yielding and bending at the settings of a new study
+
+These are tests of the worker (`solid_cases.rs`). They run with large deformation on and the default load steps. The mesh is the solver's own unless a size is given. Theory and limits are those of the sections above.
+
+| Case | Quantity | Error | Limit |
+|---|---|---:|---:|
+| Sphere under pressure, own mesh | radial and hoop stress in the bore, hoop stress outside | +0.14, +0.40, +0.22 % of σy | 2 % of σy |
+| | RMS stress; outer displacement; bore PEEQ | 0.56 % of σy; +0.57 %; +0.24 % | 3 % of σy; 2 %; 10 % |
+| Beam, 2 mm mesh: 1.5 κy, 3 κy, unloaded, bent back | curvature | −0.48, −0.86, −1.63, +2.21 % | 2 %, turned 4 % |
+| | outer stress, of σy | +1.14, −0.25, +0.50, −0.33 % | 2 % |
+| | outer PEEQ | −3.72, −1.21, −1.23, −0.58 % | 8 % |
+| | RMS stress after unloading, of σy | 4.46 % | 5 % |
+| Beam, own mesh (4 mm) | curvature | +0.01, −1.65, −3.03, **+4.67 % (miss)** | 2 %, turned 4 % |
+| | outer stress, of σy | **+6.87 (miss)**, +0.94, **+4.47, −4.32 % (misses)** | 2 % |
+| | outer PEEQ | **−13.5 (miss)**, −2.91, −2.91, −1.95 % | 8 % |
+| | RMS stress after unloading, of σy | **8.46 % (miss)** | 5 % |
+| Cantilever under an end force, PL²/(EI) = 5 and 10 | deflection | −0.05, −0.04 % | 3 % |
+| | shortening | −0.02, −0.01 % | 3 % |
+
+**The solver's own mesh is too coarse for a thin yielded zone.** The 10 mm deep beam gets 4 mm elements. The zone that has yielded is then 0.6 to 1.9 elements deep. The result warns below two elements and names a mesh size. For a barely yielded beam (1.2 κy, zone 0.7 elements deep) the outer PEEQ reads 57 % too low and the stress 9 % of σy too high. The warning says "up to about half" and "about 10 %". On a 3 mm mesh the zone counts as 2.5 elements at the largest bend, so nothing is said, and the RMS stress left after unloading is 5.9 % of σy, just outside its limit. On the 2 mm mesh every limit above holds.
+
+The cantilever is compared with the elastica, the exact shape of a bar that does not stretch (Bisshopp and Drucker 1945; table in Mattiasson 1981).
+
+**Elastic parts past 5 % strain.** A bar of a 3 GPa polymer squeezed by 25.65 kN shortens by 4.000 mm with the law of elastic materials and by 3.039 mm with that of yielding ones. Both are the closed forms of their law, to 0.01 %. Real materials lie nearer the second. The result warns past 5 % strain, says on which side the error lies, and gives its size as 1.5 to 3 times the strain. A bar squeezed by 3 % gets no warning.
 
 ### Plane-strain Hertz line contact
 
@@ -683,6 +742,24 @@ Reference: the rigid frictionless pin with clearance in an infinite plate, as gi
 The 150 mm plate stands for the infinite one of the paper; its rim alone explains +0.28 % of p₀. It has 303 000 nodes and took 41 minutes on a busy machine, so the automatic test uses the 60 mm plate.
 
 **With large deformation off the pressure scatters.** The mean is right but single nodes are up to 21 % of p₀ off, more to the sides than at the bottom. The solver then keeps the direction of every contact facet as it was before the load. The pin moves by 3.6 times the clearance, and along the sides it slides over facets that are up to a degree out of the true direction. Elements of 0.25 mm on the pin alone bring the deviation down to 4.2 %. Use large deformation, the default, for a pin with clearance.
+
+The result now gives a warning with the size when this happens, and none with large deformation on.
+
+**What a coarse contact patch does.** Count the elements from the middle of the touching area to its edge. The tests of the worker press the cylinder and the ball above on meshes with about 1, 2 and 4 of them:
+
+| Mesh | Largest pressure | Largest stress beneath | Warning |
+|---|---:|---:|---|
+| Line (b = 2 mm), 2 mm | −1.0 % | +31.0 % | yes |
+| Line, 1 mm | +5.0 % | +14.4 % | yes |
+| Line, 0.5 mm | +0.4 % | +9.2 % | no |
+| Sphere (a = 1 mm), 1 mm | −13.0 % | −7.7 % | yes |
+| Sphere, 0.5 mm | +0.7 % | +9.9 % | no |
+| Sphere, 0.25 mm | −1.6 % | +4.3 % | no |
+| Line, a hundredth of the load, 2 mm | −67.7 % | – | yes, "cannot be used" |
+
+The stress is the largest von Mises stress in the block, 0.558 p₀ below a line and 0.620 p₀ below a sphere. Without a warning the pressure must be within 5 % and the stress within 10 %; with the milder one, 20 % and −10 to +35 %. In six further cases run once on finished code, one was off by more than its warning then said: a sphere with the stiff ball as secondary side read +143 %, against "up to about twice". The text now says two to three times.
+
+**An overlap is not a press fit.** A 10.02 mm shaft in a 10 mm bore, both steel, hub radius 20 mm, plane strain, needs 164.8 MPa by Lamé's theory. The solver takes the overlap out and shows none of it. The result now says so and gives the largest pressure that may be missing, 200 MPa. Parts drawn just touching get no such warning. Under a load of only 1 MPa, however, their pressure reads up to 1.9 times too high on a 1.5 mm mesh, because the two meshes follow the common circle slightly differently. That has its own warning. At 100 MPa the pressure is right within 5 %.
 
 **Not verified:**
 

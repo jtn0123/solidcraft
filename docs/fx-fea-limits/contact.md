@@ -205,3 +205,24 @@ warnings the same. On, the line, the 0.25 mm sphere and the 0.4 mm sphere with t
 worker: identical fields (only the iteration count differs; it now includes dropped solves). The thinpin ends in 1121 s, not refused, no "could not confirm" in any case.
 
 **App tests with the final worker** (`tests-3.rs` in a private copy of the app): sphere (189 s, now with the logarithmic law), line (66 s), stick and slip, strips and pin in a bore all pass.
+
+## 9. Warnings about what the contact result cannot show (worker tests `solid_cases.rs`)
+
+Written before the runs: without a warning the largest pressure within 5 % and the largest stress beneath within 10 % of Hertz; with the milder warning 20 % and −10 to +35 %;
+with the stronger one the pressure between a tenth and twice the theory. The threshold of two elements and the sizes in the warnings were chosen from a survey of line and ball cases
+(1, 2 and 4 elements in the half-width, both choices of the main side, loads down to 1/100), so the cases in the test are not blind.
+
+A first version of the line case had a block of 40 × 20 mm. Its free side raised the stress beneath by about 7 %, which refinement did not remove. The block is 120 × 60 mm now.
+
+**Six blind cases, run once.** Line, 1.2 and 0.8 mm mesh: p +5.7 %, stress +11.0 % (milder warning, met). Line, half the load, 0.6 mm: −1.1 %, +7.7 % (milder, met; it could have done without).
+Line, 1.5 times the load, 0.9 mm, sides swapped: +37 % (stronger, met). Ball, 0.4 of the load, 0.35 mm: −1.0 % (stronger, met; it could have done without).
+Ball, 1.5 times the load, 0.6 mm, sides swapped: **+143 %, limit +100 %: miss.** Ball, 1.5 times the load, 0.8 and 0.3 mm: −4.4 %, +2.7 % (milder, met).
+The limit was not changed. The warning now says "two to three times too high" where it said "up to about twice".
+
+**Pin in a bore with large deformation off.** The size in the warning is 6 t √(k/(2 s)): t the slide, k the curvature, s the squeeze. The form was fitted to the pin at three meshes and two loads.
+Afterwards, against the same case with large deformation on (worst node, share of the largest pressure): 0.6 of the load 10.7 % (said 15 %), twice the load 15.8 % (said 30 %),
+half the load on a 1 mm mesh 16.9 % (said 13 %, so a little too small), 0.3 of the load 4.7 % (nothing said).
+A first rule in proportion to the mesh size said 35 % for that last case and was dropped.
+
+**Shaft and hub.** Overlap 0.02 mm: Lamé 164.8 MPa, warning "up to about 200 MPa" (limit: 1 to 1.5 times Lamé, met); the result shows only the load on the rim, within 5 %.
+Drawn touching, steel, 1.5 mm mesh on a radius of 10 mm: the largest pressure is 73 to 90 % too high at 1 MPa, 14 % at 10 MPa, 2 % at 100 MPa. On a 0.75 mm mesh 13, 1.5 and 0.5 %.

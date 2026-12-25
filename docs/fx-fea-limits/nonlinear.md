@@ -71,3 +71,15 @@ Limits:
   p_max +0.8 %, b +0.4 % (core fit); 54 s solve.
 - Hertz plane strain, 1.0 mm, δ = 150 µm: F 257.8 / 256.1 N/m·t, p_max +0.3 %, b core +2.0 %; 39 s.
 - Hertz plane strain, 1.0 mm, δ = 75 µm: p_max +0.1 %, b core −2.1 %; 32 s.
+
+## Later: the same cases at the settings of a new study (worker tests `solid_cases.rs`)
+
+Large deformation on, default load steps, the solver's own mesh. Limits as above for the beam and the sphere, 3 % for the elastica (that of the case at PL²/(EI) = 1),
+0.5 % for the squeezed bar. Written before the first run, which was blind.
+
+- Sphere, elastica at 5 and 10, squeezed bar: all met on the first run.
+- Beam: **missed on the solver's own mesh** (4 mm in a 10 mm deep beam): outer stress +6.9, +4.5 and −4.3 % of σy against 2 %, outer PEEQ −13.5 % against 8 %,
+  RMS after unloading 8.5 % against 5 %, curvature bent back +4.7 % against 4 %. At 3 mm two limits are still missed: outer stress +2.4 % at 1.5 κy, with a warning, and RMS after unloading 5.9 %, without one. At 2 and 1.5 mm all are met.
+  At 1.2 κy the outer PEEQ is 57 % too low on the solver's own mesh and 21 % at 2 mm, both with the warning.
+  The limits stand. The automatic mesh was not refined for every study, because of the cost; a warning now appears whenever the yielded zone is less than two elements deep.
+- Unloading the sphere with large deformation on: not possible. A pressure that follows its face cannot be ramped after a preload, and the study is refused.

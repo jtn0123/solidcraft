@@ -19,3 +19,4 @@ describes the current version.
 | [nonlinear.md](nonlinear.md), [yield.md](yield.md) | Large deformation; yielding |
 | [vibration.md](vibration.md) | Harmonic response and random vibration |
 | [shells.md](shells.md) | Thin-shell studies |
+| [thermal.md](thermal.md) | Heat stress; time steps of heating and cooling |

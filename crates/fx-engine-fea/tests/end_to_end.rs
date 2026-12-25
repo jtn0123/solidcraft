@@ -5625,6 +5625,9 @@ fn analytical_pin_in_bore_contact() {
         // flat facets it paired before the load, and the pin slides along them by up to 3.6 times the
         // clearance. See the verification document; the limit is the same, and is held at the default.
         assert!(!large || rms <= 0.03, "{id}: pressure deviates by {rms:.4e} of p0, more than 3 %");
+        // The result says so itself, and only then.
+        let slides = summary["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("past each other on a curved face"));
+        assert_eq!(slides, !large, "{id}: {}", summary["warnings"]);
         largest.push(largest_pressure(&summary));
     }
     // REGRESSION GUARD, not an acceptance limit. The change of the largest pressure misses the 3 %
