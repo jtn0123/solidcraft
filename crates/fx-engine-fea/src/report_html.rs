@@ -3171,18 +3171,26 @@ fn modal_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireRes
     out.push_str(&mode_frequency_svg(&modal.modes));
 }
 
-/// The status badge class and label of one buckling load factor.
-fn load_factor_status(lambda: f64) -> (&'static str, &'static str) {
+/// The status badge class and label of one buckling load factor; `limited` is the same with
+/// yielding allowed for.
+fn load_factor_status(lambda: f64, limited: f64) -> (&'static str, &'static str) {
     if !lambda.is_finite() || lambda <= 1.0 {
         ("critical", "Buckles at or below load")
-    } else if lambda < 2.0 {
+    } else if limited <= 1.0 {
+        ("critical", "Yields at or below load")
+    } else if limited < 2.0 {
         ("caution", "Low margin")
     } else {
         ("margin", "Margin")
     }
 }
 
-/// The conservative-warning banner, BLF₁ headline, buckling-mode table and load-factor chart.
+/// `v` with three significant digits, for a rough value.
+fn fmt_rough(v: f64) -> String {
+    fmt_sig(format!("{v:.2e}").parse().unwrap_or(v))
+}
+
+/// The upper-bound caution banner, BLF₁ headline, buckling-mode table and load-factor chart.
 fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::WireResultSummary, buckling: &WireBucklingSummary) {
     let warning = if buckling.conservative_warning.trim().is_empty() {
         "Linear buckling assumes perfect geometry and elastic material: real structures with imperfections usually buckle at a lower load."
@@ -3191,7 +3199,7 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
     };
     let _ = writeln!(
         out,
-        "<div class=\"banner warn\" id=\"buckling-conservative-warning\"><strong>Conservative upper bound — not a design load</strong> {}</div>",
+        "<div class=\"banner warn\" id=\"buckling-conservative-warning\"><strong>Upper bound, not a safe load</strong> {}</div>",
         html_escape(warning)
     );
     match buckling.modes.first() {
@@ -3204,11 +3212,21 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
             );
         }
         Some(first) => {
-            let class = if first.load_factor < 2.0 { "warn" } else { "ok" };
+            let limited = buckling.limited_by_yielding(first.load_factor);
+            let class = match limited {
+                l if l <= 1.0 => "withheld",
+                l if l < 2.0 => "warn",
+                _ => "ok",
+            };
+            let yielding = if limited < first.load_factor {
+                format!(" With yielding allowed for, expect about {} instead (a rough estimate).", fmt_rough(limited))
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
                 "<div class=\"banner {class}\" id=\"blf-headline\"><strong>Critical buckling load factor BLF₁ = {}</strong> The applied loads \
-                 would have to be multiplied by {} to reach the first (linear) buckling load.</div>",
+                 would have to be multiplied by {} to reach the first (linear) buckling load.{yielding}</div>",
                 fmt_sig(first.load_factor),
                 fmt_sig(first.load_factor)
             );
@@ -3223,6 +3241,13 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
 
     out.push_str("<h2>Linear Buckling Results</h2>\n<table>\n");
     row(out, "Positive buckling modes", &buckling.modes.len().to_string());
+    if let Some(stress) = buckling.critical_stress_pa {
+        let share = buckling.critical_stress_to_yield.map(|r| format!(" ({}% of the yield strength)", fmt_rough(100.0 * r)));
+        row(out, "Stress where it buckles, at BLF₁", &format!("{} MPa{}", fmt_rough(stress * 1e-6), share.unwrap_or_default()));
+    }
+    if let Some(limited) = buckling.load_factor_with_yielding {
+        row(out, "BLF₁ with yielding allowed for (rough)", &fmt_rough(limited));
+    }
     if let Some(shift) = buckling.shift {
         row(out, "Load-factor shift", &fmt_sig(shift));
     }
@@ -3250,7 +3275,7 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
     }
     out.push_str("<table class=\"grid num\" id=\"buckling-mode-table\"><tr><th>Mode #</th><th>Load Factor (λ)</th><th>Status</th></tr>\n");
     for m in &buckling.modes {
-        let (class, label) = load_factor_status(m.load_factor);
+        let (class, label) = load_factor_status(m.load_factor, buckling.limited_by_yielding(m.load_factor));
         let _ = writeln!(
             out,
             "<tr><td>{}</td><td>{}</td><td><span class=\"badge {class}\">{label}</span></td></tr>",
@@ -3756,6 +3781,9 @@ mod tests {
             shift: None,
             below_shift: None,
             conservative_warning: "Linear buckling over-predicts the collapse load <imperfections>".into(),
+            critical_stress_pa: None,
+            critical_stress_to_yield: None,
+            load_factor_with_yielding: None,
         });
         done
     }
@@ -3774,7 +3802,7 @@ mod tests {
         for needle in [
             "Linear buckling analysis",
             "id=\"buckling-conservative-warning\"",
-            "Conservative upper bound",
+            "Upper bound, not a safe load",
             "Linear buckling over-predicts the collapse load &lt;imperfections&gt;",
             "id=\"blf-headline\"",
             "Critical buckling load factor BLF₁ = 3.25",
@@ -3816,6 +3844,32 @@ mod tests {
     }
 
     #[test]
+    fn buckling_report_judges_the_margin_with_yielding_allowed_for() {
+        let (st, info) = (buckle_study(), info());
+        let render = |limited: Option<f64>| {
+            let mut done = buckling_completed(&[14.0, 30.0], Vec::new());
+            if let Some(b) = done.summary.buckling.as_mut() {
+                b.critical_stress_pa = Some(1.61e9);
+                b.critical_stress_to_yield = Some(6.44);
+                b.load_factor_with_yielding = limited;
+            }
+            render_html_report(&input(&st, &done, None, &info))
+        };
+        let elastic = render(None);
+        assert!(elastic.contains("banner ok\" id=\"blf-headline\"") && elastic.contains("1610 MPa (644% of the yield strength)"));
+        assert!(!elastic.contains("With yielding allowed for") && !elastic.contains("with yielding allowed for"));
+        let yields = render(Some(2.4));
+        assert!(yields.contains("banner ok\" id=\"blf-headline\"") && yields.contains("expect about 2.4 instead"));
+        let low = render(Some(1.5));
+        assert!(low.contains("banner warn\" id=\"blf-headline\"") && low.contains("badge caution") && !low.contains("badge margin\""));
+        let fails = render(Some(0.9));
+        assert!(fails.contains("banner withheld\" id=\"blf-headline\"") && fails.contains("Yields at or below load"));
+        for html in [&elastic, &yields, &low, &fails] {
+            assert!(!html.to_ascii_lowercase().contains("conservative upper"), "an upper bound is not conservative");
+        }
+    }
+
+    #[test]
     fn buckling_report_flags_blf_at_or_below_one_and_handles_no_positive_modes() {
         let st = buckle_study();
         let info = info();
@@ -3835,7 +3889,7 @@ mod tests {
         assert!(!tension.contains("id=\"buckling-mode-table\""));
         assert!(!tension.contains("id=\"buckling-load-factor-chart\""));
 
-        // An empty worker warning still shows a conservative note; the chart survives hostile values.
+        // An empty worker warning still shows a caution; the chart survives hostile values.
         let mut blank = buckling_completed(&[f64::NAN, f64::INFINITY, -1.0], Vec::new());
         if let Some(b) = blank.summary.buckling.as_mut() {
             b.conservative_warning = "  ".into();

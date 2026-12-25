@@ -2616,7 +2616,14 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     let blf_err = ((blf1 - expected_blf) / expected_blf).abs();
     eprintln!("Phase 3B Euler Column Buckling (SolidCraft -> fea-worker): BLF1={blf1:.4} (Euler {expected_blf:.4}, err={:.3}%)", blf_err * 100.0);
     assert!(blf_err < 0.02, "Euler column BLF1 error > 2%: {:.2}%", blf_err * 100.0);
-    assert!(buckle["conservative_warning"].as_str().is_some_and(|w| !w.is_empty()), "buckling summary must carry conservative upper-bound warning");
+    let caution = buckle["conservative_warning"].as_str().unwrap_or_default();
+    assert!(caution.contains("upper bound") && !caution.contains("conservative"), "an upper bound is not conservative: {caution}");
+    // P/A = 10 MPa at a load factor of 1, against 250 MPa yield: elastic, so no lower estimate.
+    let stress = buckle["critical_stress_pa"].as_f64().expect("the stress where the column buckles");
+    assert!((stress / (expected_blf * p_applied / (b * h)) - 1.0).abs() < 0.10, "{stress}");
+    let share = buckle["critical_stress_to_yield"].as_f64().expect("its share of the yield strength");
+    assert!((share * 250e6 / stress - 1.0).abs() < 1e-9, "{share}");
+    assert!(buckle.get("load_factor_with_yielding").is_none_or(serde_json::Value::is_null), "{buckle}");
 
     // Multi-frame FXSF v2 surface field has 4 buckling mode frames.
     let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
@@ -2626,7 +2633,7 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     // Static convergence cleanly refuses buckling studies.
     assert!(s.execute("sim.converge", &json!({"study_id": "euler-column", "worker_bin": wb, "cache_dir": cd})).is_err());
 
-    // Buckling HTML report (conservative banner + SVG chart) & multi-mode VTU export.
+    // Buckling HTML report (upper-bound banner + SVG chart) & multi-mode VTU export.
     let html_path = cache_dir.join("euler_buckling.html");
     let rep = run(
         &mut s,
@@ -2636,7 +2643,8 @@ fn phase3b_solidcraft_euler_column_linear_buckling_gate() {
     assert_eq!(rep["safety_factor_withheld"], false);
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("Linear Buckling") || html.contains("buckling"), "HTML report missing buckling section");
-    assert!(html.contains("upper bound") && html.contains("<svg"), "HTML report missing conservative warning or SVG chart");
+    assert!(html.contains("upper bound") && html.contains("<svg"), "HTML report missing the upper-bound caution or SVG chart");
+    assert!(html.contains("% of the yield strength") && !html.contains("Conservative upper bound"), "HTML report judges the bound wrongly");
 
     let vtu_path = cache_dir.join("euler_buckling.vtu");
     let vtu =

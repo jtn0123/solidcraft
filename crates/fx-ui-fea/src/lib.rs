@@ -4506,7 +4506,10 @@ pub(crate) mod tests_support {
             negative_load_factors: negative,
             shift: None,
             below_shift: None,
-            conservative_warning: "Linear buckling is a conservative upper bound: imperfections lower the real load".into(),
+            conservative_warning: "Linear buckling gives an upper bound, not a safe load".into(),
+            critical_stress_pa: None,
+            critical_stress_to_yield: None,
+            load_factor_with_yielding: None,
         });
         let mut sf = sample_modal_field();
         sf.frames.truncate(factors.len());

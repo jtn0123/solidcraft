@@ -978,8 +978,27 @@ pub struct WireBucklingSummary {
     /// How many extracted load factors lie below `shift`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub below_shift: Option<usize>,
-    /// Always-shown note that linear buckling over-predicts the real collapse load.
+    /// Always-shown caution that linear buckling over-predicts the real collapse load. (The name
+    /// dates from an earlier wording; an upper bound is not conservative.)
     pub conservative_warning: String,
+    /// Von Mises stress where the part buckles, at the first load factor (Pa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_stress_pa: Option<f64>,
+    /// [`Self::critical_stress_pa`] as a multiple of the yield strength there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_stress_to_yield: Option<f64>,
+    /// Rough first load factor with yielding allowed for, given only when that lowers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_factor_with_yielding: Option<f64>,
+}
+
+impl WireBucklingSummary {
+    /// `load_factor`, or the one with yielding allowed for when that is lower: the part is not
+    /// expected to carry more, whichever mode it is.
+    #[must_use]
+    pub fn limited_by_yielding(&self, load_factor: f64) -> f64 {
+        self.load_factor_with_yielding.filter(|l| l.is_finite() && *l < load_factor).unwrap_or(load_factor)
+    }
 }
 
 /// One extracted vibration mode (Phase 3A).
@@ -4605,7 +4624,20 @@ mod tests {
             shift: Some(1.0),
             below_shift: Some(0),
             conservative_warning: "Linear buckling over-predicts the collapse load".into(),
+            critical_stress_pa: Some(2.1e8),
+            critical_stress_to_yield: Some(0.84),
+            load_factor_with_yielding: Some(2.7),
         }
+    }
+
+    #[test]
+    fn yielding_limits_a_buckling_load_factor_only_downwards() {
+        let mut b = sample_buckling_summary();
+        assert_eq!((b.limited_by_yielding(3.25), b.limited_by_yielding(2.0)), (2.7, 2.0));
+        b.load_factor_with_yielding = Some(f64::NAN);
+        assert_eq!(b.limited_by_yielding(3.25), 3.25);
+        b.load_factor_with_yielding = None;
+        assert_eq!(b.limited_by_yielding(3.25), 3.25);
     }
 
     #[test]
@@ -4640,6 +4672,9 @@ mod tests {
             shift: None,
             below_shift: None,
             conservative_warning: "w".into(),
+            critical_stress_pa: None,
+            critical_stress_to_yield: None,
+            load_factor_with_yielding: None,
         };
         let text = serde_json::to_string(&tension).unwrap();
         assert_eq!(text, r#"{"modes":[],"conservative_warning":"w"}"#);

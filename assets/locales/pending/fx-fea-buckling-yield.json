@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.fx_fea.buckling_stress": "Stress where it buckles: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "Stress where it buckles: {stress} MPa ({percent}% of yield)",
+    "ui.fx_fea.buckling_upper_bound": "Upper bound, not a safe load",
+    "ui.fx_fea.buckling_with_yielding": "With yielding: about {factor}"
+  },
+  "ar": {
+    "ui.fx_fea.buckling_stress": "الإجهاد عند موضع الانبعاج: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "الإجهاد عند موضع الانبعاج: {stress} MPa ({percent}% من حد الخضوع)",
+    "ui.fx_fea.buckling_upper_bound": "حد أعلى وليس حملًا آمنًا",
+    "ui.fx_fea.buckling_with_yielding": "مع الخضوع: حوالي {factor}"
+  },
+  "de": {
+    "ui.fx_fea.buckling_stress": "Spannung an der Knickstelle: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "Spannung an der Knickstelle: {stress} MPa ({percent} % der Streckgrenze)",
+    "ui.fx_fea.buckling_upper_bound": "Obergrenze, keine sichere Last",
+    "ui.fx_fea.buckling_with_yielding": "Mit Fließen: etwa {factor}"
+  },
+  "he": {
+    "ui.fx_fea.buckling_stress": "המאמץ במקום הקריסה: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "המאמץ במקום הקריסה: {stress} MPa ({percent}% ממאמץ הכניעה)",
+    "ui.fx_fea.buckling_upper_bound": "גבול עליון, לא עומס בטוח",
+    "ui.fx_fea.buckling_with_yielding": "עם כניעה: בערך {factor}"
+  },
+  "ja": {
+    "ui.fx_fea.buckling_stress": "座屈する箇所の応力: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "座屈する箇所の応力: {stress} MPa(降伏強さの {percent}%)",
+    "ui.fx_fea.buckling_upper_bound": "上限値であり、安全な荷重ではありません",
+    "ui.fx_fea.buckling_with_yielding": "降伏を考慮すると約 {factor}"
+  },
+  "ko": {
+    "ui.fx_fea.buckling_stress": "좌굴 부위의 응력: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "좌굴 부위의 응력: {stress} MPa(항복 강도의 {percent}%)",
+    "ui.fx_fea.buckling_upper_bound": "상한값이며 안전 하중이 아님",
+    "ui.fx_fea.buckling_with_yielding": "항복 고려 시: 약 {factor}"
+  },
+  "vi": {
+    "ui.fx_fea.buckling_stress": "Ứng suất tại chỗ mất ổn định: {stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "Ứng suất tại chỗ mất ổn định: {stress} MPa ({percent}% giới hạn chảy)",
+    "ui.fx_fea.buckling_upper_bound": "Giới hạn trên, không phải tải an toàn",
+    "ui.fx_fea.buckling_with_yielding": "Có xét chảy dẻo: khoảng {factor}"
+  },
+  "zh": {
+    "ui.fx_fea.buckling_stress": "屈曲处的应力：{stress} MPa",
+    "ui.fx_fea.buckling_stress_of_yield": "屈曲处的应力：{stress} MPa（屈服强度的 {percent}%）",
+    "ui.fx_fea.buckling_upper_bound": "上限值，不是安全载荷",
+    "ui.fx_fea.buckling_with_yielding": "考虑屈服：约 {factor}"
+  }
+}

@@ -343,6 +343,37 @@ At the default mesh and 2 ms, a 25 mm cube, a U-bracket, a 100 mm block and a 10
 
 Not checked: friction against a measurement, drops of several bodies against theory, faces with free-form curvature, strain-rate effects, and floors that give.
 
+## Linear buckling
+
+The worker’s own tests solve these cases with the automatic mesh and compare the first load factor with theory for a perfect elastic part. Steel, E = 200 GPa, ν = 0.3 unless noted. The limits were set before the runs and are the assertions of the tests in `buckle.rs`. “Blind” means that nothing like the case had been solved before with this version’s method.
+
+| Case | Reference | Load factor | Theory | Difference | Limit | |
+|---|---|---:|---:|---:|---:|---|
+| Column 200 × 10 × 10 mm, one end free, 1 kN | π²EI/(4L²) | 10.31 | 10.28 | +0.3% | 5% | |
+| Column 300 × 10 × 10 mm, one end clamped, the other held sideways, 1 kN | 20.19 EI/L² | 37.05 | 37.39 | −0.9% | 5% | |
+| Column 200 × 10 × 10 mm under its own weight | 7.837 EI/L² | 21,286 | 21,209 | +0.4% | 5% | blind |
+| Column as the first, pressed by 10 MPa on its free end | π²EI/(4L²) | 10.31 | 10.28 | +0.3% | 5% | blind |
+| Plate 200 × 200 × 4 mm, edges held flat, squeezed along one direction, quarter model | k = 4 | 282.1 | 289.2 | −2.5% | 10% | |
+| Plate 400 × 200 × 4 mm, the same | k = 4, two half waves | 283.9 | 289.2 | −1.8% | 10% | blind |
+| Strip 200 × 20 × 2 mm on edge, clamped, 1 N down at its end (lateral-torsional) | 4.013 √(EI·C)/L² | 341.9 | 321.2 | +6.5% | 10% | blind |
+| Ring, mean radius R = 50 mm, 2 mm thick, 1 MPa outside | 3EI/R³ | 3.180 | 3.137 | +1.4% | 10% | blind |
+| Long tube of that section, ends held along the axis | 3EI/((1 − ν²)R³) | 3.511 | 3.448 | +1.9% | 10% | blind |
+| Tube 100 mm long, ends held round (4 waves) | von Mises | 33.14 | 31.29 | +5.9% | 10% | blind |
+| Tube 300 mm long, ends held round (3 waves) | von Mises | 10.89 | 10.62 | +2.5% | 10% | blind |
+| Tube 100 mm long squeezed along its axis, ν = 0 | Et/(R√3) | 4367 | 4619 | −5.4% | 10% | blind |
+
+The formulas are in S. P. Timoshenko and J. M. Gere, *Theory of Elastic Stability*, 2nd ed., 1961.
+
+**Pressure follows the surface.** Pressures turn with the surface as the part buckles, and this load stiffness is part of the eigenvalue problem. Before, they kept their direction and the ring read 30% too high. A bar with the same pressure on every face but its clamp must not buckle like a column, since a fluid does not push it sideways: its first factor is above 700 times that of the column. Where a free edge makes the direction matter, both directions are solved and the lower factor is shown. The pressed column end is such a case: 10.3 with a fixed direction and 40.5 with a following one. The second would be wrong for a following load in any case, since such a column flutters before it buckles, which this study cannot find.
+
+**Mirror planes.** The 400 mm plate and the 300 mm tube are quarter models whose lowest shape is not a mirror image. Looking only for mirror images would read 17% and 38% too high in theory.
+
+**Yielding.** Columns 50 and 120 mm long (10 × 10 mm, 250 MPa yield strength) buckle elastically at 1645 and 286 MPa. The estimate with yielding is 24.03 and 19.53 kN, against 24.05 and 19.53 kN from Johnson’s formula (limit 5%). This checks that the formula is applied as intended. It does not check the formula against measured columns.
+
+**Not verified:** comparison with measured buckling loads, welded or bonded assemblies beyond a bonded column that must match the same column in one piece, slanted symmetry planes, the estimate with yielding for shapes other than bars, stiffened panels, and spheres or domes under pressure. Shell models are refused.
+
+The limits as written, with the settings of each run, are in [fx-fea-limits/buckling.md](fx-fea-limits/buckling.md).
+
 ## Nonlinear analytical benchmarks
 
 The `analytical_` tests below run the worker's nonlinear static solver. Their limits are fixed in the test code.

@@ -5620,7 +5620,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
 }
 
 /// The results' warnings, deduplicated across inferred face bindings and the solver summary;
-/// a buckling result's conservative-bound note is left out (its own amber box shows it).
+/// a buckling result's upper-bound caution is left out (its own amber box shows it).
 #[must_use]
 pub fn result_warnings(res: &fx_engine_fea::worker::CompletedSolve) -> Vec<String> {
     let buckling_note = res.summary.buckling.as_ref().map(|b| b.conservative_warning.trim()).filter(|w| !w.is_empty());
@@ -5940,12 +5940,12 @@ pub fn load_factor_color(lambda: f64) -> Color32 {
     }
 }
 
-/// Fallback conservative note when the worker sent none.
+/// Fallback caution when the worker sent none.
 const BUCKLING_CONSERVATIVE_NOTE: &str =
     "Linear buckling assumes perfect geometry and elastic material: real parts with imperfections usually buckle at a lower load.";
 
-/// Linear buckling results: the always-shown conservative warning, the BLF₁ headline, the
-/// clickable load-factor table and the shared animation bar.
+/// Linear buckling results: the always-shown caution, the BLF₁ headline, the stress it stands for
+/// against the yield strength, the clickable load-factor table and the shared animation bar.
 fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBucklingSummary, value_color: Color32) {
     let t = Tokens::get();
     let warning = if buckling.conservative_warning.trim().is_empty() { BUCKLING_CONSERVATIVE_NOTE } else { buckling.conservative_warning.as_str() };
@@ -5955,14 +5955,27 @@ fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBuckl
         .corner_radius(t.radius_sm)
         .inner_margin(t.space_6)
         .show(ui, |ui| {
-            ui.label(RichText::new("Conservative upper bound").strong().size(t.font_small).color(t.warning));
+            ui.label(RichText::new(tr!("ui.fx_fea.buckling_upper_bound")).strong().size(t.font_small).color(t.warning));
             ui.add(egui::Label::new(RichText::new(warning).size(t.font_small).color(t.text)).wrap());
         });
     ui.add_space(t.space_2);
     match buckling.modes.first() {
         Some(first) => {
-            let color = load_factor_color(first.load_factor);
+            let limited = buckling.limited_by_yielding(first.load_factor);
+            let color = load_factor_color(limited);
             ui.label(RichText::new(format!("Critical BLF₁ = {}", fmt_value(first.load_factor as f32))).strong().color(color));
+            if limited < first.load_factor {
+                let text = tr!("ui.fx_fea.buckling_with_yielding", factor = &fmt_value(limited as f32));
+                ui.add(egui::Label::new(RichText::new(text).size(t.font_small).strong().color(color)).wrap());
+            }
+            if let Some(stress) = buckling.critical_stress_pa {
+                let mpa = fmt_value((stress * 1e-6) as f32);
+                let text = match buckling.critical_stress_to_yield {
+                    Some(ratio) => tr!("ui.fx_fea.buckling_stress_of_yield", stress = &mpa, percent = &format!("{:.0}", 100.0 * ratio)),
+                    None => tr!("ui.fx_fea.buckling_stress", stress = &mpa),
+                };
+                ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(value_color)).wrap());
+            }
             if !first.load_factor.is_finite() || first.load_factor <= 1.0 {
                 ui.add(egui::Label::new(RichText::new("Buckles at or below the applied preload (λ ≤ 1).").size(t.font_small).color(t.error)).wrap());
             }
@@ -6005,7 +6018,8 @@ fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBuckl
             {
                 pick = Some(i);
             }
-            let text = RichText::new(fmt_value(m.load_factor as f32)).size(t.font_small).color(load_factor_color(m.load_factor));
+            let color = load_factor_color(buckling.limited_by_yielding(m.load_factor));
+            let text = RichText::new(fmt_value(m.load_factor as f32)).size(t.font_small).color(color);
             if ui.selectable_label(i == active, text).clicked() {
                 pick = Some(i);
             }
@@ -9366,6 +9380,16 @@ mod tests {
         st.probe_mode = true;
         assert!(frame(&mut st, &s).is_empty());
         assert_eq!(st.active_frame(), crate::overlay::FrameSel::mode(1), "drawing keeps the chosen mode");
+
+        // With the stress against yield, and a load factor that yielding lowers.
+        for (ratio, limited) in [(Some(6.44), Some(2.4)), (Some(0.4), None), (None, None)] {
+            if let Some(b) = st.last_result.as_mut().map(std::sync::Arc::make_mut).and_then(|r| r.summary.buckling.as_mut()) {
+                b.critical_stress_pa = Some(1.61e9);
+                b.critical_stress_to_yield = ratio;
+                b.load_factor_with_yielding = limited;
+            }
+            assert!(frame(&mut st, &s).is_empty());
+        }
 
         // Tension only: no positive mode, no frames; the card still draws without panicking.
         let mut st = crate::tests_support::armed_buckling_state(&s, "bk", "Bar", &[], vec![-7.5, -20.0]);

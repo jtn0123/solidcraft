@@ -8,7 +8,8 @@ See the [verification protocol](fx-fea-verification.md) for reproducible analyti
 
 | Study / output | Status | What to check |
 |---|---|---|
-| Linear static, modal, buckling, steady/transient conduction on smooth geometry | Quantitative within model assumptions | `warnings`, `equilibrium_error_rel`, `min_scaled_jacobian`, `safety_assessment`, and `sim.converge` |
+| Linear buckling load factor (`buckle`) | **Upper bound, not a safe load.** Within 10% of theory for the perfect part in the [checks](fx-fea-verification.md#linear-buckling). A real part buckles earlier | `summary.warnings`, `buckling.critical_stress_to_yield` and `buckling.load_factor_with_yielding`. See [Linear buckling](#linear-buckling) |
+| Linear static, modal, steady/transient conduction on smooth geometry | Quantitative within model assumptions | `warnings`, `equilibrium_error_rel`, `min_scaled_jacobian`, `safety_assessment`, and `sim.converge` |
 | Raw single-solve safety factor (`sim.solve`, `sim.sweep`, `sim.optimize`) | **Diagnostic estimate only** | `safety_assessment.status` (`diagnostic`). Run `sim.converge` before treating a static margin as mesh-converged |
 | Peak stress at a sharp corner, point load, or edge support | **Possible stress singularity** | Run `sim.converge`. `singular` withholds static and fatigue safety factors |
 | Drop-test floor force (`drop_test`) | Quantitative when no warning questions the contact | `warnings`, `floor_contact_detected`, and `sim.converge` (`report.impact.runs`) |
@@ -60,6 +61,18 @@ Read `safety_assessment.status` and `reason` in the completed result of `sim.sol
 - **Bonded joints.** Linear static studies without contact carry bending accurately across flat faces with quadratic elements, whatever the outline and whichever side is main. The secondary face must lie wholly on the main one, which may be larger. The joint may touch supports and other joints ([checks](fx-fea-verification.md#stress-transfer-across-nonmatching-joints)). Curved joints and linear elements use a less accurate tie, and so do nonlinear, thermal stress and random vibration studies. If the joint's stress may then be off by about 5% or more, `summary.warnings` names the joint and gives the size of the error. It also says why the accurate tie was not used and what to change. A warning also names every such joint whose stress could not be checked. Do not rely on stress, a safety factor or a fatigue life set at that joint until the warning is gone. The usual remedy is to give the secondary side elements about half the size of the main side's. If a support touches only one side of the joint, make that side the main one. Modal, buckling and harmonic studies report no stress, and drop tests do not accept bonded faces. No warning means only that the tie itself is accurate: still refine the mesh and compare `summary.stress_jump`. Unlike materials also have real stress peaks along the joint's edges, which can keep rising as the mesh is refined.
 - **Strength and setup.** Assign materials, resolve inferred face bindings and provide `yield_pa` for each stressed body. A missing whole-model minimum on any mesh, or a range of minima that touches or crosses 1, withholds the margin.
 - **Singularities.** If displacement settles while corner stress keeps climbing, check for a sharp re-entrant corner or a concentrated load or support. Model the physical fillet or loaded area and refine again. Probing away from the corner can help diagnose the problem but cannot clear a global singularity.
+
+#### Linear buckling
+
+A `buckle` study gives the factor by which all loads together must grow before a perfect, elastic part buckles.
+
+- **It is an upper bound.** No real part is perfectly straight or loaded exactly in the middle. Slender bars come close to the result. Thin curved walls squeezed along their length, such as a can stood on end, often fail at half of it or less. Take a margin that fits the shape.
+- **Yielding.** The study compares the stress where the part buckles with `yield_pa`. If yielding lowers the load by more than 10%, a warning says so and gives a rough lower factor (`load_factor_with_yielding`), from Johnson's column formula. It is meant for bars and is only a guide for other shapes. Without `yield_pa` there is no such check, and a warning says that.
+- **Pressure.** A pressure stays square to the surface as the part buckles, as a gas or liquid does. On a surface with a free edge its direction can decide the answer. The study then solves both ways, shows the lower factor and gives both in a note.
+- **Every load grows.** The factor multiplies the weight and all other loads alike. If only one load grows, set the others to their real size and change that load until the factor is 1.
+- **Half and quarter models.** Beyond `symmetry` planes the study also looks for shapes that are not mirror images. A warning appears if it could not, as with a slanted plane. Then solve the whole part.
+- **Mesh.** `sim.converge` does not take buckling studies. To check the mesh, solve again with a smaller `target_size_m`. Keep quadratic elements: linear ones gave 2.6 and 4 times the right load in two tests, and a warning says so.
+- **Not included.** Plastic hinges, dents, snap-through and what happens after buckling. Use `nonlinear_static` for those. Shell models are refused.
 
 #### Drop-test impact checks
 
