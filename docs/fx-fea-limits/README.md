@@ -17,3 +17,4 @@ describes the current version.
 | [fatigue.md](fatigue.md) | Fatigue life, notches and design curves |
 | [joints.md](joints.md) | Bonded joints |
 | [nonlinear.md](nonlinear.md), [yield.md](yield.md) | Large deformation; yielding |
+| [vibration.md](vibration.md) | Harmonic response and random vibration |

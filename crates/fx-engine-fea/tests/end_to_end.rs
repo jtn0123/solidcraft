@@ -5798,7 +5798,13 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
             f_err * 100.0
         );
         assert!(f_err < 0.03, "harmonic resonance peak off by {:.2}%", f_err * 100.0);
-        assert_eq!(h["sweep"].as_array().unwrap().len(), 41);
+        // 12/(β₁L)⁴ of the static F L³/(3EI) moves with this mode, which amplifies it 1/(2ζ) times.
+        let exact_amp = 12.0 / 1.875_104_07_f64.powi(4) * (0.2_f64.powi(3) * 12.0 / (3.0 * 200e9 * 0.01_f64.powi(4))) / (2.0 * 0.05);
+        assert!((peak_amp / exact_amp - 1.0).abs() < 0.05, "harmonic peak {peak_amp:.4e} m, theory {exact_amp:.4e} m");
+        // Every frequency asked for, and the resonance unless one of them is as good as on it.
+        let swept: Vec<f64> = h["sweep"].as_array().unwrap().iter().map(|p| p["frequency_hz"].as_f64().unwrap()).collect();
+        assert!((0..41).all(|k| swept.iter().any(|f| (f - (170.0 + 2.0 * f64::from(k))).abs() < 1e-9)), "{swept:?}");
+        assert!(swept.len() <= 42, "{swept:?}");
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
         let sf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("harmonic FXSF v2");
@@ -5808,6 +5814,22 @@ fn phase4c_solidcraft_transient_thermal_and_harmonic_frf_gates() {
         run(&mut s, "sim.report.html", json!({"study_id": "cant-frf", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("Harmonic") && html.contains("<svg"), "harmonic HTML missing FRF SVG chart");
+
+        // A default sweep: its steps of 20 Hz are wider than the resonance (8 Hz), and it reads the
+        // peak at the top all the same. The note on the added frequency reaches the report.
+        let wide = json!({"kind": "harmonic", "start_hz": 10.0, "stop_hz": 500.0});
+        run(&mut s, "sim.study.update", json!({"id": "cant-frf", "analysis": wide}));
+        let res = run(&mut s, "sim.solve", json!({"study_id": "cant-frf", "worker_bin": wb, "cache_dir": cd}));
+        let h = &res["summary"]["harmonic"];
+        let (hz, amp) = (h["peak_frequency_hz"].as_f64().unwrap(), h["peak_amplitude_m"].as_f64().unwrap());
+        assert!((hz / eb_f1 - 1.0).abs() < 0.03, "default sweep peaks at {hz:.2} Hz, theory {eb_f1:.2} Hz");
+        let exact_amp = exact_amp * 0.05 / 0.02;
+        assert!((amp / exact_amp - 1.0).abs() < 0.05, "default sweep peaks at {amp:.4e} m, theory {exact_amp:.4e} m");
+        let warnings = res["summary"]["warnings"].as_array().unwrap();
+        assert!(!warnings.iter().any(|w| w.as_str().unwrap().contains("Coarse frequency sweep")), "{warnings:?}");
+        run(&mut s, "sim.report.html", json!({"study_id": "cant-frf", "out_path": html_path.to_string_lossy(), "worker_bin": wb, "cache_dir": cd}));
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("a natural frequency of the part"), "the report names the added frequency");
 
         // --- Gate 3 (D1): a sweep 0.01 Hz apart (labels at one decimal would all read `100.0 Hz`)
         // exports the true peak: the frames carry their exact frequency and sweep index (FXSF v3),
@@ -7479,7 +7501,10 @@ fn phase5b_solidcraft_drop_psd_preload_and_riks_gates() {
         assert!(((g_rms - exact_g_rms) / exact_g_rms).abs() < 0.005, "input RMS g mismatch: {g_rms}");
         assert!(((d3 - 3.0 * d1) / d3).abs() < 1e-6, "3sigma disp must equal 3 * 1sigma");
         assert!(((s3 - 3.0 * s1) / s3).abs() < 1e-6, "3sigma stress must equal 3 * 1sigma");
-        assert!(d1 > 1e-5 && s3 > 1e5, "PSD response unexpectedly small");
+        // Beam theory (Chopra, Dynamics of Structures, section 16.3; Miles 1954): 83.65 µm at the
+        // tip and 7.364 MPa at the root, 1σ.
+        assert!((d1 / 83.65e-6 - 1.0).abs() < 0.05, "1σ tip displacement {d1:.4e} m, theory 8.365e-5 m");
+        assert!((s1 / 7.364e6 - 1.0).abs() < 0.10, "1σ root stress {s1:.4e} Pa, theory 7.364e6 Pa");
 
         let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
         let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("PSD FXSF v2");

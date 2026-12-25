@@ -156,6 +156,45 @@ Require three elastic modes in order and no rigid modes. For each mode, stack th
 
 Each zero-based frame index must match its one-based mode number minus one. Check the frame frequency against f in the summary, the eigenvalue against (2πf)² and each axis’s effective mass against both squared participation and mass fraction times that axis’s total mass. These reporting identities for mass-normalized modes must agree to a relative difference below 16 times `f64::EPSILON`.
 
+### Harmonic response and random vibration
+
+These run in the worker's own tests, at the default settings unless stated: automatic mesh, 25 sweep points, 15 modes, damping ratio 0.02. The limits were written down before the runs ([record](fx-fea-limits/vibration.md)). "Blind" cases had never been run with any version of the solver.
+
+**Harmonic: the largest amplitude in the sweep.** Its frequency must be within 3% of the reference, and was within 1.1%.
+
+| Case | Sweep | Reference | Result | Difference | Limit |
+|---|---|---:|---:|---:|---:|
+| Steel cantilever 200 × 10 × 10 mm, 1 N across the tip | 10 to 500 Hz | 0.3883 mm | 0.3864 mm | −0.5% | 5% |
+| The same, damping 0.05, 13 points | 100 to 328 Hz | 0.1553 mm | 0.1546 mm | −0.4% | 5% |
+| Aluminium cantilever 240 × 20 × 8 mm, shaken at 1 g through a gravity load | 10 to 1000 Hz | 0.7454 mm | 0.7376 mm | −1.0% | 5% |
+| Steel rod 100 × 10 × 10 mm, 1000 N along it | 5 to 20 kHz | 0.1014 mm | 0.1011 mm | −0.3% | 5% |
+| Steel bar 250 × 12 × 12 mm without supports, 1 N across one end, blind | 500 to 2000 Hz, log | 9.040 µm | 9.127 µm | +1.0% | 5% |
+| Aluminium beam 300 × 20 × 6 mm held at both ends, 1 kPa, blind | 10 to 1000 Hz | 0.4236 mm | 0.4155 mm | −1.9% | 5% |
+| Steel plate 120 × 120 × 3 mm held on four edges, 100 Pa, blind | 10 to 3000 Hz | 1.393 µm | 1.376 µm | −1.2% | 10% |
+
+The first case read 62% low before the sweep solved the natural frequencies, and the second 26% low without a warning.
+
+**Random vibration: the largest 1σ displacement and von Mises stress,** the stress being at the clamped face.
+
+| Case | Shaking | Displacement | Difference (limit) | Stress | Difference (limit) |
+|---|---|---:|---:|---:|---:|
+| Steel cantilever, across, 10 modes, 4 mm mesh | 0.01 g²/Hz, 20 to 1000 Hz | 83.48 µm | −0.2% (2%) | 7.397 MPa | +0.4% (10%) |
+| The same, automatic mesh, two modes in the band | 0.01 to 0.04 g²/Hz, 20 to 2000 Hz | 118.0 µm | −0.5% (5%) | 10.76 MPa | −0.5% (10%) |
+| The same along its axis, ν = 0, first mode above the band | 0.04 g²/Hz, 20 to 2000 Hz | 0.07109 µm | 0.0% (5%) | 141.2 kPa | 0.0% (5%) |
+| Aluminium beam held at both ends, blind | 0.01 g²/Hz, 20 to 2000 Hz | 31.07 µm | −1.4% (5%) | 2.032 MPa | −3.4% (10%) |
+| Steel plate held on four edges, blind | 0.01 g²/Hz, 20 to 3000 Hz | 3.403 µm | −1.0% (5%) | 2.103 MPa | −8.5% (10%) |
+| Steel cantilever 200 × 20 × 10 mm along (1, 1, 1), blind | 0.01 g²/Hz, 20 to 2000 Hz | 50.96 µm | −0.6% (5%) | 5.304 MPa | +0.3% (10%) |
+
+The third case read 18% low in stress without a warning before the modes left out were counted by their static part. A 160 × 100 × 1.6 mm board gave the same displacement and stress with 15 modes as with 60. The plate's stress is low because of the automatic mesh: 3 mm and 2 mm elements gave +0.2% and −0.1%.
+
+**One miss.** Good results must carry no warning. The bar without supports did on its blind run, about being free to move. That is a note now, in plain words, and the case passes on a second run that is no longer blind.
+
+**References.** Beam and rod theory with every mode (Chopra, *Dynamics of Structures*, section 16.3; Graff, *Wave Motion in Elastic Solids*, chapter 2) and a Ritz solution of Kirchhoff's plate, whose first frequency parameter, 35.99, is the published one. The harmonic solver takes a loss factor of 2ζ, so one mode peaks at 1/(2ζ) times its static deflection. The random response is the modal sum with all cross terms integrated over the table; for one mode in even noise it is Miles' equation. All of this is theory; no measurement was compared.
+
+**What is said when a result is not good.** Shaking above the highest mode, a natural frequency that could not be found, a sweep ending beside a resonance, no damping, and a part that can move freely each have a test of their own. The sizes in these messages are upper estimates: with 2 modes instead of 30 the cantilever's warning says up to 32%, and the values differed by under 0.1%.
+
+**Not verified:** parts with more than 60 natural frequencies in the sweep, damping that differs between parts, and the peak stress at a sharp clamped edge beyond theory's value there, which rises as the mesh gets finer. A harmonic study gives no stress.
+
 ### Slab time refinement
 
 Requested steps of 1.005, 0.501 and 0.2505 s must produce actual steps of 1, 0.5 and 0.25 s respectively. Require a complete history, ordered surface frames matching history times through the last step and unchanged positive node and element counts. From 32 through 64 s the minimum must stay within 10⁻⁶ K of 21 °C.

@@ -257,17 +257,19 @@ pub enum WireAnalysisType {
         #[serde(default = "default_theta")]
         theta: f64,
     },
-    /// Steady-state harmonic (frequency response) of the applied loads, by mode superposition
-    /// with modal damping (Phase 4C).
+    /// Steady-state harmonic (frequency response) of the applied loads (Phase 4C), solved
+    /// directly at each frequency with structural damping: the loss factor is 2ζ, so a single mode
+    /// peaks at 1/(2ζ) times its static deflection.
     Harmonic {
         /// First frequency of the sweep in hertz.
         start_hz: f64,
         /// Last frequency of the sweep in hertz.
         stop_hz: f64,
-        /// Number of frequencies in the sweep.
+        /// Number of frequencies spread over the sweep. The worker adds one at each natural
+        /// frequency inside it that the loads excite, so the results may hold more.
         #[serde(default = "default_harmonic_points")]
         points: u32,
-        /// Modal damping ratio ζ applied to every mode.
+        /// Damping ratio ζ, half the loss factor of the material.
         #[serde(default = "default_damping_ratio")]
         damping_ratio: f64,
         /// Space the sweep frequencies logarithmically instead of linearly.
