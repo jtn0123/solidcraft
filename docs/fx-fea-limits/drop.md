@@ -161,6 +161,46 @@ largest mean of the sum over the window. It holds while the line of contact runs
 | 39 | A run of 130 000 or more elements told to stop | seen | time until it does | 1 s |
 | 2–31 | All earlier cases, with the final binary | seen | as before | as before |
 
+## Round 6 (written on 2026-12-24, before its blind runs, with the code frozen)
+
+A grading of the product found two readings at its default settings that were off: a slender bar with
+ν = 0 had a peak stress 35 % above `ρ c v` with no word of it, and the force of thin plates over a long run
+read 16 to 18 % low with a warning.
+
+What was found. The bar's error is noise that the front of the wave leaves behind it on a coarse mesh.
+It is only there when ν is close to 0. With ν 0.3 the stress in a square bar really does reach about 1.5
+times `ρ c v`, on its axis and a little behind the front, where the sides swing inward; the finite-difference
+program shows the same, so `ρ c v` is not the reference for the peak stress of an ordinary metal bar.
+
+What changed. The first blow of a thin wall that lands level is solved again on a finer mesh and gives
+the peak force; a warning gives its stress where that is more than 10 % from the stress of the whole run. A
+straight bar with ν up to 0.2 whose stress is more than 10 % above what its wave can give gets a
+warning with the value.
+
+All cases run as a person gets them: 1 m drop (4.429 m/s) unless said, floor 0.5 mm below, friction 0.2,
+automatic mesh, 2 ms, 20 frames, elastic. FD is the finite-difference program with friction 0.2, on
+the finer of two grids. With friction the elastic stress at the sharp rim of the face on the floor has no
+finite value (each halving of the grid adds 20 to 25 %), so the FD stress leaves out 1 to 1.5 mm
+next to the sides for bars.
+
+| # | Case | Status | Reference | Quantity | Limit |
+|---|---|---|---|---|---|
+| 40 | Steel bar 10×10×80 mm, ν 0 | seen | wave: 17.55 kN, 175.5 MPa | force; stress, or a warning that names a value | 10 %; 15 % |
+| 41 | The same, ν 0.3 | seen | FD: 18.57 kN, 275.6 MPa | force; stress, no warning about it | 10 %; 15 % |
+| 42 | Aluminium bar 15×15×120 mm, ν 0.33 | **blind** | FD: 14.68 kN, 96.7 MPa | as 41 | as 41 |
+| 43 | Glass bar 8×8×60 mm, E 70 GPa, ν 0.2, 2500 kg/m³ | **blind** | FD: 3.85 kN, 84.0 MPa | as 41 | as 41 |
+| 44 | Cork-like bar 20×20×150 mm, E 20 MPa, ν 0, 200 kg/m³ | **blind** | wave: 112.0 N, 0.280 MPa | as 40 | as 40 |
+| 45 | Aluminium plate 80×50×3 mm, 3 m/s | seen | FD: 198.7 kN | force; the warning about the stress names the right direction | 5 %; direction |
+| 46 | Steel plate 100×60×2 mm | seen | FD: 1220 kN | as 45 | as 45 |
+| 47 | ABS plate 120×80×2.5 mm, E 2.3 GPa, ν 0.35, 1050 kg/m³ | **blind** | FD: 83.20 kN, 6.52 MPa | as 45 | as 45 |
+| 48 | Steel tile 60×60×4 mm, 1.5 m drop along X, so it stands in the design | **blind** | FD: 888.3 kN, 207 MPa | as 45 | as 45 |
+| 49 | Aluminium tray 60×40×20 mm, open on top, walls and bottom 2 mm | **blind** | its own run of 30 µs from the floor with 0.8 mm elements | force; stress, or a warning that names a value | 5 %; 15 % |
+| 50 | Tile of case 48 along Z, starting on the floor | **blind** | FD as 48 | as 45 | as 45 |
+| 51 | Steel strip 10×30×200 mm on its end | **blind** | FD: 55.29 kN, 257.7 MPa | as 41 | as 41 |
+
+Cases that the change cannot reach (thick blocks, rounded and tilted contacts, plates followed for 20 µs) are run
+with the solver before and after it and must give the same numbers.
+
 ## What the review changed (before round 3)
 
 | Fault found by reading or probing | Effect | Change |
@@ -419,6 +459,56 @@ for the tube and the strain of case 3, whose record above (−0.2 %) was still t
 Not repeated: case 1 (it runs as an end-to-end test) and case 15, a condition on the runs
 of cases 10 to 14. It still holds: 5 at 6 mm, 11, 12 and 13 all carry a warning.
 
+### Round 6 (2026-12-24)
+
+Blind cases ran once, on binary D. Bold is a miss.
+
+| # | Force | Peak stress | |
+|---|---|---|---|
+| 40 | 18.37 kN, +4.7 % | 238.1 MPa, +36 %; the warning says "about 36% high" and gives 176 MPa | ok by its warning |
+| 41 | 18.56 kN, 0.0 % | 268.9 MPa, −2.4 %, no warning | ok |
+| 42 | 14.70 kN, +0.2 % | 92.2 MPa, −4.7 %, no warning | ok |
+| 43 | 3.90 kN, +1.4 % | 83.1 MPa, −1.1 %, no warning | ok |
+| 44 | 117.4 N, +4.8 % | 0.37 MPa, +32 %; the warning said "about 32% high" but gave the value as **"0 MPa"** | **miss** |
+| 45 | 196.8 kN, −0.9 % | 97.1 MPa; the warning says 91 % high and gives 51 MPa. FD away from the rim: 39.4 MPa | ok |
+| 46 | 1201 kN, −1.5 % | 367.7 MPa; 70 % high, 216 MPa. FD: 162 to 175 MPa | ok |
+| 47 | 82.1 kN, −1.3 % | 16.8 MPa; 97 % high, 9 MPa. FD: 6.52 MPa | ok |
+| 48 | 882.1 kN, −0.7 % | 476.4 MPa; 80 % high, 264 MPa. FD: 207 MPa | ok |
+| 49 | 173.9 kN against 174.9, −0.6 % | 140.5 MPa against 182.6, **−23 %**. Two warnings: it may be far off, and it is at a sharp inner corner. The value they give, 120 MPa, is that of the landing itself and **no better** | **miss, warned** |
+| 50 | 882.0 kN, −0.7 % | 427.9 MPa; 60 % high, 267 MPa. FD: 207 MPa | ok |
+| 51 | 57.99 kN, +4.9 % | 276.0 MPa, +7.1 %, no warning | ok |
+
+Case 44: stresses below 1 MPa are now given in kPa, and the same case repeated (seen) says 280 kPa.
+
+Case 49: walls and bottom go on bending after the blow, and the finer mesh cannot follow them to the end within the
+cost allowed. The study then keeps the coarse stress and says so. No other number is claimed for it.
+
+**The value in the warning of a plate** is not within 15 % of FD: +20 to +35 % on all five plates (case 45 to 48 and an
+aluminium one of 40 × 30 × 1.5 mm). The stress there is highest at the rim, which friction makes endless in theory,
+and three elements through the plate already show part of that. So the warning now says that its value
+is itself 20 to 35 % high on flat plates, and that the result is "at least" that much too high. That is a finding of these runs, not a limit met.
+
+**Bars and Poisson's ratio.** Highest von Mises stress over `ρ c v` for a 10×10×80 mm steel bar without friction, FD: 1.20,
+1.37, 1.44 and 1.51 at ν 0.1, 0.2, 0.25 and 0.3. The warning allows `1 + 2ν` up to ν 0.2 and is silent above, where the
+real peak is as high as the noise.
+
+**What was tried for the bar and dropped.** Averaging the stress over the elements around a node: 237 → 216 MPa at ν 0,
+but it lowers real peaks inside a part (block of case 5: 67.7 → 59.7 MPa, FD 69.7 without friction). A longer averaging
+window and artificial viscosity change what every other case reports. Elements of 1.25 mm bring the bar to +8 %, at
+many times the cost for every slender part. Showing the stress of the finer first blow as the result would
+part the summary from the frames and history, which come from the whole run.
+
+**Block of case 5.** The FD program of this round has 69.7 MPa without friction and 59.5 MPa away from the rim with
+0.2, against 61.1 MPa recorded before. The worker has 64.5 to 67.7 and 57.1 to 61.0 MPa. All are within
+the 15 % of case 5 by either value.
+
+**Cases the change cannot reach.** The block of case 5 at 3 and 6 mm, a steel block 40×20×10 mm at 3.5 mm, both plates of
+cases 21 and 22 at 20 µs, the plates of 32 and 33 tilted by 1e-5, 1e-3 and 3e-4 rad, and the block 100×60×40 mm and the cube of case 38 at 2 ms:
+every number of the result is the same before and after. Balls, rollers, edges and corners never enter the new
+code; their tests in the worker's suite pass unchanged.
+
+**Time**, two threads at low priority on a busy machine, before → after: plate of case 45 33 → 43 s, ABS plate of case 47 31 → 74 s, tray of case 49 120 → 130 s, cube 332 → 291 s; the bars do not change.
+
 ### Binaries
 
 | Binary | sha256 | What it made |
@@ -426,7 +516,12 @@ of cases 10 to 14. It still holds: 5 at 6 mm, 11, 12 and 13 all carry a warning.
 | First delivery | fd6fd4726c81… | rounds 1 to 4 (the earlier of them on its predecessors), "Run time and memory", "Caps" |
 | A | 413ec97a23a6… | case 36 with the refused mesh and the ball without its CAD shape: the two misses |
 | B | 5130303f4dc9ccdde74318ea74bb79706351a017d377ab3c9b2934e81076df74 | the table above, cases 2 to 31, and the table of facet widths |
-| C, **delivered** | 506ac8b897396f428c125c38e98cebf8dceff0b8ec7e3214155e8713b36ba207 | cases 32 to 39 above, and the facet advice followed to its end |
+| C, delivered with round 5 | 506ac8b897396f428c125c38e98cebf8dceff0b8ec7e3214155e8713b36ba207 | cases 32 to 39 above, and the facet advice followed to its end |
+| D | aeb5de9ff364a23e7e06ccbcea5a9fb676556fba86b2d07e8ba3cb8b1fb5432f | round 6 |
+| E, **delivered** | 28db9f422fca0ff8618f8a27dc6ee2fada022416c5e4a4a69bfeb93f5ad0a0dd | cases 40, 44 and 45 repeated with the same numbers; 47 and 49 too, on a build one wording earlier |
+
+E differs from D only in the wording of warnings: small stresses in kPa, what the value given for a plate is
+worth, and "at least 91% high" for "about". It was built before its code was committed.
 
 C differs from B only in the wording of the facet warning. Cases 32, 33, 34 and the cube of 38 ran on
 both with the same numbers. The plates with three and four elements and the shares under "Spikes" are from builds

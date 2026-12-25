@@ -317,21 +317,37 @@ Against theory, a separate finite-difference program (FD) and measurements:
 | The same, 6 mm mesh | Force; peak stress | −6%; **+20%**, with a warning | 10%; 15% | blind |
 | Steel block 40 × 20 × 10 mm, 4 m/s, FD; 5, 3.5 and 2.5 mm mesh | Force; peak stress | −4.0 to −0.3%; −1.2 to +3.4% | 10%; 15% | blind |
 | Aluminium plate 80 × 50 × 3 mm, 3 m/s, FD; 20 µs run | Force | −3.4% | 5% | blind |
-| The same, 2 ms run | Force | −17%, with a warning whose range holds the FD value | A warning | blind |
+| The same, 2 ms run | Force | −1% (−17% before the first blow was solved again on a finer mesh) | 5% | seen |
 | Steel plate 100 × 60 × 2 mm, 4.4 m/s, FD; 20 µs run | Force | −3.2% | 5% | seen |
-| The same, 2 ms run | Force | −16%, with a warning whose range, 1027 to 1222 kN, **ends 0.3% below the FD value** of 1226 kN | A warning that holds it | seen |
+| The same, 2 ms run | Force | −2% (−16% before) | 5% | seen |
 | The two plates above, 20 µs run | Peak stress | **+22%** and **+17%** with two elements through the plate, with a warning; +3% on the first with three | 15% | seen |
+| The two plates above, 2 ms run | Peak stress | **2.5** and **2.2 times too high**; the warning says at least 91% and 70% high, as the finer mesh it compares with is itself 20 to 35% high | A warning that says it reads high | seen |
 | The steel plate tilted by 0.0006° and 0.06°, FD | Force | **−6.6%** and **−9.0%**, with a warning about the angle | 5%, or a warning | seen |
 | The aluminium plate tilted by 0.0011° and 0.017°, FD | Force | **−7.7%** and −2.1%, with a warning about the angle | 5%, or a warning | blind |
 | Steel ball, 18 mm, 2.5 m/s, run for 1.4 to 100 contact times, Hertz | Force; peak stress | +0.2 to +5.0%; −2.9 to +13.5%, with a warning on the three longest | 5%; 15%, or a warning | blind |
 | Two steel balls of 16 mm on a thin bar, 2 m/s, Hertz | Force; peak stress | +3.3%; +6.5% | 5%; 15% | blind |
 | Beam under a sudden load, Timoshenko | Bending stress; time of its peak | +2.3%; **+5.5%** | 5%; 5% | blind |
+| Steel bar 10 × 10 × 80 mm on its end with Poisson's ratio 0, wave theory | Force; peak stress | +5%; **+36%**, with a warning that gives the theory's value | 10%; 15%, or that warning | seen |
+| The same with Poisson's ratio 0.3, FD | Force; peak stress | 0.0%; −2.4% | 10%; 15% | seen |
+| Aluminium bar 15 × 15 × 120 mm, FD | Force; peak stress | +0.2%; −4.7% | 10%; 15% | blind |
+| Glass bar 8 × 8 × 60 mm, FD | Force; peak stress | +1.4%; −1.1% | 10%; 15% | blind |
+| Steel strip 10 × 30 × 200 mm on its end, FD | Force; peak stress | +4.9%; +7.1% | 10%; 15% | blind |
+| Bar like cork 20 × 20 × 150 mm, Poisson's ratio 0, wave theory | Force; peak stress | +4.8%; **+32%**, with a warning that said so, but **rounded the value to 0 MPa**; it gives it in kPa now | 10%; 15%, or that warning | blind |
+| ABS plate 120 × 80 × 2.5 mm, FD | Force; peak stress | −1.3%; **2.6 times too high**; the warning says at least 97% high | 5%; a warning that says it reads high | blind |
+| Steel tile 60 × 60 × 4 mm, 1.5 m drop, lying or standing in the design, FD | Force; peak stress | −0.7%; **2.1 to 2.3 times too high**; the warning says at least 60 to 80% high | 5%; a warning that says it reads high | blind |
+| Aluminium tray 60 × 40 × 20 mm with 2 mm walls, against its own fine mesh | Force; peak stress | −0.6%; **−23%**, with a warning that it may be far off, but **no good value** | 5%; 15%, or a warning with the value | blind |
 | Steel bead dropped 5.1 mm, [measured by Falcon and others](https://labo.msc.u-paris.fr/~falcon/EPJB98b/EPJB98b.html) | Force; time | +1.6%; **−8.3%** | 5%; 5% | seen |
 | Steel bead dropped 3.1 mm, measured | Force | +0.8% | 5% | blind |
 
-Bold values missed their limit. The time of contact depends on how its ends are read. Read from straight lines through the flanks of `F^(2/3)`, it is within 1% for all the balls and 3.6% short for the bead. The bead's contact stiffness was taken from the paper, so force and time are predictions but stiffness is not.
+Bold values missed the limit for the number itself; the text beside them says what the warning did. The bars, the 2 ms runs of the plates, the tile and the tray ran at every default: automatic mesh, 2 ms, friction 0.2 and, except once for the tile, the gap of 0.5 mm.
 
-The range in the warning of a thin plate ends at the force of a plane wave, `ρ·c·v·A`. No elastic plate can give more, because its edges only relieve the pressure. The FD value falls towards and below that force as its grid gets finer: 1241, 1226, 1221 and 1219 kN at 0.2, 0.1, 0.067 and 0.05 mm. So the range was left as it is, and the case is recorded as a miss because it was compared with the value at 0.1 mm.
+**Wave stress and real stress.** The wave stress `ρ·c·v` with `c = √(E/ρ)` is the peak stress of a bar only when Poisson's ratio is close to 0. In an ordinary metal the sides swing inward behind the front of the wave and raise the stress on the axis. The FD program gives 276 MPa for the steel bar, 1.57 times the 176 MPa of the wave, and the worker 269 MPa. So a peak stress about half as high again as `ρ·c·v` is right for steel or aluminium. With a ratio up to 0.2 the worker knows the most that a straight bar can have, and warns when the mesh gives over 10% more.
+
+**The rim of the face on the floor.** With friction the elastic stress at that sharp rim has no finite value: in the FD program it rose by 20 to 25% each time the grid was halved. The FD stresses of the bars therefore leave out the 1 to 1.5 mm next to the sides. In a plate the rim matters more, which is why even the finer mesh of the first blow reads 20 to 35% high there.
+
+The time of contact depends on how its ends are read. Read from straight lines through the flanks of `F^(2/3)`, it is within 1% for all the balls and 3.6% short for the bead. The bead's contact stiffness was taken from the paper, so force and time are predictions but stiffness is not.
+
+When a thin wall cannot be solved again, as with linear elements, in an assembly or in a very wide plate, the older warning still gives a range for the force. That range ends at the force of a plane wave, `ρ·c·v·A`. No elastic plate can give more, because its edges only relieve the pressure. The FD value falls towards and below that force as its grid gets finer: 1241, 1226, 1221 and 1219 kN at 0.2, 0.1, 0.067 and 0.05 mm. So the range was left as it is. For the steel plate it ended 0.3% below the value at 0.1 mm, which was recorded as a miss.
 
 A tube of 6061 aluminium, 45 in long, fell 30 ft onto an unyielding target in [four tests at Sandia](https://www.osti.gov/servlets/purl/1973920). The limit was two standard deviations of the tests. Results for a flat landing and one tilted 0.2°:
 
