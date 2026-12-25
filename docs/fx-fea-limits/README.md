@@ -9,10 +9,9 @@ describes the current version.
 
 | File | Area |
 |---|---|
-| [airflow.md](airflow.md), [drag.md](drag.md) | Pressure drop in ducts; drag on bodies in a stream |
-| [buckling.md](buckling.md) | Linear buckling |
 | [airflow.md](airflow.md), [drag.md](drag.md) | Pressure drop in ducts (earlier worker); drag on bodies in a stream |
 | [ducts.md](ducts.md) | Pressure drop and cooling in ducts and bores |
+| [buckling.md](buckling.md) | Linear buckling |
 | [contact.md](contact.md) | Contact, with friction and large deformation |
 | [cooling.md](cooling.md) | Cooling by a stream of air |
 | [drop.md](drop.md) | Drop test |

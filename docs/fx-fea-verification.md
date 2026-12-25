@@ -978,26 +978,6 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 
 | Body | Re | Reference Nu | Before the finer wall cells | Now | Difference | Limit |
 |---|---:|---:|---:|---:|---:|---:|
-| 20 mm sphere | 20 | 4.17 | 4.12 | 4.04 | −3.1% | 10% |
-| 20 mm sphere | 100 | 6.99 | 7.66 | 6.90 | −1.2% | 10% |
-| 20 mm sphere | 200 | 9.14 | 11.03 | 9.06 | −0.9% | 10% |
-| 12.7 mm sphere, blind | 300 | 10.85 | not run | 10.58 | −2.5% | 10% |
-| 12.7 mm sphere | 500 | 13.6 | not run | 13.37 | −1.7% | 10% |
-| 12.7 mm sphere, measured | 885 | 18.7 | 20.5 | 16.73 | **−10.5%** | 10% |
-| 12.7 mm sphere, app's triangles | 1200 | 20.3 | not run | 19.01 | −6.4% | 10% |
-| 12.7 mm sphere, measured | 1760 | 26.6 | not run | 22.53 | **−15.3%** | 10% |
-| 12.7 mm sphere, app's triangles, blind | 2500 | 29.0 | not run | 26.39 | −9.0% | 10% |
-| 12.7 mm sphere, measured | 3540 | 33.6 | 108.8 | 30.07 | **−10.5%** | 10% |
-| 12.7 mm sphere, measured | 7050 | 49.2 | not run | 38.43 | **−21.9%** | 10% |
-| 20 mm cube face-on, simulated | 100 on the equal-volume sphere | 5.98 | not run | 5.99 | +0.1% | 10% |
-| 20 mm cube face-on, simulated | 200 on the equal-volume sphere | 7.58 | not run | 7.68 | +1.3% | 10% |
-| Round bore, L/D 3 | 100 | 5.25 | 5.71 | 5.22 | −0.6% | 10% |
-| Round bore, L/D 5 | 200 | 5.54 | 5.88 | 5.49 | −0.9% | 10% |
-| Round bore, L/D 10 | 200 | 4.62 | 4.77 | 4.62 | 0.0% | none set |
-| Square bore, between L/D 5 and 10 | 100 | 2.976 | 3.20 | 2.92 | −1.7% | 10% |
-
-**Four misses.** All four spheres compared with Short's measurements lose too little heat, from Re 885 up, so the study reads too hot. The limit was not changed. At Re 7050 the rise in temperature is 28% too high. Up to Re 500 every case is within 4%. Against the two correlations the sphere at Re 885 is 5% low, at 1760 8%, at 3540 13% and at 7050 21%, so the shortfall grows with speed whichever reference is taken. On the default grid the turbulence model switches on above about Re 1300 (on finer cells, later). The warning then calls the result a rough estimate that is probably too hot, and does so too above Re 7050 and on finer cells, where nothing was compared.
-
 | 20 mm sphere | 20 | 4.17 | 4.04 | same | −3.1% | 10% |
 | 20 mm sphere | 100 | 6.99 | 6.90 | same | −1.2% | 10% |
 | 20 mm sphere | 200 | 9.14 | 9.06 | same | −0.9% | 10% |
@@ -1017,10 +997,10 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 | 20 mm cube face-on | 2639 | 23.7 | 16 to 17 (about −30%) | 18.97 | **−20%** | 15% |
 | 20 mm cube face-on, blind | 5000 | 32.3 | not run | 27.16 | **−16.0%** | 15% |
 | 50 × 50 × 2 mm plate along the stream, 2 m/s, blind | 6597 on its length | 49.9 | not run | 43.45 | −12.9% | 15% |
-| Round bore, L/D 3 | 100 | 5.25 | 5.71 | not changed | +8.7% | 10% |
-| Round bore, L/D 5 | 200 | 5.54 | 5.88 | not changed | +6.2% | 10% |
-| Round bore, L/D 10 | 200 | 4.62 | 4.77 | not changed | +3.1% | none set |
-| Square bore, between L/D 5 and 10 | 100 | 2.976 | 3.20 | not changed | +7.5% | 10% |
+| Round bore, L/D 3 | 100 | 5.25 | 5.71 | 5.22 | −0.6% | 10% |
+| Round bore, L/D 5 | 200 | 5.54 | 5.88 | 5.49 | −0.9% | 10% |
+| Round bore, L/D 10 | 200 | 4.62 | 4.77 | 4.62 | 0.0% | none set |
+| Square bore, between L/D 5 and 10 | 100 | 2.976 | 3.20 | 2.92 | −1.7% | 10% |
 
 "Same" marks slow cases, which get no finer cells at the walls and were not run again. The limit for the faster cases is 15%, set as the standard for heat loss in air before these runs; the spheres also keep to the earlier 10%. Before the finer wall cells came in, a sphere on the app's own triangles at Re 2500 read 9.0% low; it was not run again.
 
@@ -1034,11 +1014,9 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 
 - *Spheres at Re 20 to 500, 1200 and 2500:* the mean of Ranz and Marshall's and Whitaker's correlations, both as given by [Duan, He and Duan (2015)](https://doi.org/10.1038/srep12304). They differ by up to 11%.
 - *Spheres at Re 885, 1760, 3540 and 7050:* measurements by W. W. Short, [*Effect of turbulence on local transport from spheres*](https://thesis.caltech.edu/253/), Ph.D. thesis, Caltech, 1958, part II, tables I and II (pp. 76–77). A heated 12.7 mm silver sphere stood on two thin tubes in air with 1.3% turbulence. At Re 888, for example, Nu was 18.60 with the air's properties in the stream and 15.96 with those at the surface. The solver keeps the properties constant, so both sets were carried in a straight line to no temperature difference, where they meet within 3%. Heat input is within 0.2% (p. 61) and surface temperature within 0.1 °F (p. 62). The extrapolation adds about 2%. The author puts the results about 10% below McAdams' correlation (p. 62). The solver has neither the tubes nor the turbulence.
-- *Cube:* resolved simulations by Richter and Nikrityuk (*Int. J. Heat Mass Transfer* 55, 1343, 2012), read off their figure to about 0.05 as reproduced on slide 3 of a [talk by He and Tafti](https://mfix.netl.doe.gov/workshop-files/2017/mfs/1020-1040%20He%20NETL_2017_workshop_Long_He.pdf). The slide does not state the length in Re and Nu; the diameter of the sphere of equal volume (1.241 edges) is assumed. On the edge, the study's own Re is 80.6 and 161.2 and its Nu 4.83 and 6.19. The paper itself was not read.
-- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. More cases, and another published reference, are under [Cooling of duct walls](#cooling-of-duct-walls).
 - *Cube at Re 408 to 5000, and the plate:* Culham, Yovanovich, Teertstra and Lee, [*J. Electronic Packaging* 123, 182–187, 2001](http://www.mhtlab.uwaterloo.ca/pdf_papers/mhtl01-3.pdf). The value at Re 408 is from their simulation (Table 4), on the edge. The others come from their formula for box-shaped bodies, which agrees with their simulations within 6% up to Re 2041. For the plate, the mean of that formula (51.5) and Pohlhausen's theory for a thin plate (48.2) is used; the study is 9.9% under the theory alone.
 - *Cube at Re 100 and 200:* resolved simulations by Richter and Nikrityuk (*Int. J. Heat Mass Transfer* 55, 1343, 2012), read off their figure to about 0.05 as reproduced on slide 3 of a [talk by He and Tafti](https://mfix.netl.doe.gov/workshop-files/2017/mfs/1020-1040%20He%20NETL_2017_workshop_Long_He.pdf). The slide does not state the length in Re and Nu; the diameter of the sphere of equal volume (1.241 edges) is assumed. On the edge, the study's own Re is 80.6 and 161.2 and its Nu 4.83 and 6.19. The paper itself was not read.
-- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. They leave out heat conducted along the air, which raises the true value in short passages at low Re. At Re 50 and L/D 3 the solver reads 16% above them, outside the checked range.
+- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. More cases, and another published reference, are under [Cooling of duct walls](#cooling-of-duct-walls).
 - *Square bore:* 2.976 far down the duct (Shah and London, 1978).
 
 **Finer cells.** These runs were made before the finer cells at the walls came in. The limit on the change of the rise over the inlet is 5%. All four keep to it.
