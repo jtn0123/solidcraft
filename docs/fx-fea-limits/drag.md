@@ -183,3 +183,55 @@ for are now rounded down (1.06 mm), for gaps and thin sections alike. Rerun, no 
 
 The open sides moved the sphere's Nusselt number by 1 to 1.5 points, so the closed box was a real error but not the cause of the +15 % at Re 200.
 The cube's temperature rise still climbs with every finer grid.
+
+# Round 3: faster flows
+
+The aim was drag above Re 1000 within 10 % on the default grid, or an honest direction and size. The change: a shell of cells half the size on the
+walls (64 across a compact body) where a laminar boundary layer is thinner than the usual cells resolve, if it fits within the limits on cells and work.
+
+Limits written 2026-12-24 19:23, before the runs, on a frozen build of the solver. Default grid, 10 000 steps. "Blind" means never run with any
+version of the solver; "new" run only with earlier versions; "seen" run while the change was made.
+
+- **C1 to C6. Spheres at Re 885, 1319 (20 mm at 1 m/s, blind, on two threads), 1760 (seen), 3540, 5000 (blind) and 7050 (seen, unfinished): within 10 %**
+  of the standard curve (Clift, Grace and Weber): 0.4826, 0.4493, 0.4297, 0.3937, 0.3873, 0.3903.
+- **C8. Cube face-on at Re 1000: within 8 % of 0.945**, as before.
+- **D11 (blind). Cube with an edge in front at Re 300 on the sphere of its volume: within 10 % of 1.062**, on that sphere's frontal area.
+- **D12 (blind). The same at Re 1000: within 10 % of 0.956.**
+- **D13 (blind). Disc 20 x 2 mm across the stream at Re 2000: within 10 % of 1.17.**
+- **D14 (blind; added 20:40, before its run). Cube with an edge in front at Re 200: within 10 % of 1.175.**
+- **T. A default run settles within its 10 000 steps, takes under 15 minutes on two threads and under 3 GB.**
+- Reported without a limit, for the direction outside the range: spheres at Re 20 000 and 60 000, and the sphere at Re 7050 on the worker as it was before.
+
+References for the cube with an edge in front: arXiv:2608.18890, Eq. 16 (a fit to resolved simulations: 1.242 at Re 200) and Applied Sciences 15, 7025
+(2025), Eq. 8 (falling cubes: 1.108 at Re 200). The mean at Re 200 and 300, the falling cubes alone at Re 1000. Disc: Hoerner; Clift, Grace and Weber.
+
+## Results, round 3 (no limit was changed)
+
+| | Case | Reference | Result | Difference | Limit | Settled at step | |
+|---|---|---:|---:|---:|---:|---:|---|
+| C1 | Sphere Re 885 | 0.4826 | 0.4830 | +0.1 % | 10 % | 6435 | met |
+| C6 blind | Sphere Re 1319 | 0.4493 | 0.4435 | -1.3 % | 10 % | **not in 10 000** | drag met |
+| C2 seen | Sphere Re 1760 | 0.4297 | 0.4199 | -2.3 % | 10 % | 8437 | met |
+| C3 | Sphere Re 3540 | 0.3937 | 0.3831 | -2.7 % | 10 % | 5005 | met |
+| C5 blind | Sphere Re 5000 | 0.3873 | 0.3820 | -1.4 % | 10 % | 6435 | met |
+| C4 seen | Sphere Re 7050 | 0.3903 | 0.3809 | -2.4 % | 10 % | 5291 | met |
+| C8 | Cube Re 1000 | 0.945 | 1.0059 | +6.4 % | 8 % | yes | met |
+| D14 blind | Cube, edge in front, Re 200 | 1.175 | 1.108 | -5.7 % | 10 % | yes | met |
+| D11 blind | Cube, edge in front, Re 300 | 1.062 | 1.002 | -5.6 % | 10 % | yes | met |
+| D12 blind | Cube, edge in front, Re 1000 | 0.956 | 0.904 | -5.5 % | 10 % | yes | met |
+| D13 blind | Disc Re 2000 | 1.17 | 1.134 | -3.1 % | 10 % | yes | met |
+| | Sphere Re 20 000 | 0.486 (tables 0.45) | 0.408 | -16 % (-9 %) | none | yes | reported |
+| | Sphere Re 60 000 | | refused: the grid can not resolve this flow | | none | | reported |
+| | Sphere Re 7050, worker before | 0.3903 | 0.4111 | +5.3 % | none | | reported |
+
+**T missed.** The sphere at Re 1319 did not settle: its mean drag still changed by 1.4 % where 1 % is asked for. The rule was not loosened after the miss.
+A stricter statistical rule (means of 4 to 6 blocks) was tried on the recorded run and would not have settled either. The warning now tells a nearly
+settled run from an unsettled one. Time: 1145 s and 1069 s on two threads
+in two runs of it, over the 15 minutes. By processor time on three threads, the other heated bodies would take 12 (Re 3540) to 27 minutes (cube at Re 5000) on two.
+Memory was at most 2815 MB, within the 3 GB.
+
+Cubes above Re 1000 have no limit: the published values (0.63 to 1.05) differ too much. They read 1.103 at Re 2639 and 1.117 at Re 5000, above all of them.
+The cube at Re 1000 moved from 0.973 to 1.006 with the finer cells, away from the reference.
+
+After the frozen build only the wording of the warnings, the unit tests and one rule of the notes changed (a cube turned by 45 degrees counts as compact).
+The final build ran C6 again: the same drag and heat loss to every digit shown.

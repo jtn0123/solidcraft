@@ -128,3 +128,47 @@ The code is now frozen but for the wording of warnings. Every external case abov
 All four misses lie on the same side: too little heat lost, so the study reads too hot. They are every case that is compared with a measurement. With 43 cells instead of 32, Re 885 reads 17.31 (−7.4 %) and Re 1760 reads 22.80 (−14.3 %), so finer cells do not mend them. The warnings now say how far off such results were.
 
 A4 and A5 were blind on the first frozen code, where they gave −10.3 % (a miss) and −2.3 %. That version's wall rule made noise which carried heat off the wall, so its closer values were partly luck. A10 and A11 were blind on the second, where they gave −2.0 % and −8.5 %.
+
+# Round 3: faster air, bodies with edges, a plate
+
+Limits written on 2026-12-24 at 19:23, before the runs, on a frozen build of the solver; default grid and 10,000 steps throughout. The limit is 15 %, the standard for heat loss in air that this round was judged by. The 10 % of A2 to A5 is given beside it and is still what the automated tests ask for. The change is the shell of finer cells at the walls described in [drag.md](drag.md), round 3; no constant was set to match a heat loss.
+
+| # | Case | Reference Nu | Status when written |
+|---|---|---|---|
+| C1 | 12.7 mm sphere, Re 885 | 18.7, Short | run with earlier versions only |
+| C2 | Re 1760 | 26.6, Short | seen while the change was made |
+| C3 | Re 3540 | 33.6, Short | run with earlier versions only |
+| C4 | Re 7050 | 49.2, Short | seen, unfinished |
+| C5 | Re 5000 | 41.0, mean of RM and Wh | **blind** |
+| C6 | 20 mm sphere at 1 m/s, Re 1319, two threads | 21.25, mean of RM and Wh | **blind** |
+| C7 | 20 mm cube face-on, Re 408 | 9.29, Culham et al., Table 4 (simulated) | **blind** |
+| C8 | cube, Re 1000 | 14.8, their formula | **blind** |
+| C9 | cube, Re 2639 | 23.7, their formula | seen; a miss of about 20 % expected |
+| C10 | cube, Re 5000 | 32.3, their formula | **blind**; a miss expected |
+| C11 | plate 50 × 50 × 2 mm along the stream, 2 m/s | 49.9 on the length, mean of Pohlhausen (48.2) and Culham et al. (51.5) | **blind** |
+
+Culham, Yovanovich, Teertstra and Lee, *J. Electronic Packaging* 123, 182–187, 2001, read at source. Their formula agrees with their own simulations within 6 % up to Re 2041 on the cube's edge and is carried on beyond that for C9 and C10. All values are on the edge.
+
+## Results (no limit was changed)
+
+| # | Result | Reference | Difference | 15 % | 10 % |
+|---|---:|---:|---:|---|---|
+| C1 | 17.48 | 18.7 | −6.5 % | pass | pass |
+| C2 | 24.93 | 26.6 | −6.3 % | pass | pass |
+| C3 | 35.87 | 33.6 | +6.8 % | pass | pass |
+| C4 | 49.19 | 49.2 | 0.0 % | pass | pass |
+| C5 | 39.43 | 41.0 | −3.9 % | pass | pass |
+| C6 | 20.95 (not settled) | 21.25 | −1.4 % | pass | pass |
+| C7 | 8.00 | 9.29 | −13.9 % | pass | miss |
+| C8 | 11.35 | 14.8 | **−23 %** | **miss** | miss |
+| C9 | 18.97 | 23.7 | **−20 %** | **miss** | miss |
+| C10 | 27.16 | 32.3 | **−16.0 %** | **miss** | miss |
+| C11 | 43.45 | 49.9 | −12.9 % | pass | miss |
+
+A sphere at Re 20,000, run for the direction only, lost 7 % more than the mean of the two correlations, which differ there by 15 %.
+
+**The misses.** Cubes from Re 1000 to 5000 lose too little heat, so they read too hot. While the change was made, a shell twice as thick (Nu 19.8 at Re 2639), no turbulence model (18.5) and both together (18.9) all gave about the same, so neither explains the gap. The warning says that a part with sharp edges probably reads too hot and that its real rise is up to about a quarter lower.
+
+Run last, on the final build, for the automated tests and against their limit of 10 %: 12.7 mm sphere at Re 1200, Nu 20.22 against 20.3 (−0.4 %) and Cd 0.460 against 0.456; 20 mm cube at Re 200 on the equal-volume sphere, Nu 7.68 against 7.58 (+1.3 %). Neither was blind.
+
+The first run of C9 on the frozen build was cut off by a time limit of the test script at step 6112, unsettled. It was run again on the same build, and settled; the table gives that run.

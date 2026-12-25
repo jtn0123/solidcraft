@@ -7887,9 +7887,9 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
         // Real coupled solid–fluid heat transfer: the air keeps its real conductivity (0.0257 W/(m·K)),
         // so the solid's rise above the 20 °C inlet is a physical estimate, not an indicative one.
-        // Band: at least 25 K (real-air forced convection, ~94 K in the worker's self-test gate) and
+        // Band: at least 25 K (real-air forced convection, ~83 K in the worker's self-test gate) and
         // at most 120 K (the worker's cap, well below the ~1.5 kK still-air conduction ceiling for
-        // this cube). This shorter run lands near 85.6 K (105.6 °C).
+        // this cube). This shorter run lands near 80 K (100 °C).
         assert!(
             (20.0 + 25.0..=20.0 + 120.0).contains(&t_solid),
             "heated solid rise out of the real-air band (25–120 K above the 20 °C inlet): {t_solid} C"
@@ -8126,10 +8126,45 @@ fn solve_cooling(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f6
     run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))
 }
 
+/// The drag of a 20 mm cube with an edge into the wind, neither round nor face-on, on the automatic
+/// grid: 1.175 at a Reynolds number of 200, both on the sphere of the cube's volume. That is the mean
+/// of a fit to resolved simulations (arXiv:2608.18890, Eq. 16: 1.242) and one to falling cubes
+/// (Applied Sciences 15, 7025, 2025, Eq. 8: 1.108). Within 10 %: 6 % for the two's difference, 5 %
+/// for the cells at sharp edges.
+#[test]
+fn published_edge_on_cube_drag_default_wind_tunnel() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("airflow-edge-on-cube");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    // Half the diagonal of the 20 mm square.
+    let r = 200f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Turned"}));
+    run(&mut s, "sketch.line", json!({"points": [[-r, 0], [0, -r]], "ids": ["one"]}));
+    run(&mut s, "sketch.line", json!({"points": ["one.end", [r, 0]], "ids": ["two"]}));
+    run(&mut s, "sketch.line", json!({"points": ["two.end", [0, r]], "ids": ["three"]}));
+    run(&mut s, "sketch.line", json!({"points": ["three.end", "one.start"], "ids": ["four"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Cube"}));
+    // The diameter of the sphere of the cube's volume.
+    let diameter = 0.02 * (6.0 / std::f64::consts::PI).cbrt();
+    let velocity = 200.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
+    let res = solve_airflow(&mut s, "cube-edge-on", "Cube", "external", velocity, 0.0, [&wb, &cd]);
+    let cfd = &res["summary"]["cfd"];
+    let area = 0.25 * std::f64::consts::PI * diameter * diameter;
+    let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * area);
+    eprintln!("cube edge-on Re 200: Cd {drag:.4}, {:+.2} % of the published mean, steps {}", 100.0 * (drag / 1.175 - 1.0), cfd["steps_run"]);
+    assert!((drag / 1.175 - 1.0).abs() <= 0.10, "drag coefficient {drag} against 1.175");
+    assert_eq!(cfd["steady_converged"], true, "{}", res["summary"]["warnings"]);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 /// A heated sphere of `diameter_mm` at a Reynolds number: its mean Nusselt number on the automatic
 /// grid and the reference `published`, which it must read within 10 %, settled and with no warning
-/// about its heat.
-fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64, published: f64) {
+/// about its heat. Its drag must be within 10 % of `drag`, if given.
+fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64, published: f64, drag: Option<f64>) {
     let _worker_lane = acquire_worker_test_lane();
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache_dir = temp_cache_dir(name);
@@ -8144,6 +8179,11 @@ fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64
     let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
     let nusselt = power * diameter / (AIRFLOW_CONDUCTIVITY * std::f64::consts::PI * diameter * diameter * rise);
     assert!((nusselt / published - 1.0).abs() <= 0.10, "{name}: Nusselt number {nusselt} against {published}, {rise} K");
+    if let Some(curve) = drag {
+        let frontal = 0.25 * std::f64::consts::PI * diameter * diameter;
+        let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * frontal);
+        assert!((drag / curve - 1.0).abs() <= 0.10, "{name}: drag coefficient {drag} against {curve}");
+    }
     assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
     let warnings: Vec<&str> = res["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.iter().any(|w| w.starts_with("Cooling accuracy: ")), "{warnings:?}");
@@ -8157,26 +8197,51 @@ fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64
 /// docs/fx-fea-verification.md. The power warms them by some 10 K.
 #[test]
 fn published_sphere_cooling_re_20_default_wind_tunnel() {
-    assert_sphere_cooling("cooled-sphere-20", 20.0, 20.0, 0.065, 4.17);
+    assert_sphere_cooling("cooled-sphere-20", 20.0, 20.0, 0.065, 4.17, None);
 }
 
 #[test]
 fn published_sphere_cooling_re_100_default_wind_tunnel() {
-    assert_sphere_cooling("cooled-sphere-100", 20.0, 100.0, 0.11, 6.99);
+    assert_sphere_cooling("cooled-sphere-100", 20.0, 100.0, 0.11, 6.99, None);
 }
 
 #[test]
 fn published_sphere_cooling_re_200_default_wind_tunnel() {
-    assert_sphere_cooling("cooled-sphere-200", 20.0, 200.0, 0.15, 9.14);
+    assert_sphere_cooling("cooled-sphere-200", 20.0, 200.0, 0.15, 9.14, None);
 }
 
-/// A 12.7 mm sphere at Re 1200, whose wake sheds, so the heat is stepped along with the flow: 20.3
-/// by the same two correlations. With the app's own triangles this flow used to blow up. The longest
-/// of the cooling tests (6 minutes on two threads). At Re 885 and from 1760 to 7050 the solver misses
-/// its 10 % against W. W. Short's measurements (by 10.5 to 22 %); the document gives those numbers.
+/// A 12.7 mm sphere at Re 1200, whose wake sheds, so the heat is stepped along with the flow, and
+/// whose boundary layer needs the finer cells at the walls: 20.3 by the same two correlations, and
+/// a drag coefficient of 0.456 on the standard curve. With the app's own triangles this flow used
+/// to blow up. The longest of the cooling tests (some 12 minutes on two threads).
+/// The document gives the faster spheres, to Re 7050, which take as long each.
 #[test]
 fn published_sphere_cooling_re_1200_default_wind_tunnel() {
-    assert_sphere_cooling("cooled-sphere-1200", 12.7, 1200.0, 0.2, 20.3);
+    assert_sphere_cooling("cooled-sphere-1200", 12.7, 1200.0, 0.2, 20.3, Some(0.456));
+}
+
+/// A heated 20 mm cube, a body with edges, face-on at a Reynolds number of 200 on the sphere of its
+/// volume: 7.58 on that sphere, the resolved simulations of Richter and Nikrityuk (Int. J. Heat Mass
+/// Transfer 55, 1343, 2012), as read off their figure. Within 10 %.
+#[test]
+fn published_cube_cooling_default_wind_tunnel() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("cooled-cube");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    let diameter = 0.02 * (6.0 / std::f64::consts::PI).cbrt();
+    let velocity = 200.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
+    let res = solve_cooling(&mut s, "cooled-cube", "Cube", "external", velocity, 0.2, 10_000, [&wb, &cd]);
+    let cfd = &res["summary"]["cfd"];
+    let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
+    let nusselt = 0.2 * diameter / (AIRFLOW_CONDUCTIVITY * 6.0 * 0.02 * 0.02 * rise);
+    eprintln!("cooled cube Re 200: Nu {nusselt:.3}, {:+.1} % of the published value, {rise:.2} K", 100.0 * (nusselt / 7.58 - 1.0));
+    assert!((nusselt / 7.58 - 1.0).abs() <= 0.10, "Nusselt number {nusselt} against 7.58, {rise} K");
+    assert_eq!(cfd["steady_converged"], true, "{}", res["summary"]["warnings"]);
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
 /// A 10 mm bore 30 mm long through a warm 16 mm bar at Re 100: the mean Nusselt number over its
