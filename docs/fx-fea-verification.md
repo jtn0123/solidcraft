@@ -224,7 +224,7 @@ A 20 mm slab at 100 °C cools from both faces in a fluid of 20 °C, Biot number 
 | 400 | 0.5 | 2.3 | none |
 | 60 steps of 10 s (new study), slab that settles in 6 s | 1 | 16.6 | up to about 17 °C |
 
-Limits: without a warning at most 4 K, 5 % of the first difference; with one, between half of the size it gives and that size. The size comes from how much less the temperatures change from step to step. In the first two or three steps after a sudden change at a surface, places close to it are off by about 12 % of the change at any step length. The warning leaves this out once a study has more than about 12 steps before it settles.
+Limits: without a warning at most 4 K, 5 % of the first difference; with one, between half of the size it gives and that size. The size comes from how much less the temperatures change from step to step. In the first two or three steps after a sudden change at a surface, places close to it are off by about 12 % of the change at any step length. The warning leaves this out once a study has more than about 12 steps before it settles. The limit of 5 % is shown for the slabs above only: in an independent check a steel slab (half thickness 40 mm, Biot number 2, 60 steps of 10 s) was 5.6 % of the change off after its first step, without a warning.
 
 ### Heat stress
 
@@ -615,7 +615,7 @@ The bore PEEQ limits come from the error of linear interpolation of c³/r³ at t
 
 ### Yielding and bending at the settings of a new study
 
-These are tests of the worker (`solid_cases.rs`). They run with large deformation on and the default load steps. The mesh is the solver's own unless a size is given. Theory and limits are those of the sections above.
+These are tests of the worker (`solid_cases.rs`), except where a row says otherwise. They run with large deformation on and the default load steps. The mesh is the solver's own unless a size is given. Theory and limits are those of the sections above.
 
 | Case | Quantity | Error | Limit |
 |---|---|---:|---:|
@@ -625,14 +625,25 @@ These are tests of the worker (`solid_cases.rs`). They run with large deformatio
 | | outer stress, of σy | +1.14, −0.25, +0.50, −0.33 % | 2 % |
 | | outer PEEQ | −3.72, −1.21, −1.23, −0.58 % | 8 % |
 | | RMS stress after unloading, of σy | 4.46 % | 5 % |
-| Beam, own mesh (4 mm) | curvature | +0.01, −1.65, −3.03, **+4.67 % (miss)** | 2 %, turned 4 % |
-| | outer stress, of σy | **+6.87 (miss)**, +0.94, **+4.47, −4.32 % (misses)** | 2 % |
-| | outer PEEQ | **−13.5 (miss)**, −2.91, −2.91, −1.95 % | 8 % |
-| | RMS stress after unloading, of σy | **8.46 % (miss)** | 5 % |
+| Beam, own mesh: the same four | curvature | −0.14, −0.89, −1.62, +2.36 % | 2 %, turned 4 % |
+| | outer stress, of σy | +0.53, −0.15, +0.49, −0.15 % | 2 % |
+| | outer PEEQ | −2.01, −1.20, −1.22, −0.51 % | 8 % |
+| | RMS stress after unloading, of σy | 3.01 % | 5 % |
+| Steel strip, own mesh, couple, 2 κy | movement; curvature; outer stress; outer PEEQ | −3.44 %; −2.68 %; +2.06 % of σy; −5.21 % | 10 % each |
+| Aluminium strip, own mesh, couple, 1.6 κy (one blind run by hand, not a test) | the same | −2.52 %; −1.41 %; +4.32 % of σy; −7.81 % | 10 % each |
+| Steel strip, own mesh, end force, 2.2 κy at the clamp (one blind run by hand, not a test) | movement | −3.68 % | 10 % |
 | Cantilever under an end force, PL²/(EI) = 5 and 10 | deflection | −0.05, −0.04 % | 3 % |
 | | shortening | −0.02, −0.01 % | 3 % |
 
-**The solver's own mesh is too coarse for a thin yielded zone.** The 10 mm deep beam gets 4 mm elements. The zone that has yielded is then 0.6 to 1.9 elements deep. The result warns below two elements and names a mesh size. For a barely yielded beam (1.2 κy, zone 0.7 elements deep) the outer PEEQ reads 57 % too low and the stress 9 % of σy too high. The warning says "up to about half" and "about 10 %". On a 3 mm mesh the zone counts as 2.5 elements at the largest bend, so nothing is said, and the RMS stress left after unloading is 5.9 % of σy, just outside its limit. On the 2 mm mesh every limit above holds.
+**The solver's own mesh is made finer where the part yields.** The first mesh of the 10 mm deep beam has 4 mm elements, and the yielded zone is less than two of them deep. The study is then meshed again with smaller elements in that zone, sized by its depth and by the thickness of the part, and solved again from the start. This happens at most three times, and the mesh gets at most 15 000 nodes more. It happens only if the study gives no element size; a size you give is kept. Before this change the own-mesh rows missed six of these limits.
+
+The strips harden by 1 % of E, the app's default. A small error in the stress is then a large one in the movement, which is why they are tested apart from the beam with its 10 %. They measure 100 × 10 × 6 mm (E = 200 GPa, ν = 0.3, σy = 250 MPa), 80 × 8 × 4 mm (70 GPa, 0.33, 120 MPa) and 120 × 12 × 8 mm (210 GPa, 0.3, 235 MPa). The reference is again section theory; for the end force it is integrated along the strip, and the shear is added.
+
+What is left:
+
+- A zone that has only just formed stays too thin. The steel strip at 1.2 κy moves 1.7 % too little and its outer stress is 6.5 % of σy too high, but its small outer PEEQ (0.02 %) reads 31 % too low. The result warns and says "up to about half". This was measured by hand; no test asserts it.
+- The error grows with the bend. At 3 κy, where the section carries nearly all it can, the strip moves 8.7 % too little and the PEEQ is 9.5 % too low, without a warning. Part of this may be the reference: it lets the section narrow freely, which a strip wider than thick does not quite do.
+- On a mesh of the user's the warning depends on the elements. With 5 mm elements in the 6 mm strip at 2 κy the movement reads 28 % too little (up to 38 % at 3 κy); the warning says "up to about 40%" (tested). With 2 mm elements at 1.5 κy the warning appears although all four quantities are within 7 %.
 
 The cantilever is compared with the elastica, the exact shape of a bar that does not stretch (Bisshopp and Drucker 1945; table in Mattiasson 1981).
 
@@ -775,9 +786,22 @@ The result now gives a warning with the size when this happens, and none with la
 | Sphere, 0.25 mm | −1.6 % | +4.3 % | no |
 | Line, a hundredth of the load, 2 mm | −67.7 % | – | yes, "cannot be used" |
 
-The stress is the largest von Mises stress in the block, 0.558 p₀ below a line and 0.620 p₀ below a sphere. Without a warning the pressure must be within 5 % and the stress within 10 %; with the milder one, 20 % and −10 to +35 %. In six further cases run once on finished code, one was off by more than its warning then said: a sphere with the stiff ball as secondary side read +143 %, against "up to about twice". The text now says two to three times.
+The stress is the largest von Mises stress in the block, 0.558 p₀ below a line and 0.620 p₀ below a sphere. Without a warning the pressure must be within 5 % and the stress within 10 %; with the milder one, 20 % and −10 to +35 %. In six further cases run once on finished code, one was off by more than its warning then said: a sphere with 1.5 times the load, 0.6 mm elements and the stiff ball as secondary side read +143 %, against "up to about twice". The text now says two to three times too high, and this case is a test of that.
 
-**An overlap is not a press fit.** A 10.02 mm shaft in a 10 mm bore, both steel, hub radius 20 mm, plane strain, needs 164.8 MPa by Lamé's theory. The solver takes the overlap out and shows none of it. The result now says so and gives the largest pressure that may be missing, 200 MPa. Parts drawn just touching get no such warning. Under a load of only 1 MPa, however, their pressure reads up to 1.9 times too high on a 1.5 mm mesh, because the two meshes follow the common circle slightly differently. That has its own warning. At 100 MPa the pressure is right within 5 %.
+**The solver's own mesh is made finer where round faces touch.** The meshes above have sizes given by hand. Without any, the study is first solved with large deformation off on a mesh twice as coarse as the solver's own, only to find the touching area. That is repeated with smaller elements there until about three fit between its middle and its edge. Then follows the real solve with the solver's own mesh elsewhere. The first solves are not shown, but their time counts. Three cases are tests:
+
+| Case, no element size given | Quantity | Error | Limit |
+|---|---|---:|---:|
+| Cylinder on a block, 1.5 times the load above, large deformation off | largest pressure; largest stress beneath | −0.1 %; +5.7 % | 5 %; 10 % |
+| The same, large deformation on (one blind run by hand, not a test) | the same | −2.5 %; +2.8 % | 5 %; 10 % |
+| Pin in a bore, 60 mm plate, large deformation on | RMS pressure over 0–60° | 1.15 % of p₀ | 3 % of p₀ |
+| Steel shaft in a bore of the same radius, 10 mm, under 10 MPa, large deformation off (on, by hand) | largest pressure | +1.1 % (+1.9 %) | 5 % |
+
+None of them gives a warning. The ball on the block was run once by hand, because it takes 16 minutes: −3.2 % in the pressure and −1.8 % in the stress beneath, with 29 000 nodes. Under 1 MPa the shaft still reads 13 % too high on the finest mesh the solver allows itself (15 000 nodes more than its own); the warning says 17 %.
+
+**A flat pad on a plate.** A 20 × 20 × 10 mm steel pad pressed by 10 MPa on a 60 × 60 × 10 mm plate used to run for a very long time: at the solver's own mesh it was still at a thousandth of the load after 200 s. Nothing but the weak artificial springs holds a frictionless pad sideways. It drifted by a few micrometres, the solver took this for a wrong turn, and it threw the good starting guess away at every step. A short drift of the whole body no longer counts. On a 6 mm mesh the study took 53 iterations and 36 s; it now takes 41 iterations and 7 to 15 s, and a test allows 50. On a 4 mm mesh it took over 200 iterations, and now takes 44. On the solver's own mesh (16 000 nodes) it takes 47 iterations and 14 minutes on a busy computer. One iteration takes 15 s there, about ten times as long as without contact, because the contact ties the two meshes together in the solver's equations. That is not solved.
+
+**An overlap is not a press fit.** A 10.02 mm shaft in a 10 mm bore, both steel, hub radius 20 mm, plane strain, needs 164.8 MPa by Lamé's theory. The solver takes the overlap out and shows none of it. The result now says so and gives the largest pressure that may be missing, 200 MPa. Parts drawn just touching get no such warning. Under a light load, however, their pressure reads too high on a 1.5 mm mesh, because the two meshes follow the common circle slightly differently: up to 1.9 times at 1 MPa and 19 % at 10 MPa. That has its own warning. It says more than twice and 35 %, so the size is on the high side. At 100 MPa the pressure is right within 5 %, without a warning.
 
 **Not verified:**
 

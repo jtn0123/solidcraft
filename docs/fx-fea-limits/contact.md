@@ -226,3 +226,23 @@ A first rule in proportion to the mesh size said 35 % for that last case and was
 
 **Shaft and hub.** Overlap 0.02 mm: Lamé 164.8 MPa, warning "up to about 200 MPa" (limit: 1 to 1.5 times Lamé, met); the result shows only the load on the rim, within 5 %.
 Drawn touching, steel, 1.5 mm mesh on a radius of 10 mm: the largest pressure is 73 to 90 % too high at 1 MPa, 14 % at 10 MPa, 2 % at 100 MPa. On a 0.75 mm mesh 13, 1.5 and 0.5 %.
+
+Later: the 10 MPa case was silent. The warning now starts at a share of 10 % instead of 15 %, and a test holds it: 19 % found (the elements there are larger than asked), 35 % said (limit: 1 to 2 times the error).
+The factor 6 of the pin rule is 8 now, because of the 16.9 % case above; the message appears at the same loads as before and gives a third more.
+The +143 % ball is a test now (sphere, 1.5 times the load, 0.6 mm, stiff ball as secondary side; +133 % with large deformation off). Its limit is what the wording says, at most three times too high. No other limit changed.
+
+## 10. The solver's own mesh, no size given anywhere (worker tests `solid_cases.rs`)
+
+Limits, written before the runs: those of the cases with sizes given by hand, and no warning. The size of the elements at a patch (3.5 to its half-width) was chosen on the line case with the simple load.
+
+| Case | Result | Limit | |
+|---|---|---|---|
+| Line, 1.5 times the load, large deformation on | p −2.47 %, stress beneath +2.76 % | 5 %, 10 % | blind, met; by hand, 119 s on one thread |
+| The same, large deformation off | −0.06 %, +5.67 % | 5 %, 10 % | test |
+| Pin in the 60 mm plate, large deformation on | RMS 1.15 % of p₀ | 3 % | test |
+| Shaft in a bore of its size, 10 MPa, off / on | +1.07 / +1.85 % | 5 % | test / by hand |
+| Ball, large deformation on | p −3.2 %, stress beneath −1.8 % | 5 %, 10 % | by hand, 16 minutes on three threads |
+| Shaft in a bore of its size, 1 MPa, on | **+13.2 %**, 17 % said | 5 % | miss, with a warning |
+
+**Pad on a plate** (20 × 20 × 10 mm on 60 × 60 × 10 mm, steel, 10 MPa, no friction). Own mesh, 16 091 nodes: 47 iterations, 819 s on three threads of a busy computer, force 4000.1 N of 4000 N. Before, it was at a load factor of 0.001 after 200 s.
+Two causes are removed: the drift on the weak springs was taken for a wrong starting guess, and the last check weakened the springs so much that the pad slid too far. A third is not: with contact one iteration takes about ten times as long, because the solver orders its equations without the contact (89 million entries in the factor against 35 million).

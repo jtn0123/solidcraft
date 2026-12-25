@@ -17,7 +17,7 @@ also bends across. The curvature now comes from the strain along the two faces. 
 
 ## Time steps too long for the part
 
-Slab, Biot number 1, exact series. Limits before the runs: a warning at 5 steps and none at 20 and 50 (θ = 1); without one at most 5 % of the first difference; with one, between half the size it gives and that size.
+Slab, Biot number 1, exact series. (An independent check at Biot number 2, a steel slab of 40 mm half thickness with 60 steps of 10 s, was 5.6 % of the change off after its first step without a warning. So the 5 % below is shown for Biot number 1 only.) Limits before the runs: a warning at 5 steps and none at 20 and 50 (θ = 1); without one at most 5 % of the first difference; with one, between half the size it gives and that size.
 
 - The first version of the rule had an error in its formula and stayed silent at 5 steps, with 7.8 K. Corrected.
 - With θ = 0.5 no warning had been expected at 5 or 20 steps. The error is 17.5 and 10.0 K, because the face temperature swings from step to step. A second rule for this was added.

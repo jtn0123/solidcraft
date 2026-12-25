@@ -81,5 +81,21 @@ Large deformation on, default load steps, the solver's own mesh. Limits as above
 - Beam: **missed on the solver's own mesh** (4 mm in a 10 mm deep beam): outer stress +6.9, +4.5 and −4.3 % of σy against 2 %, outer PEEQ −13.5 % against 8 %,
   RMS after unloading 8.5 % against 5 %, curvature bent back +4.7 % against 4 %. At 3 mm two limits are still missed: outer stress +2.4 % at 1.5 κy, with a warning, and RMS after unloading 5.9 %, without one. At 2 and 1.5 mm all are met.
   At 1.2 κy the outer PEEQ is 57 % too low on the solver's own mesh and 21 % at 2 mm, both with the warning.
-  The limits stand. The automatic mesh was not refined for every study, because of the cost; a warning now appears whenever the yielded zone is less than two elements deep.
+  The limits stand. The automatic mesh was not refined for every study at that time, because of the cost.
+- Next round: the solver now meshes the yielded zone finer by itself and solves again, so the beam is held to **all** the limits above on its own mesh, and meets them: outer stress +0.53, −0.15, +0.49, −0.15 % of σy, outer PEEQ −2.0, −1.2, −1.2, −0.5 %, curvature −0.14, −0.89, −1.62, +2.36 %, RMS after unloading 3.0 %.
+  The refinement was developed on this beam and on the steel strip below, so these rows are not blind. A first version looked at the depth of the zone only; it missed five limits at 3 κy (curvature −2.8, unloaded −6.1, bent back +8.3 %) and was given the thickness of the part as a second measure.
 - Unloading the sphere with large deformation on: not possible. A pressure that follows its face cannot be ramped after a preload, and the study is refused.
+
+## Later still: strips that harden by 1 % of E (the app's default), at the settings of a new study
+
+Limit, written before the runs: 10 % on movement, curvature, outer stress (of σy) and outer PEEQ over the middle half, and no word about the mesh. Theory: uniaxial fibres, plane sections; end movement of an arc for a couple, `∫ κ(P x) x dx + 6PL/(5GA)` for a force.
+
+| Case | Movement | Curvature | Outer stress | Outer PEEQ | |
+|---|---:|---:|---:|---:|---|
+| Steel 100 × 10 × 6 mm, σy 250 MPa, couple 20.718 N m (2 κy) | −3.44 % | −2.68 % | +2.06 % | −5.21 % | a reviewer's case, known: −28 % in the movement before |
+| Aluminium 80 × 8 × 4 mm, σy 120 MPa, couple, 1.6 κy | −2.52 % | −1.41 % | +4.32 % | −7.81 % | blind, met on the first run |
+| Steel 120 × 12 × 8 mm, σy 235 MPa, end force, 2.2 κy at the clamp | −3.68 % | | | | blind, met on the first run |
+
+Survey, not in a test, steel strip on its own mesh, movement / outer stress / outer PEEQ: 1.2 κy −1.7, +6.5, **−31 %** (warned); 1.5 κy −0.7, +3.9, −3.7 %; 2.5 κy −6.1, +1.9, −7.3 %; 3 κy −8.7, +1.7, −9.5 %.
+
+The sizes in the warning come from the steel strip at 1.2, 1.5, 2 and 3 κy with 1 and 10 % hardening on meshes of 5, 3, 2 and 1.5 mm. At worst: 3 and 5 mm, zone under one element: PEEQ −99 %, stress +34 % of σy, movement −38 %; 1.5 and 2 mm, zone under 0.7 elements: −53, +10, −1.3 %; above 0.8 elements: −11, +4, −10 %. The message used to name neither the movement nor errors of that size.
