@@ -1,5 +1,8 @@
 # Acceptance limits: thin-shell studies
 
+Three rounds of work. The first two (2026-12-24) come first, as they were written; what changed on 2026-12-25 is
+under [Third round](#third-round), with the results of the current solver.
+
 Written 2026-12-24, before the solver was changed. Two graders had run D1 and D2 on the old solver
 (peak stress 12.9 % and 28 % low); D3 and D4 they had run for the deflection. None of the B cases had
 been run by anybody. The B cases are run once, on frozen code.
@@ -60,7 +63,7 @@ deflection, and none when it is right.
 
 "First run" is the first run on frozen code: D1 to D5 (seen while the code was written) and B1 to B11 on
 the first freeze, B12 on the code after B10 was mended, B13 and B14 on the freeze after B12 was mended.
-"Now" is the delivered solver. Peak stress unless noted.
+"Now" is the solver at the end of the second round. Peak stress unless noted.
 
 | Case | Old solver | First run | Now | |
 |---|---:|---:|---:|---|
@@ -123,5 +126,123 @@ automatic size through the application; not blind):
   −43 % and is warned "less than half of the true value" as the possible case.
 - The four holes stay within 6.2 %, B8 within 6.1 % and D1 within 9.4 %, without a warning.
 
-Not covered: walls thicker than a fifth of their radius (warned), sharp inside corners in a flat sheet (no finite peak, and no
+Not covered then: walls thicker than a fifth of their radius (warned), sharp inside corners in a flat sheet (no finite peak, and no
 warning), free-form surfaces, shells that meet in a T, and any comparison with a measurement.
+
+## Third round
+
+2026-12-25. Limits unchanged: peak stress 10 %, deflection 5 %; a frequency 5 %. A reviewer had found that a tube of R 10, t 0.5 mm and 1 m
+length bends 36 % too little at the automatic mesh, without a warning, and that a sheet-metal bend with an inside radius
+about equal to the thickness reads 10 to 20 % low.
+
+### What was wrong
+
+- **Slender tubes.** The CAD mesh gives such a tube triangles as long as the tube and a few millimetres wide. Cutting always
+  the longest edge left 78,000 needles, and flat triangles of that shape are far too stiff in their own plane. They are now
+  cut the long way first and their diagonals turned, and the mesh is made finer where the stress shows that strain energy is
+  missing. If the element limit stops that, a warning says that the deflection (or the frequency) is off, which way and by how much.
+- **The shell lay on the picked skin**, half a thickness outside the wall's middle, at offset 0. That alone cost 7 % on the
+  tube and 14 % on a square tube of 20 × 20 × 1 mm. The nodes now lie in the middle of the wall that the solver measures.
+- **Pressure on the skin across the wall** (shell on the outside of a tube, pressure on the bore) was not in the report. On
+  the application's own meshes most of the load was lost, without a word: the peak read 26 to 97 % low. The facets of the two skins do not
+  line up, and the search for the shell behind each one missed. When more than 5 % of a loaded face has no shell behind it,
+  a warning now gives the share.
+- **Tight bends.** A flat shell knows nothing of the shorter way round the inside. The stress recovered in a bend is now
+  multiplied by the factors of Winkler's curved bar, down to an inside radius of a quarter of the thickness. A tighter bend
+  gets a warning when it is among the most stressed places.
+
+### References changed
+
+With the nodes in the middle of the wall, four references that had been worked out for the picked skin no longer described
+the part. They were replaced by those of the part itself; the limits were not touched. The new results against both:
+
+| Case | New reference | Against it | Against the old one |
+|---|---|---:|---:|
+| B6 | radius to the middle of the wall, 49.5 mm: 29.70 MPa, 0.5716 mm | +7.4 %, −1.5 % | +6.3 %, −4.4 % |
+| B7 | the same formula, not rounded: 5.046 MPa | +1.4 % | +1.4 % |
+| B8 | arm and leg to the middle of the wall, 49 and 79 mm: 24.50 MPa, 0.5722 mm | +5.9 %, −2.8 % | +3.8 %, **−8.0 %** |
+| B9 | exact section of the tube, stress on its outside: 14.75 MPa, 32.23 µm | +4.2 %, +0.8 % | +9.9 %, **+6.5 %** |
+
+B8 and B9 would miss the 5 % for the deflection against the old references.
+
+### New cases
+
+"Blind" means not run before on any solver with these changes, and run once on frozen code. S1 was used while the code was written.
+
+| Case | Reference |
+|---|---|
+| S1 Tube R 10, t 0.5, H 1000 mm on 5 facets, one end clamped, 1 N across the other; automatic and 20 mm | FL³/(3EI) + 2FL/(GA) = 1.145 mm; FL/I (R + 1.816 ν R_middle) f = 9.341 MPa |
+| S2 Box section 40 × 20 × 1.5, H 800 mm, clamped, 5 N about the weak axis (blind) | beam with the shear of its two webs, 0.3714 mm; stress half way up |
+| S3 Flat quarter ring, radius 100, 10 wide, 2 mm thick, pulled in its own plane with 10 N (blind) | πFR³/(4EI) = 0.2356 mm; Winkler's curved bar and F/A: 31.53 MPa |
+| S4 First natural frequency of the tube of S1 (blind) | Euler-Bernoulli cantilever, 19.48 Hz |
+| S5 Bracket as B8, t 2, inside radius 2 mm, squeezed with 10 N from tip to foot (blind) | Winkler's curved bar (Timoshenko, *Strength of Materials*, part II) and the pull: 26.25 MPa |
+| S6 The same, t 3, inside radius 1.5 mm (blind) | 13.70 MPa |
+| S7 Tube R 50, t 0.5, H 100 mm, foot clamped, 0.1 MPa on the bore; 31 facets outside, 23 inside (blind) | as D2 with the radius of the bore: 15.98 MPa; half way up pr/t = 9.90 MPa |
+| S8 The same with R 40, t 0.8, H 120 mm, 29 and 37 facets (blind) | 7.908 and 4.90 MPa |
+| S9 The same with R 35, t 0.5, H 60 mm, 23 and 29 facets (blind, after S7 was mended) | 11.14 and 6.90 MPa |
+| S10 Duct 60 × 40 × 2, H 200 mm, foot clamped, 0.1 MPa inside; automatic, 5 and 2.5 mm (run after its double on the application's mesh) | closed frame along the middle of the walls, half way up: corner 30.22 MPa, long wall 27.98 MPa |
+
+| Case | First run | Now | |
+|---|---:|---:|---|
+| S1 automatic, 20 mm | −36 % (deflection, before) | stress −1.7, −2.0 %; deflection +2.0, +1.5 % | pass |
+| S2 | deflection −1.4 %, stress −1.3 % | the same | pass |
+| S3 | deflection −1.9 %, peak −1.6 % | the same | pass |
+| S4 | −0.2 % | the same | pass |
+| S5; with offset 0.5 | +3.5 %; +2.0 % | the same | pass |
+| S6; with offset 0.5 | +3.6 %; +1.7 % | the same | pass |
+| S7 | **+474 %, half way up +58 %, no warning** | +0.7, −0.1 % | **missed**, mended |
+| S8 | +0.9, +0.4 % | the same | pass |
+| S9 | +0.6, −0.2 % | the same | pass |
+| S10 automatic | corner −0.7 %, wall +0.3 % | the same | pass |
+| S10 at 5 and 2.5 mm | **a single node 33 % too high at 2.5 mm, no warning** | corner +6.1, +3.1 %; wall +1.9, +2.0 % | **missed**, mended |
+
+**S7** came from the mend for the pressure on the bore itself: the search looked only as far as the facets were high on one of the two skins.
+**S10** came from the stress fit: a node with few elements on one side can give a value far from all of them. Such a fit
+is now widened by a ring of elements. The same weakness gave a false "may read too high, by up to 38 %" on a duct that was right.
+
+The earlier cases now (peak stress, then deflection): D1 −0.5, −0.1 %; D2 +0.5 % (wall +0.1, travel −1.0 %); D3 +0.1, −0.1 %; D4 +0.2, −0.0 %;
+D5 −1.6 %; B1 +0.5, −0.6 %; B2 +1.3, +0.4 %; B3 −0.1, −0.3 %; B4 −3.9 %; B5 −3.1 %; B10 −0.8 %; B11 +0.5 %; B12 −2.1 %; B13 −0.7, −0.6 % (both sides of the hole);
+B14 −3.6 %.
+
+### Through the application
+
+Cases marked blind were run once on frozen code; the others were seen while the code was written. R, t and H in mm.
+
+| Case | Result |
+|---|---|
+| A1 to A6 | +2.9, −0.1, −1.2, −1.4, −2.1, +2.4 % |
+| A8 to A15 | +1.6, −3.6, +5.3, +2.7, +5.8, +4.2, +2.4, −2.8 % (A10, A12 and A13 against the new references) |
+| Tube R 10, t 0.5, 1 m: deflection | +0.2 % with 32,000 elements (−36 % with 78,000 before); +0.2 and +0.5 % at 20 and 5 mm |
+| Square tube 20 × 20 × 1, 1 m: deflection | −0.2 % |
+| Pressure on the bore: R 30 t 1 H 60, R 50 t 0.5 H 100, R 50 t 1 H 300, R 100 t 2 H 150, R 20 t 1 H 200 | −0.9, +6.9, +2.8, +2.8, −2.1 % |
+| The same, R 25 t 2 H 80 | −5.3 %, with a warning that says about 8 % low |
+| Tank R 500, t 2, H 1000 (blind) | +3.6 % |
+| Pipe R 100, t 1, 2 m, pushed sideways (blind) | deflection +1.2 %, peak +4.5 % |
+| Duct of S10 (blind) | corner −0.5 %, wall −1.2 %, **with the false warning**, mended |
+| Bracket of S5 and of S6, outside picked (blind) | +2.0, +2.8 % |
+| The same, inside picked (blind) | +3.0, +2.3 % |
+
+`shell_peaks_on_the_applications_own_mesh` keeps A1, A4, A7, the tube R 30 with pressure on the bore, the bend of S5 and the slender tube.
+
+### Element sizes set by hand
+
+Elements on a curved wall now stay so small that the wall rises over none of them by more than a quarter of its thickness,
+whatever the size of the study. D2 on regular facets reads +0.9 % at 10, 15, 20 and 50 mm (it was up to 16 % high); on the
+application's mesh 0 to +6 % from 5 to 50 mm (it was up to 11 % high without a warning). D5 at 36 mm reads −1.6 %. D1 at 1 mm and at 30 mm
+reads −0.0 and −2.1 %. No warning comes up on any of them.
+
+With the element limit set too low there are too few elements whatever the size. D5 with 600 and 450 elements reads 18.0 % low and is warned "about 21 %"; with
+300 it reads 28.9 % low and is warned "about 19 %", which is **too little**. S1 with 3000 elements bends 25.9 % too little and is warned "about 28 %".
+
+### Known misses and gaps
+
+- A tube of R 50, t 0.5 with pressure on the bore reads **12 % high, without a warning**, on the application's mesh when the
+  element size is set to 1.5 times the automatic one. It is one node at the clamp. At the automatic size it is +6.9 %.
+- The local movement of the wall near the open end of a long thin tube under pressure scatters by up to about ±18 %. The
+  largest displacement and the stress do not.
+- The corner of a clamped box section reads about 10 % above beam theory. The clamp does raise the stress there, but no
+  reference was found for how much.
+- Bends with an inside radius under a quarter of the thickness are only warned about.
+- A tube's inside under pressure reads low when the wall is thick. The warning gives the size by Lamé's solution, from 8 % up.
+- A sharp inside corner cut in a flat sheet has no finite peak, and no warning says so.
+- Not checked: free-form surfaces, shells that meet in a T, walls of uneven thickness (warned) and any measurement.

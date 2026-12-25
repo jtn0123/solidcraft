@@ -74,12 +74,87 @@ stands, and the solver is within 0.7 %.
 | Bore, Re 2000, L/D 10 | 16, 22, 29 (default) | +9.9, +6.3, +1.2 % |
 | 10 mm square duct with a sharp 90° bend, 1 m/s | 10, 20 (default), 30 | 2.181, 1.923, 1.903 Pa |
 
-The warning about coarse cells starts where 8 % or more is expected. Its estimate for ten cells at Re 1000 is "20 % or more";
-the truth is 51 %.
+The warning about coarse cells starts where 8 % or more is expected. Its estimate for ten cells at Re 1000 was "20 % or more";
+the truth is 51 %. It was replaced on 2026-12-25 (below).
 
-## Not met, or not known
+## Second round, 2026-12-25
+
+Reviewers found that the automatic cells were sized and limited by the part's box: a 6 mm bore 60 mm deep at 1 m/s read 6 % high in
+a 40 mm block, 13 % in a 60 mm one and 41 % in a 100 mm one. The grid now follows the passage. The references and limits below
+were written before the runs they judge. The blind ones were run once, on finished code. Only a note's text and the tests were
+changed after them.
+
+| # | Case, at the defaults | Reference | Limit |
+|---|---|---|---|
+| R1 | That bore in 40, 60 and 100 mm blocks (Re 396), the reviewers' setup | Shah: K 2.698 | 10 % |
+| R2 | The 100 mm block with 1 W | Baehr and Stephan: Nu 5.85 | 15 % |
+| R3 | **blind**: 5 mm square bore 60 mm deep, off the middle of an 80 mm block, 1 m/s (Re 330) | Shah: K 3.342 | 10 % |
+| R4 | **blind**: 10 mm square duct with a 90° bend between 100 mm legs, Re 500, bend radius 68.6 mm (a/R = 0.0729) | Shah for the straight length and Shiragami and Inoue's measured law for the bend: K 5.583 in all, 1.983 in the bend | 10 % in all, 15 % in the bend |
+| R4 | **blind**: the same, bend radius 17.1 mm (a/R = 0.292) | the same: K 4.204 in all; 0.631 in the bend | 10 % in all; the bend reported only |
+| R5 | **blind**: plastic pipe (0.2 W/(m K)), 30 and 10 mm, 200 mm long, 1 W, Re 500: hottest place over the inlet | 13.86 (air) + 13.83 (film, Nu 4.48 at x* = 0.056, Shah and London) + 2.93 (wall) − 1.28 (conducted back) = 29.3 K | 15 % |
+| R6 | **blind**, written after R4 had missed: 10 mm square duct, bend radius 150 mm, Re 300, drop between 45 and 80° | developed flow in a curved duct, below: K 0.2483 for each 10 mm | 10 % |
+
+- **Shiragami and Inoue**, *J. Chem. Eng. Japan* 14:173, 1981: laminar flow through 90° bends of square section rubs
+  0.291 (Re √(a/R))^0.35 times as much as in a straight duct (a: half the side, R: the bend's radius), for Re √(a/R) from 100 to 400.
+- **Developed flow in a curved duct**: the steady equations in cylindrical coordinates, solved for this work on a section of the duct.
+  They give 1.3086 and 1.3089 times the straight duct's drop on 24 and 48 cells across at R6. As a check, a nearly straight duct gives 0.998.
+
+| # | Result | Verdict |
+|---|---|---|
+| R1 | 2.792, 2.844, 2.857: +3.5, +5.4, +5.9 % | met |
+| R2 | 5.41: −7.5 % | met |
+| R3 | 3.416: +2.2 % | met |
+| R4, 68.6 mm | 5.979 in all: +7.1 % | met |
+| R4, 68.6 mm | 2.379 in the bend: **+20 %** | **missed** |
+| R4, 17.1 mm | 4.999 in all: **+19 %**; 1.426 in the bend, more than twice the reference | **missed** |
+| R5 | 29.5 K: +0.5 % | met |
+| R6 | 0.2572: +3.6 % | met |
+
+R6's first three starts ended in mistakes of the test's own reading of the results, before it had read a value. The tests hold R1 (without the 40 mm block), R2,
+R3, R5 and R6. R4 was run by hand.
+
+**The misses.** The solver was not changed after them. What was found:
+
+- Cells of 0.625, 0.5 and 0.45 mm give 6.077, 5.979 and 5.942 for the 68.6 mm bend, which points to about 5.8 on endless cells: still
+  4 % over the reference in all and about 10 % in the bend.
+- Straight ducts of the same lengths read 3.8 % high on the same cells.
+- In the 17.1 mm bend with 50 mm legs, the energy the air loses is 2.648, 2.617 and 2.616 on 16, 20 and 25 cells across. The friction worked out
+  from its velocities is 2.249, 2.379 and 2.452, and the gap closes as the square of the cell size, as it should.
+- The exact equations give 1.81 and 2.27 times the straight duct's drop at the two bends' curvature, where the measured law gives 1.62 and 2.07.
+- With legs of 250 mm, where the flow reaches the bend fully formed as it did in the measurements, the bends cost 1.35 (68.6 mm) and 1.44
+  (17.1 mm) more than a straight duct, and the measured law gives 0.76 and 0.33.
+
+So the measured law is probably low, but this is not proven by a second measurement, and the misses stand.
+
+**Coarse cells.** About 250 runs of round and square ducts, 2.5 to 30 diameters long, on 5 to 20 cells across, at Re 20 to 2000, set the new
+estimate. For ten diameters:
+
+| Cells across | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Round, Re 1000 | +155 % | +41 % | +34 % | +18 % | +10 % | +13 % | +5 % | +5 % |
+| Round, Re 2000 | +246 % | +75 % | +60 % | +32 % | +20 % | +23 % | +9 % | +10 % |
+
+The estimate was worse than the truth in ten runs of eleven. Where it is under 100 %, the truth was at most a fifth of it more. It is a fit to
+these runs, not a proof.
+
+**Long bores** at the defaults, run while the solver was built: 30 and 60 diameters at Re 2000 +6.2 and +6.6 %, 100 diameters at Re 1500
++5.8 %.
+
+**The older cases,** solved again by the tests on the new grids. The limits are as above and all are met.
+
+| Case | Before | Now |
+|---|---:|---:|
+| Bore, 1 m/s, Re 1000, Re 2000 | +3.5, +3.6, +1.2 % | +3.8, +4.4, +5.0 % |
+| Square duct 20 mm; 10 × 20 mm; slot | +0.9, +1.6, +2.5 % | the same |
+| Gap round a rod, Re 100, 1 m/s | +1.9, +3.8 % | +1.8, +3.0 % |
+| Sudden widening | −3.9 % | −5.0 % |
+| Nu of the bore at Re 1000, on the hottest point | −8.6 % | −8.5 % |
+| Nu far down the square and the 10 × 20 mm bore | −1.7, −1.7 % | −4.1, +0.7 % |
+
+## Still not met, or not known
 
 - The bend at 2 m/s (Re 1319) had not settled after 10,000 steps, and says so.
 - Turbulent flow is refused, not computed.
-- No bend, tee or valve was compared with a published loss.
-- Nothing was compared with a measurement. All references are solutions of the same laminar equations, or balances.
+- The loss of short bends against measurements: 7 and 19 % high in all, 20 % and more than twice in the bends' own share (R4).
+- No tee or valve was compared with a published loss, and no bend was checked with heat.
+- The bends' law is the only measurement here. All other references are solutions of the same laminar equations, or balances.

@@ -6488,10 +6488,13 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
 
 /// Peak stress of shell studies on the triangles the application really makes, at the automatic
 /// element size: a tube with one end clamped and pressure inside (Timoshenko and
-/// Woinowsky-Krieger, §115: 1.8157 p R / t across the edge) and a pulled plate whose small hole has
-/// only a few sides in the CAD mesh (Heywood). Each to 10 %, without a warning. The worker's own
-/// tests build regular facets, on which the tube was right when it was 11 % off here. A shell
-/// thicker than the wall is reported. See "Thin shells" in docs/fx-fea-verification.md.
+/// Woinowsky-Krieger, §115: 1.8157 p R / t across the edge), a tube whose pressure is on the bore
+/// while the shell is on the outside (the same, with the bore's radius), a pulled plate whose small
+/// hole has only a few sides in the CAD mesh (Heywood), and a sheet with a bend as tight as it is
+/// thick (Winkler's curved bar). Each to 10 %, without a warning; and the deflection of a tube of
+/// 1 m by 20 mm to 5 %. The worker's own tests build regular facets, on which these can be right
+/// while they are wrong here. A shell thicker than the wall is reported. See "Thin shells" in
+/// docs/fx-fea-verification.md.
 #[test]
 fn shell_peaks_on_the_applications_own_mesh() {
     let _worker_lane = acquire_worker_test_lane();
@@ -6503,36 +6506,65 @@ fn shell_peaks_on_the_applications_own_mesh() {
     run(&mut s, "solid.cylinder", json!({"radius": 49, "height": 100, "operation": "cut", "targets": ["Tube"]}));
     run(&mut s, "solid.box", json!({"length": 400, "width": 200, "height": 3, "corner": [0, 0, 0], "body_name": "Plate"}));
     run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [200, 100, -1], "operation": "cut", "targets": ["Plate"]}));
-    let mut solve = |id: &str, body: &str, thickness_m: f64, skin: &str, held: &str, load: Value| -> (f64, Vec<String>) {
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 60, "base": [0, -200, 0], "body_name": "Bore"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 29, "height": 60, "base": [0, -200, 0], "operation": "cut", "targets": ["Bore"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 1000, "base": [200, -200, 0], "body_name": "Slender"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 9.5, "height": 1000, "base": [200, -200, 0], "operation": "cut", "targets": ["Slender"]}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 80, "corner": [600, 0, 0], "body_name": "Bend"}));
+    run(&mut s, "solid.box", json!({"length": 48, "width": 30, "height": 78, "corner": [602, 0, 0], "operation": "cut", "targets": ["Bend"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[600, 15, 80]], "radius": 4}));
+    run(&mut s, "solid.fillet", json!({"edges": [[602, 15, 78]], "radius": 2}));
+    let mut solve = |id: &str, body: &str, thickness_m: f64, skin: &[&str], held: &str, load: Value| -> (f64, f64, Vec<String>) {
         run(
             &mut s,
             "sim.study.create",
             json!({
                 "id": id, "name": id, "body": body,
                 "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
-                "shell": {"face_names": [skin], "thickness_m": thickness_m, "offset": 0.0},
+                "shell": {"face_names": skin, "thickness_m": thickness_m, "offset": 0.0},
                 "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": [held]}],
                 "loads": [load]
             }),
         );
         let summary = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))["summary"].clone();
         let warnings = summary["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-        (summary["max_von_mises_pa"].as_f64().expect("a peak stress"), warnings)
+        let number = |key: &str| summary[key].as_f64().unwrap_or_else(|| panic!("{id}: no {key}"));
+        (number("max_von_mises_pa"), number("max_displacement_m"), warnings)
     };
     let pressure = json!({"kind": "pressure", "name": "Inside", "face_names": ["F1:side"], "pressure_pa": -1e5});
     let pull = json!({"kind": "force_on_faces", "name": "Pull", "face_names": ["F3:+x"], "force_n": [1000.0, 0.0, 0.0]});
     let tube_peak = 1.8157 * 1e5 * 0.05 / 0.001 * 0.79f64.sqrt();
     let hole_peak = (2.0 + cad_geom::det::powi(0.98, 3)) * 1000.0 / (0.196 * 0.003);
+    let bore = json!({"kind": "pressure", "name": "Inside", "face_names": ["F6:side"], "pressure_pa": 1e5});
+    let bore_peak = 1.8157 * 1e5 * 0.029 / 0.001 * 0.79f64.sqrt();
+    // 10 N from the middle of the arm's end towards the middle of the foot.
+    let (arm, leg) = (0.049_f64, 0.079_f64);
+    let close = |x: f64| -10.0 * x / (arm * arm + leg * leg).sqrt();
+    let squeeze = json!({"kind": "force_on_faces", "name": "Squeeze", "face_names": ["F9:+x"], "force_n": [close(arm), 0.0, close(leg)]});
+    // The largest sum of bending (curved bar, 2 mm inside and 4 mm outside) and pull round the bend.
+    let bend_peak = 26.246e6;
+    let bent = ["F9:-x", "F9:+z", "F11:blend(F9:+z|F9:-x)"];
     for (id, body, t, skin, held, load, expected) in [
-        ("shell-tube", "Tube", 0.001, "F1:side", "F1:bottom", pressure.clone(), tube_peak),
-        ("shell-hole", "Plate", 0.003, "F3:+z", "F3:-x", pull, hole_peak),
+        ("shell-tube", "Tube", 0.001, &["F1:side"][..], "F1:bottom", pressure.clone(), tube_peak),
+        ("shell-bore", "Bore", 0.001, &["F5:side"], "F5:bottom", bore, bore_peak),
+        ("shell-hole", "Plate", 0.003, &["F3:+z"], "F3:-x", pull, hole_peak),
+        ("shell-bend", "Bend", 0.002, &bent, "F9:-z", squeeze, bend_peak),
     ] {
-        let (peak, warnings) = solve(id, body, t, skin, held, load);
+        let (peak, _, warnings) = solve(id, body, t, skin, held, load);
         eprintln!("{id}: peak {peak:.4e} Pa against {expected:.4e} Pa, {:+.2} %", 100.0 * (peak / expected - 1.0));
         assert!((peak / expected - 1.0).abs() <= 0.10, "{id}: peak {peak} Pa against {expected} Pa");
         assert!(warnings.is_empty(), "{id}: {warnings:?}");
     }
-    let (_, warnings) = solve("shell-thick", "Tube", 0.002, "F1:side", "F1:bottom", pressure);
+    // F L³ / (3 E I) and the shear of a thin tube, 2 F L / (G A).
+    let (ro, ri, pi) = (0.01f64, 0.0095f64, std::f64::consts::PI);
+    let (inertia, area) = (pi / 4.0 * (cad_geom::det::powi(ro, 4) - cad_geom::det::powi(ri, 4)), pi * (ro * ro - ri * ri));
+    let travel = 1.0 / (3.0 * 200e9 * inertia) + 2.0 * 2.6 / (200e9 * area);
+    let push = json!({"kind": "force_on_faces", "name": "Push", "face_names": ["F7:top"], "force_n": [1.0, 0.0, 0.0]});
+    let (_, got, warnings) = solve("shell-slender", "Slender", 0.0005, &["F7:side"], "F7:bottom", push);
+    eprintln!("shell-slender: end {got:.4e} m against {travel:.4e} m, {:+.2} %", 100.0 * (got / travel - 1.0));
+    assert!((got / travel - 1.0).abs() <= 0.05, "shell-slender: {got} m against {travel} m");
+    assert!(warnings.is_empty(), "shell-slender: {warnings:?}");
+    let (_, _, warnings) = solve("shell-thick", "Tube", 0.002, &["F1:side"], "F1:bottom", pressure);
     assert!(warnings.iter().any(|w| w.contains("is 2 mm thick") && w.contains("measures about 1 mm")), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&cache);
 }

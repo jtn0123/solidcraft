@@ -471,26 +471,37 @@ The limits as written, with the settings of each run, are in [fx-fea-limits/buck
 
 ## Thin shells
 
-Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 19 cases:
+Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 29 cases:
 
 | Case | Peak stress against theory | Deflection |
 |---|---:|---:|
-| Square, round and long clamped plates under pressure | +0.2, +4.6, +1.2% | −0.1, −0.8, +0.6% |
+| Square, round and long clamped plates under pressure | −0.5, +0.5, +1.3% | −0.1, −0.6, +0.4% |
 | Square and oblong plates on simple supports (centre) | +0.1, −0.1% | −0.1, −0.3% |
-| Tube with one end clamped, pressure inside (also without exact CAD surfaces) | −0.6% | −0.4% |
-| Can with a flat lid, hemisphere with a clamped rim, both under pressure | −1.0, −1.0% | |
-| Pipe, cantilever strip, quarter ring and folded bracket under a tip force | +5.1, +0.2, +6.9, +6.3% | +0.6, −0.0, −1.5, −2.8% |
-| Pulled plates with holes of 20, 5, 4 and 3 mm | −1.9, −0.3, +2.9, +1.9% | |
-| Bent plate with a hole of 40 mm | +2.5% | |
-| Scordelis-Lo roof | | −2.1% |
+| Tube with one end clamped, pressure on the outside skin (also without exact CAD surfaces) | +0.5% | −1.0% |
+| Three tubes with the pressure on the bore and the shell on the outside | +0.7, +0.9, +0.6% | |
+| Rectangular duct under pressure (corner, long wall) | −0.7, +0.3% | |
+| Can with a flat lid, hemisphere with a clamped rim, both under pressure | −3.9, +1.4% | |
+| Pipe, cantilever strip, quarter ring and folded bracket under a tip force | +4.2, +0.2, +7.4, +5.9% | +0.8, −0.0, −1.5, −2.8% |
+| Slender round tube, 1 m by 20 mm, and box section, 0.8 m (stress half way) | −1.7, −1.3% | +2.0, −1.4% |
+| Flat curved strip pulled in its own plane | −1.6% | −1.9% |
+| Sheet-metal bends with an inside radius of once and half the thickness | +3.5, +3.6% | |
+| Pulled plates with holes of 20, 5, 4 and 3 mm | −1.6, −0.8, −2.1, −3.6% | |
+| Bent plate with a hole of 40 mm | −0.7% | |
+| Scordelis-Lo roof | | −3.1% |
 
-The ring, the pipe and the bracket read high partly because beam theory leaves out what a clamp does to a wall with ν = 0.3.
+The remaining case is the first natural frequency of the slender tube, −0.2%.
 
-The application meshes curved faces differently from those tests, so fourteen cases were also run from CAD commands to the result. All were within 6.2%. `shell_peaks_on_the_applications_own_mesh` in the end-to-end tests keeps two of them, the clamped tube (+2.9%) and a plate whose small hole is only a square in the CAD mesh (−1.4%), with the warning for a wrong shell thickness.
+The ring and the bracket read high partly because beam theory leaves out what a clamp does to a wall with ν = 0.3.
 
-With elements set too large by hand, the tube read up to 16% high; a warning appears from about 12%. The plates and the bracket stayed within 10% at every size tried, because elements at holes, folds and supports stay small. When the element limit prevents that, the peak at a hole can be less than half of the true value, and the warning says so.
+The application meshes curved faces differently from those tests, so the cases were also run on its own meshes: at the automatic size all were within 7%. `shell_peaks_on_the_applications_own_mesh` in the end-to-end tests keeps five of them: the clamped tube (+2.9%), a tube with the pressure on its bore (−1.3%), a plate whose small hole is only a square in the CAD mesh (−1.4%), a bend as tight as the sheet is thick (+2.0%) and the deflection of the slender tube (+0.2%). It also checks the warning for a wrong shell thickness.
 
-Not checked: walls thicker than a fifth of their radius (a warning refuses to vouch for them), sharp inside corners in a sheet, free-form surfaces, several shells joined in a T, and measurements.
+An element size set by hand changes little, because elements at holes, folds, supports and on curved walls stay small. Tests hold the clamped tube at 10 to 50 mm, the slender tube at 20 mm, a clamped plate at 1 and 30 mm, a plate with a hole at 36 mm and the duct at 2.5 and 5 mm within the limits, without a warning. One miss is known: a tube of radius 50 mm and wall 0.5 mm with pressure on the bore read 12% high without a warning at 1.5 times the automatic size.
+
+When the element limit is set too low, a warning says which way the result is off and by how much. The size is rough: a peak at a hole that read 29% low was reported as about 19% low.
+
+Other warnings that the tests assert: a shell thickness that is not the wall's, an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
+
+Not checked: sharp inside corners in a sheet (no warning), the corners of a clamped box section (about 10% above beam theory), free-form surfaces, several shells joined in a T, and measurements.
 
 ## Nonlinear analytical benchmarks
 
@@ -817,15 +828,21 @@ Everything here is at the study's defaults: automatic cells, 10,000 steps. The p
 
 | Passage | Re | Length / diameter | Reference | This study | Difference | |
 |---|---:|---:|---:|---:|---:|---|
-| Round bore 10 mm, 1 m/s | 660 | 10 | 1.967 | 2.037 | +3.5% | tested |
-| Round bore 10 mm | 1000 | 10 | 1.542 | 1.598 | +3.6% | tested |
-| Round bore 10 mm | 2000 | 10 | 1.037 | 1.049 | +1.2% | tested |
+| Round bore 10 mm, 1 m/s | 660 | 10 | 1.967 | 2.042 | +3.8% | tested |
+| Round bore 10 mm | 1000 | 10 | 1.542 | 1.609 | +4.4% | tested |
+| Round bore 10 mm | 2000 | 10 | 1.037 | 1.089 | +5.0% | tested |
 | Square duct 20 mm, 1 m/s | 1319 | 5 | 0.885 | 0.893 | +0.9% | tested |
 | Duct 10 × 20 mm, 1 m/s | 880 | 7.5 | 1.408 | 1.430 | +1.6% | tested, blind |
 | Flat slot 10 × 50 mm | 300 | 10 | 3.464 | 3.550 | +2.5% | tested |
-| Gap between a 10 mm rod and a 20 mm bore | 100 | 10 | 10.21 | 10.40 | +1.9% | tested, blind |
-| The same gap, 1 m/s | 660 | 10 | 2.121 | 2.202 | +3.8% | tested, blind |
-| Bore that opens from 10 to 20 mm | 200 | 5, then 5 | 2.34 | 2.248 | −3.9% | tested, blind |
+| Gap between a 10 mm rod and a 20 mm bore | 100 | 10 | 10.21 | 10.39 | +1.8% | tested, blind |
+| The same gap, 1 m/s | 660 | 10 | 2.121 | 2.185 | +3.0% | tested, blind |
+| Bore that opens from 10 to 20 mm | 200 | 5, then 5 | 2.34 | 2.224 | −5.0% | tested, blind |
+| Round bore 6 mm through a 60 mm block, 1 m/s | 396 | 10 | 2.698 | 2.844 | +5.4% | tested |
+| The same bore through a 100 mm block | 396 | 10 | 2.698 | 2.857 | +5.9% | tested |
+| Square bore 5 mm, off the middle of an 80 mm block, 1 m/s | 330 | 12 | 3.342 | 3.416 | +2.2% | tested, blind |
+| Round bore 10 mm | 2000 | 30 | 1.956 | 2.078 | +6.2% | |
+| Round bore 10 mm | 2000 | 60 | 3.021 | 3.221 | +6.6% | |
+| Round bore 10 mm | 1500 | 100 | 5.428 | 5.740 | +5.8% | |
 | Round bore 10 mm | 50 | 10 | 14.009 | 14.165 | +1.1% | |
 | Round bore 10 mm | 100 | 3 | 3.021 | 3.119 | +3.2% | |
 | Round bore 10 mm | 200 | 10 | 4.344 | 4.489 | +3.3% | |
@@ -838,7 +855,9 @@ Everything here is at the study's defaults: automatic cells, 10,000 steps. The p
 | Square duct 10 mm | 2250 | 5 | 0.664 | 0.675 | +1.6% | |
 | Flat slot 10 × 50 mm | 1500 | 10 | 1.254 | 1.269 | +1.2% | |
 
-Every one of these runs settled, after 300 to 5600 steps, and none carried a warning about its cells.
+Every one of these runs settled, after 300 to 9987 steps, and none carried a warning about its cells. The rows without "tested" were run by hand. Most of them were run before the cells followed the passage (see below). The tested rows are from this version. Of those, the blind ones were blind on their first run, which gave +1.6, +1.9, +3.8 and −3.9% for the four older cases.
+
+**A bore in a bulky part.** The cells used to be sized and limited by the whole part, so the bulkier the part, the fewer cells its bore got. A 6 mm bore 60 mm deep at 1 m/s read 6% high in a 40 mm block, 13% in a 60 mm block and 41% in a 100 mm block. The grid now covers only the passage and the walls right beside it. The three blocks read +3.5, +5.4 and +5.9%. The run needs 0.1 GB, or 0.3 GB with heat, instead of 1 to 2 GB. Heat still spreads through the whole part: away from the passage it is solved on cells that grow wider and wider.
 
 **References.**
 
@@ -846,17 +865,28 @@ Every one of these runs settled, after 300 to 5600 steps, and none carried a war
 - *Gap round a rod:* Poiseuille's exact flow between two tubes, with an entrance loss from the same marching. That gives 1.249 for a round tube (published 1.2 to 1.3) and 0.671 between plates (published 0.674).
 - *Bore that opens:* the balance of momentum of Borda and Carnot, with the marched velocity profile of the narrow part and the friction of the wide one, known to about ±0.1.
 
-**Earlier worker.** Its default run blew up at 1 m/s in both a 10 mm bore and a 20 mm duct, with advice meant for static studies. At Re 1000 it read 31% high, and turbulent ducts 3.5 to 4.7 times too high. The ducts now have their own solver. It puts the walls where the CAD surface is, between cells, has no turbulence model, and draws the air in at an even total pressure. The number of cells across grows with the speed, from 20 to 56.
+**Earlier worker.** Its default run blew up at 1 m/s in both a 10 mm bore and a 20 mm duct, with advice meant for static studies. At Re 1000 it read 31% high, and turbulent ducts 3.5 to 4.7 times too high. The ducts now have their own solver. It puts the walls where the CAD surface is, between cells, has no turbulence model, and draws the air in at an even total pressure. The number of cells across grows with the speed, from 20 to 56. A passage longer than about 40 diameters gets fewer, down to 15 at 100 diameters, so that it still fits.
 
-**Finer cells.** At Re 100 the bore reads +2.5, +1.7 and +1.8% on 18, 20 and 26 cells across, and at Re 2000 +9.9, +6.3 and +1.2% on 16, 22 and 29. A 10 mm square duct with a sharp 90° bend loses 1.923 Pa at 1 m/s on the default 20 cells and 1.903 Pa on 30. No published value was compared for the bend.
+**Finer cells.** These runs were made before the grid followed the passage. At Re 100 the bore reads +2.5, +1.7 and +1.8% on 18, 20 and 26 cells across, and at Re 2000 +9.9, +6.3 and +1.2% on 16, 22 and 29. A 10 mm square duct with a sharp 90° bend loses 1.923 Pa at 1 m/s on the default 20 cells and 1.903 Pa on 30.
 
-**Coarser cells than the automatic ones read high.** At Re 1000 the bore reads +9.4% on 15 cells across, +16.7% on 14 and +51% on 10. From about 8% on a warning gives the size of the error and the cell size to use. It understates the worst of these: for 10 cells it says "20% or more".
+**Coarser cells than the automatic ones read high.** How much too high changes in jumps from one number of cells to the next, because the wall falls differently between them. At Re 1000 and 10 diameters, the round bore read +5% on 20 cells across, +13% on 16, +10% on 14, +34% on 10 and +155% on 6. On 14 and 10 cells placed differently it read +17% and +51%. From about 8% on, a warning says how far off the result can be, "up to about 54%" on these 10 cells, and which cell size to use. If the study can't take cells that small, the warning says that instead of advising them. The estimate comes from about 250 runs with round and square ducts. One run in eleven was worse than its estimate, by up to a fifth of it where the estimate was below 100%. Heated walls also read too warm, by about a third of the drop's error.
+
+**Bends.** Three were compared, all square with 10 mm sides and all blind.
+
+| Bend | Re | Compared with | Reference | This study | Difference | Limit | |
+|---|---:|---|---:|---:|---:|---:|---|
+| Long bend, radius 150 mm: drop per 10 mm, between 45 and 80° | 300 | exact equations | 0.2483 | 0.2572 | +3.6% | 10% | tested |
+| 90°, radius 68.6 mm, straight for 100 mm on both sides: whole drop | 500 | measurements | 5.583 | 5.979 | +7.1% | 10% | met |
+| The same: what the bend itself loses | 500 | measurements | 1.983 | 2.379 | +20% | 15% | **missed** |
+| 90°, radius 17.1 mm, straight for 100 mm on both sides: whole drop | 500 | measurements | 4.204 | 4.999 | +19% | 10% | **missed** |
+
+The exact equations are those of a flow that no longer changes round the bend. They were solved for this test on a flat section and give 1.309 times the drop of a straight duct. The measurements are the friction law that Shiragami and Inoue fitted to their bends ([*J. Chem. Eng. Japan* 14:173, 1981](https://www.jstage.jst.go.jp/article/jcej1968/14/3/14_3_173/_article)), added to Shah's drop for the straight length. Afterwards we looked for the cause of the misses. Finer cells take 3% off the 68.6 mm bend, no more. In the 17.1 mm bend, the energy the air loses is the same within 0.1% on 20 and 25 cells across, and the friction inside the air accounts for it more and more closely as the cells shrink. The exact equations themselves give 10 to 12% more friction than the measured law at the curvature and speed of both bends. So the law is probably low, but no second measurement was found that would settle it. A note with every bent passage calls its loss an estimate, more likely too high than too low.
 
 **Not settled.** The same bend at 2 m/s (Re 1319) sheds eddies and had not settled after 10,000 steps. The study says "Not converged".
 
 **Unequal openings.** Where the inlet and the outlet differ in area, the static pressure drop holds the change of speed too. A note then gives the loss itself.
 
-**Turbulent flow is refused.** Above Re 2300 anywhere in the passage, the study stops before it solves and says so. For a straight, even passage it gives the handbook's drop: Petukhov's friction factor, and up to Re 4000 the laminar 64/Re beside it, since the flow can be either. If the part is heated it adds Gnielinski's film coefficient. The worker's tests hold that friction within 10% of Nikuradse's and Blasius's laws, and the heat within 15% of Dittus and Boelter's. The message ends with the fastest inlet the study can compute.
+**Turbulent flow is refused.** Above Re 2300 anywhere in the passage, the study stops before it solves and says so. For a straight, even passage it gives the handbook's drop: Petukhov's friction factor, and up to Re 4000 the laminar 64/Re beside it, since the flow can be either. If the part is heated it adds Gnielinski's film coefficient, raised for the entrance of a short duct. The worker's tests hold that friction within 10% of Nikuradse's and Blasius's laws, and the heat, without the raise, within 15% of Dittus and Boelter's. All of these are for long ducts. In a duct shorter than 40 diameters the entrance adds to the drop, and the message says so but not how much. The message ends with the fastest inlet the study can compute.
 
 ### Cooling of duct walls
 
@@ -874,18 +904,22 @@ The part is aluminium, so its walls are nearly at one temperature. Nu is taken f
 | L/D 6 | 1500 | 11.53 | 11.07 | 10.87 | −5.7% | −1.8% | blind |
 | L/D 10 | 2000 | 10.51 | 10.08 | 9.88 | −6.0% | −1.9% | |
 
-A lower Nu means that the walls read a little too warm. The table uses the walls' mean temperature. The test uses the hottest point, which gives 7.32 at Re 1000 (−8.6%).
+A lower Nu means that the walls read a little too warm. The table was run by hand, before the cells followed the passage, and uses the walls' mean temperature. The test uses the hottest point, which gives 7.33 at Re 1000 (−8.5%).
 
 Two rectangular bores at Re 100 are tested against Nu far down the duct (Shah and London), with a limit of 10%:
 
 | Bore | Between | Published Nu | This study | Difference |
 |---|---|---:|---:|---:|
-| 10 mm square | 50 and 100 mm | 2.976 | 2.925 | −1.7% |
-| 10 × 20 mm, blind | 70 and 140 mm | 3.391 | 3.334 | −1.7% |
+| 10 mm square | 50 and 100 mm | 2.976 | 2.854 | −4.1% |
+| 10 × 20 mm, blind | 70 and 140 mm | 3.391 | 3.413 | +0.7% |
 
 **A miss, and what it showed.** On its first run the square bore read 3.33, 11.8% too high. Finer cells made it worse. The cause was a real error, also in the earlier worker: the inlet face was held at the inlet temperature, so heat leaked out through it against the stream. It now leaves only with the air. That moved the slow, short passages (the bore at Re 100 went from 5.65 to 5.22) and hardly the others. The 10 × 20 mm bore had never been run before that correction. The bores at Re 300 and 1500 were blind for the version before it, where they read 5.42 and 10.87.
 
-**Not checked:** walls that conduct poorly, so that they are hot in places, and passages with bends.
+**A bulky part.** A 6 mm bore 60 mm deep in a 100 mm aluminium block, heated with 1 W, gives Nu 5.41 at 1 m/s (Re 396), against a published 5.85 (−7.5%, tested; the limit is 15%).
+
+**A wall that conducts poorly.** A plastic pipe (0.2 W/(m·K), 30 mm outside, 10 mm inside, 200 mm long) with 1 W spread evenly through it, at Re 500: its hottest place is 29.5 K above the inlet. Theory gives 29.3 K, from the warming of the air, Shah and London's local Nu for an even heat flux, and exact conduction through the wall (+0.5%, tested, blind; the limit is 15%).
+
+**Not checked:** the cooling of passages with bends, and parts whose walls are hot in places for another reason, such as a heater on one side.
 
 **Not modelled:** radiation and the heat the outside of the part loses, so a real part stands cooler. Neither are warm air rising by itself and air whose properties change as it warms. A note says so when the rising air would matter, and gives how much more pressure the warmed air loses when that is over 10%.
 
@@ -953,7 +987,7 @@ The rule for when to lay the shell comes from the thickness of a laminar boundar
 
 **One case did not settle.** The 20 mm sphere at the default 1 m/s (Re 1319) reached 10,000 steps with its mean drag still changing by 1.4%, where 1% counts as settled. Its drag and its heat loss were both within 1.5% of the published values. The rule was not loosened. The warning now says how far the mean still moved, so that a nearly settled result can be told from an unsettled one. All the other cases settled.
 
-**Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines and exports use, and the grid of duct studies. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. The heat in external flow is solved on those cells. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells (about 4.5 GB), or 2 million with heat (up to about 4.5 GB), a coarser one is used, and a warning gives both sizes.
+**Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines and exports use, and the grid of duct studies, which covers only the passage and the walls beside it. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. The heat in external flow is solved on those cells. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells (about 4.5 GB), or 2 million with heat (up to about 4.5 GB), a coarser one is used, and a warning gives both sizes.
 
 **Several bodies.** Cells are counted across the thinnest section of each body that meets the air, measured on its surface, and bodies that stand apart get their own fine grids. Bodies that touch count as one. A part much smaller than its neighbour no longer takes cells away from it. The larger part keeps its cells, and a warning names the small one and says how many cells it has. A 20 mm sphere at Re 100 with one 30 times smaller beside it reads Cd 1.106, against 1.101 alone and 1.087 published; the small sphere has 12 cells. That run took 940 s on a busy machine, against 120 s for one sphere.
 

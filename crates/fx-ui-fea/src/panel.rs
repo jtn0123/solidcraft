@@ -4308,7 +4308,7 @@ fn show_cfd_settings(
             ui.label(RichText::new("Cell:").size(t.font_small).color(t.text_dim))
                 .backing_on_hover_text("Grid cell size: smaller resolves the flow better and takes longer");
             let mut auto = now.cell_size_m <= 0.0;
-            if ui.checkbox(&mut auto, "Auto").backing_on_hover_text("Pick a cell size from the part's size").changed() {
+            if ui.checkbox(&mut auto, "Auto").backing_on_hover_text("Pick a cell size from the part's or the passage's size").changed() {
                 next.cell_size_m = if auto { 0.0 } else { DEFAULT_PANEL_CFD_CELL_MM * 1e-3 };
             }
             if !auto
