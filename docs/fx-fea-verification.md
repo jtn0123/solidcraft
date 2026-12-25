@@ -802,35 +802,85 @@ Require four elastic modes with four matching surface frames, no rigid modes, ma
 
 ## Airflow
 
-Air is at 20 °C (ρ = 1.204 kg/m³, μ = 1.825 × 10⁻⁵ Pa·s). "Default" means the automatic cell size and the 10,000-step limit. The tests are `analytical_round_bore_airflow_pressure_drop` and `experimental_sphere_drag_curve_default_wind_tunnel`; the other rows were run once with the same worker.
+Air is at 20 °C (ρ = 1.204 kg/m³, μ = 1.825 × 10⁻⁵ Pa·s). "Default" means the automatic cell size and the 10,000-step limit. The tests are `analytical_round_bore_airflow_pressure_drop`, `turbulent_bore_is_refused_with_the_handbook_value` and `experimental_sphere_drag_curve_default_wind_tunnel`. The worker's own tests hold the duct cases marked "tested". The other rows were run once with the same worker.
 
 ### Pressure drop in ducts and bores
 
-The reference for a square duct is Shah and London's developing-flow correlation, as printed in [arXiv:2502.07678](https://arxiv.org/abs/2502.07678), Eq. 20. For a round bore it is Hagen-Poiseuille plus the entrance loss from marching the boundary-layer equations from a uniform inlet. The total is 14.049, 7.648 and 4.424 dynamic pressures at L/(D Re) = 0.2, 0.1 and 0.05. Neither reference includes axial diffusion at the inlet, which raises the true drop slightly at low Reynolds numbers.
+Everything here is at the study's defaults: automatic cells, 10,000 steps. The pressure drop includes the entrance, where air drawn from still surroundings through a rounded mouth settles into its flow. It is given in dynamic pressures of the inlet speed, ½ρU². The limit is 10%, written down before the first run of this solver. "Blind" cases had never been run before; they were run once, on the finished flow solver. "Tested" cases are held to their limit by the worker's tests.
 
-| Passage, default grid | Re | L/D | Earlier worker | Now |
-|---|---:|---:|---:|---:|
-| Round bore in a part | 50 | 10 | +18% | +0.4% |
-| Round bore in a part | 200 | 10 | +15% | +4.0% |
-| Round bore in a part | 400 | 10 | +37% | +5.5% |
-| Round air volume | 50 | 10 | +9% | −0.7% |
-| Round air volume | 400 | 10 | +24% | +3.4% |
-| Square bore in a part | 50 | 10 | −8.4% | +6.4% |
-| Square bore in a part | 100 | 5 | +7.2% | **+8.3%** |
-| Square air volume | 50 | 10 | +1.7% | +1.9% |
-| Square air volume | 100 | 5 | −1.6% | +5.7% |
+| Passage | Re | Length / diameter | Reference | This study | Difference | |
+|---|---:|---:|---:|---:|---:|---|
+| Round bore 10 mm, 1 m/s | 660 | 10 | 1.967 | 2.037 | +3.5% | tested |
+| Round bore 10 mm | 1000 | 10 | 1.542 | 1.598 | +3.6% | tested |
+| Round bore 10 mm | 2000 | 10 | 1.037 | 1.049 | +1.2% | tested |
+| Square duct 20 mm, 1 m/s | 1319 | 5 | 0.885 | 0.893 | +0.9% | tested |
+| Duct 10 × 20 mm, 1 m/s | 880 | 7.5 | 1.408 | 1.430 | +1.6% | tested, blind |
+| Flat slot 10 × 50 mm | 300 | 10 | 3.464 | 3.550 | +2.5% | tested |
+| Gap between a 10 mm rod and a 20 mm bore | 100 | 10 | 10.21 | 10.40 | +1.9% | tested, blind |
+| The same gap, 1 m/s | 660 | 10 | 2.121 | 2.202 | +3.8% | tested, blind |
+| Bore that opens from 10 to 20 mm | 200 | 5, then 5 | 2.34 | 2.248 | −3.9% | tested, blind |
+| Round bore 10 mm | 50 | 10 | 14.009 | 14.165 | +1.1% | |
+| Round bore 10 mm | 100 | 3 | 3.021 | 3.119 | +3.2% | |
+| Round bore 10 mm | 200 | 10 | 4.344 | 4.489 | +3.3% | |
+| Round bore 10 mm | 400 | 10 | 2.680 | 2.785 | +3.9% | |
+| Round bore 10 mm | 1000 | 40 | 3.687 | 3.883 | +5.3% | |
+| Round bore 10 mm | 2250 | 5 | 0.666 | 0.672 | +1.0% | |
+| Square bore 10 mm in a part | 100 | 5 | 4.150 | 4.238 | +2.1% | |
+| Square bore 10 mm in a part | 100 | 10 | 7.043 | 7.154 | +1.6% | |
+| Square duct 10 mm | 50 | 10 | 12.764 | 12.842 | +0.6% | |
+| Square duct 10 mm | 2250 | 5 | 0.664 | 0.675 | +1.6% | |
+| Flat slot 10 × 50 mm | 1500 | 10 | 1.254 | 1.269 | +1.2% | |
 
-The limit is 8%. The square bore at Re 100 misses it and is a point worse than before. The square air volume at Re 100 read closer before because its box was 11.5% too large.
+Every one of these runs settled, after 300 to 5600 steps, and none carried a warning about its cells.
 
-With a named inlet, the cells are sized by the smallest passage its faces open, not by every bore on that side. A slot counts by its width, and openings under a tenth of the largest one's area are left out. This moved the square bore at Re 50 from −0.4 to +6.4%. The matching air volume on 16 cells reads +5.1%, so the earlier figure owed its closeness to chance.
+**References.**
 
-Below about seven cells across, results are not reliable. A round bore at Re 20 and 50 (L/D 5) on 3 cells carried 82 and 83% of the requested flow, and read 29 and 38% low. On 4 to 6 cells, the three runs at Re 50 went unstable, and the three at Re 20 lost 12 to 29% of the flow along the bore. The worker warns about a passage under seven cells across, about a flow more than 3% off the study's, and about an air volume whose walls follow the cells in steps.
+- *Round, square, 10 × 20 mm and flat passages:* the developing laminar flow of R. K. Shah, "A correlation for laminar hydrodynamic entry length solutions for circular and noncircular ducts", *J. Fluids Eng.* 100:177, 1978, with the constants for each shape from Shah and London, *Laminar Flow Forced Convection in Ducts*, 1978. Those of the 10 × 20 mm shape were taken from memory of that book and could not be looked up again; its friction far down the duct (f Re = 62.2) is an exact solution. For the round bore, marching the boundary-layer equations gives values 0.5 to 2% higher, so the study is closer to those.
+- *Gap round a rod:* Poiseuille's exact flow between two tubes, with an entrance loss from the same marching. That gives 1.249 for a round tube (published 1.2 to 1.3) and 0.671 between plates (published 0.674).
+- *Bore that opens:* the balance of momentum of Borda and Carnot, with the marched velocity profile of the narrow part and the friction of the wide one, known to about ±0.1.
 
-With 8, 12 and 16 cells across, the round bore at Re 50 reads −1.3, +3.9 and +3.3%. Allow about 5% for the grid. The flow through the middle of the round passages is within 1.3% of the inlet velocity times the true area. It was 4 to 9% low.
+**Earlier worker.** Its default run blew up at 1 m/s in both a 10 mm bore and a 20 mm duct, with advice meant for static studies. At Re 1000 it read 31% high, and turbulent ducts 3.5 to 4.7 times too high. The ducts now have their own solver. It puts the walls where the CAD surface is, between cells, has no turbulence model, and draws the air in at an even total pressure. The number of cells across grows with the speed, from 20 to 56.
 
-The runs at Re 200 and 400 stop at the step limit and carry the "Not converged" warning. On coarse cells a longer run at Re 400 can diverge. Keep the cell Reynolds number U Δx/ν under about 13; the worker warns above that.
+**Finer cells.** At Re 100 the bore reads +2.5, +1.7 and +1.8% on 18, 20 and 26 cells across, and at Re 2000 +9.9, +6.3 and +1.2% on 16, 22 and 29. A 10 mm square duct with a sharp 90° bend loses 1.923 Pa at 1 m/s on the default 20 cells and 1.903 Pa on 30. No published value was compared for the bend.
 
-**Turbulent ducts are not resolved.** At Re 10,000 the default grid reads 3.5 times (square air volume) and 4.7 times (round bore) the drop of a developed smooth pipe, with f = 1/(1.82 log₁₀ Re − 1.64)² = 0.0314 (Lienhard and Lienhard, *A Heat Transfer Textbook*, Eq. 7.42). The worker warns above Re 2300. Use a published friction factor instead.
+**Coarser cells than the automatic ones read high.** At Re 1000 the bore reads +9.4% on 15 cells across, +16.7% on 14 and +51% on 10. From about 8% on a warning gives the size of the error and the cell size to use. It understates the worst of these: for 10 cells it says "20% or more".
+
+**Not settled.** The same bend at 2 m/s (Re 1319) sheds eddies and had not settled after 10,000 steps. The study says "Not converged".
+
+**Unequal openings.** Where the inlet and the outlet differ in area, the static pressure drop holds the change of speed too. A note then gives the loss itself.
+
+**Turbulent flow is refused.** Above Re 2300 anywhere in the passage, the study stops before it solves and says so. For a straight, even passage it gives the handbook's drop: Petukhov's friction factor, and up to Re 4000 the laminar 64/Re beside it, since the flow can be either. If the part is heated it adds Gnielinski's film coefficient. The worker's tests hold that friction within 10% of Nikuradse's and Blasius's laws, and the heat within 15% of Dittus and Boelter's. The message ends with the fastest inlet the study can compute.
+
+### Cooling of duct walls
+
+The part is aluminium, so its walls are nearly at one temperature. Nu is taken from the power, the wall's rise and the mean logarithmic difference to the air. The limit is 15% against the published correlation of Baehr and Stephan (*Heat and Mass Transfer*) for flow and heat that develop together. The second reference is the boundary-layer equations marched for this work, which are stricter.
+
+| Round bore | Re | Published Nu | Marched | This study | Against published | Against marched | |
+|---|---:|---:|---:|---:|---:|---:|---|
+| L/D 3 | 50 | 4.70 | 4.47 | 4.43 | −5.7% | −0.9% | |
+| L/D 3 | 100 | 5.57 | 5.26 | 5.22 | −6.2% | −0.7% | |
+| L/D 5 | 200 | 5.87 | 5.55 | 5.49 | −6.5% | −1.0% | |
+| L/D 10 | 200 | 4.89 | 4.64 | 4.62 | −5.5% | −0.3% | |
+| L/D 8 | 300 | 5.76 | 5.44 | 5.39 | −6.5% | −1.0% | blind |
+| L/D 10, 1 m/s | 660 | 6.90 | 6.54 | 6.42 | −6.9% | −1.9% | |
+| L/D 10 | 1000 | 8.01 | 7.63 | 7.41 | −7.4% | −2.8% | tested |
+| L/D 6 | 1500 | 11.53 | 11.07 | 10.87 | −5.7% | −1.8% | blind |
+| L/D 10 | 2000 | 10.51 | 10.08 | 9.88 | −6.0% | −1.9% | |
+
+A lower Nu means that the walls read a little too warm. The table uses the walls' mean temperature. The test uses the hottest point, which gives 7.32 at Re 1000 (−8.6%).
+
+Two rectangular bores at Re 100 are tested against Nu far down the duct (Shah and London), with a limit of 10%:
+
+| Bore | Between | Published Nu | This study | Difference |
+|---|---|---:|---:|---:|
+| 10 mm square | 50 and 100 mm | 2.976 | 2.925 | −1.7% |
+| 10 × 20 mm, blind | 70 and 140 mm | 3.391 | 3.334 | −1.7% |
+
+**A miss, and what it showed.** On its first run the square bore read 3.33, 11.8% too high. Finer cells made it worse. The cause was a real error, also in the earlier worker: the inlet face was held at the inlet temperature, so heat leaked out through it against the stream. It now leaves only with the air. That moved the slow, short passages (the bore at Re 100 went from 5.65 to 5.22) and hardly the others. The 10 × 20 mm bore had never been run before that correction. The bores at Re 300 and 1500 were blind for the version before it, where they read 5.42 and 10.87.
+
+**Not checked:** walls that conduct poorly, so that they are hot in places, and passages with bends.
+
+**Not modelled:** radiation and the heat the outside of the part loses, so a real part stands cooler. Neither are warm air rising by itself and air whose properties change as it warms. A note says so when the rising air would matter, and gives how much more pressure the warmed air loses when that is over 10%.
 
 ### Drag in the wind tunnel
 
@@ -912,10 +962,10 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 | 12.7 mm sphere, measured | 7050 | 49.2 | not run | 38.43 | **−21.9%** | 10% |
 | 20 mm cube face-on, simulated | 100 on the equal-volume sphere | 5.98 | not run | 5.99 | +0.1% | 10% |
 | 20 mm cube face-on, simulated | 200 on the equal-volume sphere | 7.58 | not run | 7.68 | +1.3% | 10% |
-| Round bore, L/D 3 | 100 | 5.25 | not run | 5.71 | +8.7% | 10% |
-| Round bore, L/D 5 | 200 | 5.54 | not run | 5.88 | +6.2% | 10% |
-| Round bore, L/D 10 | 200 | 4.62 | not run | 4.77 | +3.1% | none set |
-| Square bore, between L/D 5 and 10 | 100 | 2.976 | not run | 3.20 | +7.5% | 10% |
+| Round bore, L/D 3 | 100 | 5.25 | 5.71 | 5.22 | −0.6% | 10% |
+| Round bore, L/D 5 | 200 | 5.54 | 5.88 | 5.49 | −0.9% | 10% |
+| Round bore, L/D 10 | 200 | 4.62 | 4.77 | 4.62 | 0.0% | none set |
+| Square bore, between L/D 5 and 10 | 100 | 2.976 | 3.20 | 2.92 | −1.7% | 10% |
 
 **Four misses.** All four spheres compared with Short's measurements lose too little heat, from Re 885 up, so the study reads too hot. The limit was not changed. At Re 7050 the rise in temperature is 28% too high. Up to Re 500 every case is within 4%. Against the two correlations the sphere at Re 885 is 5% low, at 1760 8%, at 3540 13% and at 7050 21%, so the shortfall grows with speed whichever reference is taken. On the default grid the turbulence model switches on above about Re 1300 (on finer cells, later). The warning then calls the result a rough estimate that is probably too hot, and does so too above Re 7050 and on finer cells, where nothing was compared.
 
@@ -926,7 +976,7 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 - *Spheres at Re 20 to 500, 1200 and 2500:* the mean of Ranz and Marshall's and Whitaker's correlations, both as given by [Duan, He and Duan (2015)](https://doi.org/10.1038/srep12304). They differ by up to 11%.
 - *Spheres at Re 885, 1760, 3540 and 7050:* measurements by W. W. Short, [*Effect of turbulence on local transport from spheres*](https://thesis.caltech.edu/253/), Ph.D. thesis, Caltech, 1958, part II, tables I and II (pp. 76–77). A heated 12.7 mm silver sphere stood on two thin tubes in air with 1.3% turbulence. At Re 888, for example, Nu was 18.60 with the air's properties in the stream and 15.96 with those at the surface. The solver keeps the properties constant, so both sets were carried in a straight line to no temperature difference, where they meet within 3%. Heat input is within 0.2% (p. 61) and surface temperature within 0.1 °F (p. 62). The extrapolation adds about 2%. The author puts the results about 10% below McAdams' correlation (p. 62). The solver has neither the tubes nor the turbulence.
 - *Cube:* resolved simulations by Richter and Nikrityuk (*Int. J. Heat Mass Transfer* 55, 1343, 2012), read off their figure to about 0.05 as reproduced on slide 3 of a [talk by He and Tafti](https://mfix.netl.doe.gov/workshop-files/2017/mfs/1020-1040%20He%20NETL_2017_workshop_Long_He.pdf). The slide does not state the length in Re and Nu; the diameter of the sphere of equal volume (1.241 edges) is assumed. On the edge, the study's own Re is 80.6 and 161.2 and its Nu 4.83 and 6.19. The paper itself was not read.
-- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. They leave out heat conducted along the air, which raises the true value in short passages at low Re. At Re 50 and L/D 3 the solver reads 16% above them, outside the checked range.
+- *Round bore:* the boundary-layer equations marched from an even inlet, which give 3.657 far down the tube. More cases, and another published reference, are under [Cooling of duct walls](#cooling-of-duct-walls).
 - *Square bore:* 2.976 far down the duct (Shah and London, 1978).
 
 **Finer cells.** The limit on the change of the rise over the inlet is 5%. All four keep to it.
@@ -936,7 +986,7 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 | 20 mm sphere, Re 200, 32 to 43 cells | 10.25 | 10.20 | −0.5% |
 | 12.7 mm sphere, Re 885, 32 to 43 cells | 10.49 | 10.14 | −3.4% |
 | 20 mm cube, 5 W, 2 m/s (Re 2639), 32 to 43 cells | 95.9 | 94.2 | −1.8% |
-| Round bore, Re 100, 16 to 22 cells | 112.4 | 111.3 | −1.0% |
+| Round bore, Re 100, 22 to 30 cells | 118.7 | 118.3 | −0.4% |
 
 That does not make the fast cases right: with the same wall rule, 43 cells at Re 1760 gave Nu 22.80 against 22.53, so finer cells within reach do not close the gap to the measurement. Drag moved as little (Cd 0.481 to 0.477 at Re 885).
 
@@ -956,7 +1006,7 @@ The cube on 43 cells settled at 15,698 steps, and its drag rose from Cd 1.04 to 
 - warm air would climb by itself at more than about half the stream's speed. This was so for the spheres at Re 20 and 100 and for the two slow cubes;
 - a gap is under 3 cells wide, or a part is too thin for the cells or too small beside its neighbour.
 
-**Not modelled:** radiation, warm air rising by itself, and air properties that change with temperature. **Not verified:** several heated bodies, fins (a plate with 1 mm fins 3 mm apart gets 2.0 cells across a fin, rises 37.0 K and carries the "unproven" warning), contact resistance between parts, and turbulent ducts.
+**Not modelled:** radiation, warm air rising by itself, and air properties that change with temperature. **Not verified:** several heated bodies, fins (a plate with 1 mm fins 3 mm apart gets 2.0 cells across a fin, rises 37.0 K and carries the "unproven" warning), and contact resistance between parts. Turbulent ducts are refused.
 
 **Time and memory,** two threads on a shared machine:
 

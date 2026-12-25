@@ -4335,7 +4335,7 @@ fn show_cfd_settings(
             }
         });
         ui.checkbox(&mut next.turbulence, "Turbulence (Smagorinsky)")
-            .backing_on_hover_text("Model the small eddies of fast, turbulent flow (off: laminar flow)");
+            .backing_on_hover_text("Model the small eddies of fast flow around parts (off: laminar flow). Flow through a part is always laminar");
         ui.checkbox(&mut next.thermal_coupling, "Conjugate Heat Transfer")
             .backing_on_hover_text("Also solve the heat carried by the air and conducted through the part");
         if now.thermal_coupling {

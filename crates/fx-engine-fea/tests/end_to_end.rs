@@ -7947,10 +7947,9 @@ fn solve_airflow(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f6
 
 /// The pressure drop along a 10 mm round bore, 100 mm long, drilled through a square bar:
 /// Hagen-Poiseuille's `64 x⁺` plus the entrance loss from a uniform inlet, in dynamic pressures
-/// at `x⁺ = L / (D Re)`. The sums, 14.049 at Re 50 and 4.424 at Re 200, come from marching the
-/// boundary-layer equations for this test (converged to 0.05 %). The automatic grid must read
-/// within 8 % (10 cells' wall error 4 %, the reference's neglect of axial diffusion at the inlet
-/// 2 %, one cell of length 1 to 2 %, the steady rule 0.4 %) and so must 12 cells across.
+/// at `x⁺ = L / (D Re)`. The sums, 14.049 at Re 50, 4.424 at Re 200 and 1.978 at Re 660 (the study's
+/// default speed, 1 m/s), come from marching the boundary-layer equations for this test (converged
+/// to 0.05 %). The automatic grid must read within 8 % and so must 12 cells across at Re 50.
 #[test]
 fn analytical_round_bore_airflow_pressure_drop() {
     let _worker_lane = acquire_worker_test_lane();
@@ -7961,9 +7960,12 @@ fn analytical_round_bore_airflow_pressure_drop() {
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.box", json!({"length": 100, "width": 15, "height": 15, "corner": [0, 0, 0], "body_name": "Pipe"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 7.5, 7.5], "axis": "X", "radius": 5, "height": 100, "operation": "cut", "targets": ["Pipe"]}));
-    for (id, reynolds, cell_size_m, drop_in_dynamic_pressures) in
-        [("bore-50", 50.0, 0.0, 14.049), ("bore-50-fine", 50.0, 0.01 / 12.0, 14.049), ("bore-200", 200.0, 0.0, 4.424)]
-    {
+    for (id, reynolds, cell_size_m, drop_in_dynamic_pressures) in [
+        ("bore-50", 50.0, 0.0, 14.049),
+        ("bore-50-fine", 50.0, 0.01 / 12.0, 14.049),
+        ("bore-200", 200.0, 0.0, 4.424),
+        ("bore-660", 660.0, 0.0, 1.978),
+    ] {
         let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.01;
         let res = solve_airflow(&mut s, id, "Pipe", "internal", velocity, cell_size_m, [&wb, &cd]);
         let cfd = &res["summary"]["cfd"];
@@ -7983,9 +7985,54 @@ fn analytical_round_bore_airflow_pressure_drop() {
         assert!((re / reynolds - 1.0).abs() < 0.05, "{id}: Reynolds number {re}");
         let warnings = res["summary"]["warnings"].as_array().unwrap();
         assert!(
-            !warnings.iter().filter_map(Value::as_str).any(|w| w.contains("is turbulent") || w.contains("cells are coarse for this flow")),
+            !warnings.iter().filter_map(Value::as_str).any(|w| w.contains("Not converged") || w.contains("cells are coarse for this flow")),
             "{warnings:?}"
         );
+        // What the number holds reaches the result.
+        let notes = res["summary"]["notes"].as_array().unwrap();
+        assert!(notes.iter().filter_map(Value::as_str).any(|n| n.contains("includes the entrance")), "{notes:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// The same bore at 5 m/s (Re 3300) would be turbulent or not, which the solver cannot tell: the
+/// command fails with the reason, and names the handbook's pressure drop between 64/Re and
+/// Petukhov's formula and the fastest inlet it can compute.
+#[test]
+fn turbulent_bore_is_refused_with_the_handbook_value() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir("turbulent-bore");
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 100, "width": 15, "height": 15, "corner": [0, 0, 0], "body_name": "Pipe"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 7.5, 7.5], "axis": "X", "radius": 5, "height": 100, "operation": "cut", "targets": ["Pipe"]}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "fast",
+            "name": "fast",
+            "body": "Pipe",
+            "analysis": {
+                "kind": "cfd_flow",
+                "mode": "internal",
+                "flow_axis": "plus_x",
+                "inlet_velocity_m_s": 5.0,
+                "outlet_pressure_pa": 0.0,
+                "fluid_density_kg_m3": AIRFLOW_DENSITY,
+                "fluid_viscosity_pa_s": AIRFLOW_VISCOSITY,
+                "thermal_coupling": false
+            },
+            "material": {"name": "Aluminium", "young_pa": 70e9, "poisson": 0.33, "density_kg_m3": 2700.0},
+            "constraints": [],
+            "loads": []
+        }),
+    );
+    let refused = s.execute("sim.solve", &json!({"study_id": "fast", "worker_bin": wb, "cache_dir": cd})).unwrap_err().to_string();
+    for part in ["would be turbulent", "Petukhov", "64/Re", "The study itself runs up to an inlet velocity of"] {
+        assert!(refused.contains(part), "{part}: {refused}");
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
