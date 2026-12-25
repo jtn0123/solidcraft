@@ -1848,7 +1848,7 @@ fn psd_setup(out: &mut String, input: &HtmlReportInput<'_>) {
         out.push_str("<h2>Random vibration settings</h2>\n<table id=\"psd-settings\">\n");
         row(out, "Base direction", &vec3(*direction, ""));
         row(out, "Damping ratio ζ", &pct(*damping_ratio));
-        row(out, "Most modes", &max_modes.to_string());
+        row(out, "Modes asked for", &max_modes.to_string());
         row(out, "Interpolation", if *log_log { "Log–log" } else { "Linear" });
         out.push_str("</table>\n");
         out.push_str("<table class=\"grid num\" id=\"psd-table\"><tr><th>Frequency</th><th>PSD</th></tr>\n");
@@ -3250,7 +3250,7 @@ fn buckling_results(out: &mut String, study: &FeaStudy, sum: &fx_fea_types::Wire
         None => {
             out.push_str(
                 "<div class=\"banner ok\" id=\"blf-headline\"><strong>No positive buckling load factor was found</strong> The applied \
-                 loads do not buckle the part in the requested range (for example a part in pure tension).</div>\n",
+                 loads do not buckle the part in the requested range (for example a part in tension, or one with pressure inside).</div>\n",
             );
         }
     }
@@ -3901,7 +3901,7 @@ mod tests {
 
         // Pure tension: no positive mode, reversed-load factors noted, warning still shown.
         let tension = render_html_report(&input(&st, &buckling_completed(&[], vec![-7.5, -20.0]), None, &info));
-        assert!(tension.contains("No positive buckling load factor was found"));
+        assert!(tension.contains("No positive buckling load factor was found") && tension.contains("one with pressure inside"));
         assert!(tension.contains("Negative load factors (-7.5, -20)"));
         assert!(tension.contains("id=\"buckling-conservative-warning\""));
         assert!(!tension.contains("id=\"buckling-mode-table\""));

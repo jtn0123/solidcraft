@@ -4501,7 +4501,7 @@ fn show_psd_settings(drafts: &mut DragDrafts, session: &Session, study: &FeaStud
                 next.1 = v;
             }
             ui.label(RichText::new("Max Modes:").size(t.font_small).color(t.text_dim))
-                .backing_on_hover_text("Most modes combined (enough to cover the PSD's frequency range)");
+                .backing_on_hover_text("Modes combined at least. More are added, up to 60, where the shaking reaches higher");
             if let Some(n) = deferred_u32_edit(drafts, &study.id, "psd:max_modes", max_modes, 1..=fx_engine_fea::MAX_PSD_MODES, 0.2, ui) {
                 next.4 = n;
             }
@@ -5983,7 +5983,7 @@ fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBuckl
         None => {
             ui.add(
                 egui::Label::new(
-                    RichText::new("No positive buckling load factor: the loads do not buckle the part (for example pure tension).")
+                    RichText::new("No positive buckling load factor: the loads do not buckle the part (for example tension or pressure inside).")
                         .size(t.font_small)
                         .color(value_color),
                 )

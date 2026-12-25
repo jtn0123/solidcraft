@@ -62,3 +62,27 @@ buckling shape. The estimate is also held to the load at which 1 % of the volume
 - Linear elements: +158 % for column 1 and +310 % for plate 3. The study now warns about them.
 - Plates as case 3, thinner: 2 mm −1.2 %, 1 mm −0.6 %. With one layer through the 4 mm: −2.5 %.
 - Blocks of 20 × 20 × 20 mm and 10 × 100 × 60 mm have load factors far beyond yield (24 and 46 GPa). The warning says that they yield first.
+
+## E. Loads that stiffen the part, edges that cannot turn, and the steel tube
+
+Limits written on 2026-12-25, before any run of the changed solver. No limit was changed after a run.
+
+| # | Case | Reference | Limit | Result | Difference | |
+|---|---|---|---|---|---|---|
+| 17 | Tube of case 8 with ν = 0.3 | Et/(R√(3(1 − ν²))) = 4842 MPa | 10 % | 4457 | −7.95 % | seen |
+| 18 | Ring of case 5 with 1 MPa inside instead | no factor; turned round 3EI/R³ on the inner face = −3.265 | none; 10 % | none; −3.218 | −1.46 % | seen |
+| | the load at which it yields (250 MPa) | Lamé and von Mises, plane stress: 9.794 | 5 % | 9.83 | +0.36 % | not run before |
+| 19 | Tube of case 6 with 1 MPa inside instead | no factor | none | none | | seen |
+| | the load at which it yields | Lamé and von Mises, plane strain: 10.855 | 5 % | 10.9 | +0.42 % | blind |
+| 20 | Plate of case 11, its loaded edges pushed and held by rollers on the whole edge faces | a warning; hinged edges: 289.22 | 10 % for the value it gives | 408 shown, 284 in the warning | −1.80 % | value blind |
+| 21 | Plate of case 3, the same with frictionless supports | a warning; hinged edges: 289.22 | 10 % for the value it gives | 444 shown, 289 in the warning | −0.08 % | blind |
+
+Cases 18 and 19 took 26.2 and 123.6 s before, most of it in a search for factors that do not exist, and take 1.7 and 17 s
+now. The search ends where 1 % of the volume would carry a stress above a quarter of Young's modulus. No metal reaches
+that, so a factor above it has no use.
+
+The tube of case 17 is the common case furthest from theory. Its lowest shapes lie close together, and theory's formula
+leaves out how the ends are held, which can lower or raise it by some percent. A finer mesh was not tried.
+
+Cases 20 and 21 warn if an edge that can turn lowers the first factor by more than a tenth. Only flat edge faces along x,
+y or z are looked at, thinner than a fifth of the part's length square to them.

@@ -90,3 +90,24 @@ After the miss in W2 that warning became a plain note, since inertia holds a fre
 The plate's stress is the furthest off, 8.5 % low. The mesh is the cause: a run afterwards with 3 mm elements gave 2.303 MPa (+0.2 %) and one with 2 mm elements 2.296 MPa (−0.1 %).
 
 The two sizes in W3 and C1's few-mode runs are upper estimates. With 2 modes the cantilever's displacement and stress were within 0.1 % of those with 30. The board with 5 modes, warned of as up to 31 % low, was within 2 %.
+
+## Small peaks, many modes and next to no damping
+
+Limits written on 2026-12-25, before any run of the changed solver. All but the fourth compare the solver with itself. The board is 160 × 100 × 1.6 mm (22 GPa, Poisson's ratio 0.15, 1900 kg/m³), held on one short edge.
+
+| # | Check | Limit | Result | |
+|---|---|---|---|---|
+| N1 | board, 100 Pa, 10 to 2000 Hz in 25 points: its small peaks near 603 and 1218 Hz against a narrow sweep of each | 3 % | 0.0 %, −0.3 % | pass, blind |
+| N2 | the same to 12 kHz, which is more than 60 natural frequencies | no warning, a note, the largest amplitude within 0.1 % of N1's | as asked | pass, blind |
+| N3 | board shaken with 0.01 g²/Hz, 20 to 2000 Hz: the default 15 modes against 60 | 0.1 %, no warning | 0.0002 %, none | pass, seen |
+| N4 | quarter of a ring, 10 to 30 mm radius, free to turn about its axis: share of its mass that swings | 38.1 % (its centre of mass and moment of inertia) | "38% of its mass" | pass |
+| N5 | cantilever asked for 1, 2 and 4 modes, shaken to 2000, 1000 and 3000 Hz, against 40 modes | 1 %, no warning | below 0.01 % | pass, blind |
+| N6 | board with only its first 1, 4 and 8 modes: the size in the warning against what is missing | never less | "42%" for 0.0 %; no warning for 0.0 % twice | pass, blind |
+| N7 | damping ratio of 1e-9 | one warning, no points added | as asked | pass |
+| N8 | one mode, two sweep points at 600 positions around it: the size of the resonance named in the warning | 25 % | 26 % off at the first position beyond the limit; after a fix 4 % at worst | **miss**, then pass |
+
+N8's formula took the response for a straight flank on both sides, which it is not in very wide steps. It now uses the mode that passes through both points. The limit stayed.
+
+In W3 the study was asked for 2 modes and warned of up to 32 % on values that were right to 0.1 %. Such a study now adds the modes that the shaking reaches, up to 60, and carries a note instead. The test that asked for the warning became N5, which asks for the right values and no warning. The warning remains for shaking above the 60th mode, and N6 tests it there on the check itself.
+
+N1's second narrow sweep was first run from 1120 to 1220 Hz in 21 points, which gave −1.0 %, and is now from 1180 to 1240 Hz in 9 points, with the peak at 1218 Hz inside.

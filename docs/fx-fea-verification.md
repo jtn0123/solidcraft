@@ -185,15 +185,17 @@ The first case read 62% low before the sweep solved the natural frequencies, and
 | Steel plate held on four edges, blind | 0.01 g²/Hz, 20 to 3000 Hz | 3.403 µm | −1.0% (5%) | 2.103 MPa | −8.5% (10%) |
 | Steel cantilever 200 × 20 × 10 mm along (1, 1, 1), blind | 0.01 g²/Hz, 20 to 2000 Hz | 50.96 µm | −0.6% (5%) | 5.304 MPa | +0.3% (10%) |
 
-The third case read 18% low in stress without a warning before the modes left out were counted by their static part. A 160 × 100 × 1.6 mm board gave the same displacement and stress with 15 modes as with 60. The plate's stress is low because of the automatic mesh: 3 mm and 2 mm elements gave +0.2% and −0.1%.
+The third case read 18% low in stress without a warning before the modes left out were counted by their static part. A 160 × 100 × 1.6 mm board (22 GPa) on one short edge must give the same displacement and stress at the default 15 modes as at 60 within 0.1%, without a warning. It does within 0.0002%, since the study adds the 16th mode that the shaking reaches. A cantilever asked for 1, 2 or 4 modes must come within 1% of a run with 40, and comes within 0.01%. The plate's stress is low because of the automatic mesh: 3 mm and 2 mm elements gave +0.2% and −0.1%.
 
 **One miss.** Good results must carry no warning. The bar without supports did on its blind run, about being free to move. That is a note now, in plain words, and the case passes on a second run that is no longer blind.
 
 **References.** Beam and rod theory with every mode (Chopra, *Dynamics of Structures*, section 16.3; Graff, *Wave Motion in Elastic Solids*, chapter 2) and a Ritz solution of Kirchhoff's plate, whose first frequency parameter, 35.99, is the published one. The harmonic solver takes a loss factor of 2ζ, so one mode peaks at 1/(2ζ) times its static deflection. The random response is the modal sum with all cross terms integrated over the table; for one mode in even noise it is Miles' equation. All of this is theory; no measurement was compared.
 
-**What is said when a result is not good.** Shaking above the highest mode, a natural frequency that could not be found, a sweep ending beside a resonance, no damping, and a part that can move freely each have a test of their own. The sizes in these messages are upper estimates: with 2 modes instead of 30 the cantilever's warning says up to 32%, and the values differed by under 0.1%.
+**Small peaks and many natural frequencies.** The same board under 100 Pa, swept from 10 to 2000 Hz in 25 points, must read its small peaks at 603 and 1218 Hz within 3% of a narrow sweep of each. It read them within 0.01% and 0.3%. They are 0.1% and 0.02% of the largest. Swept to 12 kHz, past its 60th natural frequency at 11 kHz, it must give the same largest amplitude within 0.1%, no warning, and the note about more than 60. It does. This compares the solver with itself, not with theory.
 
-**Not verified:** parts with more than 60 natural frequencies in the sweep, damping that differs between parts, and the peak stress at a sharp clamped edge beyond theory's value there, which rises as the mesh gets finer. A harmonic study gives no stress.
+**What is said when a result is not good.** Shaking above the highest mode, a natural frequency that could not be found, a sweep ending beside a resonance, damping of zero or one in a billion, and a part that can slide or turn freely each have a test of their own. The first two are tested on the check itself, since a whole study now finds those modes. The sizes for shaking above the highest mode are upper estimates: with only its first mode the board's warning says up to 42%, and nothing was missing to 0.1%. With 4 and 8 modes nothing is said and nothing was missing. The size of a resonance between two sweep points was within 4% in 502 positions of the points.
+
+**Not verified:** peaks above the 60th natural frequency, where a note asks for finer steps, damping that differs between parts, and the peak stress at a sharp clamped edge beyond theory's value there, which rises as the mesh gets finer. A harmonic study gives no stress.
 
 ### Slab time refinement
 
@@ -449,16 +451,21 @@ The worker’s own tests solve these cases with the automatic mesh and compare t
 | Tube 100 mm long, ends held round (4 waves) | von Mises | 33.14 | 31.29 | +5.9% | 10% | blind |
 | Tube 300 mm long, ends held round (3 waves) | von Mises | 10.89 | 10.62 | +2.5% | 10% | blind |
 | Tube 100 mm long squeezed along its axis, ν = 0 | Et/(R√3) | 4367 | 4619 | −5.4% | 10% | blind |
+| The same tube in steel, ν = 0.3 | Et/(R√(3(1 − ν²))) | 4457 | 4842 | −7.9% | 10% | |
 
 The formulas are in S. P. Timoshenko and J. M. Gere, *Theory of Elastic Stability*, 2nd ed., 1961.
 
 **Pressure follows the surface.** Pressures turn with the surface as the part buckles, and this load stiffness is part of the eigenvalue problem. Before, they kept their direction and the ring read 30% too high. A bar with the same pressure on every face but its clamp must not buckle like a column, since a fluid does not push it sideways: its first factor is above 700 times that of the column. Where a free edge makes the direction matter, both directions are solved and the lower factor is shown. The pressed column end is such a case: 10.3 with a fixed direction and 40.5 with a following one. The second would be wrong for a following load in any case, since such a column flutters before it buckles, which this study cannot find.
 
+**Pressure from inside.** The ring and the long tube with 1 MPa inside must give no load factor and a load at which they yield within 5% of Lamé's thick-walled formula with von Mises' condition. The ring yields at 9.83 times its load (theory 9.79) and the tube at 10.9 (10.86, blind). Turned round, the ring's pressure must buckle it within 10% of 3EI/R³ on the inner face: 3.218 against 3.265. These two took 26 and 124 s before and take about 2 and 17 s now.
+
+**Edges that cannot turn.** Two plates squeezed by supports that hold their whole edge faces read 408 and 444, which is right for clamped edges and 41% and 54% above theory for hinged ones (289.2). Both must carry a warning whose value for hinged edges is within 10% of that. It says 284 for the 400 mm plate held by rollers and 289 for the 200 mm plate held by frictionless supports (blind). The plates in the table above are held only across the plate at their edges and must not carry it.
+
 **Mirror planes.** The 400 mm plate and the 300 mm tube are quarter models whose lowest shape is not a mirror image. Looking only for mirror images would read 17% and 38% too high in theory.
 
 **Yielding.** Columns 50 and 120 mm long (10 × 10 mm, 250 MPa yield strength) buckle elastically at 1645 and 286 MPa. The estimate with yielding is 24.03 and 19.53 kN, against 24.05 and 19.53 kN from Johnson’s formula (limit 5%). This checks that the formula is applied as intended. It does not check the formula against measured columns.
 
-**Not verified:** comparison with measured buckling loads, welded or bonded assemblies beyond a bonded column that must match the same column in one piece, slanted symmetry planes, the estimate with yielding for shapes other than bars, stiffened panels, and spheres or domes under pressure. Shell models are refused.
+**Not verified:** comparison with measured buckling loads, welded or bonded assemblies beyond a bonded column that must match the same column in one piece, slanted symmetry planes, slanted or curved edges held flat, the estimate with yielding for shapes other than bars, stiffened panels, and spheres or domes under pressure. Shell models are refused.
 
 The limits as written, with the settings of each run, are in [fx-fea-limits/buckling.md](fx-fea-limits/buckling.md).
 
