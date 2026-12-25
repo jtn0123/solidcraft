@@ -18,3 +18,4 @@ describes the current version.
 | [joints.md](joints.md) | Bonded joints |
 | [nonlinear.md](nonlinear.md), [yield.md](yield.md) | Large deformation; yielding |
 | [vibration.md](vibration.md) | Harmonic response and random vibration |
+| [shells.md](shells.md) | Thin-shell studies |

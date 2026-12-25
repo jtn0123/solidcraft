@@ -6481,6 +6481,57 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// Peak stress of shell studies on the triangles the application really makes, at the automatic
+/// element size: a tube with one end clamped and pressure inside (Timoshenko and
+/// Woinowsky-Krieger, §115: 1.8157 p R / t across the edge) and a pulled plate whose small hole has
+/// only a few sides in the CAD mesh (Heywood). Each to 10 %, without a warning. The worker's own
+/// tests build regular facets, on which the tube was right when it was 11 % off here. A shell
+/// thicker than the wall is reported. See "Thin shells" in docs/fx-fea-verification.md.
+#[test]
+fn shell_peaks_on_the_applications_own_mesh() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("shell-peaks");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 100, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 49, "height": 100, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 200, "height": 3, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [200, 100, -1], "operation": "cut", "targets": ["Plate"]}));
+    let mut solve = |id: &str, body: &str, thickness_m: f64, skin: &str, held: &str, load: Value| -> (f64, Vec<String>) {
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": body,
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "shell": {"face_names": [skin], "thickness_m": thickness_m, "offset": 0.0},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": [held]}],
+                "loads": [load]
+            }),
+        );
+        let summary = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))["summary"].clone();
+        let warnings = summary["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        (summary["max_von_mises_pa"].as_f64().expect("a peak stress"), warnings)
+    };
+    let pressure = json!({"kind": "pressure", "name": "Inside", "face_names": ["F1:side"], "pressure_pa": -1e5});
+    let pull = json!({"kind": "force_on_faces", "name": "Pull", "face_names": ["F3:+x"], "force_n": [1000.0, 0.0, 0.0]});
+    let tube_peak = 1.8157 * 1e5 * 0.05 / 0.001 * 0.79f64.sqrt();
+    let hole_peak = (2.0 + 0.98f64.powi(3)) * 1000.0 / (0.196 * 0.003);
+    for (id, body, t, skin, held, load, expected) in [
+        ("shell-tube", "Tube", 0.001, "F1:side", "F1:bottom", pressure.clone(), tube_peak),
+        ("shell-hole", "Plate", 0.003, "F3:+z", "F3:-x", pull, hole_peak),
+    ] {
+        let (peak, warnings) = solve(id, body, t, skin, held, load);
+        eprintln!("{id}: peak {peak:.4e} Pa against {expected:.4e} Pa, {:+.2} %", 100.0 * (peak / expected - 1.0));
+        assert!((peak / expected - 1.0).abs() <= 0.10, "{id}: peak {peak} Pa against {expected} Pa");
+        assert!(warnings.is_empty(), "{id}: {warnings:?}");
+    }
+    let (_, warnings) = solve("shell-thick", "Tube", 0.002, "F1:side", "F1:bottom", pressure);
+    assert!(warnings.iter().any(|w| w.contains("is 2 mm thick") && w.contains("measures about 1 mm")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn phase5d_solidcraft_design_optimizer_gate() {
     let _worker_lane = acquire_worker_test_lane();

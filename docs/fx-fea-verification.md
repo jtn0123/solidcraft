@@ -413,6 +413,29 @@ The formulas are in S. P. Timoshenko and J. M. Gere, *Theory of Elastic Stabilit
 
 The limits as written, with the settings of each run, are in [fx-fea-limits/buckling.md](fx-fea-limits/buckling.md).
 
+## Thin shells
+
+Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 19 cases:
+
+| Case | Peak stress against theory | Deflection |
+|---|---:|---:|
+| Square, round and long clamped plates under pressure | +0.2, +4.6, +1.2% | −0.1, −0.8, +0.6% |
+| Square and oblong plates on simple supports (centre) | +0.1, −0.1% | −0.1, −0.3% |
+| Tube with one end clamped, pressure inside (also without exact CAD surfaces) | −0.6% | −0.4% |
+| Can with a flat lid, hemisphere with a clamped rim, both under pressure | −1.0, −1.0% | |
+| Pipe, cantilever strip, quarter ring and folded bracket under a tip force | +5.1, +0.2, +6.9, +6.3% | +0.6, −0.0, −1.5, −2.8% |
+| Pulled plates with holes of 20, 5, 4 and 3 mm | −1.9, −0.3, +2.9, +1.9% | |
+| Bent plate with a hole of 40 mm | +2.5% | |
+| Scordelis-Lo roof | | −2.1% |
+
+The ring, the pipe and the bracket read high partly because beam theory leaves out what a clamp does to a wall with ν = 0.3.
+
+The application meshes curved faces differently from those tests, so fourteen cases were also run from CAD commands to the result. All were within 6.2%. `shell_peaks_on_the_applications_own_mesh` in the end-to-end tests keeps two of them, the clamped tube (+2.9%) and a plate whose small hole is only a square in the CAD mesh (−1.4%), with the warning for a wrong shell thickness.
+
+With elements set too large by hand, the tube read up to 16% high; a warning appears from about 12%. The plates and the bracket stayed within 10% at every size tried, because elements at holes, folds and supports stay small. When the element limit prevents that, the peak at a hole can be less than half of the true value, and the warning says so.
+
+Not checked: walls thicker than a fifth of their radius (a warning refuses to vouch for them), sharp inside corners in a sheet, free-form surfaces, several shells joined in a T, and measurements.
+
 ## Nonlinear analytical benchmarks
 
 The `analytical_` tests below run the worker's nonlinear static solver. Their limits are fixed in the test code.
