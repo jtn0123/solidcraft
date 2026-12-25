@@ -7923,9 +7923,9 @@ fn phase5a_solidcraft_cfd_airflow_and_cht_gates() {
         assert!(t_min >= 19.5, "CHT fluid temp undershot inlet: {t_min} C");
         // Real coupled solid–fluid heat transfer: the air keeps its real conductivity (0.0257 W/(m·K)),
         // so the solid's rise above the 20 °C inlet is a physical estimate, not an indicative one.
-        // Band: at least 25 K (real-air forced convection, ~83 K in the worker's self-test gate) and
+        // Band: at least 25 K (real-air forced convection, ~88 K in the worker's self-test gate) and
         // at most 120 K (the worker's cap, well below the ~1.5 kK still-air conduction ceiling for
-        // this cube). This shorter run lands near 80 K (100 °C).
+        // this cube). This shorter run lands near 88 K (108 °C).
         assert!(
             (20.0 + 25.0..=20.0 + 120.0).contains(&t_solid),
             "heated solid rise out of the real-air band (25–120 K above the 20 °C inlet): {t_solid} C"
@@ -8121,6 +8121,49 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// The drag of body `body` of `s` in air at a Reynolds number of `reynolds` on 20 mm, on the
+/// automatic grid, whose cells at the walls are finer in air this fast: settled, and within 10 % of
+/// `published` on the frontal area `front` (m²).
+fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, front: f64, published: f64) {
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache_dir = temp_cache_dir(name);
+    let cd = cache_dir.to_string_lossy().into_owned();
+    let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.02;
+    let res = solve_airflow(s, name, body, "external", velocity, 0.0, [&wb, &cd]);
+    let cfd = &res["summary"]["cfd"];
+    let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * front);
+    eprintln!("{name} Re {reynolds}: Cd {drag:.4}, {:+.1} % of {published}, steps {}", 100.0 * (drag / published - 1.0), cfd["steps_run"]);
+    assert!((drag / published - 1.0).abs() <= 0.10, "{name}: drag coefficient {drag} against {published}");
+    assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
+    let warnings = res["summary"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: ") && w.contains("spheres read within 5 %")),
+        "{warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// A 20 mm cube face-on in fast air: 1.05 (Hoerner, *Fluid-Dynamic Drag*).
+#[test]
+fn published_cube_drag_re_5000_default_wind_tunnel() {
+    let _worker_lane = acquire_worker_test_lane();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    assert_fast_drag(&mut s, "fast-cube", "Cube", 5000.0, 4e-4, 1.05);
+}
+
+/// A disc 20 mm across and 2 mm thick, across the stream: 1.17 at any Reynolds number above about
+/// 1000 (Hoerner; Clift, Grace and Weber, *Bubbles, Drops, and Particles*).
+#[test]
+fn published_disc_drag_re_2000_default_wind_tunnel() {
+    let _worker_lane = acquire_worker_test_lane();
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 2, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": "Disc"}));
+    assert_fast_drag(&mut s, "fast-disc", "Disc", 2000.0, std::f64::consts::PI * 1e-4, 1.17);
+}
+
 /// Air at 20 °C, as the cooling tests use it: conductivity (W/(m·K)) and specific heat (J/(kg·K)).
 const AIRFLOW_CONDUCTIVITY: f64 = 0.0257;
 const AIRFLOW_SPECIFIC_HEAT: f64 = 1007.0;
@@ -8249,7 +8292,7 @@ fn published_sphere_cooling_re_200_default_wind_tunnel() {
 /// A 12.7 mm sphere at Re 1200, whose wake sheds, so the heat is stepped along with the flow, and
 /// whose boundary layer needs the finer cells at the walls: 20.3 by the same two correlations, and
 /// a drag coefficient of 0.456 on the standard curve. With the app's own triangles this flow used
-/// to blow up. The longest of the cooling tests (some 12 minutes on two threads).
+/// to blow up. The longest of the cooling tests (some 6 minutes on two threads).
 /// The document gives the faster spheres, to Re 7050, which take as long each.
 #[test]
 fn published_sphere_cooling_re_1200_default_wind_tunnel() {

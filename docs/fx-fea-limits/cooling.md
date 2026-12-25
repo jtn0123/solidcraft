@@ -172,3 +172,82 @@ A sphere at Re 20,000, run for the direction only, lost 7 % more than the mean o
 Run last, on the final build, for the automated tests and against their limit of 10 %: 12.7 mm sphere at Re 1200, Nu 20.22 against 20.3 (−0.4 %) and Cd 0.460 against 0.456; 20 mm cube at Re 200 on the equal-volume sphere, Nu 7.68 against 7.58 (+1.3 %). Neither was blind.
 
 The first run of C9 on the frozen build was cut off by a time limit of the test script at step 6112, unsettled. It was run again on the same build, and settled; the table gives that run.
+
+# Round 4: measured bodies with edges
+
+Limits written on 2026-12-25 at 03:42, before the runs, on a frozen build of the solver; default grid and 10,000 steps. The limit is 15 % throughout, as in round 3.
+
+**The formula C8 to C10 were judged by is not a measurement.** Culham et al. assume that a cube loses the same heat as a sphere of its area, and compared that with simulations of their own, made with a commercial program. A search found no measurement of a cube standing free in smooth air at Re 1000 to 10,000. Two sources with measurements of bodies with edges were found and read:
+
+- Refai Ahmed and Yovanovich, *J. Heat Transfer* 119, 70–79, 1997. Aluminium bodies at an even temperature in a 0.3 × 0.3 m wind tunnel. Losses by radiation, through the wires and by free convection are taken off, and the blockage is corrected for. The air had 1 to 5 % turbulence. They give the uncertainty as 5.4 % in Nu and 7.2 % in Re.
+- Pasternak and Gauvin (1960), as given in *Perry's Chemical Engineers' Handbook*, 7th ed., Table 5-24. Cubes, prisms and other shapes in strongly turbulent air (9 to 10 %): j = 0.692 Re^−0.486 within 15 %, on the surface divided by the perimeter across the stream. For a cube face-on at Re 1319 on its edge this gives Nu 20.
+
+| # | Case | Reference Nu | Status when written |
+|---|---|---|---|
+| E1 | square ring, 68 mm outside, 34 mm inside, 17 mm thick, axis along the stream, 3.34 m/s | 165.2 on the root of its area, their fit at Re 23,000 on that length | **blind** |
+| E2 | square bar 17 × 17 × 155 mm across the stream, face-on, 3.45 m/s (Re 3869 on 17 mm) | 24.2, the three nearest points of their Fig. 7, moved to this Re | **blind** |
+| E3 | the same bar at 2.363 m/s (Re 2650) | 19.4, two points (18.5 and 20.3) | seen: about 16.5 |
+| E4 | 12.7 mm spheres, Re 885, 1760, 3540, 7050 | 18.7, 26.6, 33.6, 49.2 (Short) | run before, on more cells |
+| E5 | 20 mm cube, Re 1000, 1319, 2639, 5000 | none in smooth air; the formula beside it | run before, on more cells |
+
+The changes to the solver before these runs, none set to match a heat loss:
+
+- **The bar and the ring get the finer cells at their walls.** The work allowed for them went from 6 to 7 × 10⁸ cell updates per frontal size of flow. The bar missed the old limit by a sixth. Without them its rise was still about 25.6 K after 28 sizes of flow; with them it came to 21.6 K.
+- **Fewer cells in all where the air is slower.** With the finer cells at the walls, a body has 24 cells across and 48 at the walls up to Re 4000, and more above that, up to 32 and 64 from Re 7100. It was 32 and 64 for all. A cube at Re 1319 gave Nu 12.57 on the old cells and 12.65 on the new ones.
+
+**Amended at 04:35, before E2 was run and after E1 (a miss) and most of E3 were seen.** On the default grid the bar has 28 cells across its 17 mm at the walls, where a sphere at its speed gets the 39 its Re asks for. So the bar is run on a cell size of 2.2 mm (41 cells at the walls) as well, to tell too few cells from a fault of the solver:
+
+| # | Case | Reference Nu | Status when written |
+|---|---|---|---|
+| E2 | as above, on a cell size of 2.2 mm, stopped after 1900 steps (about 68 sizes of flow), in place of the default grid | 24.2 | **blind** |
+| E6 | the bar of E3 on a cell size of 2.2 mm | 19.4 | seen as far as 45 sizes of flow |
+
+## Results, round 4 (no limit was changed)
+
+| # | Case | Result | Reference | Difference | 15 % |
+|---|---|---:|---:|---:|---|
+| E1 | square ring, blind | 114.9 | 165.2 | **−30 %** | **miss** |
+| E2 | square bar, Re 3869, cell size 2.2 mm, blind | 21.30, not settled | 24.2 | −12.0 % | pass |
+| E3 | square bar, Re 2650, default grid | 16.80 | 19.4 | −13.4 % | pass |
+| E4 | sphere, Re 885 | 17.50 | 18.7 | −6.4 % | pass |
+| E4 | sphere, Re 1760 | 25.16 | 26.6 | −5.4 % | pass |
+| E4 | sphere, Re 3540 | 32.31 | 33.6 | −3.8 % | pass |
+| E4 | sphere, Re 7050 | 49.66 | 49.2 | +0.9 % | pass |
+| E5 | cube, Re 1000 | 11.36 | none (formula 14.8) | (−23 %) | not judged |
+| E5 | cube, Re 1319 | 12.96 | none (formula 17.0) | (−24 %) | not judged |
+| E5 | cube, Re 2639 | 18.61 | none (formula 23.7) | (−21 %) | not judged |
+| E5 | cube, Re 5000 | 26.45 | none (formula 32.3) | (−18 %) | not judged |
+| E6 | square bar, Re 2650, cell size 2.2 mm | 17.11 | 19.4 | −11.8 % | pass |
+
+Not in the list, for the app's automated test: 12.7 mm sphere at Re 1200, 20.15 against 20.3 (−0.7 %).
+
+**Run again on the final code.** Two faults were found after these runs. The cooling took a flat face's plane to go on past its edges, so a cube given with its planes, as the app gives it, lost 4 % more heat (Nu 19.32 at Re 2639) than the same cube without them, as in the runs above. A face now ends at its edges, and both read the same. The other ended long runs; it is described in the limits for the drag. The cases were run again, the spheres with their exact surface, so none is blind any more:
+
+| Case | Result | Reference | Difference | 15 % |
+|---|---:|---:|---:|---|
+| sphere, Re 885 | 17.50 | 18.7 | −6.4 % | pass |
+| sphere, Re 1200 | 20.28 | 20.3 | −0.1 % | pass |
+| sphere, Re 1760 | 25.26 | 26.6 | −5.0 % | pass |
+| sphere, Re 3540 | 32.46 | 33.6 | −3.4 % | pass |
+| sphere, Re 7050 | 49.04 | 49.2 | −0.3 % | pass |
+| square bar, Re 2650, default grid | 16.43 | 19.4 | **−15.3 %** | **miss** |
+| square bar, Re 2650, cell size 2.2 mm | 17.42 | 19.4 | −10.2 % | pass |
+| square ring | 114.5 | 165.2 | **−31 %** | **miss** |
+| cube, Re 1000 | 11.60 | none (formula 14.8) | (−22 %) | not judged |
+| cube, Re 1319 | 13.14 | none (formula 17.0) | (−23 %) | not judged |
+| cube, Re 2639 | 18.50 | none (formula 23.7) | (−22 %) | not judged |
+| cube, Re 5000 | 25.95 | none (formula 32.3) | (−20 %) | not judged |
+
+The bar on the default grid passed the first time and just missed the second. The two differ by 2.2 %, which is as much as the mean of a settled run may still wander, so the honest reading is that it lies at the limit. The bar at Re 3869 was not run again.
+
+The rest of this section is about the runs before that.
+
+**C8 to C10 stay misses of the formula they were set against.** What changed is the judgement of that formula. Whether a cube is right in smooth air is still not known from a measurement. The nearest one, the bar of E6 on cells as fine for its speed as a cube gets, says that a part with edges reads 10 to 15 % too little heat.
+
+**E1.** The ring's 17 mm have 24 cells at the walls where its speed asks for 46. By estimate as many do not fit in the 3.5 million cells a heated study may have, so it was not tested how much of the miss comes from that; for the bar it was 1.6 points. The bar on the default grid has 28 of 39. The warning now counts these cells and says so.
+
+**Changed after E1.** The work allowed for the finer cells at the walls went on from 7 to 7.5 × 10⁸, because the bar passed 7 or not depending on where it stood on the grid. A cell size the user gives may take up to 3.5 million cells with heat, for E2 and E6; it was 2 million.
+
+**E6 rose late.** After 25 sizes of flow its rise stood at 18.7 K, which would have been within 5 % of the measurement; it settled at 20.9 K after 60. It is the settled value that counts. The solver's means start after 50.
+
+**Time.** A 20 mm cube with 1 W at the default 1 m/s took 374 s on two threads and 1090 MB, and 324 s and 1110 MB on the final code, where it took about 23 minutes and 1.9 GB before. The aim was 15 minutes.

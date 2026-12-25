@@ -235,3 +235,73 @@ The cube at Re 1000 moved from 0.973 to 1.006 with the finer cells, away from th
 
 After the frozen build only the wording of the warnings, the unit tests and one rule of the notes changed (a cube turned by 45 degrees counts as compact).
 The final build ran C6 again: the same drag and heat loss to every digit shown.
+
+# Round 4: flat fronts in fast air, and automatic tests
+
+Limits written on 2026-12-25 at 03:42, before the runs, on a frozen build of the solver; default grid, 10 000 steps. From about Re 500 on the grid now has fewer cells than in
+round 3: 24 across and 48 at the walls up to Re 4000, rising to 32 and 64 at Re 7100 (see [cooling.md](cooling.md), round 4). All within 10 %, but for the cube at Re 1000 (8 %, as before).
+
+- **F1. Spheres at Re 885, 1760, 3540 and 7050:** the standard curve, as in round 3. Run before on more cells.
+- **F2. Cube face-on at Re 1000: 0.945.** Run before on more cells.
+- **F3. Disc 20 x 2 mm across the stream at Re 2000: 1.17** (Hoerner). Run before without the finer cells at the walls, for which there is room now.
+- **F4. Cube face-on at Re 5000: 1.05** (Hoerner, for Re above 10 000; the edges fix where the flow leaves the body, so it changes little with speed). Seen in round 3: 1.12.
+- **F5 (blind). Cube face-on at Re 20 000: 1.05.** For what the note says of sharp-edged parts above Re 7100.
+- **F6 (blind). Cylinder 20 mm long and 20 mm across, its flat end to the stream, Re 7000: 0.90** (Hoerner, for Re above 10 000).
+- **F7. Automatic tests on half those cells or fewer (16 across, 32 at the walls), cut after some 50 body widths of flow:** sphere at Re 3000, 0.400; disc at Re 3000, 1.17;
+  cube at Re 5000, 1.05. Seen while they were set up: 0.39 to 0.41, 1.11 and 1.07.
+
+Published drags of a cube do not agree above Re 1000. Khan et al. (2018) got 0.63 to 0.89 between Re 500 and 55 000 from surveys of the wake; Hoerner's 1.05 is what handbooks give for faster
+air. Hoerner's is used for the limit, because it agrees with the simulations at Re 1000 (0.88 to 0.98) and with the disc and the cylinder. The study stands far above Khan's values either way.
+
+**Added at 06:00, after F6 had missed (1.124, 25 % over Hoerner's 0.90).** A search then found newer measurements without any support in the wake, on cylinders held by magnets: Okuizumi et al.,
+*Fluids* 10(2), 42 (2025), 1.07 for a length of one diameter and 0.76 for two at Re 100 000, corrected to no blockage; and, quoted there, Yokota et al., 1.13 and 0.79 with 2.2 % blockage at
+Re 34 600 ([arXiv:2307.02699](https://arxiv.org/abs/2307.02699) for the Re). F6 stays a miss of the limit it was given. To test the solver against this source without having seen the answer:
+
+- **F8 (blind). Cylinder 40 mm long and 20 mm across, its flat end to the stream, Re 7000: within 10 % of 0.79**, the measurement at the nearest Re. Here the air comes back to the side of the body
+  before its end, which it does not on the shorter one.
+
+## Results, round 4 (no limit was changed)
+
+| | Case | Reference | Result | Difference | Limit | |
+|---|---|---:|---:|---:|---:|---|
+| F1 | Sphere Re 885 | 0.4826 | 0.4894 | +1.4 % | 10 % | met |
+| F1 | Sphere Re 1760 | 0.4297 | 0.4276 | -0.5 % | 10 % | met |
+| F1 | Sphere Re 3540 | 0.3937 | 0.3880 | -1.4 % | 10 % | met |
+| F1 | Sphere Re 7050 | 0.3903 | 0.3990 | +2.2 % | 10 % | met |
+| F2 | Cube Re 1000 | 0.945 | 0.981 | +3.8 % | 8 % | met |
+| F3 | Disc Re 2000 | 1.17 | 1.117 | -4.5 % | 10 % | met |
+| F4 | Cube Re 5000 | 1.05 | 1.133 | +7.9 % | 10 % | met |
+| F5 blind | Cube Re 20 000 | 1.05 | 1.116 | +6.3 % | 10 % | met |
+| F6 blind | Cylinder, 1 diameter long, Re 7000 | 0.90 | 1.124 | +25 % | 10 % | **missed** |
+| F8 blind | Cylinder, 2 diameters long, Re 7000 | 0.79 | 0.774 | -2.1 % | 10 % | met |
+| F7 | Test: sphere Re 3000 | 0.400 | 0.412 | +2.9 % | 10 % | met |
+| F7 | Test: disc Re 3000 | 1.17 | 1.115 | -4.7 % | 10 % | met |
+| F7 | Test: cube Re 5000 | 1.05 | 1.079 | +2.7 % | 10 % | met |
+
+**Run again on the final code.** The app gives a sphere's exact surface with it; the runs above did not. With it, the sphere at Re 885 was lost after 5500 steps: between the outlet and the next finer cells the speeds went up and down from cell to cell, and the pattern grew until the run failed. The outlet now takes the mean of the last two cells, and the coarsest cells have a least viscosity. As this changes every run, all of the cases were run again, so none is blind any more:
+
+| Case | Reference | Result | Difference | Limit | |
+|---|---:|---:|---:|---:|---|
+| Sphere Re 885 | 0.4826 | 0.4974 | +3.1 % | 10 % | met |
+| Sphere Re 1760 | 0.4297 | 0.4280 | -0.4 % | 10 % | met |
+| Sphere Re 3540 | 0.3937 | 0.3948 | +0.3 % | 10 % | met |
+| Sphere Re 7050 | 0.3903 | 0.4003 | +2.6 % | 10 % | met |
+| Cube Re 1000 | 0.945 | 0.989 | +4.6 % | 8 % | met |
+| Disc Re 2000 | 1.17 | 1.147 | -2.0 % | 10 % | met |
+| Cube Re 5000 | 1.05 | 1.131 | +7.7 % | 10 % | met |
+| Cube Re 20 000 | 1.05 | 1.109 | +5.6 % | 10 % | met |
+| Cylinder, 1 diameter long, Re 7000 | 0.90 | 1.131 | +26 % | 10 % | **missed** |
+| Cylinder, 2 diameters long, Re 7000 | 0.79 | 0.788 | -0.3 % | 10 % | met |
+| Test: sphere Re 3000 | 0.400 | 0.411 | +2.8 % | 10 % | met |
+| Test: disc Re 3000 | 1.17 | 1.118 | -4.5 % | 10 % | met |
+| Test: cube Re 5000 | 1.05 | 1.084 | +3.3 % | 10 % | met |
+
+The rest of this section is about the runs before that.
+
+All the default runs settled, in 3500 to 6700 steps (the last ones in 3500 to 8700). Without a limit: the cube read 1.048 at Re 1319 and 1.102 at Re 2639, the 12.7 mm sphere 0.463 at Re 1200 (0.456 on the curve), and the
+17 × 17 × 155 mm bar across the stream 1.37 at Re 2650 on the default grid and 1.37 on a cell size of 2.2 mm. The spheres at Re 1319 and 5000, and the cubes with an edge in front at Re 300 and 1000, were not run again on the smaller grid.
+
+**F6 is a miss of a reference that is probably wrong.** The newer measurements for that length stand at 1.07 (Re 100 000) and 1.13 (Re 34 600). None was found near Re 7000.
+
+**What round 3 said of the settling rule was not the whole of it.** It said that the rule was not loosened. The 1 % that counts as settled was not. But since that round a run may also settle on longer
+means, over 100 to 125 or 150 to 175 body lengths where those over 50 to 75 still sway, on grids of up to 3 million cells. That accepts runs the old rule would have carried to the step limit.
