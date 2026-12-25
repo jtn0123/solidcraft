@@ -201,6 +201,43 @@ next to the sides for bars.
 Cases that the change cannot reach (thick blocks, rounded and tilted contacts, plates followed for 20 µs) are run
 with the solver before and after it and must give the same numbers.
 
+## Round 7 (written on 2026-12-25, before its blind runs, with the code frozen)
+
+A second grading found that the force of a thin plate was right but its peak stress and safety factor, at every
+default, about twice too high, and that the tray had no good value at all. It also found a warning that called a real
+stress in a squat glass block "noise" and asked for the mesh size already in use.
+
+What changed. The landing of a thin wall is solved first, on a finer mesh of its own, and the study's mesh goes on from
+its end. Force, stress, safety factor, history and frames are all of that one run, so there is no second value to give.
+Beside the sharp rim of a face that friction holds on the floor, where the elastic stress has no finite value, a strip
+of a quarter of the wall is left out of the peak stress, and a note gives its width and what the mesh has there. The
+warning about noise in a bar is given only where the mesh is coarser than the size it asks for.
+
+All cases as a person gets them: 1 m drop (4.429 m/s) unless said, floor 0.5 mm below, friction 0.2, automatic mesh, 2 ms,
+20 frames, elastic. The references are finite-difference solutions with friction 0.2, the same averaging window and the
+same strip left out. Those of trays are from a program written for this round (brick cells, solid or empty), 12 to 24
+cells through the walls, with the stress carried on to the surface of the bottom.
+
+| # | Case | Status | Reference | Limit |
+|---|---|---|---|---|
+| 45 to 48, 50 | The plates and the tile of round 6 | seen | 199.2 kN, 38.7 MPa; 1220 kN, 165 MPa; 83.2 kN, 6.46 MPa; 888 kN, 205 MPa (twice) | force 5 %; stress 15 % |
+| 49 | The aluminium tray of round 6 | seen | 176.2 kN, 204 MPa | as above |
+| 52 | Aluminium plate 40×30×1.5 mm | seen | 88.2 kN, 57.1 MPa | as above |
+| 53 | Aluminium plate 150×75×3 mm | seen | plane wave 834 kN; 57.5 MPa | as above |
+| 54 | Circuit board 100×80×1.6 mm, E 18 GPa, ν 0.15, 1850 kg/m³ | seen | plane wave 210 kN; 24.7 MPa | as above |
+| 55 | Aluminium plate 200×150×2 mm | seen | plane wave 2223 kN; 58.0 MPa | as above |
+| 56 | Glass block 30×30×15 mm | seen | 54.9 kN, 61.9 MPa | force 10 %; stress 15 %; no warning |
+| 57 | Block 40×20×10 mm, E 110 GPa, ν 0.2, 7200 kg/m³ | seen | 104.0 kN, 128.5 MPa | as 56 |
+| 58 | Aluminium tray 36×30×14 mm, walls 2 mm | seen | 78.9 kN, 222 MPa | force 5 %; stress 15 % |
+| 59 | ABS tray 30×24×10 mm, walls 2.5 mm, 0.5 ms | seen | 6.11 kN, 21.6 MPa | as above |
+| 60 | Glass plate 40×30×2 mm | **blind** | 74.0 kN, 57.0 MPa | as above |
+| 61 | Polycarbonate lid 140×100×3 mm, E 2.4 GPa, ν 0.37, 1200 kg/m³ | **blind** | 138.8 kN, 7.08 MPa | as above |
+| 62 | Steel plate 120×80×1.5 mm | **blind** | 1955 kN, 162 MPa | as above |
+| 63 | Aluminium plate 300×200×3 mm | **blind** | 4454 kN, 56.5 MPa | as above |
+| 64 | Glass block 50×25×12 mm | **blind** | 77.4 kN, 60.3 MPa | force 10 %; stress 15 % |
+| 65 | Aluminium tray 120×80×40 mm, walls 2 mm | **blind** | 709 kN, 183.5 MPa | force 5 %; stress 15 % |
+| 66 | ABS tray 100×60×25 mm, walls 2.5 mm | **blind** | 51.8 kN, 20.9 MPa | as above |
+
 ## What the review changed (before round 3)
 
 | Fault found by reading or probing | Effect | Change |
@@ -509,6 +546,94 @@ code; their tests in the worker's suite pass unchanged.
 
 **Time**, two threads at low priority on a busy machine, before → after: plate of case 45 33 → 43 s, ABS plate of case 47 31 → 74 s, tray of case 49 120 → 130 s, cube 332 → 291 s; the bars do not change.
 
+### Round 7 (2026-12-25)
+
+Blind cases ran once, on binary F. Bold is a miss. Time is wall time on two threads at low priority on a busy machine.
+
+| # | Force | Peak stress | Time, memory | |
+|---|---|---|---|---|
+| 60 | 73.3 kN, −0.9 % | 56.1 MPa, −1.6 % | 65 s, 390 MB | ok |
+| 61 | 135.5 kN, −2.3 % | 7.14 MPa, +0.8 % | 149 s, 1.98 GB | ok |
+| 62 | 1932 kN, −1.1 % | 183.8 MPa, +13.2 % | 310 s, 1.17 GB | ok, two elements through the plate |
+| 63 | 4364 kN, −2.0 % | 65.1 MPa, **+15.2 %**, no warning | 295 s, 1.73 GB | **miss, and a hidden one**, two elements through the plate |
+| 64 | 77.3 kN, −0.2 % | 60.3 MPa, 0.0 % | 71 s, 52 MB | ok |
+| 65 | 700.9 kN, −1.2 % | 173.2 MPa, −5.6 % | 1059 s, 1.32 GB | ok |
+| 66 | 51.1 kN, −1.3 % | 18.9 MPa, −9.6 % | 269 s, 782 MB | ok; warned that the highest stress may come later |
+| 45 | 195.1 kN, −2.1 % | 39.6 MPa, +2.4 % (97.1 before) | 65 s, 559 MB | ok |
+| 46 | 1196 kN, −2.0 % | 167 MPa, +1.3 % (368 before) | 261 s, 1.88 GB | ok |
+| 47 | 81.3 kN, −2.3 % | 6.60 MPa, +2.2 % (16.8 before) | 151 s, 2.15 GB | ok |
+| 48 | 873 kN, −1.7 % | 207 MPa, +0.8 % (476 before) | 51 s, 313 MB | ok |
+| 50 | 872 kN, −1.8 % | 214 MPa, +4.3 % (428 before) | 42 s, 323 MB | ok |
+| 49 | 172.9 kN, −1.9 % | 195 MPa, −4.4 % (140.5 before) | 449 s, 973 MB | ok |
+| 52 | 86.4 kN, −2.0 % | 56.3 MPa, −1.4 % | 107 s, 687 MB | ok |
+| 53 | 812.5 kN, −2.6 % | 59.1 MPa, +2.8 % | 166 s, 1.49 GB | ok |
+| 54 | 207.7 kN, −1.2 % | 26.5 MPa, +7.1 % | 226 s, 2.26 GB | ok |
+| 55 | 2185 kN, −1.7 % | 61.2 MPa, +5.6 % | 412 s, 2.04 GB | ok, two elements through the plate |
+| 56 | 55.4 kN, +0.9 % | 62.7 MPa, +1.3 %, no warning (95.5 before, with a false one) | | ok |
+| 57 | 105.2 kN, +1.1 % | 131.6 MPa, +2.4 %, no warning | | ok |
+| 58 | 77.5 kN, −1.7 % | 193.6 MPa, −12.8 % | 250 s, 466 MB | ok |
+| 59 | 6.08 kN, −0.5 % | 19.3 MPa, −10.8 % | 135 s, 457 MB | ok after a change, see below |
+
+Case 63: the plate is too large for three elements through it within 300,000. Its reference comes from 8 cells through
+the plate; with 20 cells on a smaller plate of the same thickness it is 58.2 MPa, which would make it +11.8 %. The limit was
+written against 56.5, so it stays a miss. The result had no warning. It has one now, whenever a plate's landing had fewer than
+2.55 elements through it: the stress "may read up to about 15 % high", or "about a quarter" below 1.7. The number did not change.
+
+Case 59 first read 17.9 MPa (**−17 %**) with four elements through the bottom. Trays small enough for it now get five or six. Finer ones do not
+help: 19.2 MPa with eight. The bottom peaks in its middle, where the waves from the four walls meet, and the worker's
+bottom comes back off the floor some 10 % slower than the finite-difference one. Bulk viscosity is not the cause (17.9 MPa without it), nor is
+friction (case 58 without it: −10 %). The rigid floor of the model, which stops mesh nodes and takes 5.7 % of the energy
+here, is the likely one. Not cured.
+
+**The reference of case 49 was wrong.** The 182.6 MPa of round 6 was the worker's own run with 0.8 mm elements, two and a half
+through the bottom. The finite-difference program gives 204 MPa, so the 140.5 MPa of round 6 was 31 % low, not 23.
+
+**Trays had no finite-difference program before this round.** Its cells were halved to check it: case 59 gives 19.9, 21.3, 21.6 and 21.8 MPa
+with 8, 12, 16 and 24 cells through the bottom, case 58 213, 219 and 222 with 8, 12 and 16.
+
+**Memory.** The landing's mesh has at most 300,000 elements; the most seen was 2.26 GB, at 291,000. No such cap existed before.
+
+**A plate that yields** (40×30×1.5 mm aluminium, yield 40 MPa, hardening 1 GPa; seen): 82.9 kN and 39.9 MPa at the defaults against
+83.9 kN and 40.1 MPa of a run of 8 µs with 0.4 mm elements all through.
+
+**Plates too wide for the finer mesh** (aluminium, seen). The study's own mesh does the landing, as before this round, and the warning
+says that force and stress are not reliable:
+
+| Plate | Force; plane wave | Peak stress; finite differences | Time |
+|---|---|---|---|
+| 300×200×2 mm | 3641 kN; 4448 kN (−18 %) | **134 MPa; 58** | 337 s |
+| 500×300×1.5 mm | 9188 kN; 11119 kN (−17 %) | **168 MPa; about 58** | 784 s |
+
+The finite-difference stress is that of smaller plates, as it depends on the thickness, material and speed but hardly on the
+width. The warning asked for a mesh of 0.75 or 1 mm, which such a plate cannot be solved with; now it says to drop a smaller piece.
+A plate that an own element limit (`max_tets`) holds back does the same: case 45 gives 191.5 kN and 43.9 MPa with 20,000,
+warned as up to 15 % high, and 166 kN and 70.1 MPa with 3000, warned as not reliable.
+
+**Earlier cases the change can move**, before (round 6's solver) and after, run from the command line. The parts were described anew, so a number
+may differ a little from the tables above.
+
+| # | Force | Peak stress | |
+|---|---|---|---|
+| 5, 10 | the same | the same; with friction 0.2 (finite differences: 59.3 MPa) 56.8, 59.5, 64.2 → 54.1, 52.8, 53.9 MPa at 3, 4, 6 mm | ok; farther off with friction at 3 and 4 mm, at most −11 % |
+| 14, without fillets | 57.0, 56.7, 57.4 → 58.4, 58.4, 58.4 kN | 123, 94, 100 → 97, 95, 101 MPa | ok, spread 27 → 6 % |
+| 20 | 5 mm: 134.8 → 140.0 kN; 3.5 and 2.5 mm the same | 5 mm: 231 → 196 MPa; the rest the same; with friction (finite differences: 164.8) 210, 206, 211 → 181, 178, 168 MPa | ok |
+| 21, 20 µs | 193.9 → 194.4 kN | 52.1 → 43.3 MPa (42.5) | ok |
+| 22, 20 µs | 1199 → 1193 kN | 209 → 184 MPa (176 to 180) | ok |
+| 30b, 32, 33 | the same | the same | as before |
+| 31 | 23.1, 23.2, 23.2 → 24.0, 23.9, 23.9 kN | 66, 71, 82 → 74, 76, 70 MPa | ok, spread 21 → 8 % |
+| 38, cube and block | 118.1 and 1155 kN | 254 and 206 MPa, no warning | ok |
+| 40 | 18.28 kN, +4.1 % | 234 MPa, warned: 34 % high, take 176 MPa | ok by its warning |
+| 41 | 18.92 kN, +1.9 % | 261.4 MPa, −5.2 % | ok |
+| 42 | 15.16 kN, +3.3 % | 105 MPa, +8.6 % | ok |
+| 43 | 3.98 kN, +3.4 % | 83.0 MPa, −1.2 % | ok |
+| 44 | 117.2 N, +4.6 % | 377 kPa, warned: 34 % high, take 280 kPa | ok by its warning |
+| 51 | 56.1 kN, +1.5 % | 286 → 255.5 MPa, −0.9 % (rim strip left out) | ok |
+
+The bars 40 to 44 give the same numbers before and after; they differ from round 6's table by the mesh, as the bars were drawn anew.
+
+Cases on rounded faces, edges and corners (4, 7, 8, 11 to 13, 16 to 19, 23 to 29, 34 to 37) do not enter the new code and were not
+run again one by one; their tests in the worker's suite pass. Case 9, the tube, was not run again either.
+
 ### Binaries
 
 | Binary | sha256 | What it made |
@@ -518,7 +643,13 @@ code; their tests in the worker's suite pass unchanged.
 | B | 5130303f4dc9ccdde74318ea74bb79706351a017d377ab3c9b2934e81076df74 | the table above, cases 2 to 31, and the table of facet widths |
 | C, delivered with round 5 | 506ac8b897396f428c125c38e98cebf8dceff0b8ec7e3214155e8713b36ba207 | cases 32 to 39 above, and the facet advice followed to its end |
 | D | aeb5de9ff364a23e7e06ccbcea5a9fb676556fba86b2d07e8ba3cb8b1fb5432f | round 6 |
-| E, **delivered** | 28db9f422fca0ff8618f8a27dc6ee2fada022416c5e4a4a69bfeb93f5ad0a0dd | cases 40, 44 and 45 repeated with the same numbers; 47 and 49 too, on a build one wording earlier |
+| E, delivered with round 6 | 28db9f422fca0ff8618f8a27dc6ee2fada022416c5e4a4a69bfeb93f5ad0a0dd | cases 40, 44 and 45 repeated with the same numbers; 47 and 49 too, on a build one wording earlier |
+
+| F | 0e4d51cad2089bc66babc5b4df9b388bdfc56ca1be3fdc26332de21f83e107b1 | round 7, cases 38 to 51 and 60 to 66; 52 to 58 on builds with the same plate and block settings |
+
+The worker delivered with round 7 (commit 9d57e573, e495d578930d4431372279beedcb1548c267d6de8ecba8b3d146165c530e95ce)
+differs from F only in warnings, a test and the progress shown. It gives the numbers above for case 42, case 60, the cube of case 38
+and case 5 with friction.
 
 E differs from D only in the wording of warnings: small stresses in kPa, what the value given for a plate is
 worth, and "at least 91% high" for "about". It was built before its code was committed.
@@ -584,6 +715,7 @@ can take up to nine times the cap.
 | Ball 100 mm, limit of 3000 tetrahedra | refused after 0.5 s: more than 3000 tetrahedra; use a larger element size |
 | Last run of a convergence study of each part in the table above | accepted, stopped by hand within a minute |
 | Cube 25 mm, 0.5 mm elements (766 000), 10 µs | runs, 86 s |
+| Glass rod 10 mm across, 60 mm long, on its end, 2 ms, drawn with 64 sides (found by a reviewer in round 6) | refused: 2.3e6 increments against 2 000 000, because the 64 narrow facets force small elements. A coarser curve tolerance or a shorter duration is needed. Not changed |
 
 The memory cap (4 GB) was tried in a unit test only. The cap on increments was 500 000 in the
 pushed product and is 2 000 000 now.

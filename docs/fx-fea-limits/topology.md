@@ -68,3 +68,46 @@ No published case was left that had never been run and whose load and units are 
 | Cantilever 1:2:¼, 20% | +45.4%, +47.3% | **miss** |
 
 Every run settled and every volume was within 0.0003. The short beam was within the limit on the second version and is outside it on the final one.
+
+# Round 3
+
+Written on 2026-12-25. Limits as before: 10% either way on both figures, 0.01 on the volumes.
+
+## Fourth version: an iterative solver
+
+The systems were now solved by iteration, so the automatic mesh could aim at 80,000 elements instead of 12,000. The method of finding the layout was unchanged. Four cases never run before were written down, then run once.
+
+| Case | Reference | Status | Optimiser, final shape | |
+|---|---:|---|---:|---|
+| Thick cantilever 1:2:¼, 30% | S 50.30 | **blind** | +16.9%, +17.4% | miss |
+| Thick cantilever 1:2:¼, 50% | S 55.14 | **blind** | +3.9%, +4.0% | pass |
+| Rod in torsion, R 10 mm, L 40 mm, 40% | theory, 1.5625 × the solid rod | **blind** | +8.9%, +9.0% | pass |
+| Block MBB beam 6:2:2, 40% | Y 57.14 | **blind** | about −35% | miss, stiffer |
+
+The theory for the rod: the stiffest use of the material is a closed tube at the outer radius, whose compliance is 1/(1 − (1 − f)²) times the solid rod's, with f the kept share.
+
+## Fifth version: the surface of the exported shape
+
+The mesh was therefore not the only cause. Three changes followed, chosen on the cantilever, block, box, bracket and MBB cases above by the stiffness of the final shape:
+
+1. The penalty on half-dense material rises to 2 while the layout forms and falls back to 1.5 while the edges sharpen. The full 3 shut out thin walls, of which stiff thick parts are made.
+2. In the last phase the surface of the shape itself moves, by its own derivatives. Elements it cuts count with the stiffness of their inside. What is solved is then what is exported.
+3. Supported and loaded faces are kept solid by the elements that have a whole side on them, not by all that touch them with a corner.
+
+The method was frozen at this point (commit 652ae71 of the worker). Six cases never run before were written down with their limits, then run once.
+
+| Case | Reference | Status | Optimiser, final shape | |
+|---|---:|---|---:|---|
+| Thick cantilever 1:2:¼, 15% | S 51.38 | **blind** | +8.4%, +9.7% | pass |
+| Thick cantilever 1:2:¼, 10%, expected to miss | S 53.31 | **blind** | +6.9%, +9.2% | pass |
+| Cantilever 1:2, 75% | S 64.28 | **blind** | −3.3%, −3.3% | pass |
+| Cantilever 1:2, 12.5%, expected to miss | S 54.71 | **blind** | +3.5%, +5.8% | pass |
+| Rod in torsion, 25% | theory, 2.2857 × the solid rod | **blind** | +9.5%, +9.7% | pass |
+| Thick cantilever, 30%, supported and loaded faces not kept | S 50.30 | **blind** | +1.6%, none | half a pass |
+
+In the last case the loaded face lost some of its material, so the final shape could not be solved. The result says so and gives no figure for it.
+
+## Two checks for the stiffer cases
+
+- **Best possible.** With any density allowed to carry in proportion and no filter, the problem has a single best answer, which no layout on the same mesh can beat. Limit, written before the first of these runs: the final shape within 10% of it. The [verification page](../fx-fea-verification.md#shape-optimisation) gives the results. One miss: the 60 × 60 × 40 mm block at 30% came out 23% above it. How much of that a real layout could win back is not known.
+- **The paper's own member thickness** for the half MBB beam. Its filter allows no member thinner than 6 mm on this beam. With 6 mm asked for, the result is −10.2%, −10.0%: a miss, just.

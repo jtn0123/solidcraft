@@ -99,3 +99,44 @@ Limit, written before the runs: 10 % on movement, curvature, outer stress (of σ
 Survey, not in a test, steel strip on its own mesh, movement / outer stress / outer PEEQ: 1.2 κy −1.7, +6.5, **−31 %** (warned); 1.5 κy −0.7, +3.9, −3.7 %; 2.5 κy −6.1, +1.9, −7.3 %; 3 κy −8.7, +1.7, −9.5 %.
 
 The sizes in the warning come from the steel strip at 1.2, 1.5, 2 and 3 κy with 1 and 10 % hardening on meshes of 5, 3, 2 and 1.5 mm. At worst: 3 and 5 mm, zone under one element: PEEQ −99 %, stress +34 % of σy, movement −38 %; 1.5 and 2 mm, zone under 0.7 elements: −53, +10, −1.3 %; above 0.8 elements: −11, +4, −10 %. The message used to name neither the movement nor errors of that size.
+
+## Moments on faces that turn, a bent sheet and a bracket
+
+Limits written before the runs: 1 % of the length for elastic shapes, 3 % for the twist, 10 % for everything that yields (stress: of σy).
+
+**Correction.** The table above says that the strip's error grows with the bend. The main cause was not the mesh or the reference: the end moment was a set of fixed nodal forces, whose moment shrinks with the cosine of the turn of the end. With 1 % hardening the curvature answers some 14 times as strongly at 4 κy. With the moment right, the same strips give −2.65, −1.61, +2.23, −3.31 % at 2 κy and −6.29, −3.31, +1.39, −2.86 % at 4 κy. At 4 κy a 1.2 mm mesh still moves −5.6 %: the strip cannot narrow at its clamp and at the loaded face.
+
+Known before the final runs (developed on, or found by a reviewer): the strip at 4 κy, the rolled strip, the sheet, the 3 mm elements, the twisted bar. The sheet's PEEQ was −52 % and its stress +17.5 % of σy.
+
+First blind set, one run each on frozen code, limits written before:
+
+| Case | Quantity | Result | Limit | |
+|---|---|---:|---:|---|
+| Plate 120 × 40 × 4 mm, hole 12 mm, 22.4 kN, Neuber's rule | PEEQ at the hole; stress | −21.8 %; −0.2 % | 20 %; 10 % | **missed**; met |
+| Disc 6/30 mm, 180 MPa at the rim | PEEQ; hoop stress; rim | −1.2 %; +1.0 %; +0.1 % | 10 % | met |
+| Bracket 8 × 6 mm, 185.1 N | movement; PEEQ; stress | −1.0 %; −25.1 %; +15.2 % | 10 % | met; **missed**; **missed** (with a message that covers both) |
+| Block 40 mm, pressed by 4 mm | PEEQ; stress | 0.0 %; −0.2 % | 1 % | met |
+| Block in plane strain, 337.5 MPa | shortening; PEEQ | −0.5 %; −0.6 % | 1 % | met |
+
+After the bracket's miss the elements were made longer along parts of one section. The same bracket then gives −0.7, −2.6 and +1.8 %, no longer blind. The limits were not changed.
+
+Second blind set on the new code, aluminium 70 GPa, 0.33, 270 MPa, hardening 0.7 GPa:
+
+| Case | Quantity | Result | Limit | |
+|---|---|---:|---:|---|
+| Bracket 12 × 6 mm, 323.5 N, rod | movement; PEEQ; stress | −55.5 %; −36.5 %; +0.4 % | 10 % | **missed**; **missed**; met |
+| Disc 10/30 mm, 148.5 MPa | PEEQ; hoop stress; rim | −1.3 %; +1.3 %; +0.4 % | 10 % | met |
+| Sheet 60 × 30 × 2 mm, 1.8 κy | movement; PEEQ; stress | −1.0 %; −16.1 %; +2.0 % | 10 % | met; **missed** (with a message that covers it); met |
+| Elastic strip 150 × 12 × 3 mm rolled by 120° | end | 0.05 % | 1 % | met |
+| Strip 80 × 8 × 4 mm, 3 κy | movement; curvature; PEEQ; stress | −5.9; −3.8; −4.6; +1.6 % | 10 % | met |
+
+The bracket is a badly chosen case: its reference collapses between 98 and 99 % of the load. A finer mesh (44 000 nodes) moves 5 % further than the default one, so the solver agrees with itself and not with the rod. The miss stands, and it was silent. The message that a part gives way was added for it; the strip at 4 κy tests the message, the bracket has no automated test.
+
+Found while checking the messages: a strip bent to 1.2 κy and unloaded read its PEEQ 31 % too low on its own mesh and 53 % on 2 mm elements without a word, because the size of the error was taken from the strain at the end. It is now taken from the point of the history where the strain changes most, and both have the message.
+
+After an independent review of this round, 2026-12-25, with no change to any number:
+
+- Hardening 0 gives −31 % in the movement of the strip at 2.5 κy (3.575 against 5.207 mm). It was not named here, and the result said that its mesh was as fine as the solver makes it, which was untrue: the finer mesh had failed. A recorded miss; the result now says what happened.
+- The message about parts near the most they can carry appeared on a bar pulled 5 % past yield, which hardens steadily and is near no limit. It now says that the part gives way at this load, which is true of both.
+- The largest plastic strain of a part bent by a moment was that of the loaded face, 34 times that of the bending in a deep bar, without a word. The result now gives both.
+- A cantilever 100 × 10 × 6 mm with a force on its end moves 5.6 % less than beam theory at 3 κy at its clamp and 13 % less at 6 κy, without a message (reviewer's runs). Beam theory leaves out that the clamp stops the strip narrowing where it yields most, so how much of that is error is open.

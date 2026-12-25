@@ -4758,7 +4758,7 @@ fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut eg
                 &study.id,
                 "topo:min_thickness_mm",
                 ui,
-                "Min thickness:",
+                tr!("ui.fx_fea.topo_thickness"),
                 tip,
                 positive_or_zero(min_member_thickness_m) * 1e3,
                 0.05,
@@ -11206,7 +11206,7 @@ mod tests {
         let mut drafts = DragDrafts::new();
         let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
-        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "Min thickness:"] {
+        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "ui.fx_fea.topo_thickness"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         let mut st = State { open: true, selected_study_id: Some("t".into()), ..Default::default() };

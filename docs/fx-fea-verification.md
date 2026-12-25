@@ -352,11 +352,20 @@ Against theory, a separate finite-difference program (FD) and measurements:
 | The same, 6 mm mesh | Force; peak stress | −6%; **+20%**, with a warning | 10%; 15% | blind |
 | Steel block 40 × 20 × 10 mm, 4 m/s, FD; 5, 3.5 and 2.5 mm mesh | Force; peak stress | −4.0 to −0.3%; −1.2 to +3.4% | 10%; 15% | blind |
 | Aluminium plate 80 × 50 × 3 mm, 3 m/s, FD; 20 µs run | Force | −3.4% | 5% | blind |
-| The same, 2 ms run | Force | −1% (−17% before the first blow was solved again on a finer mesh) | 5% | seen |
+| The same, 2 ms run | Force | −2% (−17% before the landing was solved on a finer mesh) | 5% | seen |
 | Steel plate 100 × 60 × 2 mm, 4.4 m/s, FD; 20 µs run | Force | −3.2% | 5% | seen |
 | The same, 2 ms run | Force | −2% (−16% before) | 5% | seen |
 | The two plates above, 20 µs run | Peak stress | **+22%** and **+17%** with two elements through the plate, with a warning; +3% on the first with three | 15% | seen |
-| The two plates above, 2 ms run | Peak stress | **2.5** and **2.2 times too high**; the warning says at least 91% and 70% high, as the finer mesh it compares with is itself 20 to 35% high | A warning that says it reads high | seen |
+| The two plates above, 2 ms run | Peak stress | +2%; +1% (2.5 and 2.2 times too high before). The first read +10.6% when its faces were cut into other triangles, so take +2 to +11% as the spread | 15% | seen |
+| Aluminium plate 40 × 30 × 1.5 mm, FD | Force; peak stress | −2%; −1% | 5%; 15% | seen |
+| Aluminium plates 150 × 75 × 3 mm and 200 × 150 × 2 mm, plane wave for the force, FD for the stress | Force; peak stress | −3%, −2%; +3%, +6% | 5%; 15% | seen |
+| Circuit board 100 × 80 × 1.6 mm, the same | Force; peak stress | −1%; +7% | 5%; 15% | seen |
+| Glass plate 40 × 30 × 2 mm, FD | Force; peak stress | −0.9%; −1.6% | 5%; 15% | blind |
+| Polycarbonate lid 140 × 100 × 3 mm, FD | Force; peak stress | −2.3%; +0.8% | 5%; 15% | blind |
+| Steel plate 120 × 80 × 1.5 mm, FD | Force; peak stress | −1.1%; +13.2% | 5%; 15% | blind |
+| Aluminium plate 300 × 200 × 3 mm, FD | Force; peak stress | −2.0%; **+15.2%**. No warning then, one now | 5%; 15% | blind |
+| Glass block 30 × 30 × 15 mm, FD | Force; peak stress | +0.9%; +1.3% | 10%; 15% | seen |
+| Glass block 50 × 25 × 12 mm, FD | Force; peak stress | −0.2%; 0.0% | 10%; 15% | blind |
 | The steel plate tilted by 0.0006° and 0.06°, FD | Force | **−6.6%** and **−9.0%**, with a warning about the angle | 5%, or a warning | seen |
 | The aluminium plate tilted by 0.0011° and 0.017°, FD | Force | **−7.7%** and −2.1%, with a warning about the angle | 5%, or a warning | blind |
 | Steel ball, 18 mm, 2.5 m/s, run for 1.4 to 100 contact times, Hertz | Force; peak stress | +0.2 to +5.0%; −2.9 to +13.5%, with a warning on the three longest | 5%; 15%, or a warning | blind |
@@ -368,21 +377,27 @@ Against theory, a separate finite-difference program (FD) and measurements:
 | Glass bar 8 × 8 × 60 mm, FD | Force; peak stress | +1.4%; −1.1% | 10%; 15% | blind |
 | Steel strip 10 × 30 × 200 mm on its end, FD | Force; peak stress | +4.9%; +7.1% | 10%; 15% | blind |
 | Bar like cork 20 × 20 × 150 mm, Poisson's ratio 0, wave theory | Force; peak stress | +4.8%; **+32%**, with a warning that said so, but **rounded the value to 0 MPa**; it gives it in kPa now | 10%; 15%, or that warning | blind |
-| ABS plate 120 × 80 × 2.5 mm, FD | Force; peak stress | −1.3%; **2.6 times too high**; the warning says at least 97% high | 5%; a warning that says it reads high | blind |
-| Steel tile 60 × 60 × 4 mm, 1.5 m drop, lying or standing in the design, FD | Force; peak stress | −0.7%; **2.1 to 2.3 times too high**; the warning says at least 60 to 80% high | 5%; a warning that says it reads high | blind |
-| Aluminium tray 60 × 40 × 20 mm with 2 mm walls, against its own fine mesh | Force; peak stress | −0.6%; **−23%**, with a warning that it may be far off, but **no good value** | 5%; 15%, or a warning with the value | blind |
+| ABS plate 120 × 80 × 2.5 mm, FD | Force; peak stress | −2.3%; +2% (first run, blind: −1.3% and 2.6 times too high, with a warning) | 5%; 15% | seen |
+| Steel tile 60 × 60 × 4 mm, 1.5 m drop, lying or standing in the design, FD | Force; peak stress | −1.8%; +0.8 to +4.3% (first run, blind: −0.7% and 2.1 to 2.3 times too high, with a warning) | 5%; 15% | seen |
+| Aluminium tray 60 × 40 × 20 mm with 2 mm walls, FD | Force; peak stress | −1.9%; −4% (first run, blind: **−23%** against its own fine mesh, with a warning; against FD −31%) | 5%; 15% | seen |
+| Aluminium tray 36 × 30 × 14 mm with 2 mm walls, FD | Force; peak stress | −1.7%; −13% | 5%; 15% | seen |
+| ABS tray 30 × 24 × 10 mm with 2.5 mm walls, FD | Force; peak stress | −0.5%; −11% (−17% with four elements through the bottom, before small trays got six) | 5%; 15% | seen |
+| Aluminium tray 120 × 80 × 40 mm with 2 mm walls, FD | Force; peak stress | −1.2%; −5.6% | 5%; 15% | blind |
+| ABS tray 100 × 60 × 25 mm with 2.5 mm walls, FD | Force; peak stress | −1.3%; −9.6% | 5%; 15% | blind |
 | Steel bead dropped 5.1 mm, [measured by Falcon and others](https://labo.msc.u-paris.fr/~falcon/EPJB98b/EPJB98b.html) | Force; time | +1.6%; **−8.3%** | 5%; 5% | seen |
 | Steel bead dropped 3.1 mm, measured | Force | +0.8% | 5% | blind |
 
-Bold values missed the limit for the number itself; the text beside them says what the warning did. The bars, the 2 ms runs of the plates, the tile and the tray ran at every default: automatic mesh, 2 ms, friction 0.2 and, except once for the tile, the gap of 0.5 mm.
+Bold values missed the limit for the number itself; the text beside them says what the warning did. The bars, the glass blocks, the 2 ms runs of the plates, the tile and the trays ran at every default: automatic mesh, 2 ms (0.5 ms for the smallest tray), friction 0.2 and, except once for the tile, the gap of 0.5 mm. The worker's tests hold small plates of circuit board, ABS and steel, the smallest tray and the first glass block to these limits.
 
 **Wave stress and real stress.** The wave stress `ρ·c·v` with `c = √(E/ρ)` is the peak stress of a bar only when Poisson's ratio is close to 0. In an ordinary metal the sides swing inward behind the front of the wave and raise the stress on the axis. The FD program gives 276 MPa for the steel bar, 1.57 times the 176 MPa of the wave, and the worker 269 MPa. So a peak stress about half as high again as `ρ·c·v` is right for steel or aluminium. With a ratio up to 0.2 the worker knows the most that a straight bar can have, and warns when the mesh gives over 10% more.
 
-**The rim of the face on the floor.** With friction the elastic stress at that sharp rim has no finite value: in the FD program it rose by 20 to 25% each time the grid was halved. The FD stresses of the bars therefore leave out the 1 to 1.5 mm next to the sides. In a plate the rim matters more, which is why even the finer mesh of the first blow reads 20 to 35% high there.
+**The rim of the face on the floor.** With friction the elastic stress at that sharp rim has no finite value: in the FD program it rose by 20 to 25% each time the grid was halved. The FD stresses of the bars therefore leave out the 1 to 1.5 mm next to the sides. The worker leaves out a strip a quarter of the wall wide along that rim in elastic parts, and the FD stresses of the plates, glass blocks and trays leave out the same strip. A note gives its width and what the mesh shows there. In FD solutions of plates the peak stress changes by less than 4% when a sixth or a third of the wall is left out instead.
 
 The time of contact depends on how its ends are read. Read from straight lines through the flanks of `F^(2/3)`, it is within 1% for all the balls and 3.6% short for the bead. The bead's contact stiffness was taken from the paper, so force and time are predictions but stiffness is not.
 
-When a thin wall cannot be solved again, as with linear elements, in an assembly or in a very wide plate, the older warning still gives a range for the force. That range ends at the force of a plane wave, `ρ·c·v·A`. No elastic plate can give more, because its edges only relieve the pressure. The FD value falls towards and below that force as its grid gets finer: 1241, 1226, 1221 and 1219 kN at 0.2, 0.1, 0.067 and 0.05 mm. So the range was left as it is. For the steel plate it ended 0.3% below the value at 0.1 mm, which was recorded as a miss.
+**Small trays read low.** The bottom of a tray bends on after the wave of the landing has passed, and has its highest stress in the middle, where the waves from its four walls meet. The two smallest trays read 11 to 13% low there, and finer elements did not bring them closer: the ABS tray read 17, 11 and 11% low with 4, 6 and 8 elements through its bottom. The model's floor takes part of the energy of each mesh node it stops, so the part comes back more slowly than it should; that is the most likely reason, but it was not proved. The result of a part that is no plain plate therefore says that its stress may read up to about 15% low (tested on the ABS tray).
+
+When the landing of a thin wall cannot be solved on a finer mesh, as with linear elements, in an assembly or in a very wide plate, the older warning still gives a range for the force. That range ends at the force of a plane wave, `ρ·c·v·A`. No elastic plate can give more, because its edges only relieve the pressure. The FD value falls towards and below that force as its grid gets finer: 1241, 1226, 1221 and 1219 kN at 0.2, 0.1, 0.067 and 0.05 mm. So the range was left as it is. For the steel plate it ended 0.3% below the value at 0.1 mm, which was recorded as a miss.
 
 A tube of 6061 aluminium, 45 in long, fell 30 ft onto an unyielding target in [four tests at Sandia](https://www.osti.gov/servlets/purl/1973920). The limit was two standard deviations of the tests. Results for a flat landing and one tilted 0.2°:
 
@@ -607,6 +622,8 @@ The bore PEEQ limits come from the error of linear interpolation of c³/r³ at t
 
 ### Plasticity: not verified, and known limits
 
+- **Hardening 0 with a moment.** The strip of 100 × 10 × 6 mm at 2.5 κy moves 3.57 mm at the default settings where section theory gives 5.21 mm, −31 %, after some 2 minutes: a known miss. The face the moment is spread on cannot carry more than σy, so the finer mesh does not solve and the first one is kept. The result says so (tested).
+- **The largest plastic strain of a part bent by a moment** is that of the face the moment is spread on. A bar 4 mm wide and 10 mm deep at 2 κy reports 4.25 % where the bending gives 0.124 %. The message about yielding also gives the largest farther from that face than it is wide, 0.136 % (tested).
 - Kinematic or mixed hardening (the Bauschinger effect), curved hardening, large strain, and more than one load reversal.
 - Unloading under pressure with large deformation on: a pressure cannot follow a preload there, and such a study is refused.
 - Plastic strain in intermediate frames: the solver keeps it for the final state only.
@@ -625,27 +642,58 @@ These are tests of the worker (`solid_cases.rs`), except where a row says otherw
 | | outer stress, of σy | +1.14, −0.25, +0.50, −0.33 % | 2 % |
 | | outer PEEQ | −3.72, −1.21, −1.23, −0.58 % | 8 % |
 | | RMS stress after unloading, of σy | 4.46 % | 5 % |
-| Beam, own mesh: the same four | curvature | −0.14, −0.89, −1.62, +2.36 % | 2 %, turned 4 % |
-| | outer stress, of σy | +0.53, −0.15, +0.49, −0.15 % | 2 % |
-| | outer PEEQ | −2.01, −1.20, −1.22, −0.51 % | 8 % |
-| | RMS stress after unloading, of σy | 3.01 % | 5 % |
-| Steel strip, own mesh, couple, 2 κy | movement; curvature; outer stress; outer PEEQ | −3.44 %; −2.68 %; +2.06 % of σy; −5.21 % | 10 % each |
-| Aluminium strip, own mesh, couple, 1.6 κy (one blind run by hand, not a test) | the same | −2.52 %; −1.41 %; +4.32 % of σy; −7.81 % | 10 % each |
-| Steel strip, own mesh, end force, 2.2 κy at the clamp (one blind run by hand, not a test) | movement | −3.68 % | 10 % |
+| Beam, own mesh: the same four | curvature | −0.09, −0.49, −1.62, +2.30 % | 2 %, turned 4 % |
+| | outer stress, of σy | +0.54, −0.07, +0.50, −0.24 % | 2 % |
+| | outer PEEQ | −1.87, −0.67, −1.20, −0.51 % | 8 % |
+| | RMS stress after unloading, of σy | 3.06 % | 5 % |
+| Steel strip, own mesh, couple, 2 κy | movement; curvature; outer stress; outer PEEQ | −2.65 %; −1.61 %; +2.23 % of σy; −3.31 % | 10 % each |
+| The same, 4 κy | the same | −6.29 %; −3.31 %; +1.39 % of σy; −2.86 % | 10 % each |
+| Aluminium strip 80 × 8 × 4 mm, own mesh, couple, 3 κy (one blind run by hand, not a test) | the same | −5.92 %; −3.81 %; +1.60 % of σy; −4.62 % | 10 % each |
+| Steel sheet 100 × 40 × 3 mm, own mesh, end force, 2.5 κy at the clamp | movement | −0.44 % | 10 % |
+| | outer stress and outer PEEQ, 1 to 2 thicknesses from the clamp | +0.81 % of σy; −1.32 % | 10 % each |
+| Steel bracket, 6 mm thick, own mesh, about 1.5 κy in its upright | movement; outer stress; outer PEEQ | −0.22 %; +1.34 % of σy; −1.16 % | 10 % each |
+| Pulled steel disc with a hole, 6 and 30 mm radius, own mesh | PEEQ and hoop stress at the hole; movement of the rim | −1.20 %; +1.17 % of σy; +0.14 % | 10 % each |
 | Cantilever under an end force, PL²/(EI) = 5 and 10 | deflection | −0.05, −0.04 % | 3 % |
 | | shortening | −0.02, −0.01 % | 3 % |
 
 **The solver's own mesh is made finer where the part yields.** The first mesh of the 10 mm deep beam has 4 mm elements, and the yielded zone is less than two of them deep. The study is then meshed again with smaller elements in that zone, sized by its depth and by the thickness of the part, and solved again from the start. This happens at most three times, and the mesh gets at most 15 000 nodes more. It happens only if the study gives no element size; a size you give is kept. Before this change the own-mesh rows missed six of these limits.
 
-The strips harden by 1 % of E, the app's default. A small error in the stress is then a large one in the movement, which is why they are tested apart from the beam with its 10 %. They measure 100 × 10 × 6 mm (E = 200 GPa, ν = 0.3, σy = 250 MPa), 80 × 8 × 4 mm (70 GPa, 0.33, 120 MPa) and 120 × 12 × 8 mm (210 GPa, 0.3, 235 MPa). The reference is again section theory; for the end force it is integrated along the strip, and the shear is added.
+The finer elements are not always even. In a plate that bends they are up to four times flatter than they are wide, and in a part with one section all along, such as a bracket, up to four times longer along it, as far as the strain of the first solve changes little in that direction. Without this the sheet and the bracket would need several times as many nodes: the sheet's PEEQ read 52 % too low before, and the bracket's 25 %. Parts in contact, parts with other shapes, and imported bodies whose faces are not known as planes get even elements. The sheet without known planes had its stress 10 % of σy higher and its movement within 0.3 %, and the result warned (by hand).
+
+The strips, the sheet, the bracket and the disc harden by 1 % of E, the app's default. A small error in the stress is then a large one in the movement, which is why they are tested apart from the beam with its 10 %. The steel strip measures 100 × 10 × 6 mm; steel here is E = 200 GPa, ν = 0.3, σy = 250 MPa, aluminium 70 GPa, 0.33, 270 MPa. References: section theory for the strips; for the sheet, whose long edges are kept from moving in, the same theory with plane strain across it; for the bracket a rod of that section with large turns; for the disc plane stress with Hencky's law, integrated from the hole outwards.
 
 What is left:
 
-- A zone that has only just formed stays too thin. The steel strip at 1.2 κy moves 1.7 % too little and its outer stress is 6.5 % of σy too high, but its small outer PEEQ (0.02 %) reads 31 % too low. The result warns and says "up to about half". This was measured by hand; no test asserts it.
-- The error grows with the bend. At 3 κy, where the section carries nearly all it can, the strip moves 8.7 % too little and the PEEQ is 9.5 % too low, without a warning. Part of this may be the reference: it lets the section narrow freely, which a strip wider than thick does not quite do.
-- On a mesh of the user's the warning depends on the elements. With 5 mm elements in the 6 mm strip at 2 κy the movement reads 28 % too little (up to 38 % at 3 κy); the warning says "up to about 40%" (tested). With 2 mm elements at 1.5 κy the warning appears although all four quantities are within 7 %.
+- **The error grows with the bend, up to −6.3 % in the movement at 4 κy.** Most of it is not the mesh: with 1.2 mm elements it is −5.6 %. Beside the clamp and the loaded face the strip cannot narrow, so it bends less there than the reference assumes. Before, at 4 κy, the strip moved much too little for another reason: its moment shrank as its end turned ([below](#moments-on-faces-that-turn)). Beyond 4 κy nothing is tested.
+- **Where a part gives way, movement and plastic strain are rough.** At 4 κy half a percent more moment bends the strip 7.9 % further. The result says 7 % and calls both rough (tested). The message appears where 1 % more load would move the part by some 12 % or more. An aluminium bracket 12 mm wide, loaded to twice its yield curvature by the undeformed shape, shows why: the rod reference moves 25 mm at 98 % of the load and 57 mm at 99 %. The solver gave 28 mm at the full load (30 mm on a finer mesh) where the reference gave 64 mm, a miss of −56 %, and PEEQ −37 %. It was a blind run without a word at the time; the result now carries this message.
+- **A zone that has only just formed stays too thin.** An aluminium sheet 60 × 30 × 2 mm at 1.8 κy (blind, by hand) was within 1.0 % in its movement and 2.0 % of σy in its stress, but its PEEQ near the clamp, 0.07 %, read 16 % too low. The result warns and gives sizes: up to 0.033 % of strain too low, up to 6 % of σy too high.
+- **On elements of the user's** the result warns wherever a tested strip was more than 10 % off. Tested: 6 mm strip on 3 mm elements at 3 κy (movement +11 %, PEEQ +23 %) and at 1.5 κy, on 2 mm at 1.2 κy, all with the message, and on 2 mm at 2 κy (within 10 %), without. A bar 4 mm wide and 10 mm deep on 2 mm elements, bent to 1.2 κy and unloaded, misses 0.004 % of strain, a fifth of its PEEQ; the message says up to 0.009 % (tested; there was none before). With 2 mm elements the strip at 1.5 κy has the message although all four quantities are within 7 %. With 5 mm elements at 2 κy the movement reads 27 % too little; the message says "up to about half" (tested).
+- **At a hole** the plastic strain was compared with Neuber's rule too: a steel plate 120 × 40 × 4 mm with a 12 mm hole, pulled to 0.8 σy over its net section (blind, by hand). PEEQ came out 22 % lower than the rule gives, a miss against the limit of 20 % set before; the stress was within 0.2 % of σy. Meshes of 1.6 and 1.0 mm give 17 to 19 % lower, so 5 % is the mesh and the rest the rule, which is known to overestimate.
 
 The cantilever is compared with the elastica, the exact shape of a bar that does not stretch (Bisshopp and Drucker 1945; table in Mattiasson 1981).
+
+### Moments on faces that turn
+
+With large deformation on, a remote load keeps the force and the moment you gave, in size and direction, on the face where it is now. The arm from the face to the remote point turns with the face. A bearing load goes on pressing toward the axis of the bore, without a moment about it. The solver itself applies fixed forces to the nodes, whose moment shrinks with the cosine of the turn; the worker therefore solves such a study in stages with the forces of the turned position, and corrects them at the full load until the moment is right within 0.03 %. If the face turns too little to change the moment by 0.1 %, nothing is solved again. A plain force on a face and gravity keep their direction, as they should; a pressure follows its face.
+
+Tests of the worker, on a strip 100 × 10 × 2 mm (70 GPa, ν = 0) with the settings of a new study unless noted:
+
+| Case | Quantity | Error | Limit |
+|---|---|---:|---:|
+| End moment, rolled by 90° and by 180° | end against the arc, of the length, at every point of the history | up to 0.03 %; up to 0.18 % | 1 % |
+| Force at 40 or 50 mm from the face | end against the elastica with an arm, of the length | up to 0.02 % | 1 % |
+| End moment, 45°, with a contact in the study | end against the arc, of the length | 0.01 % | 1 % |
+| Square bar 5 × 5 × 100 mm, twisted by 90°, 2 mm elements | turn against Saint-Venant | −1.8 % | 3 % |
+| The same on its own mesh | the same | **−11.5 %, a known miss** | recorded, ±3 % |
+| Strip 150 × 12 × 3 mm, 120° (one blind run by hand, not a test) | end against the arc, of the length | 0.05 % | 1 % |
+
+Where the moment does not stay right, the result says so, with its size:
+
+- **Arc length.** Such a study cannot be continued with new forces. At 40° the moment was 23 % too small, which the message states (tested to 1 % of the moment); at 5° there is no message. Movement and stress are off in the same direction.
+- **With contact** the moment is put right at the full load only. The points before it stay too weak, and the message names the worst.
+- If the solve with the full moment does not finish, the message says not to use the result.
+
+The twisted bar is not a fault of the moment: the solver's own elements for so slender a bar are as large as it is thick, and it twists too little by the same share at 2°. Give such a bar elements of at most two fifths of its thickness. A bearing load on a bore that turns is checked in a unit test of its forces only, not in a solved study. More than half a turn is not tested.
 
 **Elastic parts past 5 % strain.** A bar of a 3 GPa polymer squeezed by 25.65 kN shortens by 4.000 mm with the law of elastic materials and by 3.039 mm with that of yielding ones. Both are the closed forms of their law, to 0.01 %. Real materials lie nearer the second. The result warns past 5 % strain, says on which side the error lies, and gives its size as 1.5 to 3 times the strain. A bar squeezed by 3 % gets no warning.
 
@@ -1129,57 +1177,91 @@ The aim was under 15 minutes on two threads and under 3 GB. The memory keeps to 
 
 ## Shape optimisation
 
-A `topology_opt` study removes material until the volume asked for is left, and looks for the stiffest layout. Stiffness is judged by compliance, the work the loads do: lower is stiffer. Two figures are compared with published ones. One is the optimiser's own. The other comes from cutting the layout to material or no material and solving that shape once more as an ordinary part (`summary.topology.final_shape`).
+A `topology_opt` study removes material until the volume asked for is left, and looks for the stiffest layout. Stiffness is judged by compliance, the work the loads do: lower is stiffer. Two figures are compared with published ones. One is the optimiser's own. The other is that of the final shape, the one the app exports as an STL file, solved once more as an ordinary part (`summary.topology.final_shape`).
 
-Unless stated, every run used the default settings, that is, the automatic mesh and a limit of 100 iterations, with only the kept volume taken from the paper. Flat cases are plates a sixtieth of their length thick, in plane stress. Loads given at a point act on a patch one cell of the paper's grid wide. The limit is 10% either way on both figures, and 0.01 on both volumes. It was written down before the first run and not changed.
+Every run used the default settings, that is, the automatic mesh and a limit of 100 iterations, with only the kept volume taken from the paper, unless stated. Flat cases are plates a sixtieth of their length thick, in plane stress. Loads given at a point act on a patch one cell of the paper's grid wide. The limit is 10% either way on both figures, and 0.01 on both volumes. It was written down before the first run and not changed.
 
-The table gives compliance in the papers' own scaled units. A positive difference means less stiff than published, a negative one stiffer.
+The table gives compliance in the papers' own scaled units. A positive difference means less stiff than published, a negative one stiffer. "Blind" cases had never been run with any version when the method was frozen, and were run once.
 
 | Case, share of the volume kept | Published | Optimiser | Final shape | Difference | Limit met |
 |---|---:|---:|---:|---:|---|
-| Half MBB beam 3:1, 50%, paper's filter radius | 191.49 | 175.84 | 176.17 | −8.2%, −8.0% | Yes |
-| Cantilever 2:1, 40% | 75.08 | 77.78 | 77.98 | +3.6%, +3.9% | Yes |
-| L-shaped beam, 30% | 129.59 | 122.80 | 123.21 | −5.2%, −4.9% | Yes |
-| Quarter ring, 30% | 98.16 | 92.00 | 98.0 | −6.3%, −0.2% | Yes |
-| Cantilever 1:2, 50% | 58.14 | 62.33 | 62.46 | +7.2%, +7.4% | Yes |
-| Half MBB beam 3:1, 50%, automatic filter radius | 191.49 | 169.8 | 170.1 | **−11.3%, −11.2%** | No, stiffer |
-| Bridge 10:4, 40% | 21.75 | 18.40 | 18.44 | **−15.4%, −15.2%** | No, stiffer |
-| Block cantilever 4:2:2, 20% | 111.38 | 87.44 | 87.97 | **−21.5%, −21.0%** | No, stiffer |
-| Short beam 2:1, 20% | 178.94 | 186.54 | 209.15 | +4.2%, **+16.9%** | No |
-| Cantilever 1:2, 25% | 54.55 | 65.15 | 71.76 | **+19.4%, +31.6%** | No |
-| Thick cantilever 1:2:¼, 40% | 52.51 | 62.75 | 62.95 | **+19.5%, +19.9%** | No |
-| Thick cantilever 1:2:¼, 20% | 50.31 | 73.15 | 74.12 | **+45.4%, +47.3%** | No |
+| Cantilever 2:1, 40% | 75.08 | 73.36 | 73.51 | −2.3%, −2.1% | Yes |
+| The same, 5 mm thick for 100 mm of length, no symmetry | 75.08 | 69.09 | 69.22 | −8.0%, −7.8% | Yes |
+| Cantilever 1:2, 75% | 64.28 | 62.17 | 62.18 | −3.3%, −3.3% | Yes, blind |
+| Cantilever 1:2, 50% | 58.14 | 57.20 | 57.28 | −1.6%, −1.5% | Yes |
+| Cantilever 1:2, 25% | 54.55 | 55.27 | 55.60 | +1.3%, +1.9% | Yes |
+| Cantilever 1:2, 12.5% | 54.71 | 56.60 | 57.87 | +3.5%, +5.8% | Yes, blind |
+| Thick cantilever 1:2:¼, 50% | 55.14 | 55.20 | 55.24 | +0.1%, +0.2% | Yes |
+| Thick cantilever 1:2:¼, 40% | 52.51 | 53.23 | 53.30 | +1.4%, +1.5% | Yes |
+| Thick cantilever 1:2:¼, 30% | 50.30 | 52.29 | 52.43 | +4.0%, +4.2% | Yes |
+| Thick cantilever 1:2:¼, 20% | 50.31 | 54.54 | 54.92 | +8.4%, +9.2% | Yes |
+| Thick cantilever 1:2:¼, 15% | 51.38 | 55.69 | 56.34 | +8.4%, +9.7% | Yes, blind |
+| Thick cantilever 1:2:¼, 10% | 53.31 | 57.00 | 58.23 | +6.9%, +9.2% | Yes, blind |
+| Rod in torsion, 40% (theory: a closed tube) | 1.5625 | 1.634 | 1.635 | +4.6%, +4.6% | Yes |
+| Rod in torsion, 25% (theory: a closed tube) | 2.286 | 2.504 | 2.507 | +9.5%, +9.7% | Yes, blind |
+| Half MBB beam 3:1, 50% | 191.49 | 155.3 | 155.5 | **−18.9%, −18.8%** | No, stiffer |
+| The same, 6 mm member thickness as in the paper | 191.49 | 171.9 | 172.3 | **−10.2%**, −10.0% | No, stiffer |
+| L-shaped beam, 30% | 129.59 | 113.3 | 113.6 | **−12.6%, −12.4%** | No, stiffer |
+| Quarter ring, 30% | 98.16 | 81.5 | 85.7 | **−16.9%, −12.7%** | No, stiffer |
+| Bridge 10:4, 40% | 21.75 | 17.30 | 17.34 | **−20.5%, −20.3%** | No, stiffer |
+| Short beam 2:1, 20% | 178.94 | 149.2 | 150.2 | **−16.6%, −16.1%** | No, stiffer |
+| Block cantilever 4:2:2, 20% | 111.38 | 75.0 | 75.2 | **−32.7%, −32.5%** | No, stiffer |
+| Block MBB beam 6:2:2, 40% | 57.14 | 35.0 | 35.0 | **−38.7%, −38.7%** | No, stiffer |
 
-All twelve runs settled after 75 to 90 iterations, and every volume came out within 0.0003 of the one asked for.
+Every volume came out within 0.0001 of the one asked for. No layout is less stiff than published by more than the limit.
 
-**Seven misses.** Three layouts are stiffer than the published ones, probably because the papers used coarser grids or wider filters. That is no loss to the user, but it is outside the limit. The other four are less stiff:
+**Eight misses, all stiffer than published.** These papers used coarse grids or wide filters, which keep thin members from forming, or stopped sharpening the edges early, so that half-dense edges still count as soft. The plate cases differ in one more way: the papers solve a flat sheet, while here a plate may thin through its thickness, which makes it stiffer for the same material. In a whole half-MBB plate 45% of the two flat faces was solid and 55% of the middle. A layout that is much stiffer than published could also be an error in this program, so it was held to theory. When any density may carry load in proportion, the problem has a single best answer (the variable thickness sheet of Bendsøe and Sigmund), and no layout on the same mesh can be stiffer than that.
 
-- *Little material.* Below about 30% of the volume the ribs come out about as thin as the mesh can draw them. Such layouts lost up to a third of the published stiffness. A warning says so whenever less than 30% is kept.
-- *Thick parts.* The layout keeping 40% is 17% less stiff than the published one, found on 55,296 regular cells (48 × 96 × 12), which let thin walls form. A note in the result says so.
+The table gives how much more flexible the final shape is than that best answer. It is a bound, not a goal: real layouts cannot always reach it, above all in thin plates and with little material.
 
-**None of the final runs is blind.** Six cases were blind for the first version: the cantilever 2:1, the bridge, the L-shaped beam, the quarter ring and both thick cantilevers. Three passed and three missed. Four more were blind for the second version, where one passed and three missed. The half MBB beam was known from the start. The method was then improved on eight cases, five of them from this table, by the stiffness of the final shape. No published case with a clear load and clear units was left to try blind on the final version. The [record](fx-fea-limits/topology.md) gives the earlier figures.
+| Case | Final shape over the best possible |
+|---|---:|
+| Half MBB beam, 50% | +2.0% |
+| Whole MBB beam 200 × 33.3 × 5 mm, 50% | +3.2% |
+| Block MBB beam, 40% | +4.0% |
+| Block cantilever 4:2:2, 20% | +6.7% |
+| Bridge, 40% | +8.8% |
+| L-shaped beam, 30% | +10.1% |
+| Short beam, 20% | +16.2% |
+| Quarter ring, 30% | +24.9% |
+| *No published figure:* box 100 × 30 × 10 mm, 40% | +3.6% |
+| *No published figure:* L bracket 100 × 100 × 20 mm with a fillet, 40% | +3.6% |
+| *No published figure:* block 60 × 60 × 40 mm, 30% | +22.8% |
+
+No case is stiffer than possible. Those within 10% are therefore close to the best there is. For the last three rows a limit of 10% was written down before the runs: the box and the bracket meet it, and the block misses it. The same bound for the thick cantilever is 6.8% at 30% and 16.1% at 20%, although both are within 10% of the published layouts. So part of the block's gap is the bound's own, but how much is not known.
+
+**Blind cases.** Six cases were kept for the end: the five marked in the table, and the thick cantilever keeping 30% with its supported and loaded faces not kept solid. All met the limit on the optimiser's figure (the sixth by +1.6%). In the sixth, part of the load ended up where the final shape has no material. The result then gives no figures for the shape and says why. Two of the six had been expected to miss. The [record](fx-fea-limits/topology.md) gives the earlier versions, in which many of these cases missed.
 
 **References.**
 
-- *Half MBB beam:* E. Andreassen, A. Clausen, M. Schevenels, B. S. Lazarov and O. Sigmund, *Struct. Multidiscip. Optim.* 43, 1–16, 2011, figure 8, 150 × 50 cells. Their two other grids gave 189.14 and 193.24. Their filter radius is 0.03 of the beam's length. The automatic one is about half of that, which lets thinner ribs form.
+- *Half MBB beam:* E. Andreassen, A. Clausen, M. Schevenels, B. S. Lazarov and O. Sigmund, *Struct. Multidiscip. Optim.* 43, 1–16, 2011, figure 8, 150 × 50 cells. Their two other grids gave 189.14 and 193.24. Their filter keeps every member at least 0.06 of the beam's length thick. The automatic one lets much thinner ones form.
 - *Cantilevers 1:2 and 1:2:¼:* O. Sigmund, N. Aage and E. Andreassen, *Struct. Multidiscip. Optim.* 54, 361–373, 2016, tables 1 and 3.
-- *All others:* W. Yin, G. Li and H. Lin, [arXiv:2611.20664](https://arxiv.org/abs/2611.20664), 2026, tables 4 to 8, results without control of the topology. The block was described there by only 21 × 11 × 11 control points.
+- *Rod in torsion:* the stiffest use of the material is a closed tube at the outer radius. Its compliance is 1/(1 − (1 − f)²) times that of the solid rod, with f the share kept.
+- *Best possible:* M. P. Bendsøe and O. Sigmund, *Topology Optimization*, Springer 2003, on the variable thickness sheet.
+- *All others:* W. Yin, G. Li and H. Lin, [arXiv:2611.20664](https://arxiv.org/abs/2611.20664), 2026, tables 4 to 9, results without control of the topology. The blocks were described there by coarse sets of control points, the 4:2:2 one by only 21 × 11 × 11.
 
-**Stopping early.** This is the stiffness the final shape lost against 100 iterations, on a cantilever block keeping 40%, a plate keeping 50% and a thick block keeping 30%. The warning about the limit quotes ranges that hold these.
+**Stopping early.** This is the stiffness the final shape lost against 100 iterations, on the automatic mesh. The warning about the limit quotes ranges that hold these.
 
-| Limit on the iterations | 10 | 15 | 25 | 40 | 60 |
-|---|---:|---:|---:|---:|---:|
-| Stiffness lost | 26 to 71% | 18 to 62% | 7 to 16% | 3 to 7% | up to 2% |
+| Limit on the iterations | 10 | 15 | 25 | 40 | 50 | 60 | 80 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Box keeping 40%, half MBB beam 50%, block 30% | 9 to 23% | 9 to 19% | 7 to 15% | 5 to 12% | up to 7% | up to 7% | up to 2% |
+| Box keeping 20%, cantilever 1:2 keeping 25% | falls apart | 87 to 96% | 19 to 58% | 13 to 14% | 2 to 3% | about 1% | under 1% |
 
-The same cantilever block keeping 20% lost 76% at 25 iterations and 70% at 40.
+**Coarse meshes.** Automatic meshes aim at 80,000 elements in thick parts. The thin plates above got 20,000 to 55,000. The stiffness lost on a coarser mesh was measured on six parts keeping 25 to 50% of the volume.
 
-**Coarse meshes.** Automatic meshes aim at 12,000 elements. Against that, the cantilever block lost 19% of its stiffness on 1353 elements and 11% on 4394. The thick block lost 40% on 3225 and 15% on 7454. Both fell apart below 800. A warning names the size to ask for.
+| Element size over the automatic one | 1.5 | 2 | 2.5 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|---:|
+| Stiffness lost | 1 to 5% | 2 to 10% | 3 to 15% | 6 to 20% | 9 to 35% | 12 to 54% |
 
-**Automated checks.** The worker's tests run the half MBB beam with the paper's filter radius, the cantilever 2:1 and the L-shaped beam, the last on a 2.5 mm mesh, and hold both figures to 10% and both volumes to 0.01. They compare the compliance of the whole part with a static study. They also check that a final shape with a gap is not reported as a part. The app's test checks that the final shape and its volume reach the result, that no safety factor does, and that the exported STL holds within 10% of the volume asked for.
+Beyond 2.3 times the automatic size a warning gives the loss to expect and the automatic size. Between 1.25 and 2.3 a note does. Where the whole part is hardly stiffer than the layout, as when 95% is kept, there is little to lose and no warning.
 
-**Not verified.** Published shapes were compared by eye only. `min_member_thickness_m` sets a filter radius; the thickness that comes out was not measured, so it is an aim and not a guarantee. Stress, buckling and several load cases are not considered. Nothing was compared with a tested part.
+**The exported shape.** The volume cut from the result's field agrees with the volume stated to 0.001. Solved again with every element split into eight, the final shape of the box on 2.6 mm elements is 0.1% more flexible than stated. Before the last changes of the method, five other cases gave 0.6 to 2.4%.
 
-**Time.** On two threads the plates take about 32 seconds, blocks 115 to 236 and the quarter ring, with 40,860 elements, 520.
+**Automated checks.** The worker's tests hold both figures to 10% and both volumes to 0.01 for the cantilever 2:1, the cantilever 1:2 keeping 25%, the thick cantilever keeping 30% (half of it, on its mid-plane) and the rod in torsion keeping 40% (on elements 1.5 times the automatic size). The half MBB beam and the L-shaped beam, the latter on a 2.5 mm mesh, are held to at most 10% less stiff than published and to no stiffer than possible, and the MBB beam also to within 10% of the best possible. The tests check the exported shape's volume and stiffness, the derivatives the method uses, and the warnings for coarse meshes on plates and blocks. They compare the compliance of the whole part with a static study, and check that a final shape with a gap is not reported as a part. The app's test checks that the final shape and its volume reach the result, that no safety factor does, and that the exported STL has the volume that was solved, to 1%.
+
+**Not verified.** Published shapes were compared by eye only. `min_member_thickness_m` sets a filter radius; the thickness that comes out was not measured, so it is an aim and not a guarantee. Nothing was compared below 10% of the volume. Four-node elements were not compared with published figures. Stress, buckling and several load cases are not considered. Nothing was compared with a tested part.
+
+**Time and memory.** Measured on a Mac that was busy with other work. On two threads the cantilever 2:1 (24,293 elements) took 32 seconds, the box keeping 40% (82,422) 73 and the block keeping 30%, which used all 100 iterations, 141. On three threads thin plates took 12 to 34 seconds and thick parts 45 to 116. Memory was 0.5 to 1.5 GB for the plates and up to 2.4 GB for the thick parts. The plates of these tests are half as thick as a user would draw them, cut at their middle. A second person's runs on two threads: a whole half-MBB plate (80,632 elements) 89 seconds, a plate of 80 × 40 × 8 mm with a hole (97,312) 120, a thick cantilever 94, with 2.2 to 2.6 GB, and 2.9 GB with a member thickness set.
 
 ## Experimental comparisons of free-free bending
 
