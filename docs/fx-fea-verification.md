@@ -694,7 +694,7 @@ Where the moment does not stay right, the result says so, with its size:
 - **With contact** the moment is put right at the full load only. The points before it stay too weak, and the message names the worst.
 - If the solve with the full moment does not finish, the message says not to use the result.
 
-The solver's own elements for so slender a bar used to be as large as it is thick, and it twisted 4 to 12 % too little; it now makes up to about 5,000 smaller ones. Studies with contact do not get them. A bearing load on a bore that turns is checked in a unit test of its forces only, not in a solved study. More than half a turn is not tested.
+The solver's own elements for so slender a bar used to be as large as it is thick, and it twisted 4 to 12 % too little; it now makes up to about 5,000 smaller ones. Studies with contact or yielding do not get them. A bearing load on a bore that turns is checked in a unit test of its forces only, not in a solved study. More than half a turn is not tested.
 
 **Elastic parts past 5 % strain.** A bar of a 3 GPa polymer squeezed by 25.65 kN shortens by 4.000 mm with the law of elastic materials and by 3.039 mm with that of yielding ones. Both are the closed forms of their law, to 0.01 %. Real materials lie nearer the second. The result warns past 5 % strain, says on which side the error lies, and gives its size as 1.5 to 3 times the strain. A bar squeezed by 3 % gets no warning.
 
