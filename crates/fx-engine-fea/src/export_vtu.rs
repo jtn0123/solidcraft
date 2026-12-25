@@ -2331,6 +2331,8 @@ mod tests {
             compliance_history_j: vec![2e-3, 1.1e-3, 0.8e-3],
             grey_measure: Some(0.05),
             projection_beta: Some(32.0),
+            compliance_solid_j: None,
+            final_shape: None,
         });
         assert_eq!(default_frame_index(&topo_sum, &topo_sf), 2);
         assert_eq!(export_frame(&topo_sum, &topo_sf), VtuFrame::Single(2));

@@ -203,8 +203,10 @@ pub const TOPOLOGY_NEEDS_SINGLE_SOLID: &str =
 pub const TOPOLOGY_NEEDS_LOADS: &str =
     "topology optimization needs at least one mechanical load: the layout is made stiffest against the applied loads";
 /// Message a topology optimization solve returns when the study has no support.
-pub const TOPOLOGY_NEEDS_SUPPORTS: &str =
-    "topology optimization needs at least one support (fixed, displacement, frictionless, symmetry or cylindrical)";
+pub const TOPOLOGY_NEEDS_SUPPORTS: &str = "topology optimization needs at least one support: fixed, displacement (held at zero) or symmetry";
+
+/// Why a topology optimization result has no safety factor ([`safety_assessment`]).
+pub const TOPOLOGY_HAS_NO_SAFETY_FACTOR: &str = "A topology optimization gives a layout, not a checked part, so it has no safety factor. Model the final shape in CAD and solve it as a Static study.";
 
 /// Drop convergence compares whole-body peaks over the simulated event.
 pub const CONVERGE_DROP_TARGET_REFUSAL: &str = "Drop convergence tracks each body's peak stress. Omit face_name and probe_point_m.";
@@ -2245,6 +2247,10 @@ pub fn safety_assessment(summary: &fx_fea_types::WireResultSummary, convergence:
             _ => factor,
         },
     };
+    // The optimizer scales the stresses by the material density: they rate no real part.
+    if summary.topology.is_some() {
+        return assess(SafetyStatus::Unavailable, TOPOLOGY_HAS_NO_SAFETY_FACTOR);
+    }
     if let Some(drop) = &summary.drop_test {
         if !drop.floor_contact_detected {
             return assess(SafetyStatus::NoContact, "No floor contact occurred during the simulated interval. There is no impact margin.");
@@ -2422,6 +2428,12 @@ fn qualify_fatigue_warning(fatigue: Option<&fx_fea_types::WireFatigueSummary>, w
 /// `(body_name, label, yield_pa)` so partial or stale cached results from older workers never
 /// report an incomplete aggregate safety factor.
 fn normalize_safety_summary(summary: &mut fx_fea_types::WireResultSummary, analysis: &WireAnalysisType, bodies: &[(&str, &str, Option<f64>)]) {
+    // Density-scaled stresses rate no real part, so a topology optimization has no factor to complete.
+    if summary.topology.is_some() {
+        summary.min_safety_factor = None;
+        summary.body_summaries.iter_mut().for_each(|b| b.min_safety_factor = None);
+        return;
+    }
     let has_valid_yield = |yield_pa: Option<f64>| yield_pa.is_some_and(|y| y.is_finite() && y > 0.0);
     summary.min_safety_factor = valid_safety_factor(summary.min_safety_factor);
     for body in &mut summary.body_summaries {

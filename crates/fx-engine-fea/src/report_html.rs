@@ -840,7 +840,7 @@ pub fn render_html_report_with_meta(input: &HtmlReportInput<'_>, meta: &ReportMe
         );
         row(&mut out, "Mirror symmetry", &symmetry_plane.map_or_else(|| "None".to_owned(), |axis| symmetry_label(axis).to_owned()));
         row(&mut out, "Crisp edges", if *crisp_edges { "On (solid/void edges sharpened by projection)" } else { "Off (grey-edged result)" });
-        row(&mut out, "Minimum member thickness", &if *min_member_thickness_m > 0.0 { mm(*min_member_thickness_m) } else { "None".to_owned() });
+        row(&mut out, "Member thickness to aim for", &if *min_member_thickness_m > 0.0 { mm(*min_member_thickness_m) } else { "None".to_owned() });
         out.push_str("</table>\n");
         out.push_str(
             "<p class=\"sub\" id=\"topology-settings-note\">Kept support and load regions keep the part attached where it is held and \
@@ -1621,7 +1621,21 @@ fn topology_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, t: 
     out.push_str("<h2>Topology Optimization</h2>\n<table id=\"topology-results\">\n");
     row(out, "Volume fraction (target / achieved)", &format!("{} / {}", pct(t.volume_fraction_target), pct(t.volume_fraction_achieved)));
     row(out, "Compliance (initial / final)", &format!("{} J / {} J", fmt_sig(t.compliance_initial_j), fmt_sig(t.compliance_final_j)));
-    row(out, "Stiffness gain", &gain);
+    row(out, "Stiffness gain over the even starting layout", &gain);
+    if let Some(solid) = t.compliance_solid_j.filter(|c| c.is_finite()) {
+        row(out, "Compliance of the whole part, no material removed", &format!("{} J", fmt_sig(solid)));
+        match &t.final_shape {
+            Some(shape) => {
+                row(out, "Final shape solved as a plain part: compliance", &format!("{} J", fmt_sig(shape.compliance_j)));
+                row(out, "Final shape: largest displacement", &mm(shape.max_displacement_m));
+                row(out, "Final shape: volume kept", &pct(shape.volume_fraction));
+                if let Some(ratio) = t.shape_stiffness_ratio() {
+                    row(out, "Final shape: stiffness against the whole part", &pct(ratio));
+                }
+            }
+            None => row(out, "Final shape solved as a plain part", "Not possible: see the warnings"),
+        }
+    }
     row(out, "Iterations", &t.iterations.to_string());
     row(out, "Convergence", if t.converged { "Converged (density change under tolerance)" } else { "Not converged (iteration limit reached)" });
     row(out, "SIMP penalization p", &fmt_sig(t.penalty));
@@ -1632,14 +1646,17 @@ fn topology_results(out: &mut String, sum: &fx_fea_types::WireResultSummary, t: 
     if let Some(beta) = t.projection_beta.filter(|b| b.is_finite()) {
         row(out, "Edge sharpness β", &fmt_sig(beta));
     }
-    if sum.max_displacement_m.is_finite() {
+    if t.final_shape.is_none() && sum.max_displacement_m.is_finite() {
         row(out, "Max displacement (final layout)", &mm(sum.max_displacement_m));
     }
     row(out, "Mesh", &format!("{} nodes, {} elements, {} DOFs", sum.node_count, sum.element_count, sum.dof_count));
     row(out, "Mesh / solve time", &format!("{} ms / {} ms", sum.mesh_elapsed_ms, sum.solve_elapsed_ms));
     out.push_str("</table>\n");
     if !t.compliance_history_j.is_empty() {
-        out.push_str("<p class=\"sub\">Compliance (lower is stiffer) against the optimization iteration:</p>\n");
+        out.push_str(
+            "<p class=\"sub\">Compliance (lower is stiffer) against the optimization iteration. Early iterations can read low: \
+             partly dense material counts as stiffer until the edges are sharpened.</p>\n",
+        );
         out.push_str(&compliance_history_svg(&t.compliance_history_j));
     }
 }
@@ -4555,6 +4572,8 @@ mod tests {
             compliance_history_j: vec![2.0, 1.4, 1.0, 0.8],
             grey_measure: Some(0.035),
             projection_beta: Some(64.0),
+            compliance_solid_j: Some(0.4),
+            final_shape: Some(fx_fea_types::WireTopologyShape { compliance_j: 0.8, max_displacement_m: 1.25e-3, volume_fraction: 0.401 }),
         });
         let info = info();
         let html = render_html_report(&input(&st, &done, None, &info));
@@ -4575,9 +4594,12 @@ mod tests {
             "<h2>Topology settings</h2>",
             "Automatic (1.8 × mean edge length)",
             "<tr><th>Crisp edges</th><td>On (solid/void edges sharpened by projection)</td></tr>",
-            "<tr><th>Minimum member thickness</th><td>None</td></tr>",
+            "<tr><th>Member thickness to aim for</th><td>None</td></tr>",
             "<tr><th>Grey measure (0 = all solid or void)</th><td>3.5%</td></tr>",
             "<tr><th>Edge sharpness β</th><td>64</td></tr>",
+            "<tr><th>Final shape solved as a plain part: compliance</th><td>0.8 J</td></tr>",
+            "<tr><th>Final shape: volume kept</th><td>40.1%</td></tr>",
+            "<tr><th>Final shape: stiffness against the whole part</th><td>50.0%</td></tr>",
             "<h2>Supports</h2>",
             "<h2>Loads</h2>",
             "not a checked design",
@@ -4591,8 +4613,10 @@ mod tests {
         if let Some(t) = done.summary.topology.as_mut() {
             t.converged = false;
             t.compliance_history_j.clear();
+            t.final_shape = None;
         }
         let html = render_html_report(&input(&st, &done, None, &info));
+        assert!(html.contains("<tr><th>Final shape solved as a plain part</th><td>Not possible: see the warnings</td></tr>"));
         assert!(html.contains("banner warn\" id=\"topology-summary\"") && html.contains("Stopped at the iteration limit"));
         assert!(!html.contains("id=\"topology-compliance\""));
         assert!(html.contains("Kept solid (elements on support and load faces are never removed)") && html.contains("<td>None</td>"));

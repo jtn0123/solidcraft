@@ -440,10 +440,7 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
     point.mass_kg = study_mass_kg(prepared, summary);
     point.modeled_mass_kg = study_modeled_mass_kg(study, prepared, summary);
     match study.analysis {
-        WireAnalysisType::Static
-        | WireAnalysisType::ThermalStress { .. }
-        | WireAnalysisType::NonlinearStatic { .. }
-        | WireAnalysisType::TopologyOpt { .. } => {
+        WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::NonlinearStatic { .. } => {
             point.max_displacement_m = non_negative(summary.max_displacement_m);
             point.max_von_mises_pa = non_negative(summary.max_von_mises_pa);
             // Keep complete static estimates available for screening. The assessment records
@@ -451,6 +448,13 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
             let assessment = crate::safety_assessment(summary, None);
             point.min_safety_factor = assessment.diagnostic_safety_factor.filter(|_| assessment.status == SafetyStatus::Diagnostic);
             point.safety_assessment = Some(assessment);
+        }
+        WireAnalysisType::TopologyOpt { .. } => {
+            // The layout's stresses are scaled by the density; only the final shape's own
+            // displacement stands for a part.
+            let shape = summary.topology.as_ref().and_then(|t| t.final_shape.as_ref());
+            point.max_displacement_m = shape.and_then(|s| non_negative(s.max_displacement_m));
+            point.safety_assessment = Some(crate::safety_assessment(summary, None));
         }
         WireAnalysisType::Harmonic { .. } => {
             point.max_displacement_m = summary.harmonic.as_ref().and_then(|h| non_negative(h.peak_amplitude_m));
@@ -1120,6 +1124,24 @@ mod tests {
         let mut pt = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut pt, &study, &prepared, &completed(bad_static, &study));
         assert_eq!((pt.max_displacement_m, pt.max_von_mises_pa), (None, None));
+
+        // A topology optimization rates no part: no stress and no safety factor, even from an older
+        // result that carries one, and only the final shape's own displacement.
+        study.analysis = WireAnalysisType::topology_default();
+        let mut layout = summary();
+        layout.topology = Some(
+            serde_json::from_value(json!({"volume_fraction_target": 0.4, "volume_fraction_achieved": 0.4, "penalty": 3.0, "filter_radius_m": 0.002,
+                "compliance_initial_j": 2.0, "compliance_final_j": 0.8, "iterations": 76, "converged": true, "compliance_solid_j": 0.4,
+                "final_shape": {"compliance_j": 0.82, "max_displacement_m": 3e-4, "volume_fraction": 0.4}}))
+            .unwrap(),
+        );
+        assert_eq!(layout.min_safety_factor, Some(8.3));
+        let mut pt = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut pt, &study, &prepared, &completed(layout, &study));
+        assert_eq!((pt.max_displacement_m, pt.max_von_mises_pa, pt.min_safety_factor), (Some(3e-4), None, None));
+        let assessment = pt.safety_assessment.unwrap();
+        assert_eq!((assessment.status, assessment.diagnostic_safety_factor), (SafetyStatus::Unavailable, None));
+        assert!(assessment.reason.contains("Static study"), "{}", assessment.reason);
 
         // Buckling: the lowest positive load factor.
         study.analysis = WireAnalysisType::Buckle { modes: 2, shift: None };

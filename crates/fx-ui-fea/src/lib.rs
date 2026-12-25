@@ -4858,6 +4858,8 @@ pub(crate) mod tests_support {
             compliance_history_j: vec![1.4e-3, 1.0e-3, 0.8e-3],
             grey_measure: Some(0.04),
             projection_beta: Some(64.0),
+            compliance_solid_j: None,
+            final_shape: None,
         }
     }
 

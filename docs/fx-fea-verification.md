@@ -1020,6 +1020,60 @@ The cube on 43 cells settled at 15,698 steps, and its drag rose from Cd 1.04 to 
 | Cube, 43 cells across | not run | 1945 s, 3013 MB (15,698 steps) |
 | Finned plate | not run | 1169 s, 2325 MB |
 
+## Shape optimisation
+
+A `topology_opt` study removes material until the volume asked for is left, and looks for the stiffest layout. Stiffness is judged by compliance, the work the loads do: lower is stiffer. Two figures are compared with published ones. One is the optimiser's own. The other comes from cutting the layout to material or no material and solving that shape once more as an ordinary part (`summary.topology.final_shape`).
+
+Unless stated, every run used the default settings, that is, the automatic mesh and a limit of 100 iterations, with only the kept volume taken from the paper. Flat cases are plates a sixtieth of their length thick, in plane stress. Loads given at a point act on a patch one cell of the paper's grid wide. The limit is 10% either way on both figures, and 0.01 on both volumes. It was written down before the first run and not changed.
+
+The table gives compliance in the papers' own scaled units. A positive difference means less stiff than published, a negative one stiffer.
+
+| Case, share of the volume kept | Published | Optimiser | Final shape | Difference | Limit met |
+|---|---:|---:|---:|---:|---|
+| Half MBB beam 3:1, 50%, paper's filter radius | 191.49 | 175.84 | 176.17 | −8.2%, −8.0% | Yes |
+| Cantilever 2:1, 40% | 75.08 | 77.78 | 77.98 | +3.6%, +3.9% | Yes |
+| L-shaped beam, 30% | 129.59 | 122.80 | 123.21 | −5.2%, −4.9% | Yes |
+| Quarter ring, 30% | 98.16 | 92.00 | 98.0 | −6.3%, −0.2% | Yes |
+| Cantilever 1:2, 50% | 58.14 | 62.33 | 62.46 | +7.2%, +7.4% | Yes |
+| Half MBB beam 3:1, 50%, automatic filter radius | 191.49 | 169.8 | 170.1 | **−11.3%, −11.2%** | No, stiffer |
+| Bridge 10:4, 40% | 21.75 | 18.40 | 18.44 | **−15.4%, −15.2%** | No, stiffer |
+| Block cantilever 4:2:2, 20% | 111.38 | 87.44 | 87.97 | **−21.5%, −21.0%** | No, stiffer |
+| Short beam 2:1, 20% | 178.94 | 186.54 | 209.15 | +4.2%, **+16.9%** | No |
+| Cantilever 1:2, 25% | 54.55 | 65.15 | 71.76 | **+19.4%, +31.6%** | No |
+| Thick cantilever 1:2:¼, 40% | 52.51 | 62.75 | 62.95 | **+19.5%, +19.9%** | No |
+| Thick cantilever 1:2:¼, 20% | 50.31 | 73.15 | 74.12 | **+45.4%, +47.3%** | No |
+
+All twelve runs settled after 75 to 90 iterations, and every volume came out within 0.0003 of the one asked for.
+
+**Seven misses.** Three layouts are stiffer than the published ones, probably because the papers used coarser grids or wider filters. That is no loss to the user, but it is outside the limit. The other four are less stiff:
+
+- *Little material.* Below about 30% of the volume the ribs come out about as thin as the mesh can draw them. Such layouts lost up to a third of the published stiffness. A warning says so whenever less than 30% is kept.
+- *Thick parts.* The layout keeping 40% is 17% less stiff than the published one, found on 55,296 regular cells (48 × 96 × 12), which let thin walls form. A note in the result says so.
+
+**None of the final runs is blind.** Six cases were blind for the first version: the cantilever 2:1, the bridge, the L-shaped beam, the quarter ring and both thick cantilevers. Three passed and three missed. Four more were blind for the second version, where one passed and three missed. The half MBB beam was known from the start. The method was then improved on eight cases, five of them from this table, by the stiffness of the final shape. No published case with a clear load and clear units was left to try blind on the final version. The [record](fx-fea-limits/topology.md) gives the earlier figures.
+
+**References.**
+
+- *Half MBB beam:* E. Andreassen, A. Clausen, M. Schevenels, B. S. Lazarov and O. Sigmund, *Struct. Multidiscip. Optim.* 43, 1–16, 2011, figure 8, 150 × 50 cells. Their two other grids gave 189.14 and 193.24. Their filter radius is 0.03 of the beam's length. The automatic one is about half of that, which lets thinner ribs form.
+- *Cantilevers 1:2 and 1:2:¼:* O. Sigmund, N. Aage and E. Andreassen, *Struct. Multidiscip. Optim.* 54, 361–373, 2016, tables 1 and 3.
+- *All others:* W. Yin, G. Li and H. Lin, [arXiv:2611.20664](https://arxiv.org/abs/2611.20664), 2026, tables 4 to 8, results without control of the topology. The block was described there by only 21 × 11 × 11 control points.
+
+**Stopping early.** This is the stiffness the final shape lost against 100 iterations, on a cantilever block keeping 40%, a plate keeping 50% and a thick block keeping 30%. The warning about the limit quotes ranges that hold these.
+
+| Limit on the iterations | 10 | 15 | 25 | 40 | 60 |
+|---|---:|---:|---:|---:|---:|
+| Stiffness lost | 26 to 71% | 18 to 62% | 7 to 16% | 3 to 7% | up to 2% |
+
+The same cantilever block keeping 20% lost 76% at 25 iterations and 70% at 40.
+
+**Coarse meshes.** Automatic meshes aim at 12,000 elements. Against that, the cantilever block lost 19% of its stiffness on 1353 elements and 11% on 4394. The thick block lost 40% on 3225 and 15% on 7454. Both fell apart below 800. A warning names the size to ask for.
+
+**Automated checks.** The worker's tests run the half MBB beam with the paper's filter radius, the cantilever 2:1 and the L-shaped beam, the last on a 2.5 mm mesh, and hold both figures to 10% and both volumes to 0.01. They compare the compliance of the whole part with a static study. They also check that a final shape with a gap is not reported as a part. The app's test checks that the final shape and its volume reach the result, that no safety factor does, and that the exported STL holds within 10% of the volume asked for.
+
+**Not verified.** Published shapes were compared by eye only. `min_member_thickness_m` sets a filter radius; the thickness that comes out was not measured, so it is an aim and not a guarantee. Stress, buckling and several load cases are not considered. Nothing was compared with a tested part.
+
+**Time.** On two threads the plates take about 32 seconds, blocks 115 to 236 and the quarter ring, with 40,860 elements, 520.
+
 ## Experimental comparisons of free-free bending
 
 These retrospective comparisons use published measurements. The measured frequencies were available when designing the checks. Use the specified material inputs on both meshes without fitting them to the bending data.

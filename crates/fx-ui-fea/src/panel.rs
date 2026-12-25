@@ -4602,7 +4602,7 @@ pub const TOPOLOGY_PANEL_PENALTY: std::ops::RangeInclusive<f64> = 1.0..=5.0;
 pub const DEFAULT_TOPOLOGY_FILTER_MM: f64 = 2.0;
 
 /// How a topology layout's edges come out: `crisp` sharpens the solid/void boundary by
-/// projection, and `min_member_thickness_m` (0 = none) is the thinnest member it may keep.
+/// projection, and `min_member_thickness_m` (0 = none) is the member thickness to aim for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopologyEdges {
     pub crisp: bool,
@@ -4702,7 +4702,7 @@ fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut eg
             if let Some(v) = settings_value(drafts, &study.id, "topo:penalty", ui, "Penalty p:", tip, penalty, 0.05, TOPOLOGY_PANEL_PENALTY, "") {
                 next.1 = v;
             }
-            ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Most optimization iterations");
+            ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.topo_iterations_tip"));
             if let Some(n) = deferred_u32_edit(drafts, &study.id, "topo:iterations", max_iterations, TOPOLOGY_PANEL_ITERATIONS, 0.2, ui) {
                 next.3 = n;
             }
@@ -4751,7 +4751,7 @@ fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut eg
             if ui.checkbox(&mut crisp, RichText::new("Crisp edges").size(t.font_small)).backing_on_hover_text(tip).changed() {
                 next.6 = crisp;
             }
-            let tip = "Thinnest member the layout may keep (0 = no limit); widens the filter to match";
+            let tip = tr!("ui.fx_fea.topo_thickness_tip");
             let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
             if let Some(v) = settings_value(
                 drafts,
@@ -6380,7 +6380,8 @@ fn show_transient_results(st: &mut State, ui: &mut egui::Ui, tr: &WireTransientT
 
 /// The topology results card's lines and whether each is a warning: the kept volume against
 /// its target, the compliance from the uniform start to the final layout (and the stiffness
-/// gained), whether the iterations converged, and the settings used.
+/// gained), whether the iterations converged, the settings used, and the final shape solved as a
+/// plain part (or that it could not be).
 #[must_use]
 pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> {
     let pct = |v: f64| if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "—".to_owned() };
@@ -6393,8 +6394,10 @@ pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> 
     lines.push((format!("Compliance: {} → {}{gain}", joules(topo.compliance_initial_j), joules(topo.compliance_final_j)), false));
     if topo.converged {
         lines.push((format!("Converged after {} iterations", topo.iterations), false));
-    } else {
+    } else if topo.iterations < fx_engine_fea::MAX_TOPOLOGY_ITERATIONS {
         lines.push((format!("Stopped at {} iterations before converging: allow more iterations", topo.iterations), true));
+    } else {
+        lines.push((tr!("ui.fx_fea.topo_unsettled", iterations = &topo.iterations.to_string()), true));
     }
     let filter = if topo.filter_radius_m.is_finite() && topo.filter_radius_m > 0.0 {
         format!("{} mm", fmt_num(topo.filter_radius_m * 1e3))
@@ -6410,6 +6413,15 @@ pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> 
             Some(beta) => lines.push((format!("Grey material: {} (crisp edges, β = {})", pct(grey), fmt_num(beta)), false)),
             None => lines.push((format!("Grey material: {}", pct(grey)), false)),
         }
+    }
+    if let Some(shape) = &topo.final_shape {
+        let moves = if shape.max_displacement_m.is_finite() { fmt_num(shape.max_displacement_m * 1e3) } else { "—".to_owned() };
+        lines.push((tr!("ui.fx_fea.topo_shape", volume = &pct(shape.volume_fraction), displacement = &moves), false));
+        if let Some(ratio) = topo.shape_stiffness_ratio() {
+            lines.push((tr!("ui.fx_fea.topo_shape_stiffness", percent = &pct(ratio)), false));
+        }
+    } else if topo.compliance_solid_j.is_some() {
+        lines.push((tr!("ui.fx_fea.topo_shape_missing").to_owned(), true));
     }
     lines
 }
@@ -6455,7 +6467,7 @@ fn draw_compliance_sparkline(ui: &mut egui::Ui, history: &[f64], shown_iteration
     if let Some(p) = shown_iteration.filter(|k| history.get(*k).is_some_and(|v| v.is_finite())).and_then(|k| points.get(finite_before(k))) {
         painter.circle_filled(*p, 2.8, t.text);
     }
-    resp.backing_on_hover_text("Compliance (lower is stiffer) at each iteration; the dot marks the layout shown");
+    resp.backing_on_hover_text(tr!("ui.fx_fea.topo_history_tip"));
 }
 
 /// The topology results card: its lines, the compliance sparkline and the iteration scrubber.
@@ -11094,6 +11106,18 @@ mod tests {
         assert_eq!(lines[1].0, "Compliance: 2.000e-3 J → 0.000e0 J", "no gain without a positive compliance");
         assert!(lines[2].1 && lines[2].0.contains("allow more iterations"));
         assert!(lines[3].0.ends_with("filter auto"));
+        // At the highest limit there are no more iterations to allow.
+        stalled.iterations = fx_engine_fea::MAX_TOPOLOGY_ITERATIONS;
+        assert_eq!(topology_result_lines(&stalled)[2], ("ui.fx_fea.topo_unsettled".to_owned(), true));
+
+        // The final shape's own figures come last; without a shape that holds together, a warning.
+        let mut checked = topo.clone();
+        checked.compliance_solid_j = Some(0.4e-3);
+        checked.final_shape = Some(fx_fea_types::WireTopologyShape { compliance_j: 0.8e-3, max_displacement_m: 1e-4, volume_fraction: 0.4 });
+        let lines = topology_result_lines(&checked);
+        assert_eq!(lines[5..], [("ui.fx_fea.topo_shape".to_owned(), false), ("ui.fx_fea.topo_shape_stiffness".to_owned(), false)]);
+        checked.final_shape = None;
+        assert_eq!(topology_result_lines(&checked)[5..], [("ui.fx_fea.topo_shape_missing".to_owned(), true)]);
 
         // The sparkline: left to right, the falling compliance downwards, inside the chart.
         let rect = Rect::from_min_size(pos2(0.0, 0.0), SPARKLINE_SIZE);
@@ -11111,7 +11135,7 @@ mod tests {
         assert_eq!(solid_threshold_label(f32::NAN), "Solid Threshold (ρ >= 0.45)");
 
         // Settings: valid values stay, others land in the panel's ranges; radius ≤ 0 is Auto.
-        assert_eq!(fit_topology(0.4, 3.0, 0.0, 25, true, None, TopologyEdges::DEFAULT), WireAnalysisType::topology_default());
+        assert_eq!(fit_topology(0.4, 3.0, 0.0, 100, true, None, TopologyEdges::DEFAULT), WireAnalysisType::topology_default());
         assert_eq!(
             fit_topology(0.07, 3.0, -1.0, 80, true, None, TopologyEdges { crisp: false, min_member_thickness_m: -1.0 }),
             WireAnalysisType::TopologyOpt {

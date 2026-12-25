@@ -287,7 +287,8 @@ pub enum WireAnalysisType {
         /// Sensitivity filter radius in metres (`<= 0.0` auto-picks `1.8 * avg_edge_len`; default `0.0`).
         #[serde(default)]
         filter_radius_m: f64,
-        /// Maximum optimality-criteria iterations in `1..=100` (default `25`).
+        /// Maximum optimality-criteria iterations in `1..=100` (default `100`; studies usually settle
+        /// at 70 to 90. It was `25`, which cut the layout off early).
         #[serde(default = "default_topo_max_iterations")]
         max_iterations: u32,
         /// Keep the elements touching a support or load face solid (default `true`, left out of
@@ -304,8 +305,8 @@ pub enum WireAnalysisType {
         /// wire when `true`.
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         crisp_edges: bool,
-        /// Thinnest wall or strut wanted, in metres (`0.0`: no minimum, the default): the filter
-        /// radius becomes at least [`TOPOLOGY_THICKNESS_TO_RADIUS`] times this. Left out of the
+        /// Member thickness to aim for, in metres (`0.0`: none, the default). Not a guaranteed
+        /// minimum: the filter radius becomes at least [`TOPOLOGY_THICKNESS_TO_RADIUS`] times this. Left out of the
         /// wire when `0.0`.
         #[serde(default, skip_serializing_if = "is_zero_f64")]
         min_member_thickness_m: f64,
@@ -683,7 +684,7 @@ pub fn default_topo_penalty() -> f64 {
 /// Default most optimality-criteria iterations of a topology optimization study.
 #[must_use]
 pub fn default_topo_max_iterations() -> u32 {
-    25
+    100
 }
 
 /// Default θ of a transient thermal study (backward Euler, unconditionally stable).
@@ -2177,7 +2178,8 @@ pub struct WireTopologySummary {
     /// The density change fell under the tolerance, or a crisp-edged design's compliance stopped
     /// changing at full sharpness, before the iteration limit.
     pub converged: bool,
-    /// Compliance after each iteration (J), first to the delivered design: when a run that did not
+    /// Compliance after each iteration (J), first to the delivered design. The first half of a long
+    /// run reads low, because partly dense material counts as stiffer there. When a run that did not
     /// settle delivers an earlier, stiffer iterate (with a warning), the history ends there, so it
     /// can be shorter than `iterations + 1` and its last value is `compliance_final_j`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2189,6 +2191,26 @@ pub struct WireTopologySummary {
     /// Final Heaviside projection sharpness `β` of a crisp-edged layout; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_beta: Option<f64>,
+    /// Compliance of the whole part with all of its material kept (J). Absent from older results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compliance_solid_j: Option<f64>,
+    /// The final layout cut out and solved again as a plain part. Absent from older results and
+    /// when the shape does not hold together (a warning says why).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_shape: Option<WireTopologyShape>,
+}
+
+/// The cut-out shape of a topology optimization, solved with the study's supports and loads:
+/// elements of density `0.5` and over at the material's full stiffness, nothing where the others
+/// were.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTopologyShape {
+    /// Compliance of the shape (J).
+    pub compliance_j: f64,
+    /// Largest displacement in the shape (m).
+    pub max_displacement_m: f64,
+    /// Volume of the shape over the volume of the part.
+    pub volume_fraction: f64,
 }
 
 impl WireTopologySummary {
@@ -2198,6 +2220,13 @@ impl WireTopologySummary {
     pub fn stiffness_gain_pct(&self) -> Option<f64> {
         let (c0, c) = (self.compliance_initial_j, self.compliance_final_j);
         (c0.is_finite() && c.is_finite() && c0 > 0.0 && c > 0.0).then(|| (c0 / c - 1.0) * 100.0)
+    }
+
+    /// Stiffness of the final shape over the whole part's (`1` = as stiff), when both were solved.
+    #[must_use]
+    pub fn shape_stiffness_ratio(&self) -> Option<f64> {
+        let (solid, shape) = (self.compliance_solid_j?, self.final_shape.as_ref()?.compliance_j);
+        (solid.is_finite() && shape.is_finite() && solid > 0.0 && shape > 0.0).then(|| solid / shape)
     }
 }
 
@@ -5864,6 +5893,8 @@ mod phase5d_tests {
             compliance_history_j: vec![2.0, 1.4, 1.0, 0.8],
             grey_measure: Some(0.04),
             projection_beta: Some(64.0),
+            compliance_solid_j: Some(0.41),
+            final_shape: Some(WireTopologyShape { compliance_j: 0.82, max_displacement_m: 1.5e-4, volume_fraction: 0.4 }),
         }
     }
 
@@ -5876,7 +5907,7 @@ mod phase5d_tests {
                 volume_fraction: 0.40,
                 penalty: 3.0,
                 filter_radius_m: 0.0,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
                 crisp_edges: true,
@@ -5930,9 +5961,10 @@ mod phase5d_tests {
     fn topology_bc_and_symmetry_options_roundtrip_omit_defaults_and_rehash_only_the_solve() {
         // Defaults are left out, so a Phase 5D study writes (and hashes) exactly as before.
         let default_text = serde_json::to_string(&WireAnalysisType::topology_default()).unwrap();
-        assert_eq!(default_text, r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#);
+        assert_eq!(default_text, r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":100}"#);
         let old: WireAnalysisType =
-            serde_json::from_str(r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":100}"#)
+                .unwrap();
         assert_eq!(old, WireAnalysisType::topology_default());
         let explicit: WireAnalysisType = serde_json::from_str(r#"{"kind":"topology_opt","preserve_bc_regions":true,"symmetry_plane":null}"#).unwrap();
         assert_eq!(explicit, WireAnalysisType::topology_default());
@@ -5941,7 +5973,7 @@ mod phase5d_tests {
             volume_fraction: 0.4,
             penalty: 3.0,
             filter_radius_m: 0.0,
-            max_iterations: 25,
+            max_iterations: 100,
             preserve_bc_regions: false,
             symmetry_plane: Some(WireSymmetryAxis::Y),
             crisp_edges: true,
@@ -5971,7 +6003,7 @@ mod phase5d_tests {
                 volume_fraction: 0.4,
                 penalty: 3.0,
                 filter_radius_m: 0.0,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: preserve,
                 symmetry_plane: plane,
                 crisp_edges: true,
@@ -6004,7 +6036,7 @@ mod phase5d_tests {
             volume_fraction: 0.4,
             penalty: 3.0,
             filter_radius_m: 0.0,
-            max_iterations: 25,
+            max_iterations: 100,
             preserve_bc_regions: true,
             symmetry_plane: None,
             crisp_edges: false,
@@ -6025,7 +6057,7 @@ mod phase5d_tests {
                 volume_fraction: 0.4,
                 penalty: 3.0,
                 filter_radius_m: 0.0,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
                 crisp_edges,
@@ -6038,11 +6070,13 @@ mod phase5d_tests {
         }
 
         let mut older = serde_json::to_value(topo_summary()).unwrap();
-        for key in ["grey_measure", "projection_beta"] {
+        for key in ["grey_measure", "projection_beta", "compliance_solid_j", "final_shape"] {
             assert!(older.as_object_mut().unwrap().remove(key).is_some(), "{key} is written when known");
         }
         let parsed: WireTopologySummary = serde_json::from_value(older).unwrap();
         assert_eq!((parsed.grey_measure, parsed.projection_beta), (None, None));
+        assert_eq!((parsed.compliance_solid_j, &parsed.final_shape, parsed.shape_stiffness_ratio()), (None, &None, None));
+        assert_eq!(topo_summary().shape_stiffness_ratio(), Some(0.5));
         assert_eq!(FIELD_DENSITY_FILTERED, "density_filtered");
         assert_eq!(TOPOLOGY_PROJECTION_ETA, 0.5);
     }
@@ -6110,7 +6144,7 @@ mod phase5d_tests {
                 volume_fraction: 0.3,
                 penalty: 3.0,
                 filter_radius_m: 0.0,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
                 crisp_edges: true,
@@ -6120,7 +6154,7 @@ mod phase5d_tests {
                 volume_fraction: 0.4,
                 penalty: 2.0,
                 filter_radius_m: 0.0,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
                 crisp_edges: true,
@@ -6130,7 +6164,7 @@ mod phase5d_tests {
                 volume_fraction: 0.4,
                 penalty: 3.0,
                 filter_radius_m: 0.003,
-                max_iterations: 25,
+                max_iterations: 100,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
                 crisp_edges: true,

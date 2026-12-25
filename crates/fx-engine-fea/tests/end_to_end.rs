@@ -6874,6 +6874,23 @@ fn phase5d_solidcraft_topology_opt_gate() {
     assert!((vf - 0.45).abs() < 0.02, "volume fraction drift: {vf}");
     assert!(ratio < 0.70, "topology compliance did not drop >= 30%: ratio={ratio:.3}");
 
+    // The re-solved final shape reaches the command result, keeps the volume asked for and is
+    // less stiff than the solid part; the layout carries no safety factor and no stress warning.
+    let shape = &topo["final_shape"];
+    let shape_vf = shape["volume_fraction"].as_f64().expect("final shape volume");
+    let shape_c = shape["compliance_j"].as_f64().expect("final shape compliance");
+    let solid_c = topo["compliance_solid_j"].as_f64().expect("solid part compliance");
+    assert!((shape_vf - 0.45).abs() < 0.01, "final shape volume {shape_vf}");
+    assert!(shape_c > solid_c && shape_c < c0, "final shape {shape_c} J, solid {solid_c} J, uniform start {c0} J");
+    assert!(shape["max_displacement_m"].as_f64().is_some_and(|u| u > 0.0));
+    assert!(res["summary"]["min_safety_factor"].is_null(), "layout with a safety factor: {}", res["summary"]["min_safety_factor"]);
+    let assessment = &res["safety_assessment"];
+    assert_eq!(assessment["status"], "unavailable", "{assessment}");
+    assert!(assessment["diagnostic_safety_factor"].is_null(), "{assessment}");
+    let warned = res["summary"]["warnings"].to_string();
+    assert!(!warned.contains("tress jump") && !warned.contains("afety factor"), "stress warnings on a layout: {warned}");
+    assert!(warned.contains("iterations"), "twenty iterations do not settle, and the result must say so: {warned}");
+
     // Verify multi-frame FXSF v2 and FXVF v1 both decode cleanly with density in [0, 1].
     let solve_hash = res["staleness"]["solve_hash"].as_str().unwrap();
     let surf = fx_engine_fea::worker::load_cached_surface_field(solve_hash, Some(&cd)).expect("topology FXSF v2");
@@ -6922,10 +6939,11 @@ fn phase5d_solidcraft_topology_opt_gate() {
     };
     let crisp = cuts(&mut s, "crisp");
     let solid_mm3 = 100.0 * 30.0 * 10.0;
-    assert!(crisp.iter().all(|(v, _)| *v > 0.3 * solid_mm3 && *v < 0.6 * solid_mm3), "crisp volumes {crisp:?}");
+    // Within 10% of the volume asked for.
+    assert!(crisp.iter().all(|(v, _)| (*v / (0.45 * solid_mm3) - 1.0).abs() < 0.10), "crisp volumes {crisp:?}");
     // t = 0.3 → 0.7 moves the cut 2·atanh(0.4)/β_max = 0.013 in ρ̃, whose ramp spans about two
     // filter radii (≈ 22 mm on this 6 mm mesh): ≈ 0.3 mm of a ≈ 4000 mm² surface, a few percent
-    // of the ≈ 14000 mm³ solid (4.4% measured). The grey-edged result moves ≈ 70%.
+    // of the ≈ 14000 mm³ solid (4.9% measured). The grey-edged result moves ≈ 70%.
     assert!(spread(&crisp) < 0.08, "crisp STL volume moves with the threshold: {crisp:?}");
     let (fewest, most) = crisp.iter().fold((u64::MAX, 0), |(lo, hi), (_, c)| (lo.min(*c), hi.max(*c)));
     assert!((most - fewest) as f64 <= 0.10 * most as f64, "crisp triangle counts {crisp:?}");
