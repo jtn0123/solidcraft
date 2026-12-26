@@ -8124,8 +8124,8 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
 
 /// The drag of body `body` of `s` in air at a Reynolds number of `reynolds` on 20 mm, on the
 /// automatic grid, whose cells at the walls are finer in air this fast: settled, and within 10 % of
-/// `published` on the frontal area `front` (m²). The note on accuracy says `note`.
-fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, front: f64, published: f64, note: &str) {
+/// `published` on the frontal area `front` (m²). The note on accuracy says `note`. Returns what it found.
+fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, front: f64, published: f64, note: &str) -> String {
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache_dir = temp_cache_dir(name);
     let cd = cache_dir.to_string_lossy().into_owned();
@@ -8133,12 +8133,12 @@ fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, fron
     let res = solve_airflow(s, name, body, "external", velocity, 0.0, [&wb, &cd]);
     let cfd = &res["summary"]["cfd"];
     let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * front);
-    eprintln!("{name} Re {reynolds}: Cd {drag:.4}, {:+.1} % of {published}, steps {}", 100.0 * (drag / published - 1.0), cfd["steps_run"]);
     assert!((drag / published - 1.0).abs() <= 0.10, "{name}: drag coefficient {drag} against {published}");
     assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
     let warnings = res["summary"]["warnings"].as_array().unwrap();
     assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: ") && w.contains(note)), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
+    format!("{name} Re {reynolds}: Cd {drag:.4}, {:+.1} % of {published}, steps {}", 100.0 * (drag / published - 1.0), cfd["steps_run"])
 }
 
 /// A 20 mm cube face-on in fast air: 1.05 (Hoerner, *Fluid-Dynamic Drag*).
@@ -8148,7 +8148,7 @@ fn published_cube_drag_re_5000_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
-    assert_fast_drag(&mut s, "fast-cube", "Cube", 5000.0, 4e-4, 1.05, "A cube face-on and a disc across the stream");
+    eprintln!("{}", assert_fast_drag(&mut s, "fast-cube", "Cube", 5000.0, 4e-4, 1.05, "A cube face-on and a disc across the stream"));
 }
 
 /// A disc 20 mm across and 2 mm thick, across the stream: 1.17 at any Reynolds number above about
@@ -8159,7 +8159,10 @@ fn published_disc_drag_re_2000_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 2, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": "Disc"}));
-    assert_fast_drag(&mut s, "fast-disc", "Disc", 2000.0, std::f64::consts::PI * 1e-4, 1.17, "a thin disc across the stream were checked");
+    eprintln!(
+        "{}",
+        assert_fast_drag(&mut s, "fast-disc", "Disc", 2000.0, std::f64::consts::PI * 1e-4, 1.17, "a thin disc across the stream were checked")
+    );
 }
 
 /// Air at 20 °C, as the cooling tests use it: conductivity (W/(m·K)) and specific heat (J/(kg·K)).
