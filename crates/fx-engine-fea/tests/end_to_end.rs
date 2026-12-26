@@ -8123,8 +8123,8 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
 
 /// The drag of body `body` of `s` in air at a Reynolds number of `reynolds` on 20 mm, on the
 /// automatic grid, whose cells at the walls are finer in air this fast: settled, and within 10 % of
-/// `published` on the frontal area `front` (m²).
-fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, front: f64, published: f64) {
+/// `published` on the frontal area `front` (m²). The note on accuracy says `note`.
+fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, front: f64, published: f64, note: &str) {
     let wb = locate_fea_worker().to_string_lossy().into_owned();
     let cache_dir = temp_cache_dir(name);
     let cd = cache_dir.to_string_lossy().into_owned();
@@ -8136,10 +8136,7 @@ fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, fron
     assert!((drag / published - 1.0).abs() <= 0.10, "{name}: drag coefficient {drag} against {published}");
     assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
     let warnings = res["summary"]["warnings"].as_array().unwrap();
-    assert!(
-        warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: ") && w.contains("spheres read within 5 %")),
-        "{warnings:?}"
-    );
+    assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("Drag accuracy: ") && w.contains(note)), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -8150,7 +8147,7 @@ fn published_cube_drag_re_5000_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
-    assert_fast_drag(&mut s, "fast-cube", "Cube", 5000.0, 4e-4, 1.05);
+    assert_fast_drag(&mut s, "fast-cube", "Cube", 5000.0, 4e-4, 1.05, "A cube face-on and a disc across the stream");
 }
 
 /// A disc 20 mm across and 2 mm thick, across the stream: 1.17 at any Reynolds number above about
@@ -8161,7 +8158,7 @@ fn published_disc_drag_re_2000_default_wind_tunnel() {
     let mut s = solidcraft_engine_app::session();
     s.param_check = ParamCheck::Strict;
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 2, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": "Disc"}));
-    assert_fast_drag(&mut s, "fast-disc", "Disc", 2000.0, std::f64::consts::PI * 1e-4, 1.17);
+    assert_fast_drag(&mut s, "fast-disc", "Disc", 2000.0, std::f64::consts::PI * 1e-4, 1.17, "a thin disc across the stream were checked");
 }
 
 /// Air at 20 °C, as the cooling tests use it: conductivity (W/(m·K)) and specific heat (J/(kg·K)).
@@ -8374,7 +8371,8 @@ fn cooling_on_too_few_cells_is_reported() {
     let warnings: Vec<&str> = res["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let has = |start: &str, says: &str| warnings.iter().any(|w| w.starts_with(start) && w.contains(says));
     assert!(has("Drag accuracy: ", "across the thinnest section exposed to the air (1 mm)"), "{warnings:?}");
-    assert!(has("Cooling accuracy: unproven", "has 2.1 across its thinnest section (1 mm). Use a cell size of"), "{warnings:?}");
+    assert!(has("Cooling accuracy: unproven", "has 3 cells across its thinnest section (1 mm), where this speed asks for 9"), "{warnings:?}");
+    assert!(has("Cooling accuracy: unproven", "it can be much further off. Use a cell size of"), "{warnings:?}");
     assert!(has("The narrowest gap ", "too few for the air in it and the heat it carries off. Use a cell size of"), "{warnings:?}");
     assert!(has("Not converged", ""), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
