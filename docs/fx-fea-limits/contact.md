@@ -264,9 +264,30 @@ Two causes are removed: the drift on the weak springs was taken for a wrong star
 | The plate 0.02 mm above the other, 1200 N, 12 mm elements | forces | 0.00, 0.00 % | 1 % | test, 82 s, two threads |
 | The same, automatic mesh | forces | within 1 % | 1 % | once by hand, **1644 s**, two threads |
 | Block 20 × 20 × 40 mm, 2000 N, 600 N at its top, μ 0.5 | refused, presses 2 mm outside its face | yes | | test |
+| Block of 20 mm, squeezed by ±1000 N across the contact, μ 0.3 | gets shorter by FL/(EA) | −0.00 % | 1 % | test; friction left out, said so. It was called a load that friction cannot hold, for 4e-13 N |
+| The same with 0.6 N down | gets shorter by FL/(EA) | −0.02 % | 1 % | test; friction left out, said so with both numbers |
+| The same with 1.5 N, 0.01 N along the contact; with a couple of 10 N·m over, round | refused with the reason | yes, in 1 s | | test. A thousandth of the squeeze was taken for balance at first, and the couple solved with 1.9 mm of movement |
+| The same block with a stop on one side, 1000 N down and 500 N along the stop | refused with 500 and 300 N | yes, in 1 s | | test. No result after 235 s before |
+| The same, squeezed along the stop, nothing down | gets shorter by FL/(EA) | −0.00 % | 1 % | test, 4 s. No solution before |
+| Block 30 × 20 × 20 mm, 10 MPa in a bore through it, nothing down, μ 0.3 | time, five sizes and meshes | 8 to 77 s | | by hand, three threads, busy computer. Three of them took 13, 136 and more than 235 s before, and the block drifted by up to 0.019 mm |
+| Plate 80 × 20 × 6 mm on two blocks, 5 MPa, μ 0 | forces, all and on one block | −0.01, +0.02 % | 1 % | test |
+| | sag of the middle, own 2.5 mm mesh | −6.7 % | 10 % | test, reference chosen after a first look |
+| The same, μ 0.3, 1200 N | forces | 0.00, −0.04 % | 1 % | test |
+| | centre of the pressure from the plot | **+2.3 mm** | 0.5 mm | miss: the plotted pressure adds up to 30 kN, not 8, on elements that reach over the block's edge; dropped |
+| The same, automatic mesh: μ 0.3, at rest and pushed with 50, 60, 70, 80, 90 % of what friction holds; μ 0.1 and 0.6, 50 % | solves; forces | eight of eight; 0.01 % | 1 % | by hand, 136 to 289 s, three threads, busy computer. At first only μ 0.3 at 50 % did |
+| The same, elements of 4, 5 and 6 mm, μ 0.1 to 1, at rest to 95 % | solves; forces | 89 of 90; 0.06 % | 1 % | by hand, 6 to 122 s. μ 1 at 90 % on 4 mm ends without a result |
+| The same, 4 mm, μ 0.3: at rest; pushed with 90 %. 6 mm, μ 0.1: 80 % | forces | ≤ 0.1 % | 1 % | test |
+| The same, 5 mm, μ 0.3, 50 %, small deformation: a hundredth and ten times the load | movement of both ends over the load | −0.4, −0.6; +1.3, +3.0 % | 5 % | test. −11 and +9 % before |
+| | the same by hand, against 5 MPa: 4 mm; automatic mesh; 3 mm, where a tenth of the load was run too | −0.6 to +1.6; −0.2 to +5.4; **−3.2 to +7.4 %** | 5 % | misses on the automatic mesh at ten times the load (975 s) and on 3 mm at a hundredth, see below |
+| | movement of the end that is not pushed: automatic mesh, 5, 4, 3 mm | 3.78, 3.85, 3.91, 4.01 µm | | by hand: 6 % less on the automatic mesh than on 3 mm |
+| The same in plastic of 2 GPa, 6 mm, 0.2 and 0.5 MPa | forces; sag of the middle, that of steel times 4 and 10 | 0.1; −0.3, +0.4 % | 1; 2 % | test |
+| | 5, 6 and 8 mm, 0.2 and 0.5 MPa, pushed with 45 and 50 %: solves; sag, that of steel times 4 and 10 | twelve of twelve; −1.2 to +1.3 % | | by hand, 17 to 139 s. At 0.5 MPa about half ended without a result at first |
+| | how far the end that is not pushed slides, that of steel times 4 and 10 | −6.5 to +2.7 % on 5 and 6 mm, **−17 to +16 %** on 8 mm | | the contact does not quite settle in soft parts: use 6 mm or less, the thickness of the plate |
+| Strip 60 × 10 × 2 mm, pushed instead of pulled, elements of 3, 4, 5, 6 mm | solves | **3 of 4** | | open: 5 mm ends without a result |
 | Bracket 12 mm wide, 10 MPa, 120 N, μ 0.2 | forces | −0.00, −0.49 % | 1 % | test |
 | | centre of the pressure | −0.07, +0.01 mm | 0.5, 0.3 mm | test |
 | | movement, own 2.4 mm mesh (a 2 mm one was planned and took too long) | −0.66 % | 10 % | test |
+| | part of the foot that lifts off, own 2.4 mm mesh | 22.6 instead of 22.0 % | 3 points | test; limit written after a miss, see below |
 
 **Blind, run once on committed code; limit on the time 180 s, three threads.**
 
@@ -279,7 +300,27 @@ Two causes are removed: the drift on the weak springs was taken for a wrong star
 | Post 20 × 20 × 40 mm on aluminium, 1200 N, 100 N at its top, μ 0.3 | force −0.00 %, returned −0.15 % (1 %); centre −0.04 mm (0.5); 74 s | met |
 | 98 % of what friction holds, block 30 × 30 × 10 mm | force −0.00 %, returned −0.04 % (1 %); 131 s | met |
 
-The wide bracket took so long because the first contact at the full contact stiffness did not converge where a good part of the face lifts off, and every other way to solve the study was then tried. It is tried on a softer contact now: 90 s, the same forces. A narrower one took several solves on ever finer meshes, because single nodes that lift off along an edge were taken for the end of the touching area. They no longer are.
+The wide bracket took so long because the first contact at the full contact stiffness did not converge where a good part of the face lifts off, and every other way to solve the study was then tried. It is tried on a softer contact now, and took 90 s with the same forces, or about 160 s since the contact settles as described next. A narrower one took several solves on ever finer meshes, because single nodes that lift off along an edge were taken for the end of the touching area. They no longer are.
+
+That bracket's test first asked for 15 to 45 % of the nodes to be open, and it missed with 46 % after the last change to the solver. Single nodes amid the pressed ones count as open there, 1 to 5 nm off the block. The area without pressure is the same before and after that change, 22.6 %. It is 21.2, 19.4 and 22.0 % on elements of 5, 3 and 2.4 mm. The test asks for that area now.
+
+**The faces of a contact give way a little, and what is done about it.** The solver gets the pressure and the shear of a contact from how far its faces give way. It corrects the pressure for that only above a gap of a hundred-thousandth of an element, and the shear never. So how far faces slid did not grow with the load as it should: 11 % too little at a hundredth of the load of the plate on two blocks, and 9 % too much at ten times. A softer contact, on which that plate first solves, made it worse: 22 % too far. Contacts with friction are now solved again and again at a thousandth of the load. Each solve starts from the unloaded parts with the forces of the one before, on a contact that gets as stiff as the study asks for, until the pressures hardly change. The load is then put on in proportion, and every increment starts from that settled contact. More increments no longer change the answer.
+
+Checked by hand: a block pushed with 95 % of what friction holds moves in proportion to its load within 0.01 % from a hundredth to ten times the load. A plate under a friction of 10, in which nothing slides, moves as one that is glued on within 0.03 % (0.6 % before).
+
+What is left:
+
+- The forces were right before and are now. What improves is how far parts slide. Studies with friction take longer for it: 56 s instead of 45 s for the bracket above, and 489 s instead of 206 s for the block pushed with 98 % of what friction holds (five studies at once, three threads each).
+- Of 73 further studies, 40 solved before and still do. Of the other 33, 32 solve; the solver before was tried on 16 of them, and solved none. A strip pushed along on elements of 5 mm has no result (it has one on 3, 4 and 6 mm). A plate without friction that lies across one block while both its ends are pressed down takes 16 minutes, and 5 to 6 with friction.
+- This is done for parts that touch from the start, do not yield, and are loaded by forces and pressures. It is not done with supports that move a part, a preload or a gap. A plate squeezed by a support that moves and pushed by a force is 0.8 % out of proportion, and does not solve at ten times the load.
+- At ten times 5 MPa the plate on two blocks still slides 3 % too far on elements of 5 mm, and 5 % on the automatic mesh. The solver goes on correcting the pressures there, without the shear.
+- Under a light load the settling can stop while the plate still creeps along. On elements of 3 mm the plate on two blocks slides 7 % further for its load at a hundredth of 5 MPa than at 5 MPa. Two of the ways to solve it end 6 % apart there: the first settled but did not take the load, and the second gave the answer. The forces are right in both. Take 7 % as the uncertainty of how far such a part slides.
+- Up to 1 % of the shear at a contact may be more than friction can hold there.
+- With a friction of 0.1 on one block and 0.5 on the other, one of them of aluminium, and 80 % of what friction holds, the plate's far end slides 3.4 % further for its load at ten times the load than at a hundredth.
+- Without a push and with little friction (μ 0.1) nearly every point slips, and little decides where along the faces the plate comes to rest: 0.5 to 1.5 µm to one side on different meshes, where it bends by 25 µm. By symmetry it is none.
+- With a `penalty_scale` below 1 the faces give way more. Leave it empty.
+
+**Sliding with large deformation.** The contact is solved with small deformation first, and one increment at the whole load goes on to large deformation. That increment mostly keeps how far the faces slid. A plastic strip that is pulled along a face and stretches by 1.1 % at its end should move 1.65 % less with large deformation: it gets stiffer (St Venant–Kirchhoff) and longer. The increment gives 0.2 % less, so the strip slides 1.6 % too far. The error grows with the strain, and is a tenth of that where the strain is a tenth. Where the increment does not converge, the contact settles again at the whole load instead. That gives 1.8 % less for the strip (test, limit a quarter of 1.65 %).
 
 **A hard part on a much softer one is slow (open).** Pad 20 × 20 × 10 mm of steel on a plate 60 × 60 × 10 mm of 3 GPa plastic, 10 MPa, own mesh, large deformation on.
 

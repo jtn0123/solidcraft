@@ -861,15 +861,20 @@ These are tests, all with no element size, large deformation on and three thread
 | | movement of the top | this solver, 1 mm mesh | −0.6 % | 5 % |
 | Plate 40 × 40 × 5 mm on a larger one, 8000 N, friction 0.3, pushed with 1200 N, half of what it holds; 47 s | contact force; force held by friction | statics | 0.0 %; 0.0 % | 1 % |
 | | movement along the contact (guards the value; no accuracy check) | this solver, 3 mm mesh, about its own size on this plate | −0.9 % | 10 % |
-| The same, pushed with 2880 N, a fifth more than it holds; 10 s | refused, with all three forces | 2400 N, Coulomb | | |
+| The same, pushed with 2880 N, a fifth more than it holds; 1 s | refused, with all three forces | 2400 N, Coulomb | | |
 | The plate drawn 0.02 mm above the other one, pushed with 1200 N; elements of 12 mm, 80 s | contact force; force held by friction | statics | 0.0 %; 0.0 % | 1 % |
-| Block 20 × 20 × 40 mm under 2000 N, 600 N at its top, friction 0.5; 90 s | refused: tips over, by how much | 2 mm outside its face, statics | 2 mm | |
+| Block 20 × 20 × 40 mm under 2000 N, 600 N at its top, friction 0.5; 1 s | refused: tips over, by how much | 2 mm outside its face, statics | 2 mm | |
+| Plate 80 × 20 × 6 mm on two blocks 40 mm apart, 5 MPa, no friction; 30 s on five threads | contact force; force on one block | 8000 N; 4000 N, statics | 0.0 %; 0.0 % | 1 % |
+| | sag of the middle | this solver, 2.5 mm mesh | −6.7 % | 10 % |
+| The same, friction 0.3, pushed with 1200 N, half of what it holds; 136 s on three threads | contact force; force held by friction | statics | 0.0 %; 0.0 % | 1 % |
 | Polymer strip 60 × 10 × 2 mm on steel, 5 MPa, friction 0.3, pulled with half of what it holds; 13 s | contact force; force held by friction | statics | +0.3 %; −0.1 % | 1 % |
 | | movement of the pulled end | T²/(2EAτb) + τh/(6G) | −2.2 % | 10 % |
 | | movement of the other end | 0 | 0.02 % of the pulled one's | 2 % |
 | Bracket 40 × 40 × 6 mm, 12 mm wide, foot under 10 MPa, 120 N at its top, friction 0.2, two fifths of the points on its foot lift off; 36 s | contact force; force held by friction | statics | 0.0 %; −0.5 % | 1 % |
 | | centre of the pressure | statics | −0.07 mm; +0.01 mm | 0.5 mm; 0.3 mm |
 | | movement of the top | this solver, 2.4 mm mesh | −0.7 % | 10 % |
+
+The plate on two blocks was the last of these to finish: it had no result after 15 minutes. The edges of the blocks bear nearly all of it, where every finer mesh finds a higher pressure, so the solver went on asking for finer elements. It no longer does where the largest pressure is at an edge like that. Beside them a wide band of the faces bears next to nothing, and with friction the solver did not find which parts of it stick. The centre of the pressure was to be checked too. It cannot be read from the plot: the plate's elements reach over the edges of the blocks, and the plotted pressure over all of them adds up to four times the force. It is now solved again and again at a small part of the load, on a contact that is soft at first and then as stiff as the study's, until its forces hardly change. At the automatic mesh all of eight studies solve that way, from no push at all to 90 % of what friction holds, with friction of 0.1, 0.3 and 0.6, in 2 to 5 minutes each. With elements of 4 to 6 mm 89 of 90 do, up to 95 % and a friction of 1. All contact forces are within 0.1 % of statics. How far the plate slides along has no formula, but must grow with the load: from a hundredth to ten times the load it does within 3 % on elements of 5 mm (test, limit 5 %), 2 % on 4 mm, 5 % on the automatic mesh and 7 % on 3 mm. The automatic mesh gives 6 % less than elements of 3 mm. The same plate in a plastic of 2 GPa must move as steel does times the ratio of load to stiffness. Its sag does within 1.3 % on elements of 5, 6 and 8 mm at a 25th and a tenth of the steel's load (one mesh is a test, limit 2 %). How far it slides does within 7 % on 5 and 6 mm, and within 17 % on 8 mm. With large deformation on, a part slides mostly as far as small deformation says. A plastic strip that stretches by 1 % as it is pulled along a face slides 1.6 % too far for that, and less in proportion where the strain is smaller ([details](fx-fea-limits/contact.md)).
 
 "This solver" on a finer mesh is not an independent reference. It shows that the mesh is fine enough, and nothing about the method. No formula exists for two elastic parts of the same size. At the very edge of a pad the exact pressure has no bound, so the value there depends on the mesh and is not compared.
 
@@ -884,7 +889,7 @@ What is left: a hard part pressed on a much softer one, such as steel on plastic
 **Not verified:**
 
 - Belt friction has no automatic test. One manual run (1 × 2 mm band, 90° around a drum of R = 20 mm, μ = 0.3, 1 mm mesh) gave T₂/T₁ = 1.5934. Theory for the friction acting at the drum surface, exp(μθR/(R + t/2)), gives 1.5837 (+0.6 %); the thin-belt formula exp(μθ) gives 1.6020 (−0.5 %). The run took 6 minutes and warns that the contact slid about 9 µm while it was closed without friction. The contact pressure along the belt is not verified: the slope of its logarithm was 0.37 instead of 0.29. A band half as wide did not finish in 15 minutes, so there is no second mesh.
-- Pushes close to the friction limit with parts that yield, a preload, a moving support or faces that do not touch from the start. There the solver may stop short of the limit without a word that equilibrium exists. Flat elastic parts solve up to 98 % of the limit (one run by hand).
+- Pushes close to the friction limit with parts that yield, a preload, a moving support or faces that do not touch from the start. There the solver may stop short of the limit without a word that equilibrium exists. A block and a plate that rest on one flat face solve up to 98 % of the limit (one run by hand); a plate on two blocks up to 95 %, see above.
 - Two soft blocks with exactly the same outline, pressed together with large deformation until their edges bulge: may not converge.
 - Friction on finer meshes. The block has one mesh size. A pushed plate on a 2 mm mesh did not finish in 15 minutes; its own mesh and a 3 mm one agree within 1 %.
 - Partial slip under a curved contact, unloading or reversed sliding, different static and kinetic coefficients, and friction with large sliding.
