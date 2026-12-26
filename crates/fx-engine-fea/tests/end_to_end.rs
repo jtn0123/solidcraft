@@ -5371,7 +5371,7 @@ fn bar_tension_n(surface: &fx_fea_types::WireSurfaceField) -> f64 {
 fn analytical_contact_friction_stick_and_slip() {
     // Coulomb friction on a body that only contact holds. Stick: a push T < μ N is returned by the
     // base through friction. Slip: a dragged slider pulls back with μ N. Overload: a push T > μ N
-    // has no equilibrium, so it must fail or say that contact does not hold the body.
+    // has no equilibrium, so it must be refused with that reason or say that contact does not hold the body.
     // Limits: friction force 2 %, springs 1 % of the load.
     let _worker_lane = acquire_worker_test_lane();
     let worker = locate_fea_worker();
@@ -5429,7 +5429,8 @@ fn analytical_contact_friction_stick_and_slip() {
             }
             Err(e) => {
                 eprintln!("Friction{tag}, T = 1.3 μN: refused, {e}");
-                assert!(e.contains("did not converge"), "a push above μN failed for another reason: {e}");
+                let reason = e.contains("Friction cannot hold body 'Slider'") && e.contains("holds at most 300 N");
+                assert!(reason, "a push above μN failed for another reason: {e}");
             }
         }
     }

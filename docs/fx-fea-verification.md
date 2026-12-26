@@ -730,7 +730,7 @@ These benchmarks press or pull bodies that only contact holds in at least one di
 
 **Hertz sphere on a flat, force control.** A quarter of a steel cap (R = 20 mm) is pressed onto a quarter polymer block, 10 contact radii wide and deep. Theory: a³ = 3FR/(4E\*), p₀ = 3F/(2πa²) (same source). The full load, 216.53 N, is chosen for a = 1 mm.
 
-**Block with friction.** An 8 × 8 mm slider (E = 70 GPa, μ = 0.3) is pressed onto a fixed base by N = 1000 N. A push T = 0.7 μN must be returned by the base (stick). A 20 µm drag must take μN (slip). A push of 1.3 μN has no equilibrium and must not converge, or must carry a warning that contact does not hold the body. The force is read from the stretch of a bar on the slider, because the result has no tangential contact force.
+**Block with friction.** An 8 × 8 mm slider (E = 70 GPa, μ = 0.3) is pressed onto a fixed base by N = 1000 N. A push T = 0.7 μN must be returned by the base (stick). A 20 µm drag must take μN (slip). A push of 1.3 μN has no equilibrium and must be refused with that reason, or must carry a warning that contact does not hold the body. The force is read from the stretch of a bar on the slider, because the result has no tangential contact force.
 
 **Strip held by friction.** A strip of thickness t (E = 2 GPa, ν = 0) lies on a stiff base under a uniform pressure q = 0.1 MPa and is pulled at one end by P = μN/2. It slips over a length ℓ and sticks beyond it. With constant friction in the slip zone, the axial force falls linearly and the displacement is u = μq(x − xₛ)²/(2Et), as in the constant-shear model of fibre pull-out. The pull acts t/2 above the friction, and its couple presses the pulled end down, so ℓ = P/(μqw) − μt/2 and the pull-out is μqℓ²/(2Et). This correction is 0.75 % of ℓ and 1.5 % of the pull-out here. It was derived after the first trial runs showed the difference. It contains no fitted constant.
 
@@ -745,21 +745,21 @@ These benchmarks press or pull bodies that only contact holds in at least one di
 | | a (mm) | 1.000 | 0.977 | −2.30 % | 0.984 | −1.64 % | 5 % change to the finer mesh |
 | Sphere, 0.25 mm mesh | p₀ (MPa) | 103.39 | 103.27 | −0.12 % | 100.35 | −2.94 % | 5 % |
 | | a (mm) | 1.000 | 0.9996 | −0.04 % | 1.0166 | +1.66 % | 5 % |
-| Block, stick | force in the bar (N) | 210 | 209.97 | −0.02 % | 209.84 | −0.07 % | 2 % |
-| Block, slip | friction force (N) | 300 | 299.90 | −0.03 % | 299.65 | −0.12 % | 2 % |
-| Block, 1.3 μN | outcome | no equilibrium | did not converge | | did not converge | | must not look valid |
-| Strip, t = 2 mm, 2 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.44 % | 29.86 | −0.47 % | 2 % |
+| Block, stick | force in the bar (N) | 210 | 209.97 | −0.02 % | 209.79 | −0.10 % | 2 % |
+| Block, slip | friction force (N) | 300 | 299.91 | −0.03 % | 299.88 | −0.04 % | 2 % |
+| Block, 1.3 μN | outcome | no equilibrium | refused, friction holds at most 300 N | | the same | | must not look valid |
+| Strip, t = 2 mm, 2 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.44 % | 29.87 | −0.44 % | 2 % |
 | | slip length (mm) | 39.70 | 39.80 | +0.24 % | 39.80 | +0.24 % | 2 % |
-| | pull-out (µm) | 5.910 | 5.915 | +0.07 % | 5.913 | +0.04 % | 2 % |
-| Strip, t = 1 mm, 1.5 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.42 % | 29.86 | −0.45 % | 2 % |
+| | pull-out (µm) | 5.910 | 5.915 | +0.07 % | 5.914 | +0.07 % | 2 % |
+| Strip, t = 1 mm, 1.5 mm mesh | friction traction (kPa) | 30.00 | 29.87 | −0.42 % | 29.87 | −0.42 % | 2 % |
 | | slip length (mm) | 19.85 | 19.90 | +0.23 % | 19.90 | +0.23 % | 2 % |
-| | pull-out (µm) | 2.955 | 2.958 | +0.09 % | 2.957 | +0.06 % | 2 % |
+| | pull-out (µm) | 2.955 | 2.958 | +0.09 % | 2.957 | +0.08 % | 2 % |
 
 **The line contact passes only just.** With large deformation on, its fitted p₀ is 2.96 % low, against a limit of 3 %. That leaves 0.04 %. Most of the miss is the material law, as explained below: Hertz's theory assumes small strain.
 
-The springs carry less than 0.001 % of the load in every converged case. An earlier worker that kept its springs left 26.9 % of the line-contact load in them, and both p₀ and b came out 12 to 16 % low. The line test fails on that worker.
+The springs carry about 0.01 % of the load, and the tests allow 1 %. Contacts between flat faces are solved to a force tolerance of 1e-5 of the load. An earlier worker that kept its springs left 26.9 % of the line-contact load in them, and both p₀ and b came out 12 to 16 % low. The line test fails on that worker.
 
-**Large against small deformation.** The largest pressure must agree within 3 %. The tests check it for the line (−1.9 %), the 0.4 mm sphere (−2.7 %), the block (+0.3 %) and the strips (−0.1 %). **Two cases miss it: the 0.25 mm sphere with −3.1 % and the 60 mm pin in a bore below with −3.6 %.** The limit stays at 3 %. For these two the tests only guard the known value (3.5 % and 4.5 %), so they notice a change; that is not an acceptance.
+**Large against small deformation.** The largest pressure must agree within 3 %. The tests check it for the line (−1.9 %), the 0.4 mm sphere (−2.7 %), the block (−0.1 %) and the strips (−0.3 %). **Two cases miss it: the 0.25 mm sphere with −3.1 % and the 60 mm pin in a bore below with −3.6 %.** The limit stays at 3 %. For these two the tests only guard the known value (3.5 % and 4.5 %), so they notice a change; that is not an acceptance.
 
 **Law or contact?** An earlier version of this page called the difference an effect of strain and not an error of the contact, because it shrinks in proportion to p₀/E. That was no proof. In a Hertz contact p₀/E is proportional to a/R, so many errors of the contact would shrink in the same way. This test separates the two: geometry, mesh and load stay the same, and only the law of the polymer changes.
 
@@ -778,7 +778,7 @@ So about four fifths of the difference come from the law. The rest, 0.4 to 0.6 %
 
 The pin's difference has another cause: with large deformation off its pressure scatters, as described there. Real polymers follow neither law exactly. At several percent strain the choice of law matters more than the difference above.
 
-**The block sticks with an offset.** With large deformation on, its contact could only be closed without friction, and the slider slid by 1.2 µm meanwhile. The study says so in a warning. Forces are not affected; the displacement is 0.9 µm (11 %) larger than with large deformation off.
+**The block no longer slides while its contact closes.** With large deformation on, its contact could only be closed without friction, and the slider slid by 1.2 µm meanwhile. It now sticks from the start: its largest displacement is 8.3 µm with large deformation on and 8.5 µm with it off. Contacts that are not flat or not closed from the start may still be closed without friction; the result then says how far the part slid.
 
 **What was wrong before.** Until this version the 0.25 mm sphere failed with large deformation on, with 99.9 % of the load in the springs. The solver then pairs the contact faces anew at every iteration and drops a pair that is deeper than half a mesh element. The first Newton correction pressed the ball in 0.37 mm, against a reach of about 0.035 mm, and all contact was lost. Each load increment can now start from its small deformation solution. It is then solved with the large deformation equations to the same tolerance. This is done only if all of these hold: a body is held by contact alone, no contact has friction, there is no preload, moving support, temperature load or arc-length control, and the load is divided into at most 20 increments, and no more than the study's own cap (its first increment is at least 1/20 of the load and at least 1 divided by the largest number of increments). All other studies start each increment from the last state, as before. For them only the check described under "Bodies inside each other" was added. The two Hertz cases start with the whole load in one increment; at the default first increment of a quarter the largest pressure of the 0.25 mm sphere is the same within 0.02 %. The 1 mm strip gave the right numbers but the check that contact holds it failed: that check changes so little that the solver's residual was already at round-off, far below its tolerance, and a residual that does not fall there counts as a failed solve. Only if the solver stops for this reason is the check now repeated with 100 times stiffer springs, whose effect is well above round-off. After any other failure it is not, because stiffer springs could hide that a body is loose.
 
@@ -837,27 +837,56 @@ The result now gives a warning with the size when this happens, and none with la
 
 The stress is the largest von Mises stress in the block, 0.558 p₀ below a line and 0.620 p₀ below a sphere. Without a warning the pressure must be within 5 % and the stress within 10 %; with the milder one, 20 % and −10 to +35 %. In six further cases run once on finished code, one was off by more than its warning then said: a sphere with 1.5 times the load, 0.6 mm elements and the stiff ball as secondary side read +143 %, against "up to about twice". The text now says two to three times too high, and this case is a test of that.
 
-**The solver's own mesh is made finer where round faces touch.** The meshes above have sizes given by hand. Without any, the study is first solved with large deformation off on a mesh twice as coarse as the solver's own, only to find the touching area. That is repeated with smaller elements there until about three fit between its middle and its edge. Then follows the real solve with the solver's own mesh elsewhere. The first solves are not shown, but their time counts. Three cases are tests:
+**The solver's own mesh is made finer where round faces touch.** The meshes above have sizes given by hand. Without any, the study is first solved with large deformation off on a mesh twice as coarse as the solver's own, only to find the touching area. That is repeated with smaller elements there until about three fit between its middle and its edge. Then follows the real solve with the solver's own mesh elsewhere. The first solves are not shown, but their time counts. Three cases are tests, all with large deformation on, as in a new study. The first solves took 4 to 22 % of their time. That holds too where a face comes without its shape, as from a mesh file:
 
 | Case, no element size given | Quantity | Error | Limit |
 |---|---|---:|---:|
-| Cylinder on a block, 1.5 times the load above, large deformation off | largest pressure; largest stress beneath | −0.1 %; +5.7 % | 5 %; 10 % |
-| The same, large deformation on (one blind run by hand, not a test) | the same | −2.5 %; +2.8 % | 5 %; 10 % |
-| Pin in a bore, 60 mm plate, large deformation on | RMS pressure over 0–60° | 1.15 % of p₀ | 3 % of p₀ |
-| Steel shaft in a bore of the same radius, 10 mm, under 10 MPa, large deformation off (on, by hand) | largest pressure | +1.1 % (+1.9 %) | 5 % |
+| Cylinder on a block, 1.5 times the load above | largest pressure; largest stress beneath | +0.2 %; +6.8 % | 5 %; 10 % |
+| Pin in a bore, 60 mm plate | RMS pressure over 0–60° | 1.15 % of p₀ | 3 % of p₀ |
+| Steel shaft in a bore of the same radius, 10 mm, under 10 MPa | largest pressure | +1.4 % | 5 % |
 
 None of them gives a warning. The ball on the block was run once by hand, because it takes 16 minutes: −3.2 % in the pressure and −1.8 % in the stress beneath, with 29 000 nodes. Under 1 MPa the shaft still reads 13 % too high on the finest mesh the solver allows itself (15 000 nodes more than its own); the warning says 17 %.
 
-**A flat pad on a plate.** A 20 × 20 × 10 mm steel pad pressed by 10 MPa on a 60 × 60 × 10 mm plate used to run for a very long time: at the solver's own mesh it was still at a thousandth of the load after 200 s. Nothing but the weak artificial springs holds a frictionless pad sideways. It drifted by a few micrometres, the solver took this for a wrong turn, and it threw the good starting guess away at every step. A short drift of the whole body no longer counts. On a 6 mm mesh the study took 53 iterations and 36 s; it now takes 41 iterations and 7 to 15 s, and a test allows 50. On a 4 mm mesh it took over 200 iterations, and now takes 44. On the solver's own mesh (16 000 nodes) it takes 47 iterations and 14 minutes on a busy computer. One iteration takes 15 s there, about ten times as long as without contact, because the contact ties the two meshes together in the solver's equations. That is not solved.
+**Flat faces at the settings of a new study.** Two blocks that lie on each other are the plainest contact there is, and until this version they did not finish: 30 × 20 × 10 mm blocks under 5 MPa stood at a thousandth of the load after 280 s, and a 20 mm pad on a plate took 14 minutes. Three things are different. The solver knows which nodes the contact joins, so one iteration takes a third of the time. Elastic parts that touch from the start are solved from the answer at a small part of the load, which is in proportion as long as little deforms, and the large deformation equations are then solved once, at the full load. Whether friction can hold a side load is worked out from the forces before the load is raised.
+
+These are tests, all with no element size, large deformation on and three threads:
+
+| Case | Quantity | Reference | Error | Limit |
+|---|---|---|---:|---:|
+| Two steel blocks 30 × 20 × 10 mm, 5 MPa, friction 0.2; 21 s | contact force | 3000 N, statics | −0.01 % | 1 % |
+| | largest and least pressure on the whole face | 5 MPa, exact | +1.3 %, −2.9 % | 5 % |
+| | movement of the top | pH/E, exact | +0.2 % | 2 % |
+| Steel pad 20 × 20 × 10 mm on a plate 60 × 60 × 10 mm, 10 MPa, no friction; 24 s | contact force | 4000 N, statics | −0.01 % | 1 % |
+| | pressure in the middle; over the inner three fifths | this solver, 1 mm mesh | −0.5 %; −0.7 % | 10 % |
+| | movement of the top | this solver, 1 mm mesh | −0.6 % | 5 % |
+| Plate 40 × 40 × 5 mm on a larger one, 8000 N, friction 0.3, pushed with 1200 N, half of what it holds; 47 s | contact force; force held by friction | statics | 0.0 %; 0.0 % | 1 % |
+| | movement along the contact (guards the value; no accuracy check) | this solver, 3 mm mesh, about its own size on this plate | −0.9 % | 10 % |
+| The same, pushed with 2880 N, a fifth more than it holds; 10 s | refused, with all three forces | 2400 N, Coulomb | | |
+| The plate drawn 0.02 mm above the other one, pushed with 1200 N; elements of 12 mm, 80 s | contact force; force held by friction | statics | 0.0 %; 0.0 % | 1 % |
+| Block 20 × 20 × 40 mm under 2000 N, 600 N at its top, friction 0.5; 90 s | refused: tips over, by how much | 2 mm outside its face, statics | 2 mm | |
+| Polymer strip 60 × 10 × 2 mm on steel, 5 MPa, friction 0.3, pulled with half of what it holds; 13 s | contact force; force held by friction | statics | +0.3 %; −0.1 % | 1 % |
+| | movement of the pulled end | T²/(2EAτb) + τh/(6G) | −2.2 % | 10 % |
+| | movement of the other end | 0 | 0.02 % of the pulled one's | 2 % |
+| Bracket 40 × 40 × 6 mm, 12 mm wide, foot under 10 MPa, 120 N at its top, friction 0.2, two fifths of the points on its foot lift off; 36 s | contact force; force held by friction | statics | 0.0 %; −0.5 % | 1 % |
+| | centre of the pressure | statics | −0.07 mm; +0.01 mm | 0.5 mm; 0.3 mm |
+| | movement of the top | this solver, 2.4 mm mesh | −0.7 % | 10 % |
+
+"This solver" on a finer mesh is not an independent reference. It shows that the mesh is fine enough, and nothing about the method. No formula exists for two elastic parts of the same size. At the very edge of a pad the exact pressure has no bound, so the value there depends on the mesh and is not compared.
+
+The pushed plate missed the first reference written down for it. That was the same plate bonded on, and it moves 21 % less, against a limit of 10 %: at half the limit the edges of the plate already slip. With a friction of 2, which stops that, 3 % are left. The test now compares with the solver's own finer mesh, and the strip, where the slip has a formula, checks the slip itself.
+
+Five cases were run blind, with limits written before. A post on an aluminium plate (forces, centre of the pressure 0.04 mm off, 74 s) and a block pushed with 98 % of what friction holds (forces, 131 s) met them. A block pressed down at one end met those on forces, centre of the pressure (0.1 mm off) and time (105 s); how much of it lifts off and how far it moves were not compared with a finer mesh, as planned, because the finer solves took too long. A bracket 30 mm wide had the right forces but took 750 s against a limit of 180 s; that is mended (90 s), and a narrower one is in the table. Three plates on each other with friction had the right forces and took 182 s against 180 s, a miss.
+
+What is left: a hard part pressed on a much softer one, such as steel on plastic, is still slow and its pressure plot is rough. The steel pad above on a plate of a 3 GPa plastic took 5 minutes on three threads. With the plate given as the second face of the contact it took 22 minutes on two threads of a busy computer, and with a friction of 0.2 it had not finished after 25. Its contact force was right within 0.01 %. Up to 4 mm from the middle the pressure at single points was 6.2 to 7.9 MPa, 7.0 MPa on average (no independent reference). Farther out single points lay between 3 and 15 MPa, a third of the points read as open although the pad presses all over, and the largest pressure, 68 MPa, is that at the edge of a stiff part, which has no bound. Read the pressure there as an average over an area. A plate with friction that is drawn 0.02 mm above the face it rests on had the right forces on the automatic mesh too, but took 27 minutes on two threads; draw such parts touching. A part held by friction close to its limit takes longer: 123 s at 90 % and 131 s at 98 % of it, against 86 s at half.
 
 **An overlap is not a press fit.** A 10.02 mm shaft in a 10 mm bore, both steel, hub radius 20 mm, plane strain, needs 164.8 MPa by Lamé's theory. The solver takes the overlap out and shows none of it. The result now says so and gives the largest pressure that may be missing, 200 MPa. Parts drawn just touching get no such warning. Under a light load, however, their pressure reads too high on a 1.5 mm mesh, because the two meshes follow the common circle slightly differently: up to 1.9 times at 1 MPa and 19 % at 10 MPa. That has its own warning. It says more than twice and 35 %, so the size is on the high side. At 100 MPa the pressure is right within 5 %, without a warning.
 
 **Not verified:**
 
 - Belt friction has no automatic test. One manual run (1 × 2 mm band, 90° around a drum of R = 20 mm, μ = 0.3, 1 mm mesh) gave T₂/T₁ = 1.5934. Theory for the friction acting at the drum surface, exp(μθR/(R + t/2)), gives 1.5837 (+0.6 %); the thin-belt formula exp(μθ) gives 1.6020 (−0.5 %). The run took 6 minutes and warns that the contact slid about 9 µm while it was closed without friction. The contact pressure along the belt is not verified: the slope of its logarithm was 0.37 instead of 0.29. A band half as wide did not finish in 15 minutes, so there is no second mesh.
-- Pushes close to the friction limit. At 0.98 μN the study does not converge, although equilibrium exists. With large deformation on it stops at 54 % of the load, with it off at the start. Push and pressing force rise together, so nearly every node is about to slip from the start, and the solver's iteration leaves out how the friction force follows the pressure. Non-convergence therefore does not prove that a body slides.
+- Pushes close to the friction limit with parts that yield, a preload, a moving support or faces that do not touch from the start. There the solver may stop short of the limit without a word that equilibrium exists. Flat elastic parts solve up to 98 % of the limit (one run by hand).
 - Two soft blocks with exactly the same outline, pressed together with large deformation until their edges bulge: may not converge.
-- Friction on finer meshes. The block has one mesh size, and strip runs with smaller elements were stopped before they finished.
+- Friction on finer meshes. The block has one mesh size. A pushed plate on a 2 mm mesh did not finish in 15 minutes; its own mesh and a 3 mm one agree within 1 %.
 - Partial slip under a curved contact, unloading or reversed sliding, different static and kinetic coefficients, and friction with large sliding.
 - The approach of the bodies in the two Hertz cases.
 

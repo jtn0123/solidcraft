@@ -246,3 +246,49 @@ Limits, written before the runs: those of the cases with sizes given by hand, an
 
 **Pad on a plate** (20 × 20 × 10 mm on 60 × 60 × 10 mm, steel, 10 MPa, no friction). Own mesh, 16 091 nodes: 47 iterations, 819 s on three threads of a busy computer, force 4000.1 N of 4000 N. Before, it was at a load factor of 0.001 after 200 s.
 Two causes are removed: the drift on the weak springs was taken for a wrong starting guess, and the last check weakened the springs so much that the pad slid too far. A third is not: with contact one iteration takes about ten times as long, because the solver orders its equations without the contact (89 million entries in the factor against 35 million).
+
+# Fourth round (limits written before the runs): flat faces, no size given, large deformation on
+
+## 11. Two parts on flat faces (worker tests `solid_cases.rs`)
+
+| Case | Quantity | Result | Limit | |
+|---|---|---|---|---|
+| Blocks 30 × 20 × 10 mm, 5 MPa, μ 0.2, free to widen | force; largest, least pressure; movement | −0.01; +1.32, −2.86; +0.24 % | 1; 5; 2 % | test |
+| Pad on a plate, 10 MPa, no friction | force | −0.01 % | 1 % | test |
+| | pressure in the middle, inner three fifths; movement, own 1 mm mesh (31 404 nodes) | −0.46, −0.74; −0.61 % | 10; 5 % | test |
+| Plate 40 × 40 × 5 mm, μ 0.3, 8000 N, pushed by 1200 N | forces | 0.00, −0.01 % | 1 % | test |
+| | movement against the bonded plate | **+21.5 %** | 10 % | miss: wrong reference, the edges slip (μ 2: +3.4 %) |
+| | movement, own 3 mm mesh | −0.93 % | 10 % | test, reference chosen after that miss |
+| The same, 2880 N | refused with 2880, 8000 and 2400 N | yes | | test |
+| Strip 60 × 10 × 2 mm, 2 GPa, ν 0, μ 0.3, 5 MPa, 450 N | forces; pulled end; other end | +0.28, −0.08; −2.15; 0.02 % | 1; 10; 2 % | test |
+| The plate 0.02 mm above the other, 1200 N, 12 mm elements | forces | 0.00, 0.00 % | 1 % | test, 82 s, two threads |
+| The same, automatic mesh | forces | within 1 % | 1 % | once by hand, **1644 s**, two threads |
+| Block 20 × 20 × 40 mm, 2000 N, 600 N at its top, μ 0.5 | refused, presses 2 mm outside its face | yes | | test |
+| Bracket 12 mm wide, 10 MPa, 120 N, μ 0.2 | forces | −0.00, −0.49 % | 1 % | test |
+| | centre of the pressure | −0.07, +0.01 mm | 0.5, 0.3 mm | test |
+| | movement, own 2.4 mm mesh (a 2 mm one was planned and took too long) | −0.66 % | 10 % | test |
+
+**Blind, run once on committed code; limit on the time 180 s, three threads.**
+
+| Case | Result | |
+|---|---|---|
+| Bracket 30 mm wide, 10 MPa, 300 N, μ 0.2 | force −0.00 %, returned −0.51 % (1 %); centre −0.04 mm (0.5), +0.00 mm (0.3); **750 s** | miss on the time |
+| Block 60 × 40 × 15 mm, 1 MPa and 2400 N on one end, μ 0.2 | force −0.00 %; centre −0.1 mm (1); 105 s | met |
+| | movement against a finer mesh, for both | not obtained, the finer solves were stopped |
+| Three plates 50, 40, 30 mm, μ 0.15, 3600 N, 250 N on the middle one | forces −0.01, −0.01, −0.05 % (1 %); **182 s** | miss on the time |
+| Post 20 × 20 × 40 mm on aluminium, 1200 N, 100 N at its top, μ 0.3 | force −0.00 %, returned −0.15 % (1 %); centre −0.04 mm (0.5); 74 s | met |
+| 98 % of what friction holds, block 30 × 30 × 10 mm | force −0.00 %, returned −0.04 % (1 %); 131 s | met |
+
+The wide bracket took so long because the first contact at the full contact stiffness did not converge where a good part of the face lifts off, and every other way to solve the study was then tried. It is tried on a softer contact now: 90 s, the same forces. A narrower one took several solves on ever finer meshes, because single nodes that lift off along an edge were taken for the end of the touching area. They no longer are.
+
+**A hard part on a much softer one is slow (open).** Pad 20 × 20 × 10 mm of steel on a plate 60 × 60 × 10 mm of 3 GPa plastic, 10 MPa, own mesh, large deformation on.
+
+| Plate given as | Friction | Nodes, iterations | Time | Contact force |
+|---|---|---|---|---|
+| first face | 0 | 22 950, 24 | 300 s, three threads | −0.01 % |
+| second face | 0 | 10 977, 289 | 1333 s, two threads, busy computer | −0.01 % |
+| first face | 0.2 | | **not finished after 1500 s**, two threads, busy computer | |
+
+Many nodes of the flat face open and close by turns while the solver iterates. A softer contact (a tenth and 1.5 % of the stiffness) was tried and did not help, nor did a limit on the iterations of the first solve. Pressure at single points: 6.2 to 7.9 MPa up to 4 mm from the middle (average 7.0), 3.0 to 15.5 MPa from 4 to 9 mm, 68 MPa at the edge; 197 of 600 points read as open.
+
+Dead times of the first solves on round faces: line 1.2 of 30 s, pin 5 to 8 of 36 s, shaft 2 of 15 s, with and without the shape of the faces.
