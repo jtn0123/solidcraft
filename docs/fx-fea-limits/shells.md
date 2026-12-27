@@ -246,7 +246,7 @@ With the element limit set too low there are too few elements whatever the size.
   element size is set to 1.5 times the automatic one. It is one node at the clamp. At the automatic size it is +6.9 %.
 - The local movement of the wall near the open end of a long thin tube under pressure scatters by up to about ±18 %. The
   largest displacement and the stress do not.
-- The corner of a clamped box section reads about 10 % above beam theory. The clamp does raise the stress there, but no
+- The corner of a clamped box section reads 10 to 18 % above beam theory (18 % at 50 × 50 × 0.5 mm, 300 mm long). The clamp does raise the stress there, but no
   reference was found for how much.
 - Bends with an inside radius under a quarter of the thickness are only warned about.
 - A tube's inside under pressure reads low when the wall is thick. The warning gives the size by Lamé's solution, from 8 % up.
@@ -648,8 +648,12 @@ runs. Without them the warning started at 1.00, 1.00, 1.21 and 1.08 of theory in
 | Plate 300 × 300 × 1 mm on simple supports, pushed on one edge | `4 π² D / b²`, Timoshenko and Gere, § 9.2 | 2410 N | 0.80 |
 | Post 10 mm across, wall 0.5 mm, 400 mm long, clamped at one end | Euler | 520.7 N | 0.97 |
 | Tube of radius 50 mm, wall 0.5 mm, 300 mm long, ends held round, pressure outside | von Mises, Timoshenko and Gere, § 11.5 | 0.3257 MPa | 0.86 |
+| Box beam 50 × 50 × 0.5 mm, 300 mm long, clamped at one end, force across at the other | our own Buckling study on the solid, 111,637 elements | 734 N | 0.83 |
 
-A test holds each silent at 0.75 of theory and warned at 1.0, and the two studies of the review (200 N on the strip, 1 MPa on the tube with both ends clamped) warned.
+The box beam (L10) was added by the sixth round. It bends by more than a tenth of its wall, and for such a part only the second solve was looked at, which finds nothing until the side has buckled: the study was silent at 734 N and warned at 800 N.
+Now the push is looked at as well wherever the second solve has nothing to say. By theory the side buckles between 400 N (`k = 4`, a plate held at its edges) and 1180 N (`k = 7.9` for one clamped all round, twice as long as wide, under the least stress there).
+
+Tests hold each silent at 0.75 of the load and warned at 1.0, and the two studies of the review (200 N on the strip, 1 MPa on the tube with both ends clamped) warned.
 
 **Against measurements it is late.** TN 3212 also gives tests (Table 5). At the pressures at which its magnesium domes 1 to 5 gave way, the study says that the deflection is 33, 29, 31, 18 and 20 % too small and that the wall gets softer. It says that the wall
 gives way only from 1.2 to 1.7 times those pressures. The note's own theory is for perfect domes too.

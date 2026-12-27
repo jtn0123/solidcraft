@@ -631,14 +631,15 @@ For example, a 1 mm steel panel of 300 × 300 mm, clamped all round, under 5 kPa
 
 **Roofs.** The Scordelis-Lo roof of the first table is a linear test case: its published deflection leaves out that the roof bends by more than its thickness under the published load. The study reads 3.1% below that published value, and says that the deflection reads about 18% too large and the peak stress about 13% too high for the real roof. A solid model of our own, with 47,729 nodes and large deformation on, gives the same 18 and 13%. Under a tenth of the load, where the roof hardly bends, the study is within the same 5% of the published value and gives no warning. One test holds all of this. Until 2026-12-27 that test asked for no warning under the full load; it was changed because the warning is true.
 
-**Walls that are pushed together.** A wall that hardly bends can still buckle. Since 2026-12-27 a warning says that it "buckles or nearly does" when a perfect wall would buckle under 1.25 times the loads. It gives no number and names a Buckling study on the solid. Tests hold these cases silent at 75% of the load that theory gives and warned at 100%:
+**Walls that are pushed together.** A wall that hardly bends can still buckle, and so can the pushed side of a thin beam that bends. Since 2026-12-27 a warning says that it "buckles or nearly does" when a perfect wall would buckle under 1.25 times the loads. It gives no number and names a Buckling study on the solid. Tests hold these cases silent at 75% of the load at which they buckle and warned at 100%:
 
-| Case | Buckles by theory at | The warning starts at |
+| Case | Buckles at | The warning starts at |
 |---|---:|---:|
 | Strip 100 × 20 × 1 mm, clamped at one end and pushed | 82 N (Euler) | 80% |
 | Plate 300 × 300 × 1 mm on simple supports, pushed on one edge | 2410 N | 80% |
 | Round post, 10 mm across, 0.5 mm wall, 400 mm long, clamped at one end | 521 N (Euler) | 97% |
 | Tube of 50 mm radius, 0.5 mm wall, 300 mm long, ends held round, pressure from outside | 0.326 MPa (von Mises) | 86% |
+| Box beam 50 × 50 × 0.5 mm, 300 mm long, clamped at one end, pushed sideways at the other | 734 N (our own Buckling study on the solid; theory puts it between 400 and 1180 N) | 83% |
 
 The strip under 200 N and the same tube with both ends clamped under 1 MPa are warned too; until then they were silent with safety factors of 21.7 and 1.43. This is a check, not a buckling study: it does not say what the wall holds, and real thin walls buckle earlier than theory says. TN 3212 also has tests. Five magnesium domes gave way at pressures at which the study says that its deflection is 18 to 33% too small because the wall gets softer. That the wall gives way it says only from 1.2 to 1.7 times those pressures.
 
@@ -646,7 +647,7 @@ The strip under 200 N and the same tube with both ends clamped under 1 MPa are w
 
 Other warnings that the tests assert: a shell thickness that is not the wall's (also beside a joint, up to 50 times too large), an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
 
-Not checked: the corners of a clamped box section (about 10% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss (beside a ring rib the stress read up to about 12% low against the solid model). The corner of a clamped plate that is pushed in its own plane has no finite peak in theory: the stress rises with every finer mesh, and no warning says so. Also not checked: free-form surfaces, a round wall on a round one, and measurements.
+Not checked: the corners of a clamped box section (10 to 18% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss (beside a ring rib the stress read up to about 12% low against the solid model). The corner of a clamped plate that is pushed in its own plane has no finite peak in theory: the stress rises with every finer mesh, and no warning says so. Also not checked: free-form surfaces, a round wall on a round one, and measurements.
 
 ## Nonlinear analytical benchmarks
 
