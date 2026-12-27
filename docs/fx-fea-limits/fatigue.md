@@ -375,3 +375,64 @@ throughout escaped it: (10⁶, 210 MPa), (10⁸, 205 MPa) with the scatter of se
 **Results.** T5 passes (unit test `a_design_curve_on_flat_points_loses_strength_at_every_life`). T6: the strength factors along the
 three alloys' own lines are about 0.60 (24S-T3), 0.69 (75S-T6) and 0.76 (4130), all below 0.84, so the new rule changes none of the
 specimens' design lives and S1 to S3 stand as in section 18. The specimens were not scored again.
+
+# Fourth round: where the strengths come from
+
+Written on 26 December 2026, before the changed program was run.
+
+## 20. The guess, and what replaces it
+
+Until this round, switching fatigue on filled in S_ut = 1.4 × yield and S_e = half of that, for every material and without a word. For
+6061-T6 that is 386 and 193 MPa at 10⁶ cycles. Against the line of MIL-HDBK-5J below, such a study gave lives 12 to 26 times too long
+from 195 to 300 MPa, and an infinite life under 193 MPa, where real specimens fail after 40,000 cycles.
+
+The program now carries strengths for three materials only. Anything else has to be typed.
+
+| Material (preset, library) | S_ut | S_e | Source |
+|---|---|---|---|
+| Structural Steel, Steel (A36) | 400 MPa | 170 MPa at 10⁶ | ASTM A36, lowest tensile strength 400 MPa. S_e is a rule and not a test: half of S_ut, times 0.85 for axial load (Shigley, *Mechanical Engineering Design*, §6–7 and §6–9) |
+| Aluminum 6061-T6, Aluminum | 310 MPa | 82 MPa at 5 × 10⁸ | S_ut from MIL-HDBK-5J, Fig. 3.6.2.2.8 (45 ksi). ASM Metals Handbook, vol. 2: 97 MPa at 5 × 10⁸ cycles in rotating bending, times 0.85 for axial load |
+| Titanium Ti-6Al-4V, Titanium | 945 MPa | 283 MPa at 10⁷ | MIL-HDBK-5J, Fig. 5.4.1.1.8(a), annealed bar: 137 ksi, and its line for zero mean stress read at 10⁷ cycles |
+
+**Seen while choosing.** This is not a blind check. The 97 MPa of the handbook was tried first, and with it the assumed line gave lives up to
+14 times those of MIL-HDBK-5J. The figure shows why: axial specimens failed at 88 MPa (12.8 ksi) after 5 to 6 × 10⁷ cycles, and at 83 MPa (12 ksi)
+one ran to 10⁸ unbroken. So the 0.85 is needed here. The limits below were written knowing the hand calculation of the first three rows.
+
+**Left without strengths**, because no value could be tied to a source and an alloy that I could check: stainless steel, brass, copper, cast
+iron, glass and every plastic. For stainless steel 304 a figure of 35 ksi is often quoted, but its handbook could not be opened.
+
+**No endurance limit.** Only steels are shown to have one. A body whose Young's modulus is not between 180 and 220 GPa is therefore never
+given an infinite life: below S_e its life is "longer than" the cycles S_e is known at. Those are the cycles entered with S_e. For a measured
+curve they are the cycles at which the curve, continued past its last point, comes down to S_e, up to 10⁹: lives just above S_e are read from
+the same continued curve, and less stress must not give a shorter life. (The first version took the last point itself, and the life fell from
+5 × 10⁷ to 10⁷ cycles when the stress did. A review found it.) Nickel and cobalt alloys have a steel's modulus and are not caught. Cast iron
+(110 GPa) and a steel entered outside the range lose their infinite life. That errs on the safe side, and the result names the test that was used.
+
+| # | Quantity | Limit |
+|---|---|---|
+| P1 | 6061-T6 over MIL-HDBK-5J (log N = 20.68 − 9.84 log(S_max (1 − R)^0.63), ksi), R = −1, handbook lives of 10⁴ to 10⁸ | life ratio at most 3; at least 1/3 |
+| P2 | Ti-6Al-4V over MIL-HDBK-5J (log N = 19.18 − 7.55 log S_max), lives of 10⁴ to 4 × 10⁶, where the figure's line ends | at most 3; at least 1/3 |
+| P3 | A36 over SAE 1015 normalised, S_ut 414 MPa (Shigley, Table A–23: σ_f′ = 827 MPa, b = −0.11), lives of 10⁴ to 10⁶ | at most 3; at least 1/3 |
+| P4 | Solved bar of each preset at 170 MPa (aluminium), 450 MPa (titanium) and 250 MPa (steel), fully reversed, against the same lines | at most 3; at least 1/3 |
+| P5 | The three presets just under S_e: words of the panel, the report and the command result | "infinite" for steel only |
+| P6 | Smooth 75S-T6 sheet with a tensile mean stress (NACA TN 2324, Table 3, 59 failures at R above −1), Smith–Watson–Topper, as a test in the worker | median ratio 1/3 to 3, as C1; the "typical, not safe" warning on solved cases |
+
+## 21. Results of the fourth round
+
+No limit was changed. Ratios are the program's life over the published line's.
+
+| # | Result | Verdict |
+|---|---|---|
+| P1 | 1.18 at 10⁴ cycles, rising to 2.79 at 10⁸ | Met |
+| P2 | 0.47 to 0.95 | Met |
+| P3 | 1.06 to 1.13 | Met |
+| P4 | Solved bars: aluminium at 170 MPa 2.02 × 10⁵ against 1.31 × 10⁵ cycles (1.54); titanium at 450 MPa 2.06 × 10⁵ against 3.01 × 10⁵ (0.68); steel at 250 MPa 2.87 × 10⁴ against 2.64 × 10⁴ (1.09) | Met |
+| P5 | At 0.97 S_e steel gets an infinite life. Aluminium gets 5 × 10⁸ and titanium 10⁷ cycles, each marked as "longer than" in the panel, the report and `life_beyond_cycles`. No text calls them infinite | Met |
+| P6 | Median ratio 1.24. 8 of 59 lives were more than 5 times too long, as in section 6. Two cycles solved on a bar (R = 0.4 at 50 ksi, R = 0.02 at 45 ksi) agree with the script within 1% and carry the warning "typical, not safe" | Met |
+
+**Limits of what this shows.**
+
+- P1 to P5 compare one line with another: the assumed straight line with the handbook's fit. The scatter of real tests about those fits is not in them. Half of all parts fail before a median life.
+- S_e of steel is a rule, not a test, and the comparison is with a similar steel, not with A36.
+- Everything is for smooth, polished, axially loaded specimens. The results say so, with the usual size of the reduction for other surfaces (Shigley, Table 6–2). The program does not apply it.
+- Above zero mean stress the strengths on record were not compared with anything. P6 covers another alloy.

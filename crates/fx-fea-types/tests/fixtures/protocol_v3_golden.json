@@ -13,6 +13,7 @@
       "fatigue_per_body",
       "fatigue_scatter",
       "fatigue_signed_stress",
+      "fatigue_strength_cycles",
       "shell_offset_end_load",
       "thermal_boundary_heat",
       "volume_aligned_fields"

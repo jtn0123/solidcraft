@@ -44,6 +44,10 @@ Force and moment residuals divided by the magnitudes of F and FL respectively mu
 
 At each span, reversing the load must reverse mean tip travel and slope while preserving strain energy. Compute slope as the difference between the bottom and top mean axial tip displacements divided by h. Each comparison must have relative difference below 10⁻⁶, using the larger magnitude as denominator.
 
+### Materials of the design and of a template
+
+A panel test assigns the library's Aluminum to a 200 × 10 × 10 mm bar, clamps one end, pushes the other with 20 N, applies the bracket template and solves. The tip must move FL³/(3EI) with E = 68.9 GPa within 2%: 0.926 mm came out for 0.929 mm (−0.4%). The template's steel would give a third of it. Other tests check that each of the five templates keeps a usable material, body by body in an assembly, and that a result names both materials when a body is solved as another than the design's.
+
 ### Bonded rods with different meshes
 
 Test two joints in a 100 mm bar with 10 × 10 mm cross section. Clamp x = 0 and apply F = ±1000 N along x at the opposite end. Use Tet10 targets of 3 mm on the left and 5 mm on the right. Set ν = 0 to eliminate lateral contraction. For each joint and load sign swap the main and secondary faces of the tie, giving eight fresh solves. Require different node counts on the two interface faces.
@@ -185,7 +189,7 @@ The first case read 62% low before the sweep solved the natural frequencies, and
 | Steel plate held on four edges, blind | 0.01 g²/Hz, 20 to 3000 Hz | 3.403 µm | −1.0% (5%) | 2.103 MPa | −8.5% (10%) |
 | Steel cantilever 200 × 20 × 10 mm along (1, 1, 1), blind | 0.01 g²/Hz, 20 to 2000 Hz | 50.96 µm | −0.6% (5%) | 5.304 MPa | +0.3% (10%) |
 
-The third case read 18% low in stress without a warning before the modes left out were counted by their static part. A 160 × 100 × 1.6 mm board (22 GPa) on one short edge must give the same displacement and stress at the default 15 modes as at 60 within 0.1%, without a warning. It does within 0.0002%, since the study adds the 16th mode that the shaking reaches. A cantilever asked for 1, 2 or 4 modes must come within 1% of a run with 40, and comes within 0.01%. The plate's stress is low because of the automatic mesh: 3 mm and 2 mm elements gave +0.2% and −0.1%.
+The third case read 18% low in stress without a warning before the modes left out were counted by their static part. A 160 × 100 × 1.6 mm board (22 GPa) on one short edge must give the same displacement and stress at the default 15 modes as at 60 within 0.1%, without a warning. It does within 0.0002%, since the study adds the 16th mode that the shaking reaches. A cantilever asked for 1, 2 or 4 modes must come within 1% of a run with 40, and comes within 0.01%. The plate's stress was low because of the automatic mesh: 3 mm and 2 mm elements gave +0.2% and −0.1%. The automatic mesh has become finer since, and later runs, no longer blind, read 1.7 to 3.2% low.
 
 **One miss.** Good results must carry no warning. The bar without supports did on its blind run, about being free to move. That is a note now, in plain words, and the case passes on a second run that is no longer blind.
 
@@ -316,9 +320,27 @@ The lives were compared blind only once. Reviews then found faults, and the code
 - **With the allowance, 2 of 157 failed before their design life**, the worst at about half of it.
 - **Smooth sheet with a tensile mean stress:** none of 59 specimens of 75S-T6 and none of 34 of 4130 steel failed before the design life. This comparison was not blind. The shortest life was 1.3 times the design life. Without a number of tests, 7 of the 59 failed early.
 
+#### Smooth sheet with a tensile mean stress
+
+A worker test (`a_tensile_mean_stress_on_smooth_sheet_gives_the_measured_median_life`) repeats the comparison of smooth 75S-T6 sheet. The input is the line through the failures at R = −1 of TN 2324, with Smith–Watson–Topper. Over the 59 failures at a higher R the median ratio of predicted to measured life was **1.24** (limit 1/3 to 3), and 8 lives were more than 5 times too long. Two of the cycles are also solved on a bar. They must give the same lives within 1% and the warning that such a life is typical, not safe.
+
+#### Strengths of the library metals
+
+The panel fills in strengths for A36 steel, 6061-T6 aluminium and annealed Ti-6Al-4V only. An end-to-end test (`published_fatigue_lives_of_the_library_metals_with_their_own_strengths`) assigns each metal in the design, pulls a 10 mm square bar fully reversed with these strengths, and compares the life with a published line. The limit is a factor of 3 either way.
+
+| Metal, stress | Program | Published line | Ratio |
+|---|---|---|---|
+| Aluminium, 170 MPa | 202,000 | 131,000 (6061-T6, MIL-HDBK-5J, Fig. 3.6.2.2.8) | 1.54 |
+| Titanium, 450 MPa | 206,000 | 301,000 (annealed Ti-6Al-4V bar, MIL-HDBK-5J, Fig. 5.4.1.1.8(a)) | 0.68 |
+| Steel, 250 MPa | 28,700 | 26,400 (SAE 1015 normalised, S_ut 414 MPa, Shigley, Table A–23) | 1.09 |
+
+A unit test covers the whole lines by hand calculation: 1.18 to 2.79 for aluminium from 10⁴ to 10⁸ cycles, 0.47 to 0.95 for titanium up to 4 × 10⁶, and 1.06 to 1.13 for steel up to 10⁶. This was not a blind check, because S_e of aluminium was chosen with its line in view ([record](fx-fea-limits/fatigue.md)).
+
+At 97% of S_e only steel gets an infinite life. Aluminium and titanium get "longer than" 5 × 10⁸ and 10⁷ cycles. Each result must name the source of the strengths and say that they hold for a polished specimen. These checks are for smooth bars under axial load. They say nothing about welds, castings, surface finish or other alloys.
+
 #### Sensitivity to the assumed fatigue curve
 
-This illustration is outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration and the two sections above are outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -486,7 +508,7 @@ The limits as written, with the settings of each run, are in [fx-fea-limits/buck
 
 ## Thin shells
 
-Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 29 cases:
+Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 29 cases of single, curved and folded walls, and twelve of walls that meet in a T or are picked in pieces:
 
 | Case | Peak stress against theory | Deflection |
 |---|---:|---:|
@@ -494,10 +516,10 @@ Shell studies were compared with plate and shell theory at the automatic mesh, w
 | Square and oblong plates on simple supports (centre) | +0.1, −0.1% | −0.1, −0.3% |
 | Tube with one end clamped, pressure on the outside skin (also without exact CAD surfaces) | +0.5% | −1.0% |
 | Three tubes with the pressure on the bore and the shell on the outside | +0.7, +0.9, +0.6% | |
-| Rectangular duct under pressure (corner, long wall) | −0.7, +0.3% | |
+| Rectangular duct under pressure (corner, long wall) | −0.1, −0.5% | |
 | Can with a flat lid, hemisphere with a clamped rim, both under pressure | −3.9, +1.4% | |
 | Pipe, cantilever strip, quarter ring and folded bracket under a tip force | +4.2, +0.2, +7.4, +5.9% | +0.8, −0.0, −1.5, −2.8% |
-| Slender round tube, 1 m by 20 mm, and box section, 0.8 m (stress half way) | −1.7, −1.3% | +2.0, −1.4% |
+| Slender round tube, 1 m by 20 mm, and box section, 0.8 m (stress half way) | −1.7, −0.2% | +2.0, −0.3% |
 | Flat curved strip pulled in its own plane | −1.6% | −1.9% |
 | Sheet-metal bends with an inside radius of once and half the thickness | +3.5, +3.6% | |
 | Pulled plates with holes of 20, 5, 4 and 3 mm | −1.6, −0.8, −2.1, −3.6% | |
@@ -510,13 +532,36 @@ The ring and the bracket read high partly because beam theory leaves out what a 
 
 The application meshes curved faces differently from those tests, so the cases were also run on its own meshes: at the automatic size all were within 7%. `shell_peaks_on_the_applications_own_mesh` in the end-to-end tests keeps five of them: the clamped tube (+2.9%), a tube with the pressure on its bore (−1.3%), a plate whose small hole is only a square in the CAD mesh (−1.4%), a bend as tight as the sheet is thick (+2.0%) and the deflection of the slender tube (+0.2%). It also checks the warning for a wrong shell thickness.
 
-An element size set by hand changes little, because elements at holes, folds, supports and on curved walls stay small. Tests hold the clamped tube at 10 to 50 mm, the slender tube at 20 mm, a clamped plate at 1 and 30 mm, a plate with a hole at 36 mm and the duct at 2.5 and 5 mm within the limits, without a warning. One miss is known: a tube of radius 50 mm and wall 0.5 mm with pressure on the bore read 12% high without a warning at 1.5 times the automatic size.
+**Walls that meet in a T.** A web that ends at a flange shares no mesh points with it. Until 2026-12-26 each wall bent alone, and nothing said so: a small T-section bent 2.8 mm where beam theory gives 0.0105 mm. Such walls are now tied together. The limits are the same, 10% for stress and 5% for deflections and frequencies, and were written before the first run. The table gives the lowest and highest reading over every way to pick the faces, at the automatic mesh:
+
+| Case | Reference | Stress | Deflection or frequency |
+|---|---|---:|---:|
+| T-section as a cantilever, five ways to pick it | beam theory | −1.7% | −1.0% |
+| I-section as a cantilever, three ways | beam theory | +0.2 to +1.2% | +0.1 to +0.2% |
+| Plate with a rib, on two supports, under pressure, three ways | folded-plate theory | +3.0 to +3.5% | −1.1 to +0.3% |
+| T-section, first two natural frequencies, two ways | coupled bending and twist | | −1.6 to −0.7% |
+| Strip with an upright pushed sideways, two ways | beam theory | +0.0 to +0.5% | −0.1% |
+| Tube standing on a round plate, three ways | plate and shell theory | +1.1 to +9.4% | +0.4 to +1.4% |
+| T-section with a slanted web, and with the web at the flange's edge, four ways each | unsymmetrical bending and twist | | −4.7 to +3.1% |
+| Folded bracket and box section with their walls picked on different skins | as above | −0.3 to +5.9% | −3.9 to −0.0% |
+| T-section with fillets of 1, 2 and 3 mm, three to five ways | beam theory | | −2.1 to +0.1% |
+| Tube with a ring rib, pressure on the side away from the rib, rib inside and outside, three ways each | shell and ring theory | | −0.8 to +1.7% |
+| Plate with a web above and one below, picked on opposite sides, two ways | beam theory | | −1.3% |
+| Two fins on a block, each held on its own | beam theory | +0.0% | +0.2% |
+
+The ring rib **missed** its 5% at first: with the sides next to it picked, the tube moved 5.6 to 6.6% too little (a reviewer saw up to 7.6% on another tube), because the shell of the rib reached to the middle of the tube's wall. The test was given 8% for such picks for a while. That is mended and the 5% are back: −1.9 to +1.7% at the automatic size and with elements of 4, 3 and 2 mm. A ring rib with fillets as large as the wall is thick still misses: the tube beside the rib moves 15% too much, without a warning (24% at one and a half times the thickness). The tube on a plate reads highest in the plate beside its foot; with elements of 3 mm that is −2.8%. The same cases at two element sizes set by hand (the box only at the automatic size) and the first one also with the skins at the offsets 0.5 and −0.5 stay within the limits. Ribs that cross and a gusset have no published solution. There, different ways to pick the faces agree within 0.5% in stress and 2% in deflection.
+
+Tests also hold these: a slot of 0.02 mm between two walls is not bridged; walls that cannot be joined, and picked faces that do not hang together, are refused with the names of the faces, in static and modal studies, unless each piece is held on its own and the part does not go on between them (also not through a fillet that was not picked, from one to four times the thickness in radius); a support may list faces that meet only the other side of a wall, if the wall is held right across from them; pressure on a curved face acts on the strip over a joint too, also between the fillets of a rib, or a warning says that it does not; and the warning about a sharp inside corner in a sheet comes up at a corner of 90° and not at a fillet, a hole or an outside corner.
+
+A wall of which neither side was picked is named in a warning. With half of the flange missing the T-section bends up to four times too much, and until 2026-12-26 nothing said so. It is not noticed when it is thicker than four shell thicknesses. A small boss or standoff is not named, because the result is within about 5% without it (6.2% in the worst case found); larger ones, ribs, posts and tubes are.
+
+An element size set by hand changes little, because elements at holes, folds, supports and on curved walls stay small. Tests hold the clamped tube at 10 to 50 mm, the slender tube at 20 mm, a clamped plate at 1 and 30 mm, a plate with a hole at 36 mm and the duct at 2.5 and 5 mm within the limits, without a warning. Small holes that come as squares from the CAD mesh are held within 2%, 3 and 4 mm wide, with elements of 2, 1 and 0.5 mm; until 2026-12-26 they read 8 to 12 times too high. If such a rim still cannot be rounded and the peak is there, the study gives no safety factor and says so. One miss is known: a tube of radius 50 mm and wall 0.5 mm with pressure on the bore read 12% high without a warning at 1.5 times the automatic size.
 
 When the element limit is set too low, a warning says which way the result is off and by how much. The size is rough: a peak at a hole that read 29% low was reported as about 19% low.
 
-Other warnings that the tests assert: a shell thickness that is not the wall's, an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
+Other warnings that the tests assert: a shell thickness that is not the wall's (also beside a joint, up to 50 times too large), an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
 
-Not checked: sharp inside corners in a sheet (no warning), the corners of a clamped box section (about 10% above beam theory), free-form surfaces, several shells joined in a T, and measurements.
+Not checked: the corners of a clamped box section (about 10% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss, free-form surfaces, a round wall on a round one, and measurements.
 
 ## Nonlinear analytical benchmarks
 
@@ -1097,7 +1142,7 @@ Rows not marked, but for the cube with an edge in front at Re 200, were run agai
 - *The short cylinder is a miss* of the limit written down for it, which rested on Hoerner. The newer measurements, found after the run, give 1.07 at Re 100,000 and 1.13 at Re 34,600 for that length. The study is 6% above the first and level with the second. So the handbook's value is probably the one that is off. The longer cylinder was then run blind against the same source.
 - *Without the shell*, the sphere at Re 7050 read 0.411 (+5.3%). The disc read 1.134 without it, in the last version of the worker.
 - *Cubes faster than Re 1000:* published values do not agree. Khan et al. ([2018](https://doi.org/10.1016/j.expthermflusci.2017.12.013)) got 0.63 to 0.89 from surveys of the wake. Hoerner's 1.05 fits the simulations at Re 1000 and the measured disc and cylinders better, so the limit uses it. The study reads 1.11 at Re 2639 and 1.13 at Re 5000, above all of them.
-- *Above Re 7100* the drag is unproven. A sphere at Re 20,000 read 0.408, about 16% under the curve, so rounded parts probably read too low. The cube at that speed did not. At Re 60,000 the study refuses to run on the default grid and says why.
+- *Above Re 7100* the drag is unproven. A sphere at Re 20,000 read 0.408, about 8% under the curve (0.442), so rounded parts probably read too low. The cube at that speed did not. At Re 60,000 the study refuses to run on the default grid and says why.
 
 **Long runs.** Until this version, the speeds in the coarse cells between the outlet and the finer ones could begin to go up and down from cell to cell, and the pattern grew until the run failed. A 12.7 mm sphere at Re 885 was lost in this way after 5500 steps, with the advice to use a smaller cell size. The outlet and the coarsest cells now damp such a pattern, and a test holds that.
 
@@ -1332,6 +1377,8 @@ Beyond 2.3 times the automatic size a warning gives the loss to expect and the a
 **The exported shape.** The volume cut from the result's field agrees with the volume stated to 0.001. Solved again with every element split into eight, the final shape of the box on 2.6 mm elements is 0.1% more flexible than stated. Before the last changes of the method, five other cases gave 0.6 to 2.4%.
 
 **Automated checks.** The worker's tests hold both figures to 10% and both volumes to 0.01 for the cantilever 2:1, the cantilever 1:2 keeping 25%, the thick cantilever keeping 30% (half of it, on its mid-plane) and the rod in torsion keeping 40% (on elements 1.5 times the automatic size). The half MBB beam and the L-shaped beam, the latter on a 2.5 mm mesh, are held to at most 10% less stiff than published and to no stiffer than possible, and the MBB beam also to within 10% of the best possible. The tests check the exported shape's volume and stiffness, the derivatives the method uses, and the warnings for coarse meshes on plates and blocks. They compare the compliance of the whole part with a static study, and check that a final shape with a gap is not reported as a part. The app's test checks that the final shape and its volume reach the result, that no safety factor does, and that the exported STL has the volume that was solved, to 1%.
+
+**Warnings of an export.** An end-to-end test exports a layout with a gap (the box keeping 20% on a 5 mm mesh, 12 iterations) that was never solved before. The reply of `sim.export.stl` must say not to build it, and say the same when read from the cache. Another test exports a crisp cantilever: at thresholds of 0.3 and 0.7 the reply must add that this shape was not checked, and at 0.5 not.
 
 **Not verified.** Published shapes were compared by eye only. `min_member_thickness_m` sets a filter radius; the thickness that comes out was not measured, so it is an aim and not a guarantee. Nothing was compared below 10% of the volume. Four-node elements were not compared with published figures. Stress, buckling and several load cases are not considered. Nothing was compared with a tested part.
 

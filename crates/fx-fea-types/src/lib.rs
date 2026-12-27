@@ -43,6 +43,9 @@ pub const CAP_FATIGUE_NOTCH_SUPPORT: &str = "fatigue_notch_support";
 /// Capability: fatigue reads lives from a design curve below the median one
 /// ([`WireFatigueConfig::scatter`]).
 pub const CAP_FATIGUE_SCATTER: &str = "fatigue_scatter";
+/// Capability: fatigue gives a material without a proven endurance limit a life longer than the
+/// cycles its strength is known at ([`WireFatigueSummary::life_beyond_cycles`]), never an infinite one.
+pub const CAP_FATIGUE_STRENGTH_CYCLES: &str = "fatigue_strength_cycles";
 /// Capability: offset shell end loads preserve the physical line of action via balancing moments.
 pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
 /// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
@@ -60,6 +63,7 @@ pub const WORKER_CAPABILITIES: &[&str] = &[
     CAP_FATIGUE_PER_BODY,
     CAP_FATIGUE_SCATTER,
     CAP_FATIGUE_SIGNED_STRESS,
+    CAP_FATIGUE_STRENGTH_CYCLES,
     CAP_SHELL_OFFSET_END_LOAD,
     CAP_THERMAL_BOUNDARY_HEAT,
     CAP_VOLUME_ALIGNED_FIELDS,
@@ -1112,6 +1116,17 @@ pub struct WireMaterial {
     pub specific_heat_j_kg_k: Option<f64>,
 }
 
+impl WireMaterial {
+    /// Whether the material is taken to have an endurance limit, a stress it survives for ever:
+    /// steels, told by a Young's modulus of 180 to 220 GPa. Aluminium, titanium, copper alloys and
+    /// plastics have none that tests have shown. Nickel and cobalt alloys share a steel's modulus and are
+    /// not told apart. The worker applies the same rule.
+    #[must_use]
+    pub fn has_endurance_limit(&self) -> bool {
+        (180e9..=220e9).contains(&self.young_pa)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WireMeshSettings {
@@ -1700,8 +1715,14 @@ pub struct WireFatigueSummary {
     /// `max_damage <= 1.0`; kept separate from [`Self::endurance_safety_factor`]).
     pub min_fatigue_sf: f64,
     pub design_cycles: f64,
-    /// Every point of the part reaches the endurance limit (infinite life).
+    /// Every point of the part is at or below the endurance limit, and every body's material has one
+    /// ([`WireMaterial::has_endurance_limit`]).
     pub infinite_life: bool,
+    /// The cycles `S_e` is known at, when a body's material has no proven endurance limit. At or below
+    /// `S_e` its life is only known to be longer than this: a life of exactly this value, here or in
+    /// the other lives of this block, means "longer than" ([`Self::longer_than`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life_beyond_cycles: Option<f64>,
     /// Separate infinite-life endurance margin (protocol v4+; kept distinct from design-life
     /// [`Self::min_fatigue_sf`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1720,6 +1741,14 @@ pub struct WireFatigueSummary {
     /// for it and the solved stress allows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notch_estimate: Option<WireFatigueNotchEstimate>,
+}
+
+impl WireFatigueSummary {
+    /// Whether `life`, one of this block's lives, is only known to be longer than its value.
+    #[must_use]
+    pub fn longer_than(&self, life: f64) -> bool {
+        self.life_beyond_cycles == Some(life)
+    }
 }
 
 /// Thin-wall shell idealization of a body (Phase 5C): the listed faces (one skin or the
@@ -5669,6 +5698,7 @@ mod phase5c_tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            life_beyond_cycles: Some(5e8),
             endurance_safety_factor: Some(0.8),
             body_results: Vec::new(),
             governing: Some(WireFatigueGoverning {

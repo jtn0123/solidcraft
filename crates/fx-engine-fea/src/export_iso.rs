@@ -30,10 +30,30 @@ use std::collections::BTreeMap;
 
 use cad_geom::det;
 
-use fx_fea_types::{FIELD_DENSITY, FIELD_DENSITY_FILTERED, TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA, WireVolumeField};
+use fx_fea_types::{
+    FIELD_DENSITY, FIELD_DENSITY_FILTERED, TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA, WireTopologySummary, WireVolumeField,
+};
 
-/// Default solid threshold `t`: a node is solid when `ρ >= 0.5`.
+/// Default solid threshold `t`: a node is solid when `ρ >= 0.5`. The solver cuts the final shape it
+/// checks at the same density ([`fx_fea_types::WireTopologyShape`]).
 pub const DEFAULT_STL_THRESHOLD: f32 = 0.5;
+
+/// Why nothing shows that the shape of an STL of `topology` cut at `threshold` holds its load, if so:
+/// the final shape was never solved as a part, or it was at another threshold. `warnings` are the
+/// result's own, which may say the first already.
+#[must_use]
+pub fn unchecked_shape_warning(topology: &WireTopologySummary, threshold: f32, warnings: &[String]) -> Option<String> {
+    if topology.final_shape.is_none() {
+        let said = warnings.iter().any(|w| w.starts_with("The final shape could not be checked"));
+        return (!said).then(|| "The final shape was not solved as a part, so nothing shows that this one holds the load".to_owned());
+    }
+    ((threshold - DEFAULT_STL_THRESHOLD).abs() > 1e-4).then(|| {
+        format!(
+            "The final shape was checked at a density threshold of {DEFAULT_STL_THRESHOLD:.2}, and this file is cut at {threshold:.2}: nothing shows \
+             that this shape holds the load"
+        )
+    })
+}
 /// Smallest and largest threshold the export accepts.
 pub const STL_THRESHOLD_RANGE: (f32, f32) = (0.05, 0.95);
 /// Metres to millimetres: SolidCraft's STL files are in millimetres.
@@ -449,6 +469,25 @@ mod tests {
             tet_corners: tets,
             fields: vec![WireVolumeScalar { name: FIELD_DENSITY.into(), values }],
         }
+    }
+
+    #[test]
+    fn a_shape_nobody_solved_is_flagged_once() {
+        let summary = |shape: serde_json::Value| -> WireTopologySummary {
+            serde_json::from_value(serde_json::json!({
+                "volume_fraction_target": 0.4, "volume_fraction_achieved": 0.4, "penalty": 3.0, "filter_radius_m": 0.002,
+                "compliance_initial_j": 1.0, "compliance_final_j": 0.5, "iterations": 9, "converged": true, "final_shape": shape
+            }))
+            .unwrap()
+        };
+        let solved = summary(serde_json::json!({"compliance_j": 0.5, "max_displacement_m": 1e-4, "volume_fraction": 0.4}));
+        assert_eq!(unchecked_shape_warning(&solved, DEFAULT_STL_THRESHOLD, &[]), None);
+        let other = unchecked_shape_warning(&solved, 0.3, &[]).unwrap();
+        assert!(other.contains("threshold of 0.50") && other.contains("cut at 0.30"), "{other}");
+        let unsolved = summary(serde_json::Value::Null);
+        assert!(unchecked_shape_warning(&unsolved, 0.5, &[]).is_some_and(|w| w.contains("not solved as a part")));
+        let said = ["The final shape could not be checked: it is in two pieces".to_owned()];
+        assert_eq!(unchecked_shape_warning(&unsolved, 0.5, &said), None, "the solver said so already");
     }
 
     /// The unit cube cut into five tetrahedra: node `i` is corner `(i & 1, i >> 1 & 1, i >> 2 & 1)`.

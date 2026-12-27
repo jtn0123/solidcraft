@@ -1639,6 +1639,8 @@ mod tests {
             },
             material,
             material_from_cad: false,
+            assigned_material: None,
+            other_material: None,
             material_fallback: false,
             directional_warnings: Vec::new(),
             size_m,

@@ -353,14 +353,15 @@ pub fn fmt_heat_flux(v: f32) -> String {
 const DECI_DECADES: [f64; 10] = [1.0, 1.258_925, 1.584_893, 1.995_262, 2.511_886, 3.162_278, 3.981_072, 5.011_872, 6.309_573, 7.943_282];
 
 /// A fatigue life given as `log10(N)`, for pins and readouts, to a tenth of a decade:
-/// `10^6.0 (1.0e6 cyc)`, or `Infinite (≥10⁹)` from [`INFINITE_LOG_LIFE`] up. The cycles are
-/// those of the exponent shown (a life under one cycle reads as one).
+/// `10^6.0 (1.0e6 cyc)`, or `≥10⁹ cyc` from [`INFINITE_LOG_LIFE`] up: the field stops there and does not
+/// say whether the material has an endurance limit. The cycles are those of the exponent shown (a life
+/// under one cycle reads as one).
 #[must_use]
 pub fn fmt_log_life(log_n: f32) -> String {
     if !log_n.is_finite() {
         "—".to_owned()
     } else if log_n >= INFINITE_LOG_LIFE {
-        "Infinite (≥10⁹)".to_owned()
+        "≥10⁹ cyc".to_owned()
     } else {
         let tenths = (log_n.max(0.0) * 10.0).round() as u32;
         let (whole, tenth) = (tenths / 10, tenths % 10);
@@ -1004,8 +1005,9 @@ mod tests {
         assert_eq!(fmt_log_life(5.04), "10^5.0 (1.0e5 cyc)");
         assert_eq!(fmt_log_life(3.7), "10^3.7 (5.0e3 cyc)");
         assert_eq!(fmt_log_life(-2.0), "10^0.0 (1.0e0 cyc)");
-        assert_eq!(fmt_log_life(8.99), "Infinite (≥10⁹)");
-        assert_eq!(fmt_log_life(9.0), "Infinite (≥10⁹)");
+        // Not "infinite": the value alone does not say whether the material has an endurance limit.
+        assert_eq!(fmt_log_life(8.99), "≥10⁹ cyc");
+        assert_eq!(fmt_log_life(9.0), "≥10⁹ cyc");
         assert_eq!(fmt_log_life(f32::NAN), "—");
         assert_eq!(fmt_quantity(ResultQuantity::FatigueLogLife, false, 6.0), "10^6.0 (1.0e6 cyc)");
         assert_eq!(fmt_quantity(ResultQuantity::FatigueDamage, false, 0.5), "0.500");

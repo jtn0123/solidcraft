@@ -487,6 +487,10 @@ pub struct SimExportVtuResult {
     /// volume field (a section-cut resample), with how to get the full grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The exported result's own warnings (`summary.warnings` of `sim.solve`), whether it was solved now
+    /// or read from the cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` when no cached solve matched and this export triggered a fresh solve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_solve: bool,
@@ -541,6 +545,10 @@ pub struct SimExportStlResult {
     pub threshold: f32,
     pub bytes: usize,
     pub solve_hash: String,
+    /// The exported result's own warnings (`summary.warnings` of `sim.solve`), whether it was solved now
+    /// or read from the cache, and one when the file's shape was not checked as a part (at this `threshold`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` when no cached solve matched and this export triggered a fresh solve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_solve: bool,
@@ -636,6 +644,10 @@ pub struct SimReportHtmlResult {
     pub safety_assessment: SafetyAssessment,
     /// `true` when the report withheld the headline safety factor. See `safety_assessment.reason`.
     pub safety_factor_withheld: bool,
+    /// The reported result's own warnings (`summary.warnings` of `sim.solve`), whether it was solved now
+    /// or read from the cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` when no cached solve matched and this report triggered a fresh solve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_solve: bool,

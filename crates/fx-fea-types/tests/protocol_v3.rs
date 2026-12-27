@@ -131,6 +131,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             "fatigue_per_body",
             "fatigue_scatter",
             "fatigue_signed_stress",
+            "fatigue_strength_cycles",
             "shell_offset_end_load",
             "thermal_boundary_heat",
             "volume_aligned_fields",
@@ -201,6 +202,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
         min_fatigue_sf: 1.42,
         design_cycles: 10_000.0,
         infinite_life: false,
+        life_beyond_cycles: None,
         endurance_safety_factor: Some(0.80),
         body_results: vec![WireFatigueBodySummary {
             body_name: "SteelBar".into(),
@@ -219,6 +221,10 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
     };
     let text = serde_json::to_string(&fatigue).expect("fatigue");
     assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);
+    assert!(!text.contains("life_beyond_cycles"), "absent for steels, as from an older worker");
+    let past = WireFatigueSummary { min_life_cycles: 5e8, life_beyond_cycles: Some(5e8), ..fatigue };
+    let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&past).expect("fatigue")).expect("fatigue parses");
+    assert!(back == past && past.longer_than(5e8) && !past.longer_than(4e8));
 
     // B10 & B13: Thermal boundary heat flows and negligible-flow flag.
     let thermal = WireThermalSummary {

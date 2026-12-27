@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
+use fx_engine_fea::fatigue_data::{HandbookStrengths, SURFACE_NOTE, StrengthOrigin, handbook_strengths, shared_handbook_strengths, strength_origin};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
 use fx_fea_types::{
@@ -253,7 +254,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
 
                         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                             // 1. Study list + create new
-                            show_study_selector(st, &studies, &bodies, ui, &mut actions);
+                            show_study_selector(st, session, &studies, &bodies, ui, &mut actions);
 
                             // 2. Solve bar & results/legend right near the top when results exist
                             if let Some(active) = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)) {
@@ -439,7 +440,14 @@ pub fn delete_question(study: &FeaStudy) -> String {
     format!("Delete \u{201c}{}\u{201d}?", study.name)
 }
 
-fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_study_selector(
+    st: &mut State,
+    session: &Session,
+    studies: &[FeaStudy],
+    bodies: &[String],
+    ui: &mut egui::Ui,
+    actions: &mut Vec<(String, Value)>,
+) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Studies").strong().size(t.font_small).color(t.text_dim));
@@ -480,7 +488,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
     }
 
     if !new_study_creator_open(st, studies.len()) {
-        show_template_bar(st, studies, ui, actions);
+        show_template_bar(st, session, studies, ui, actions);
         return;
     }
     // The ribbon's New Study asks for the form open as well as focused.
@@ -537,7 +545,7 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
             }
         }
     }
-    show_template_bar(st, studies, ui, actions);
+    show_template_bar(st, session, studies, ui, actions);
     if bodies.len() > 1 {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Body:").size(t.font_small).color(t.text_dim));
@@ -551,14 +559,15 @@ fn show_study_selector(st: &mut State, studies: &[FeaStudy], bodies: &[String], 
 }
 
 /// A quick-start preset the Templates dropdown applies to the selected study: its analysis and,
-/// for some, a material. Supports, loads and their faces stay as they are.
+/// for some, a material for a body that has none to solve with. Supports, loads and their faces stay as
+/// they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudyTemplate {
-    /// Linear static in structural steel.
+    /// Linear static.
     BracketStress,
-    /// A 1 m drop onto a rigid `+Z` floor, 2 ms of impact, steel.
+    /// A 1 m drop onto a rigid `+Z` floor, 2 ms of impact.
     DropOneMetre,
-    /// External airflow along `+X` at 2 m/s cooling a 10 W aluminium part (conjugate heat transfer).
+    /// External airflow along `+X` at 2 m/s cooling a 10 W part (conjugate heat transfer).
     HeatsinkCht,
     /// Topology optimization keeping 40 % of the volume, the supports' and loads' faces kept.
     LightTopology,
@@ -655,8 +664,8 @@ impl StudyTemplate {
         analysis
     }
 
-    /// The [`MATERIAL_PRESETS`] index the template's material comes from, or `None` to keep the
-    /// study's material.
+    /// The [`MATERIAL_PRESETS`] index for a body whose material lacks data the template's analysis
+    /// needs, or `None` to leave every material as it is.
     #[must_use]
     pub const fn material_preset(self) -> Option<usize> {
         match self {
@@ -667,18 +676,70 @@ impl StudyTemplate {
     }
 }
 
-/// The `sim.study.update` that applies `template` to `study`: the kind switch's clean-up
-/// ([`kind_switch_params`]), the template's analysis and, when it has one, its material as the
-/// study's own. The body, supports, loads and their face references are untouched.
+/// What applying a template changes.
+pub struct TemplateUpdate {
+    /// The `sim.study.update` parameters.
+    pub params: Value,
+    /// Each body whose material it sets, with that material's name.
+    pub materials: Vec<(String, String)>,
+}
+
+/// Applies `template` to `study`: the kind switch's clean-up ([`kind_switch_params`]) and the
+/// template's analysis. A body keeps the material it is solved with, the design's or the study's own,
+/// when that has the data the analysis needs. Otherwise it gets the design's, or without a usable one
+/// there the template's ([`StudyTemplate::material_preset`]). The supports, loads and their face
+/// references are untouched.
 #[must_use]
-pub fn template_params(study: &FeaStudy, template: StudyTemplate) -> Value {
+pub fn template_update(session: &Session, study: &FeaStudy, template: StudyTemplate) -> TemplateUpdate {
     let mut params = kind_switch_params(study, template.kind());
-    params["analysis"] = json!(template.analysis());
-    if let Some(preset) = template.material_preset() {
-        params["material"] = json!(preset_material(preset));
-        params["use_cad_material"] = json!(false);
+    let target = FeaStudy { analysis: template.analysis(), ..study.clone() };
+    params["analysis"] = json!(target.analysis);
+    let mut materials = Vec::new();
+    let Some(preset) = template.material_preset() else { return TemplateUpdate { params, materials } };
+    let has_data = |m: &WireMaterial| crate::material_gap_of(&target, m).is_none();
+    // Whether a body follows the design's material, and else its own one, where that changes.
+    let choose = |world: Option<&str>, use_cad: bool, own: &WireMaterial| {
+        let cad = crate::body_cad_material(session, world?).material.filter(has_data);
+        match cad {
+            Some(_) if use_cad => None,
+            _ if !use_cad && has_data(own) => None,
+            Some(cad) => Some((true, cad)),
+            None => Some((false, preset_material(preset))),
+        }
+    };
+    if study.is_multibody() {
+        let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
+        let mut bodies = study.bodies.clone();
+        for (i, body) in bodies.iter_mut().enumerate() {
+            let world = live.iter().find(|e| e.key == body.key).map(|e| e.world_name.as_str());
+            let own = body.material.as_ref().unwrap_or(&study.material);
+            let Some((use_cad, material)) = choose(world, body.use_cad_material, own) else { continue };
+            materials.push((study_body_label(study, i), material.name.clone()));
+            body.use_cad_material = use_cad;
+            if !use_cad {
+                body.material = Some(material);
+            }
+        }
+        if !materials.is_empty() {
+            params["bodies"] = json!(bodies);
+        }
+    } else {
+        let world = crate::single_body_world(session, study);
+        if let Some((use_cad, material)) = choose(world.as_deref(), study.use_cad_material, &study.material) {
+            materials.push((world.unwrap_or_default(), material.name.clone()));
+            params["use_cad_material"] = json!(use_cad);
+            if !use_cad {
+                params["material"] = json!(material);
+            }
+        }
     }
-    params
+    TemplateUpdate { params, materials }
+}
+
+/// The setup notice of a template that set `materials` ([`TemplateUpdate::materials`]), if it set any.
+fn template_notice(materials: &[(String, String)]) -> Option<String> {
+    let set: Vec<String> = materials.iter().map(|(body, material)| format!("{body}: {material}")).collect();
+    (!set.is_empty()).then(|| tr!("ui.fx_fea.template_material", materials = &set.join("; ")))
 }
 
 /// The Templates dropdown's entries: a prompt, then [`StudyTemplate::ALL`]'s labels.
@@ -693,7 +754,7 @@ const TEMPLATE_CHOICES: [&str; 6] = [
 
 /// The quick-start Templates dropdown: applies a preset to the selected study (disabled until
 /// one is selected).
-fn show_template_bar(st: &State, studies: &[FeaStudy], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
+fn show_template_bar(st: &mut State, session: &Session, studies: &[FeaStudy], ui: &mut egui::Ui, actions: &mut Vec<(String, Value)>) {
     let t = Tokens::get();
     let selected = st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id));
     ui.horizontal(|ui| {
@@ -701,12 +762,18 @@ fn show_template_bar(st: &State, studies: &[FeaStudy], ui: &mut egui::Ui, action
         ui.add_enabled_ui(selected.is_some(), |ui| {
             let mut idx = 0;
             let resp = solidcraft_ui_kit::dropdown(ui, "fx_fea_templates", &mut idx, &TEMPLATE_CHOICES);
-            let resp = resp.backing_on_hover_text("Set the selected study up from a preset; its supports, loads and faces stay");
+            let resp = resp.backing_on_hover_text(
+                "Set the selected study up from a preset; its supports, loads and faces stay, and so does a material that has the data",
+            );
             if resp.changed()
                 && let Some(template) = idx.checked_sub(1).and_then(|i| StudyTemplate::ALL.get(i))
                 && let Some(study) = selected
             {
-                actions.push(("sim.study.update".to_owned(), template_params(study, *template)));
+                let update = template_update(session, study, *template);
+                if let Some(text) = template_notice(&update.materials) {
+                    st.setup_notice = Some(SetupNotice { study_id: study.id.clone(), text });
+                }
+                actions.push(("sim.study.update".to_owned(), update.params));
             }
         });
     });
@@ -999,9 +1066,11 @@ type DragDrafts = BTreeMap<(String, String), f64>;
 /// starts empty instead of with an invented value and nothing half done reaches the study.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FatigueDraft {
-    /// The study's settings they were typed for. The draft ends when something else changes those, such as an
-    /// undo.
-    base: WireFatigueConfig,
+    /// The study's settings they were typed for, `None` while its fatigue evaluation is off. The draft ends
+    /// when something else changes those, such as an undo.
+    base: Option<WireFatigueConfig>,
+    /// A new evaluation that waits for its strengths (0: not typed yet).
+    new: Option<WireFatigueConfig>,
     /// Points that are no usable curve yet, or none for a curve that cannot go yet.
     points: Option<Vec<WireSnPoint>>,
     /// A design curve without a usable number of tests.
@@ -1814,7 +1883,8 @@ fn show_study_editor(
     }
     if fx_engine_fea::supports_fatigue(&study.analysis) {
         ui.add_space(t.space_4);
-        show_fatigue_section(&mut st.drag_drafts, &mut st.fatigue_drafts, study, ui, actions);
+        let materials = crate::solve_materials(session, study);
+        show_fatigue_section(&mut st.drag_drafts, &mut st.fatigue_drafts, study, &materials, ui, actions);
     }
     if study.bodies.len() >= 2 {
         ui.add_space(t.space_4);
@@ -2738,15 +2808,20 @@ pub fn shell_update(study: &FeaStudy, next: &WireShellSection) -> Option<(String
     (valid && study.shell.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "shell": next})))
 }
 
-/// A new fatigue (S–N) evaluation for `material`: fully reversed, Goodman, with an ultimate
-/// strength of 1.4 × the yield (400 MPa without one) and an endurance limit of half of it.
+/// A new fatigue (S–N) evaluation: fully reversed, Goodman, a design life of 10⁶ cycles, with the strengths
+/// on record for the alloy every body is made of. `None` when there are none: they are not guessed.
 #[must_use]
-pub fn default_fatigue(material: &WireMaterial) -> WireFatigueConfig {
-    let ultimate_pa = material.yield_pa.filter(|y| y.is_finite() && *y > 0.0).map_or(400e6, |y| y * 1.4);
+pub fn default_fatigue(materials: &[(String, WireMaterial)]) -> Option<WireFatigueConfig> {
+    let known = shared_handbook_strengths(materials.iter().map(|(_, m)| m))?;
+    Some(with_strengths(&blank_fatigue(), known))
+}
+
+/// A new evaluation without strengths, which no study takes.
+fn blank_fatigue() -> WireFatigueConfig {
     WireFatigueConfig {
         load_ratio: fx_fea_types::default_load_ratio(),
-        ultimate_pa,
-        endurance_pa: 0.5 * ultimate_pa,
+        ultimate_pa: 0.0,
+        endurance_pa: 0.0,
         endurance_cycles: fx_fea_types::default_endurance_cycles(),
         design_cycles: fx_fea_types::default_design_cycles(),
         mean_stress: WireMeanStressCorrection::Goodman,
@@ -2754,6 +2829,10 @@ pub fn default_fatigue(material: &WireMaterial) -> WireFatigueConfig {
         scatter: None,
         notch_material: None,
     }
+}
+
+fn with_strengths(cfg: &WireFatigueConfig, known: &HandbookStrengths) -> WireFatigueConfig {
+    WireFatigueConfig { ultimate_pa: known.ultimate_pa, endurance_pa: known.endurance_pa, endurance_cycles: known.endurance_cycles, ..cfg.clone() }
 }
 
 /// The load ratio choices: fully reversed (`R = -1`), zero-based (`R = 0`) or a custom ratio.
@@ -2973,13 +3052,119 @@ fn show_fatigue_options(
     });
 }
 
+/// What the strength fields accept.
+#[derive(Clone, Copy, PartialEq)]
+enum StrengthLimits {
+    /// Anything, 0 for not typed yet: the evaluation waits and nothing typed is moved.
+    New,
+    /// What the study accepts. Below an assumed curve (`falling`) a design curve needs it to fall.
+    Study { falling: bool },
+}
+
+/// `S_ut` and `S_e` (MPa) with the cycles `S_e` holds for.
+fn show_strengths(drafts: &mut DragDrafts, study_id: &str, next: &mut WireFatigueConfig, limits: StrengthLimits, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let small = |text: &str| RichText::new(text).size(t.font_small).color(t.text_dim);
+    let new = limits == StrengthLimits::New;
+    // A measured curve must stay between S_e and S_ut.
+    let (curve_low, curve_high) = match (next.sn_curve.last(), next.sn_curve.first()) {
+        (Some(last), Some(first)) => (last.amplitude_pa, first.amplitude_pa),
+        _ => (f64::INFINITY, 0.0),
+    };
+    let share = if limits == (StrengthLimits::Study { falling: true }) { 0.899 } else { 1.0 };
+    let highest_se = |ultimate_pa: f64| if new { 1e11 } else { ultimate_pa * share };
+    let stress = |drafts: &mut DragDrafts, control: &str, saved_mpa: f64, (lo, hi): (f64, f64), ui: &mut egui::Ui| {
+        let typed = deferred_number_edit(drafts, study_id, control, saved_mpa, ui, |ui, v| {
+            let field = egui::DragValue::new(v).speed(1.0).range(lo..=hi).max_decimals(1).suffix(" MPa");
+            let empty = |x: f64| if x > 0.0 { format!("{}", (x * 10.0).round() / 10.0) } else { "—".to_owned() };
+            let field = if new { field.update_while_editing(false).custom_formatter(move |x, _| empty(x)) } else { field };
+            unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
+        });
+        typed_within(typed, saved_mpa, (lo, hi), |v| format!("{v:.1}"))
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(small("S_ut:")).backing_on_hover_text("Ultimate tensile strength");
+        let least = if new { 0.0 } else { (curve_high * 1e-6).max(1.0) };
+        if let Some(ult) = stress(drafts, "fatigue:sut_mpa", next.ultimate_pa * 1e-6, (least, 1e5), ui) {
+            next.ultimate_pa = (ult * 1e6).max(curve_high);
+            next.endurance_pa = next.endurance_pa.min(highest_se(next.ultimate_pa));
+        }
+        ui.label(small("S_e:")).backing_on_hover_text(tr!("ui.fx_fea.fatigue_se_tip"));
+        let least = if new { 0.0 } else { 0.1 };
+        let highest = highest_se(next.ultimate_pa).min(curve_low) * 1e-6;
+        if let Some(se) = stress(drafts, "fatigue:se_mpa", next.endurance_pa * 1e-6, (least, highest), ui) {
+            next.endurance_pa = (se * 1e6).min(curve_low);
+        }
+        ui.label(small(tr!("ui.fx_fea.fatigue_se_at"))).backing_on_hover_text(tr!("ui.fx_fea.fatigue_se_at_tip"));
+        let least = fx_engine_fea::MIN_ENDURANCE_CYCLES * 1.001;
+        let cycles = deferred_number_edit(drafts, study_id, "fatigue:se_cycles", next.endurance_cycles, ui, |ui, v| {
+            let speed = (v.abs() * 0.01).max(1.0);
+            let field = egui::DragValue::new(v).speed(speed).range(least..=1e12).update_while_editing(false);
+            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(format!(" {}", tr!("ui.fx_fea.sn_curve_cycles")));
+            unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
+        });
+        if let Some(n) = typed_value(cycles, next.endurance_cycles, fmt_cycles_exact) {
+            next.endurance_cycles = n;
+        }
+    });
+}
+
+/// Where the strengths of `cfg` came from when nobody typed them, and whether they fit `materials`. The
+/// button puts in the ones on record for the material where those are not in use and the study would
+/// take them. `own`: the study's material.
+fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let origin = strength_origin(next, materials.iter().map(|(_, m)| m).chain([own]));
+    let warning = match origin {
+        None => return,
+        Some(StrengthOrigin::OldGuess) => tr!("ui.fx_fea.fatigue_old_guess").to_owned(),
+        Some(StrengthOrigin::Handbook(of)) => {
+            let text = tr!("ui.fx_fea.fatigue_source", alloy = of.alloy, source = of.source);
+            let line = egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap();
+            ui.add(line).backing_on_hover_text(SURFACE_NOTE);
+            let Some((_, other)) = materials.iter().find(|(_, m)| handbook_strengths(m) != Some(of)) else { return };
+            tr!("ui.fx_fea.fatigue_other_alloy", material = &other.name)
+        }
+    };
+    warning_text(ui, &warning);
+    let known = shared_handbook_strengths(materials.iter().map(|(_, m)| m)).map(|h| (h, with_strengths(next, h)));
+    if let Some((known, cfg)) = known.filter(|(_, cfg)| fx_engine_fea::fatigue_problem(cfg).is_none())
+        && ui.small_button(tr!("ui.fx_fea.fatigue_use_known", alloy = known.alloy)).clicked()
+    {
+        *next = cfg;
+    }
+}
+
+/// The strengths of an evaluation that waits for them, with the reason. Returns it with what was typed.
+fn show_new_fatigue(
+    drafts: &mut DragDrafts,
+    study_id: &str,
+    mut new: WireFatigueConfig,
+    materials: &[(String, WireMaterial)],
+    ui: &mut egui::Ui,
+) -> WireFatigueConfig {
+    let names: BTreeSet<&str> = materials.iter().map(|(_, m)| m.name.as_str()).collect();
+    let names = names.into_iter().collect::<Vec<_>>().join(", ");
+    let text = if materials.iter().all(|(_, m)| handbook_strengths(m).is_none()) {
+        tr!("ui.fx_fea.fatigue_no_strengths", material = &names)
+    } else {
+        tr!("ui.fx_fea.fatigue_mixed_strengths", materials = &names)
+    };
+    warning_text(ui, &text);
+    show_strengths(drafts, study_id, &mut new, StrengthLimits::New, ui);
+    new
+}
+
 /// The fatigue (S–N) evaluation, folded: an enable toggle, the load ratio, the mean stress
-/// correction, the ultimate strength and endurance limit (MPa), the measured curve, the design
-/// curve, the notch material and the design life (cycles).
+/// correction, the ultimate and endurance strengths, the measured curve, the design curve, the notch
+/// material and the design life (cycles). `materials`: what the bodies are solved with
+/// ([`crate::solve_materials`]). Enabled for a material without strengths on record, it stays a draft
+/// until both are typed, and then reaches the study as one change.
 fn show_fatigue_section(
     drafts: &mut DragDrafts,
     fatigue_drafts: &mut FatigueDrafts,
     study: &FeaStudy,
+    materials: &[(String, WireMaterial)],
     ui: &mut egui::Ui,
     actions: &mut Vec<(String, Value)>,
 ) {
@@ -2988,24 +3173,34 @@ fn show_fatigue_section(
         .id_salt(("fx_fea_fatigue", &study.id))
         .default_open(study.fatigue.is_some())
         .show(ui, |ui| {
-            let mut on = study.fatigue.is_some();
+            // Strengths on record for a material set meanwhile end the wait for typed ones.
+            let waits = |d: &FatigueDraft| d.new.is_none() || default_fatigue(materials).is_none();
+            let mut draft = fatigue_drafts.remove(&study.id).filter(|d| d.base == study.fatigue && waits(d));
+            let mut on = study.fatigue.is_some() || draft.as_ref().is_some_and(|d| d.new.is_some());
             if ui.checkbox(&mut on, "Enable").backing_on_hover_text("Estimate the cycles to failure under a repeated load").changed() {
-                let params = if on {
-                    json!({"id": study.id, "fatigue": default_fatigue(&study.material)})
-                } else {
-                    json!({"id": study.id, "clear_fatigue": true})
-                };
-                actions.push(("sim.study.update".to_owned(), params));
+                draft = None;
+                if study.fatigue.is_some() {
+                    actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "clear_fatigue": true})));
+                } else if let Some(fatigue) = default_fatigue(materials).filter(|_| on) {
+                    actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "fatigue": fatigue})));
+                } else if on {
+                    draft = Some(FatigueDraft { base: None, new: Some(blank_fatigue()), points: None, scatter: None });
+                }
             }
-            let draft = fatigue_drafts.remove(&study.id);
-            let Some(current) = &study.fatigue else { return };
-            let (mut points, mut scatter) = draft.filter(|d| d.base == *current).map_or((None, None), |d| (d.points, d.scatter));
-            let mut next = current.clone();
-            // A measured curve must stay between S_e and S_ut.
-            let (curve_low, curve_high) = match (current.sn_curve.last(), current.sn_curve.first()) {
-                (Some(last), Some(first)) => (last.amplitude_pa, first.amplitude_pa),
-                _ => (f64::INFINITY, 0.0),
+            let Some(current) = &study.fatigue else {
+                if let Some(new) = draft.and_then(|d| d.new) {
+                    let new = show_new_fatigue(drafts, &study.id, new, materials, ui);
+                    match fatigue_update(study, &new) {
+                        Some(update) => actions.push(update),
+                        None => {
+                            fatigue_drafts.insert(study.id.clone(), FatigueDraft { base: None, new: Some(new), points: None, scatter: None });
+                        }
+                    }
+                }
+                return;
             };
+            let (mut points, mut scatter) = draft.map_or((None, None), |d| (d.points, d.scatter));
+            let mut next = current.clone();
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Load ratio:").size(t.font_small).color(t.text_dim))
                     .backing_on_hover_text("R = minimum / maximum load over one cycle: -1 fully reversed, 0 on and off");
@@ -3049,31 +3244,8 @@ fn show_fatigue_section(
             });
             // A design curve below an assumed one needs it to fall.
             let falling = next.sn_curve.is_empty() && (next.scatter.is_some() || scatter.is_some());
-            let highest_se = |ultimate_pa: f64| ultimate_pa * if falling { 0.899 } else { 1.0 };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("S_ut:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Ultimate tensile strength");
-                let saved_ult = next.ultimate_pa * 1e-6;
-                let min_ult = (curve_high * 1e-6).max(1.0);
-                let ult = deferred_number_edit(drafts, &study.id, "fatigue:sut_mpa", saved_ult, ui, |ui, v| {
-                    let field = egui::DragValue::new(v).speed(1.0).range(min_ult..=1e5).max_decimals(1).suffix(" MPa");
-                    unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
-                });
-                if let Some(ult) = typed_within(ult, saved_ult, (min_ult, 1e5), |v| format!("{v:.1}")) {
-                    next.ultimate_pa = (ult * 1e6).max(curve_high);
-                    next.endurance_pa = next.endurance_pa.min(highest_se(next.ultimate_pa));
-                }
-                ui.label(RichText::new("S_e:").size(t.font_small).color(t.text_dim))
-                    .backing_on_hover_text("Endurance limit: the alternating stress the part survives forever");
-                let saved_se = next.endurance_pa * 1e-6;
-                let max_se = highest_se(next.ultimate_pa).min(curve_low) * 1e-6;
-                let se = deferred_number_edit(drafts, &study.id, "fatigue:se_mpa", saved_se, ui, |ui, v| {
-                    let field = egui::DragValue::new(v).speed(1.0).range(0.1..=max_se).max_decimals(1).suffix(" MPa");
-                    unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
-                });
-                if let Some(se) = typed_within(se, saved_se, (0.1, max_se), |v| format!("{v:.1}")) {
-                    next.endurance_pa = (se * 1e6).min(curve_low);
-                }
-            });
+            show_strengths(drafts, &study.id, &mut next, StrengthLimits::Study { falling }, ui);
+            show_strength_origin(&mut next, &study.material, materials, ui);
             let points_edited = show_sn_curve(drafts, &study.id, &next, &mut points, ui);
             show_fatigue_options(drafts, &study.id, &mut next, &mut scatter, ui);
             ui.horizontal(|ui| {
@@ -3096,8 +3268,8 @@ fn show_fatigue_section(
             }
             let update = fatigue_update(study, &next);
             if points.is_some() || scatter.is_some() {
-                let base = if update.is_some() { next } else { current.clone() };
-                fatigue_drafts.insert(study.id.clone(), FatigueDraft { base, points, scatter });
+                let base = Some(if update.is_some() { next } else { current.clone() });
+                fatigue_drafts.insert(study.id.clone(), FatigueDraft { base, new: None, points, scatter });
             }
             actions.extend(update);
         });
@@ -3113,8 +3285,11 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     const CAP: f64 = fx_engine_fea::report_html::INFINITE_LIFE_CYCLES;
     // Only the worker's flag says a life is infinite: `min_life_cycles` is capped at 10⁹ for
     // display, so a finite life at the cap is "at least" that many cycles.
+    // For a material without an endurance limit the life ends at the cycles its strength is known at.
     let cycles = |n: f64, infinite: bool| {
-        if infinite {
+        if f.longer_than(n) {
+            format!("longer than {n:.2e} cycles")
+        } else if infinite {
             "Infinite (≥10⁹)".to_owned()
         } else if !n.is_finite() {
             "Unknown".to_owned()
@@ -3125,6 +3300,8 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
         }
     };
     let life = cycles(f.min_life_cycles, f.infinite_life);
+    // Nothing shows that the part reaches a design life past those cycles.
+    let unknown = f.longer_than(f.min_life_cycles) && f.design_cycles > f.min_life_cycles;
     let damage_warn = !f.max_damage.is_finite() || f.max_damage > 1.0;
     let sf_warn = !f.min_fatigue_sf.is_finite() || f.min_fatigue_sf < 1.0;
     let design_label = if f.design_cycles.is_finite() && f.design_cycles > 0.0 {
@@ -3133,11 +3310,16 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
         format!("Min Design-Life SF: {}", fmt_value(f.min_fatigue_sf as f32))
     };
     let shortest = if f.median_life_cycles.is_some() { tr!("ui.fx_fea.fatigue_design_life", life = &life) } else { format!("Min Life: {life}") };
-    let mut lines = vec![(shortest, damage_warn), (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn), (design_label, sf_warn)];
+    let mut lines =
+        vec![(shortest, damage_warn || unknown), (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn), (design_label, sf_warn)];
     if let Some(end_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
-        lines.push((format!("Endurance Limit SF (∞ life): {}", fmt_value(end_sf as f32)), false));
+        let against =
+            f.life_beyond_cycles.map_or_else(|| "Endurance Limit SF (∞ life)".to_owned(), |n| format!("SF against S_e (at {n:.2e} cycles)"));
+        lines.push((format!("{against}: {}", fmt_value(end_sf as f32)), false));
     }
-    if let Some(g) = f.governing.as_ref().filter(|g| !f.infinite_life && g.life_at_110_percent_cycles.is_finite()) {
+    // A life that is only known to be longer than some cycles says nothing about the margin.
+    let finite = |n: f64| !f.infinite_life && n.is_finite() && !f.longer_than(n);
+    if let Some(g) = f.governing.as_ref().filter(|g| finite(g.life_at_110_percent_cycles)) {
         lines.push((tr!("ui.fx_fea.fatigue_110", cycles = &format!("{:.2e}", g.life_at_110_percent_cycles)), false));
     }
     if let Some(n) = f.median_life_cycles {
@@ -6501,6 +6683,10 @@ fn show_topology_results(st: &mut State, ui: &mut egui::Ui, topo: &WireTopologyS
             ui.label(RichText::new(ExportKind::Stl.progress_label()).size(t.font_small).color(t.text_dim));
         }
     });
+    let warnings = st.last_result.as_ref().map_or(&[][..], |r| &r.summary.warnings);
+    if let Some(why) = fx_engine_fea::export_iso::unchecked_shape_warning(topo, threshold, warnings) {
+        warning_text(ui, &why);
+    }
     hint(ui, "A concept layout for redesign, not a checked part: model it in CAD and solve it.");
 }
 
@@ -8867,7 +9053,7 @@ mod tests {
         let loads = study.loads.clone();
         study.use_cad_material = true;
         for template in StudyTemplate::ALL {
-            let params = template_params(&study, template);
+            let TemplateUpdate { params, materials } = template_update(&s, &study, template);
             assert_eq!(params["id"], json!(study.id));
             assert!(
                 params.get("constraints").is_none() && params.get("loads").is_none() && params.get("body").is_none(),
@@ -8876,14 +9062,26 @@ mod tests {
             let analysis: WireAnalysisType = serde_json::from_value(params["analysis"].clone()).unwrap();
             assert_eq!(StudyKind::of(&analysis), template.kind());
             match template.material_preset() {
+                // The bar has no material in the design, so the template's is set, and named.
                 Some(_) => {
                     let m: WireMaterial = serde_json::from_value(params["material"].clone()).unwrap();
                     assert!(m.density_kg_m3.is_some_and(|d| d > 0.0) && m.conductivity_w_m_k.is_some_and(|k| k > 0.0));
                     assert!(m.specific_heat_j_kg_k.is_some_and(|c| c > 0.0));
-                    assert_eq!(params["use_cad_material"], json!(false), "the template's material must win over the CAD one");
+                    assert_eq!(params["use_cad_material"], json!(false));
+                    assert_eq!(materials, [("Bar".to_owned(), m.name)]);
                 }
-                None => assert!(params.get("material").is_none()),
+                None => assert!(params.get("material").is_none() && materials.is_empty()),
             }
+        }
+        // Until round 4 this test asked for the template's material whatever the design said: an ABS part
+        // set up with the drop template was solved as steel without a word. The design's material now stays.
+        let mut with_cad = bar_study_session();
+        with_cad.execute("material.assign", &json!({"bodies": ["Bar"], "material": "ABS Plastic"})).unwrap();
+        for template in StudyTemplate::ALL {
+            let TemplateUpdate { params, materials } = template_update(&with_cad, &study, template);
+            assert!(params.get("material").is_none() && params.get("use_cad_material").is_none() && materials.is_empty(), "{template:?}: {params}");
+            with_cad.execute("sim.study.update", &params).unwrap();
+            assert_eq!(crate::solve_material(&with_cad, &first_study(&with_cad)).name, "ABS Plastic", "{template:?}");
         }
         let a = StudyTemplate::DropOneMetre.analysis();
         let WireAnalysisType::DropTest { drop_height_m, floor_normal, duration_s, .. } = a else { panic!("{a:?}") };
@@ -8897,7 +9095,7 @@ mod tests {
         assert_eq!(max_steps, HEATSINK_TEMPLATE_STEPS, "room for the running means to settle, not the general default");
         assert!(max_steps > fx_fea_types::default_cfd_max_steps());
         assert_eq!((inlet_velocity_m_s, thermal_coupling, inlet_temp_c, solid_heat_power_w), (2.0, true, 20.0, 10.0));
-        let m: WireMaterial = serde_json::from_value(template_params(&study, StudyTemplate::HeatsinkCht)["material"].clone()).unwrap();
+        let m: WireMaterial = serde_json::from_value(template_update(&s, &study, StudyTemplate::HeatsinkCht).params["material"].clone()).unwrap();
         assert_eq!((m.density_kg_m3, m.conductivity_w_m_k, m.specific_heat_j_kg_k), (Some(2700.0), Some(167.0), Some(896.0)));
         let a = StudyTemplate::LightTopology.analysis();
         let WireAnalysisType::TopologyOpt { volume_fraction, penalty, preserve_bc_regions, .. } = a else { panic!("{a:?}") };
@@ -8911,11 +9109,99 @@ mod tests {
         let mut s = bar_study_session();
         for template in StudyTemplate::ALL {
             let study = first_study(&s);
-            s.execute("sim.study.update", &template_params(&study, template)).unwrap();
+            let update = template_update(&s, &study, template);
+            s.execute("sim.study.update", &update.params).unwrap();
             let after = first_study(&s);
             assert_eq!(StudyKind::of(&after.analysis), template.kind(), "{template:?}");
             assert_eq!((&after.constraints, &after.loads), (&constraints, &loads), "{template:?}");
         }
+    }
+
+    /// The template's material is for a body without a usable one only: of the design's, or the study's own
+    /// where that is in use. What it sets is named in the panel.
+    #[test]
+    fn a_template_sets_a_material_only_where_its_analysis_lacks_one() {
+        let mut s = bar_study_session();
+        let solved = |s: &Session| crate::solve_materials(s, &first_study(s)).into_iter().map(|(_, m)| m.name).collect::<Vec<_>>();
+        let apply = |s: &mut Session, template: StudyTemplate| {
+            let update = template_update(s, &first_study(s), template);
+            s.execute("sim.study.update", &update.params).unwrap();
+            assert_eq!(crate::material_gap_of(&first_study(s), &crate::solve_material(s, &first_study(s))), None, "{template:?}");
+            update.materials
+        };
+        // The study's own material, picked in the panel, stays where the design has none.
+        s.execute("sim.study.update", &json!({"id": "tpl", "material": preset_material(2), "use_cad_material": false})).unwrap();
+        for template in StudyTemplate::ALL {
+            assert_eq!((apply(&mut s, template), solved(&s)), (vec![], vec!["Titanium Ti-6Al-4V".to_owned()]), "{template:?}");
+        }
+        // One without the data the heatsink needs: the design's takes over if it has it, else the template's.
+        let bare = WireMaterial { name: "Bare".into(), conductivity_w_m_k: None, ..preset_material(0) };
+        let set = |s: &mut Session| s.execute("sim.study.update", &json!({"id": "tpl", "material": bare, "use_cad_material": false})).unwrap();
+        set(&mut s);
+        assert_eq!(apply(&mut s, StudyTemplate::DropOneMetre), [], "a drop needs no conductivity");
+        assert_eq!(apply(&mut s, StudyTemplate::HeatsinkCht), [("Bar".to_owned(), "Aluminum 6061-T6".to_owned())]);
+        set(&mut s);
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Copper"})).unwrap();
+        assert_eq!(apply(&mut s, StudyTemplate::HeatsinkCht), [("Bar".to_owned(), "Copper".to_owned())]);
+        assert_eq!(solved(&s), ["Copper"]);
+        // Wood has no isotropic elastic data.
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Oak"})).unwrap();
+        assert_eq!(apply(&mut s, StudyTemplate::DropOneMetre), [("Bar".to_owned(), "Structural Steel".to_owned())]);
+        assert_eq!(template_notice(&[]), None);
+        assert_eq!(template_notice(&[("Bar".to_owned(), "Structural Steel".to_owned())]).as_deref(), Some("ui.fx_fea.template_material"));
+    }
+
+    /// A part of the design's Aluminum, set up as a new study with the bracket template and solved: its tip
+    /// moves F L³ / (3 E I) with E = 68.9 GPa, and not the third of it that the template's steel would give.
+    /// 200 mm of 10 mm square bar, whose shear and clamp change that by less than 1%. Needs the solver
+    /// program, found as `sim.solve` finds it.
+    #[test]
+    fn a_template_solves_with_the_designs_aluminium() {
+        let mut s = solidcraft_engine_app::session();
+        s.param_check = ParamCheck::Strict;
+        s.execute("solid.box", &json!({"length": 200, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "tpl", "name": "Tpl", "body": "Bar", "use_cad_material": true,
+                "mesh": {"target_size_m": 0.005, "quadratic": true},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:-x"]}],
+                "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, 0.0, -20.0]}]
+            }),
+        )
+        .unwrap();
+        let update = template_update(&s, &first_study(&s), StudyTemplate::BracketStress);
+        assert_eq!(update.materials, []);
+        s.execute("sim.study.update", &update.params).unwrap();
+        let cache = std::env::temp_dir().join(format!("fx-ui-fea-template-{}", std::process::id()));
+        let result = s.execute("sim.solve", &json!({"study_id": "tpl", "cache_dir": cache})).unwrap();
+        let tip = result["summary"]["max_displacement_m"].as_f64().unwrap();
+        let (length_cubed, inertia) = (0.2 * 0.2 * 0.2, 1e-8 / 12.0);
+        let exact = 20.0 * length_cubed / (3.0 * 68.9e9 * inertia);
+        eprintln!("Template on the design's Aluminum: tip {tip:e} m, F L³ / 3 E I = {exact:e} m ({:+.2}%)", 100.0 * (tip / exact - 1.0));
+        assert!((tip / exact - 1.0).abs() < 0.02, "tip {tip}, exact {exact}");
+        let notes = result["summary"]["notes"].to_string();
+        assert!(!notes.contains("in the design") && notes.contains("Aluminum means 6061-T6"), "{notes}");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    /// A study of several bodies: each body on its own.
+    #[test]
+    fn a_template_keeps_each_bodys_own_material() {
+        let mut s = bar_session();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Pin"})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let live = fx_engine_fea::assembly::list_live_bodies(&s.doc, &s.model.state());
+        let bodies: Vec<_> = live.iter().map(|e| json!({"key": e.key, "use_cad_material": true})).collect();
+        s.execute("sim.study.create", &json!({"id": "two", "name": "Two", "body": "Bar", "bodies": bodies})).unwrap();
+        let update = template_update(&s, &first_study(&s), StudyTemplate::BracketStress);
+        assert_eq!(update.materials, [("Pin".to_owned(), "Structural Steel".to_owned())]);
+        s.execute("sim.study.update", &update.params).unwrap();
+        let of: BTreeMap<String, String> = crate::solve_materials(&s, &first_study(&s)).into_iter().map(|(b, m)| (b, m.name)).collect();
+        assert_eq!((of["Bar"].as_str(), of["Pin"].as_str()), ("Aluminum", "Structural Steel"));
+        // Applied again it changes nothing.
+        assert!(template_update(&s, &first_study(&s), StudyTemplate::BracketStress).materials.is_empty());
     }
 
     #[test]
@@ -9690,7 +9976,7 @@ mod tests {
     fn a_material_preset_keeps_a_template_study_solvable() {
         let mut s = bar_study_session();
         let study = first_study(&s);
-        s.execute("sim.study.update", &template_params(&study, StudyTemplate::HeatsinkCht)).unwrap();
+        s.execute("sim.study.update", &template_update(&s, &study, StudyTemplate::HeatsinkCht).params).unwrap();
         let cht = first_study(&s);
         assert!(crate::heats_cfd_solid(&cht) && crate::needs_specific_heat(&cht) && crate::reads_density(&cht));
         assert_eq!(crate::session_readiness(&s, &cht), Ok(()));
@@ -10655,12 +10941,14 @@ mod tests {
         s.execute("sim.study.create", &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc})).unwrap();
         let study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
 
-        // The defaults follow the material and pass validation.
-        let fatigue = default_fatigue(&study.material);
+        // The strengths are those on record for the material, and pass validation.
+        let materials = crate::solve_materials(&s, &study);
+        let fatigue = default_fatigue(&materials).unwrap();
         assert_eq!((fatigue.load_ratio, fatigue.mean_stress, fatigue.design_cycles), (-1.0, WireMeanStressCorrection::Goodman, 1e6));
-        assert!(fatigue.endurance_pa > 0.0 && fatigue.endurance_pa <= fatigue.ultimate_pa);
+        assert_eq!((fatigue.ultimate_pa, fatigue.endurance_pa, fatigue.endurance_cycles), (400e6, 170e6, 1e6));
+        // This was 400 MPa and half of it for a material without a yield strength: a guess.
         let no_yield = WireMaterial { yield_pa: None, ..study.material.clone() };
-        assert_eq!(default_fatigue(&no_yield).ultimate_pa, 400e6);
+        assert_eq!(default_fatigue(&[("Bar".to_owned(), no_yield)]), None);
         let (cmd, params) = fatigue_update(&study, &fatigue).unwrap();
         s.execute(&cmd, &params).unwrap();
         let shell = WireShellSection { face_names: Vec::new(), thickness_m: DEFAULT_SHELL_THICKNESS_M, offset: 0.0 };
@@ -10697,7 +10985,7 @@ mod tests {
         let mut drafts = DragDrafts::new();
         let (actions, texts) = body_frame(|ui, actions| {
             show_shell_section(&mut drafts, &study, &picks, ui, actions);
-            show_fatigue_section(&mut drafts, &mut FatigueDrafts::new(), &study, ui, actions);
+            show_fatigue_section(&mut drafts, &mut FatigueDrafts::new(), &study, &materials, ui, actions);
         });
         assert!(actions.is_empty(), "{actions:?}");
         for needle in [
@@ -10767,14 +11055,25 @@ mod tests {
 
     impl FatiguePanel {
         fn new(fatigue: Value) -> Self {
+            let mut p = FatiguePanel::without();
+            p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap();
+            p
+        }
+
+        /// A study without a fatigue evaluation, its section folded open.
+        fn without() -> Self {
             let mut session = bar_session();
             let bc = vec![named_bc(0, "F1:-x")];
-            session.execute("sim.study.create", &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc, "fatigue": fatigue})).unwrap();
+            session.execute("sim.study.create", &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc})).unwrap();
             FatiguePanel { session, ctx: egui::Context::default(), drags: DragDrafts::new(), drafts: FatigueDrafts::new() }
         }
 
         fn saved(&self) -> WireFatigueConfig {
-            fx_engine_fea::load_studies(&self.session.doc).studies.remove(0).fatigue.unwrap()
+            self.study().fatigue.unwrap()
+        }
+
+        fn study(&self) -> FeaStudy {
+            fx_engine_fea::load_studies(&self.session.doc).studies.remove(0)
         }
 
         /// One frame of the section; the actions run at once, like the panel's.
@@ -10784,7 +11083,8 @@ mod tests {
             let mut actions = Vec::new();
             let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 ui.set_width(PANEL_WIDTH - 40.0);
-                show_fatigue_section(&mut self.drags, &mut self.drafts, &study, ui, &mut actions);
+                let materials = crate::solve_materials(&self.session, &study);
+                show_fatigue_section(&mut self.drags, &mut self.drafts, &study, &materials, ui, &mut actions);
             });
             out.textures_delta.clear();
             for (cmd, params) in &actions {
@@ -10841,6 +11141,93 @@ mod tests {
         fn undo(&mut self) {
             self.session.execute("edit.undo", &json!({})).unwrap();
         }
+    }
+
+    /// Enabling fatigue takes the strengths on record for the material, names their source, and is one
+    /// step to undo. Other strengths than the material's, or guessed ones of an older version, are
+    /// flagged, with a button for those on record.
+    #[test]
+    fn enabling_fatigue_takes_the_strengths_on_record_and_names_their_source() {
+        const SOURCE: &str = "ui.fx_fea.fatigue_source";
+        const USE_KNOWN: &str = "ui.fx_fea.fatigue_use_known";
+        for (preset, strengths) in [(0, (400e6, 170e6, 1e6)), (1, (310e6, 82e6, 5e8)), (2, (945e6, 283e6, 1e7))] {
+            let mut p = FatiguePanel::without();
+            p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(preset), "use_cad_material": false})).unwrap();
+            p.click("Fatigue (S–N)");
+            assert_eq!(p.click("Enable").0, 1);
+            let cfg = p.saved();
+            assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles), strengths);
+            assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy") && !p.shows(USE_KNOWN) && p.drafts.is_empty());
+            p.undo();
+            assert!(p.study().fatigue.is_none() && p.drafts.is_empty());
+        }
+
+        // The material changes under the strengths.
+        let mut p = FatiguePanel::without();
+        p.click("Fatigue (S–N)");
+        p.click("Enable");
+        p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(1), "use_cad_material": false})).unwrap();
+        assert!(p.shows("ui.fx_fea.fatigue_other_alloy"));
+        assert_eq!(p.click(USE_KNOWN).0, 1);
+        assert_eq!((p.saved().ultimate_pa, p.saved().endurance_cycles), (310e6, 5e8));
+        assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy"));
+        // Typing over one ends the source.
+        assert_eq!(p.enter("82", 0, "80").0, 1);
+        assert!(!p.shows(SOURCE));
+        // An older version's guess for this material.
+        let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5});
+        p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": guess})).unwrap();
+        assert!(p.shows("ui.fx_fea.fatigue_old_guess") && !p.shows(SOURCE));
+        assert_eq!(p.click(USE_KNOWN).0, 1);
+        assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_old_guess"));
+        // The cycles S_e holds for can be typed.
+        assert_eq!(p.enter("5e8", 0, "1e8").0, 1);
+        assert_eq!(p.saved().endurance_cycles, 1e8);
+    }
+
+    /// Without strengths on record nothing is guessed: the panel asks for both, the study has no fatigue
+    /// evaluation until they are typed, and then gets them in one step.
+    #[test]
+    fn a_material_without_strengths_on_record_waits_for_typed_ones() {
+        const ASKS: &str = "ui.fx_fea.fatigue_no_strengths";
+        let abs = |p: &mut FatiguePanel| {
+            p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(3), "use_cad_material": false})).unwrap();
+        };
+        let mut p = FatiguePanel::without();
+        abs(&mut p);
+        let before = p.study();
+        p.click("Fatigue (S–N)");
+        assert_eq!(p.click("Enable").0, 0);
+        assert!(p.shows(ASKS) && p.shows("S_ut:") && p.shows("S_e:") && !p.shows("Load ratio:"));
+        assert_eq!(p.study(), before, "nothing reaches the study yet");
+        // A larger S_e than S_ut keeps waiting, as typed.
+        assert_eq!(p.enter("—", 1, "12").0, 0);
+        assert_eq!(p.enter("—", 0, "8").0, 0);
+        assert!(p.shows(ASKS) && p.shows("12") && p.study() == before);
+        assert_eq!(p.enter("8", 0, "40").0, 1);
+        let cfg = p.saved();
+        assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles, cfg.load_ratio), (40e6, 12e6, 1e6, -1.0));
+        assert!(!p.shows(ASKS) && !p.shows("ui.fx_fea.fatigue_source") && p.drafts.is_empty());
+        p.undo();
+        assert_eq!(p.study(), before, "one step");
+        assert!(!p.shows(ASKS) && p.drafts.is_empty(), "an undo does not bring the question back");
+
+        // Switching it off again ends the wait, and so does a material with strengths on record.
+        assert_eq!(p.click("Enable").0, 0);
+        assert!(p.shows(ASKS));
+        assert_eq!(p.click("Enable").0, 0);
+        assert!(!p.shows(ASKS) && p.drafts.is_empty());
+        p.click("Enable");
+        p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(1)})).unwrap();
+        assert!(!p.shows(ASKS) && p.drafts.is_empty() && p.study().fatigue.is_none());
+
+        // One pair of strengths cannot be on record for two materials.
+        let two = [("A".to_owned(), preset_material(0)), ("B".to_owned(), preset_material(1))];
+        assert_eq!(default_fatigue(&two), None);
+        let (_, texts) = body_frame(|ui, _| {
+            show_new_fatigue(&mut DragDrafts::new(), "fat", blank_fatigue(), &two, ui);
+        });
+        assert!(texts.iter().any(|t| t == "ui.fx_fea.fatigue_mixed_strengths"), "{texts:?}");
     }
 
     #[test]
@@ -10996,6 +11383,7 @@ mod tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.65),
             body_results: Vec::new(),
             governing: None,
@@ -11058,6 +11446,7 @@ mod tests {
             min_fatigue_sf: 1.25,
             design_cycles: 1e4,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.8),
             ..f.clone()
         };
@@ -11076,6 +11465,21 @@ mod tests {
         assert_eq!(fatigue_result_lines(&f)[0].0, "Min Life: ≥1.00e9 cycles");
         f.min_life_cycles = f64::NAN;
         assert_eq!(fatigue_result_lines(&f)[0].0, "Min Life: Unknown");
+
+        // A material without an endurance limit: the life is known up to the cycles of its strength, and
+        // a longer design life is not shown to be reached.
+        (f.min_life_cycles, f.life_beyond_cycles, f.endurance_safety_factor) = (5e8, Some(5e8), Some(1.2));
+        let lines = fatigue_result_lines(&f);
+        assert_eq!(lines[0], ("Min Life: longer than 5.00e8 cycles".to_owned(), false));
+        assert_eq!(lines[3], ("SF against S_e (at 5.00e8 cycles): 1.20".to_owned(), false));
+        assert!(lines.iter().all(|(t, _)| !t.contains("nfinite") && !t.contains('∞')), "{lines:?}");
+        f.design_cycles = 1e9;
+        assert!(fatigue_result_lines(&f)[0].1);
+        // The life at 10% more stress is shown only when it ends.
+        for (at_110, shown) in [(3e8, true), (5e8, false)] {
+            f.governing = Some(fx_fea_types::WireFatigueGoverning { life_at_110_percent_cycles: at_110, ..sensitive.governing.clone().unwrap() });
+            assert_eq!(fatigue_result_lines(&f).iter().any(|(t, _)| t == "ui.fx_fea.fatigue_110"), shown, "{at_110}");
+        }
     }
 
     // ----- Phase 5D: topology optimization and the design optimizer -----
@@ -11242,6 +11646,16 @@ mod tests {
         st.set_anim_playing(true);
         let (actions, texts) = draw(&mut st);
         assert!(actions.is_empty() && texts.iter().any(|t| t == "Frame 1/4  uniform start"), "{texts:?}");
+
+        // The STL is cut at the threshold shown (0.45), which is not the one the solver checked the shape at.
+        let mut st = crate::tests_support::armed_topology_state(&s, "t", "Bar");
+        if let Some(topo) = st.last_result.as_mut().map(std::sync::Arc::make_mut).and_then(|r| r.summary.topology.as_mut()) {
+            topo.final_shape = Some(fx_fea_types::WireTopologyShape { compliance_j: 1e-3, max_displacement_m: 1e-5, volume_fraction: 0.4 });
+        }
+        let warned = |st: &mut State| card_texts(st, &s).1.iter().any(|t| t.contains("this file is cut at 0.45"));
+        assert!(warned(&mut st));
+        st.iso_clip = false;
+        assert!(!warned(&mut st), "the default threshold is the checked one");
     }
 
     fn optimize_report() -> OptimizeReport {

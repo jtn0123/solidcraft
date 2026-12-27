@@ -31,7 +31,7 @@ pub const ISOLINE_COUNT: u32 = 10;
 pub const SF_RANGE: (f32, f32) = (1.0, 3.0);
 /// The fatigue life scale (`log10` cycles): failing at or below 10³, safe from 10⁶.
 pub const LOG_LIFE_RANGE: (f32, f32) = (3.0, 6.0);
-/// A `log10` life at or above this reads as infinite (the worker caps lives at 10⁹).
+/// A `log10` life at or above this reads as at least 10⁹ cycles (the worker caps lives there).
 pub const INFINITE_LOG_LIFE: f32 = 8.99;
 /// Miner damage past which a part fails before its design life (highlighted).
 pub const DAMAGE_LIMIT: f32 = 1.0;

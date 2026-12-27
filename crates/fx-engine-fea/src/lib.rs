@@ -12,6 +12,7 @@ pub mod converge;
 pub mod export_iso;
 pub mod export_vtu;
 pub mod exports;
+pub mod fatigue_data;
 pub mod jobs;
 pub mod material_needs;
 pub mod optimize;
@@ -2087,6 +2088,10 @@ pub(crate) struct PreparedBody {
     pub(crate) material_fallback: bool,
     /// The kernel's size of the body (its bounding-box diagonal) in metres.
     pub(crate) size_m: f64,
+    /// The name of the material the design assigns the body, if any.
+    pub(crate) assigned_material: Option<String>,
+    /// The note that `material` is another one than the design's, on a study that does not follow it.
+    pub(crate) other_material: Option<String>,
     /// The body's label in messages (its world name for a single-body study).
     pub(crate) label: String,
     /// The body's mesh override (multi-body studies only).
@@ -2178,11 +2183,11 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
         let follows_cad = study.bodies.get(index).map_or(study.use_cad_material, |b| b.use_cad_material);
         let (material, material_from_cad, label, mesh, shell) = match study.bodies.get(index) {
             Some(body) => {
-                let (m, from_cad) = body_solved_material(study, body, cad);
+                let (m, from_cad) = body_solved_material(study, body, cad.material.clone());
                 (m, from_cad, name.clone(), body.mesh.clone(), body.shell.clone())
             }
             None => {
-                let (m, from_cad) = solved_material(study, cad);
+                let (m, from_cad) = solved_material(study, cad.material.clone());
                 (m, from_cad, name.clone(), None, None)
             }
         };
@@ -2194,7 +2199,20 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
         };
         let size_m = snapshot.bodies.iter().find(|b| b.name.as_str() == name).map_or(0.0, |b| b.size.0 * fx_fea_types::MM_TO_M);
         let material_fallback = follows_cad && !material_from_cad;
-        bodies.push(PreparedBody { adapted, material, material_from_cad, material_fallback, size_m, label, mesh, shell, directional_warnings });
+        let other_material = if follows_cad { None } else { cad_material::other_material_note(study, &label, &cad, &material) };
+        bodies.push(PreparedBody {
+            adapted,
+            material,
+            material_from_cad,
+            material_fallback,
+            assigned_material: cad.assigned,
+            other_material,
+            size_m,
+            label,
+            mesh,
+            shell,
+            directional_warnings,
+        });
     }
     Ok(bodies)
 }
@@ -2414,8 +2432,9 @@ fn qualify_fatigue_warning(fatigue: Option<&fx_fea_types::WireFatigueSummary>, w
     let field_note = "Lower-precision surface and section-cut fatigue fields can differ from the summary when the worker rounds stress before \
                       computing fatigue. Check the unrounded stress against the endurance limit.";
     let warning = if fatigue_at_endurance_limit(f) {
+        let sides = if f.life_beyond_cycles.is_some() { "a finite life and one past the cycles S_e is known at" } else { "finite and infinite life" };
         format!(
-            "Fatigue endurance safety factor is numerically indistinguishable from 1. Roundoff can switch between finite and infinite life. \
+            "Fatigue endurance safety factor is numerically indistinguishable from 1. Roundoff can switch between {sides}. \
              Treat the result as diagnostic. {field_note}"
         )
     } else {
@@ -2523,6 +2542,7 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
         worker::relabel_cached_result(&mut summary, surface_field.as_mut(), &study.id, body_ids);
         require_complete_strength(&mut summary, study, bodies.iter());
         add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
+        add_material_remarks(&mut summary, study, bodies.iter());
         add_drop_warnings(&mut summary, study);
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
@@ -2665,7 +2685,7 @@ pub(crate) fn fallback_material_warnings<'a>(bodies: impl Iterator<Item = &'a Pr
     let mut warnings = Vec::new();
     for body in bodies {
         if body.material_fallback {
-            warnings.push(fallback_material_warning(&body.label, &body.material));
+            warnings.push(fallback_material_warning(&body.label, body.assigned_material.as_deref(), &body.material));
         }
         warnings.extend(body.directional_warnings.iter().cloned());
     }
@@ -2673,15 +2693,40 @@ pub(crate) fn fallback_material_warnings<'a>(bodies: impl Iterator<Item = &'a Pr
 }
 
 /// The warning for body `body`, solved with fallback `material` because it has no CAD material
-/// with elastic data.
+/// with elastic data (`assigned`: the name of the one it has).
 #[must_use]
-pub fn fallback_material_warning(body: &str, material: &WireMaterial) -> String {
+pub fn fallback_material_warning(body: &str, assigned: Option<&str>, material: &WireMaterial) -> String {
     let yield_text = material.yield_pa.filter(|y| y.is_finite()).map(|y| format!(", yield {:.0} MPa", y * 1e-6)).unwrap_or_default();
+    let named = assigned.map(|name| format!(" ({name} has none)")).unwrap_or_default();
     format!(
-        "Body `{body}` has no CAD material with elastic data: solved with the fallback {} (E = {:.0} GPa{yield_text}). Assign a material to the body, or set the study's material",
+        "Body `{body}` has no CAD material with elastic data{named}: solved with the fallback {} (E = {:.0} GPa{yield_text}). Assign a material to the body, or set the study's material",
         material.name,
         material.young_pa * 1e-9
     )
+}
+
+/// What the result says about its materials: a body solved as another than the design's, strengths of
+/// an alloy the material's name does not give away, and where fatigue strengths nobody typed came from.
+fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
+    let bodies: Vec<&PreparedBody> = bodies.collect();
+    let mut notes: Vec<String> = bodies.iter().filter_map(|b| b.other_material.clone()).collect();
+    if summary.min_safety_factor.is_some() {
+        notes.extend(bodies.iter().filter_map(|b| {
+            let alloy = cad_material::generic_alloy(&b.material)?;
+            let mpa = b.material.yield_pa? * 1e-6;
+            Some(format!(
+                "{} means {alloy} here: the safety factor rests on its yield strength of {mpa:.0} MPa. Many other alloys have less",
+                b.material.name
+            ))
+        }));
+    }
+    if let Some(config) = study.fatigue.as_ref().filter(|_| summary.fatigue.is_some()) {
+        let materials: Vec<(&str, &WireMaterial)> = bodies.iter().map(|b| (b.label.as_str(), &b.material)).collect();
+        let (note, warning) = fatigue_data::strength_remarks(config, &study.material, &materials);
+        notes.extend(note);
+        add_warnings(&mut summary.warnings, warning.into_iter().collect());
+    }
+    add_warnings(&mut summary.notes, notes);
 }
 
 fn add_drop_warnings(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy) {
@@ -2984,6 +3029,7 @@ fn solve_prepared_inner(
     }
     require_complete_strength(&mut summary, study, prepared.bodies());
     add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
+    add_material_remarks(&mut summary, study, prepared.bodies());
     add_drop_warnings(&mut summary, study);
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
@@ -3731,6 +3777,7 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
                 solve_hash: series.solve_hash,
                 frames: Some(series.frames),
                 note: None,
+                warnings: series.warnings,
                 fresh_solve,
                 param_warnings,
             });
@@ -3756,6 +3803,7 @@ fn run_export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
             solve_hash: export.solve_hash,
             frames: None,
             note: export.note,
+            warnings: export.warnings,
             fresh_solve,
             param_warnings,
         })
@@ -3809,6 +3857,9 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
             ExportError::Refused("these results carry no volume field (`volume_field.bin`): solve the study again with a current fea-worker".into())
         })?;
         let projection_beta = done.summary.topology.as_ref().and_then(|t| t.projection_beta);
+        let mut warnings = done.summary.warnings;
+        let unchecked = done.summary.topology.as_ref().and_then(|t| export_iso::unchecked_shape_warning(t, threshold, &warnings));
+        warnings.extend(unchecked);
         let (data, triangle_count) =
             export_iso::topology_stl_bytes_with_beta(volume, threshold, &study.name, projection_beta).map_err(ExportError::Refused)?;
         let path = exports::publish_with_cancel(
@@ -3827,6 +3878,7 @@ fn run_export_stl(s: &mut Session, p: &Value) -> Result<Value> {
             threshold,
             bytes: data.len(),
             solve_hash: done.staleness.solve_hash,
+            warnings,
             fresh_solve,
             param_warnings,
         })
@@ -3953,6 +4005,7 @@ fn run_report_html(s: &mut Session, p: &Value) -> Result<Value> {
             fine_solve_hash,
             safety_assessment,
             safety_factor_withheld,
+            warnings: completed.summary.warnings,
             fresh_solve,
             geometry_tolerance,
             param_warnings,
@@ -6537,6 +6590,7 @@ mod tests {
             min_fatigue_sf: 0.999_999_999_999_752,
             design_cycles: 1e7,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.999_999_999_999_752),
             body_results: Vec::new(),
             governing: None,
@@ -6607,6 +6661,7 @@ mod tests {
             min_fatigue_sf: sf,
             design_cycles: 1e7,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(sf),
             body_results: Vec::new(),
             governing: None,
@@ -7844,6 +7899,7 @@ mod tests {
             min_fatigue_sf: 2.4728,
             design_cycles: 1e6,
             infinite_life: true,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
             governing: None,

@@ -6276,6 +6276,141 @@ fn experimental_nasa_small_notch_estimate_and_design_life() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// The texts of `value`, a list of strings.
+fn texts(value: &Value) -> Vec<&str> {
+    value.as_array().map(|all| all.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
+}
+
+/// A bar of a library metal with the strengths the panel fills in for it, pulled and pushed equally. Its
+/// lives are compared with the fatigue lines of MIL-HDBK-5J (6061-T6 at Fig. 3.6.2.2.8, annealed Ti-6Al-4V
+/// bar at Fig. 5.4.1.1.8(a)) and of SAE 1015 normalised (Shigley, Table A-23), limits P4 and P5 of
+/// `docs/fx-fea-limits/fatigue.md`. Below S_e only steel has an infinite life, and every result names the
+/// source of its strengths and what a real surface takes from them.
+#[test]
+fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
+    use cad_geom::det;
+    const KSI: f64 = 6.894_757e6;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("library-fatigue");
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let cases = [
+        // The cycle runs from -S to S: S_max (1 - R)^0.63 = S 2^0.63.
+        ("Aluminum", 170e6, det::powf(10.0, 20.68 - 9.84 * det::log10(170e6 * det::powf(2.0, 0.63) / KSI)), Some(5e8), Some("6061-T6")),
+        ("Titanium", 450e6, det::powf(10.0, 19.18 - 7.55 * det::log10(450e6 / KSI)), Some(1e7), Some("Ti-6Al-4V")),
+        ("Steel", 250e6, 0.5 * det::powf(250.0 / 827.0, -1.0 / 0.11), None, None),
+    ];
+    for (name, stress, handbook, known_to, alloy) in cases {
+        run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": name}));
+        let material = fx_engine_fea::cad_material::cad_material_info(&s.doc, "Bar").material.expect("library data");
+        let known = fx_engine_fea::fatigue_data::handbook_strengths(&material).expect("strengths on record");
+        let mut solve = |stress: f64| {
+            let _ = s.execute("sim.study.delete", &json!({"id": "bar"}));
+            let slides: Vec<Value> =
+                ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
+            run(
+                &mut s,
+                "sim.study.create",
+                json!({
+                    "id": "bar", "name": "Bar", "body": "Bar", "use_cad_material": true,
+                    "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
+                    "constraints": slides,
+                    "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [stress * 1e-4, 0.0, 0.0]}],
+                    "fatigue": {
+                        "load_ratio": -1.0, "ultimate_pa": known.ultimate_pa, "endurance_pa": known.endurance_pa,
+                        "endurance_cycles": known.endurance_cycles, "design_cycles": 1e6
+                    }
+                }),
+            );
+            let html = cache.join(format!("{name}.html"));
+            let report = run(&mut s, "sim.report.html", json!({"study_id": "bar", "out_path": html, "worker_bin": worker, "cache_dir": cache}));
+            let result = run(&mut s, "sim.solve", json!({"study_id": "bar", "worker_bin": worker, "cache_dir": cache}));
+            assert_eq!((report["fresh_solve"].clone(), result["cached"].clone()), (json!(true), json!(true)));
+            assert_eq!(texts(&report["warnings"]), texts(&result["summary"]["warnings"]), "{name}");
+            (result["summary"].clone(), std::fs::read_to_string(html).unwrap())
+        };
+
+        let (summary, html) = solve(stress);
+        let life = summary["fatigue"]["min_life_cycles"].as_f64().unwrap();
+        eprintln!("{name} at {:.0} MPa fully reversed: {life:.3e} cycles, handbook {handbook:.3e} (ratio {:.2})", stress * 1e-6, life / handbook);
+        assert!((1.0 / 3.0..=3.0).contains(&(life / handbook)), "{name}: {life}, handbook {handbook}");
+        assert_eq!(summary["fatigue"]["infinite_life"], false);
+        assert!(!html.contains("Infinite (") && !html.contains("Longer than"), "{name}");
+        assert!(texts(&summary["warnings"]).iter().any(|w| w.contains("fails before its design life")), "{name}: {}", summary["warnings"]);
+
+        let (below, below_html) = solve(0.97 * known.endurance_pa);
+        for summary in [&summary, &below] {
+            let notes = texts(&summary["notes"]);
+            let source: Vec<_> = notes.iter().filter(|n| n.starts_with("Fatigue strengths filled in for")).collect();
+            assert_eq!(source.len(), 1, "{name}: {notes:?}");
+            assert!(source[0].contains(known.alloy) && source[0].contains(known.source) && source[0].contains("smooth polished specimen"));
+            let named = notes.iter().find(|n| n.starts_with(&format!("{name} means")));
+            assert_eq!(named.map(|n| n.contains(alloy.unwrap_or("nothing"))), alloy.map(|_| true), "{name}: {notes:?}");
+        }
+
+        let fatigue = &below["fatigue"];
+        eprintln!(
+            "{name} at 0.97 S_e: {} cycles, infinite {}, beyond {}",
+            fatigue["min_life_cycles"], fatigue["infinite_life"], fatigue["life_beyond_cycles"]
+        );
+        assert_eq!(fatigue["infinite_life"], known_to.is_none(), "{name}");
+        assert_eq!(fatigue["life_beyond_cycles"].as_f64(), known_to, "{name}");
+        assert_eq!(below_html.contains("Infinite ("), known_to.is_none(), "{name}");
+        assert_eq!(below_html.contains("Longer than"), known_to.is_some(), "{name}");
+        if let Some(cycles) = known_to {
+            assert_eq!(fatigue["min_life_cycles"].as_f64(), Some(cycles));
+        }
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A study saved with the strengths older versions made up keeps them, and says what they are: in a
+/// solve, and in an export or a report that solves it first. A material picked over the design's is named.
+#[test]
+fn an_old_studys_made_up_strengths_are_kept_and_called_a_guess() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let (cache, second) = (temp_cache_dir("old-guess"), temp_cache_dir("old-guess-vtu"));
+    let mut s = axial_bar_session();
+    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "ABS Plastic"}));
+    let old =
+        json!({"load_ratio": -1.0, "ultimate_pa": 250e6 * 1.4, "endurance_pa": 250e6 * 1.4 * 0.5, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    run(&mut s, "sim.study.update", json!({"id": "trust-bar", "fatigue": old}));
+    let to = |cache: &PathBuf, file: &str| json!({"study_id": "trust-bar", "out_path": cache.join(file), "worker_bin": worker, "cache_dir": cache});
+
+    let vtu = run(&mut s, "sim.export.vtu", to(&second, "bar.vtu"));
+    let report = run(&mut s, "sim.report.html", to(&cache, "bar.html"));
+    let cached = run(&mut s, "sim.export.vtu", to(&cache, "bar.vtu"));
+    let solved = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+    assert_eq!([&vtu, &report, &cached].map(|r| r["fresh_solve"] == true), [true, true, false]);
+    let warnings = texts(&solved["summary"]["warnings"]);
+    assert_eq!(warnings.iter().filter(|w| w.contains("a guess that older versions of this program filled in")).count(), 1, "{warnings:?}");
+    for result in [&vtu, &report, &cached] {
+        assert_eq!(texts(&result["warnings"]), warnings);
+    }
+    let saved = &listed_study(&mut s, "trust-bar")["fatigue"];
+    assert_eq!((&saved["ultimate_pa"], &saved["endurance_pa"]), (&old["ultimate_pa"], &old["endurance_pa"]));
+
+    let notes = texts(&solved["summary"]["notes"]);
+    let other = "`Bar` is ABS Plastic in the design, but was solved as Steel";
+    assert_eq!(notes.iter().filter(|n| **n == other).count(), 1, "{notes:?}");
+    // It is called one also when the body follows the design, with the study's own steel left as it was.
+    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Aluminum"}));
+    run(&mut s, "sim.study.update", json!({"id": "trust-bar", "use_cad_material": true}));
+    let solved = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+    let warnings = texts(&solved["summary"]["warnings"]);
+    assert_eq!(warnings.iter().filter(|w| w.contains("a guess that older versions of this program filled in")).count(), 1, "{warnings:?}");
+    // The design's own material has nothing to say.
+    run(&mut s, "sim.study.update", json!({"id": "trust-bar", "clear_fatigue": true}));
+    let solved = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+    let said = format!("{}{}", solved["summary"]["notes"], solved["summary"]["warnings"]);
+    assert!(!said.contains("in the design") && !said.contains("guess"), "{said}");
+    for dir in [cache, second] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn fatigue_at_endurance_knee_flags_roundoff_on_fresh_and_cached_results() {
     // With zero Poisson ratio the uniform axial solution gives 1000 N / 100 mm² = 10 MPa.
@@ -6869,6 +7004,41 @@ fn phase5d_solidcraft_design_optimizer_gate() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// A layout with a gap between the load and the supports, exported without solving it first: the export
+/// says itself not to build it, solved now or read from the cache.
+#[test]
+fn an_stl_of_a_layout_with_a_gap_says_not_to_build_it() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("gap-layout");
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "CantBlock"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "gap", "name": "Gap", "body": "CantBlock",
+            "analysis": {"kind": "topology_opt", "volume_fraction": 0.2, "penalty": 3.0, "filter_radius_m": 0.0, "max_iterations": 12},
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0},
+            "mesh": {"target_size_m": 0.005, "quadratic": false, "max_tets": 40000},
+            "constraints": [{"kind": "fixed", "name": "Root", "face_names": ["F1:-x"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:+x"], "force_n": [0.0, -1000.0, 0.0]}]
+        }),
+    );
+    let mut export = |file: &str| {
+        run(&mut s, "sim.export.stl", json!({"study_id": "gap", "out_path": cache.join(file), "worker_bin": worker, "cache_dir": cache}))
+    };
+    let (fresh, cached) = (export("fresh.stl"), export("cached.stl"));
+    assert_eq!((fresh["fresh_solve"] == true, cached["fresh_solve"] == true), (true, false));
+    let warnings = texts(&fresh["warnings"]);
+    eprintln!("Gap layout: {warnings:?}");
+    let gap = warnings.iter().filter(|w| w.contains("gap between the loads and the supports") && w.contains("Do not build"));
+    assert_eq!(gap.count(), 1, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("was not solved as a part")), "said twice: {warnings:?}");
+    assert_eq!(warnings, texts(&cached["warnings"]));
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn phase5d_solidcraft_topology_opt_gate() {
     let _worker_lane = acquire_worker_test_lane();
@@ -6945,6 +7115,7 @@ fn phase5d_solidcraft_topology_opt_gate() {
         "sim.export.stl",
         json!({"study_id": "cant-topo", "out_path": stl_path.to_string_lossy(), "threshold": 0.5, "worker_bin": wb, "cache_dir": cd}),
     );
+    assert_eq!(stl_res["warnings"], res["summary"]["warnings"], "the export carries the result's warnings");
     let tri_count = stl_res["triangle_count"].as_u64().unwrap() as usize;
     let stl_bytes = std::fs::read(&stl_path).expect("sculpted STL written");
     assert!(tri_count >= 100, "sculpted topology STL too few triangles: {tri_count}");
@@ -6965,6 +7136,10 @@ fn phase5d_solidcraft_topology_opt_gate() {
                 json!({"study_id": "cant-topo", "out_path": path.to_string_lossy(), "threshold": t, "worker_bin": wb, "cache_dir": cd}),
             );
             let bytes = std::fs::read(&path).expect("STL written");
+            // The crisp shape was solved, at the default threshold only. The grey-edged one could not be.
+            let says = |text: &str| texts(&r["warnings"]).iter().any(|w| w.contains(text));
+            let unchecked = (says("The final shape could not be checked"), says("nothing shows that this shape holds the load"));
+            assert_eq!(unchecked, if tag == "crisp" { (false, t != 0.5) } else { (true, false) }, "{tag} {t}: {}", r["warnings"]);
             (stl_volume_mm3(&bytes), r["triangle_count"].as_u64().unwrap_or(0))
         })
     };

@@ -1292,15 +1292,27 @@ fn export_volume_vtu(
         return Err(SolveFailure::cancelled());
     }
     let solve_hash = prepared.staleness(study).solve_hash;
-    let (bytes, note) = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
-        Ok(Some(bytes)) => (bytes, None),
+    let volume = match crate::worker::load_cached_volume_vtu(&solve_hash, cache_dir) {
+        Ok(Some(bytes)) => {
+            let done = crate::solve_prepared(prepared, study, worker_bin, cache_dir, false, false, cancel, progress)?;
+            VolumeVtu { bytes, note: None, warnings: done.summary.warnings }
+        }
         // A damaged cached mesh is solved afresh, which rewrites the entry.
         loaded if study.analysis.is_cfd() => cfd_volume_vtu(prepared, study, worker_bin, cache_dir, loaded.is_err(), cancel, progress)?,
-        _ => (solid_volume_vtu(prepared, study, worker_bin, cache_dir, cancel, progress)?, None),
+        _ => solid_volume_vtu(prepared, study, worker_bin, cache_dir, cancel, progress)?,
     };
-    let path =
-        crate::exports::publish_with_cancel(cache_dir, out_path, &study.id, &solve_hash, "vtu", &bytes, cancel).map_err(SolveFailure::plain)?;
-    Ok(VtuExport { path, bytes: bytes.len(), volumetric: true, solve_hash, note: note.map(str::to_owned) })
+    let path = crate::exports::publish_with_cancel(cache_dir, out_path, &study.id, &solve_hash, "vtu", &volume.bytes, cancel)
+        .map_err(SolveFailure::plain)?;
+    let note = volume.note.map(str::to_owned);
+    Ok(VtuExport { path, bytes: volume.bytes.len(), volumetric: true, solve_hash, note, warnings: volume.warnings })
+}
+
+/// A volume `.vtu` to write, and what comes with it.
+struct VolumeVtu {
+    bytes: Vec<u8>,
+    note: Option<&'static str>,
+    /// The warnings of the result it shows.
+    warnings: Vec<String>,
 }
 
 /// A CFD result's volume `.vtu`, from the full mesh the solve wrote (a fresh solve, or the cache
@@ -1316,10 +1328,11 @@ fn cfd_volume_vtu(
     repair: bool,
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
-) -> Result<(Vec<u8>, Option<&'static str>), SolveFailure> {
+) -> Result<VolumeVtu, SolveFailure> {
     let (done, fresh) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, repair, cancel, progress)?;
+    let warnings = done.summary.warnings;
     if let Some(bytes) = fresh {
-        return Ok((bytes, None));
+        return Ok(VolumeVtu { bytes, note: None, warnings });
     }
     let field = match done.volume_field {
         Some(field) => field,
@@ -1328,7 +1341,7 @@ fn cfd_volume_vtu(
             // once so the worker writes it again.
             let (again, fresh) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
             if let Some(bytes) = fresh {
-                return Ok((bytes, None));
+                return Ok(VolumeVtu { bytes, note: None, warnings });
             }
             again.volume_field.ok_or_else(|| {
                 SolveFailure::plain("fea-worker wrote no volume field (`results/volume_field.bin`) for this CFD result; rebuild fea-worker")
@@ -1336,7 +1349,7 @@ fn cfd_volume_vtu(
         }
     };
     let bytes = volume_field_vtu_string(&field).map(String::into_bytes).map_err(SolveFailure::plain)?;
-    Ok((bytes, Some(CFD_COARSE_VOLUME_NOTE)))
+    Ok(VolumeVtu { bytes, note: Some(CFD_COARSE_VOLUME_NOTE), warnings })
 }
 
 /// A solid result's volume `.vtu` when no verified `mesh.vtu` is cached: one solve that asks the
@@ -1348,13 +1361,14 @@ fn solid_volume_vtu(
     cache_dir: Option<&str>,
     cancel: Option<&CancelHandle>,
     progress: Option<&ProgressSlot>,
-) -> Result<Vec<u8>, SolveFailure> {
+) -> Result<VolumeVtu, SolveFailure> {
     const NO_MESH: &str = "fea-worker wrote no volume mesh (`results/mesh.vtu`); rebuild fea-worker with volume .vtu export";
     let (done, fresh_bytes) = crate::solve_prepared_volume_vtu(prepared, study, worker_bin, cache_dir, true, cancel, progress)?;
     if done.summary.volume_vtu_file.is_none() {
         return Err(SolveFailure::plain(NO_MESH));
     }
-    fresh_bytes.ok_or_else(|| SolveFailure::plain(NO_MESH))
+    let bytes = fresh_bytes.ok_or_else(|| SolveFailure::plain(NO_MESH))?;
+    Ok(VolumeVtu { bytes, note: None, warnings: done.summary.warnings })
 }
 
 /// What an all-frames export wrote.
@@ -1367,6 +1381,8 @@ pub struct VtuSeriesExport {
     /// Bytes written: every frame file plus the collection.
     pub bytes: usize,
     pub solve_hash: String,
+    /// The warnings of the exported result.
+    pub warnings: Vec<String>,
 }
 
 /// [`export_study_vtu`] for every frame of a surface result: solve `study` (from cache when it
@@ -1407,7 +1423,7 @@ pub(crate) fn export_prepared_vtu_series(
     let field = done.surface_field.as_ref().ok_or_else(|| SolveFailure::plain("these results carry no surface field to export"))?;
     let solve_hash = done.staleness.solve_hash.clone();
     let published = publish_surface_vtu_series(field, cache_dir, out_path, &study.id, &solve_hash, cancel).map_err(SolveFailure::plain)?;
-    Ok(VtuSeriesExport { path: published.pvd, frames: published.frames, bytes: published.bytes, solve_hash })
+    Ok(VtuSeriesExport { path: published.pvd, frames: published.frames, bytes: published.bytes, solve_hash, warnings: done.summary.warnings })
 }
 
 /// What an export wrote.
@@ -1419,6 +1435,8 @@ pub struct VtuExport {
     pub solve_hash: String,
     /// What the file is not, when that matters: a CFD volume written from the coarse cached field.
     pub note: Option<String>,
+    /// The warnings of the exported result.
+    pub warnings: Vec<String>,
 }
 
 /// Solve `study` (from cache when it can) and export its results as a `.vtu` to `out_path`
@@ -1473,7 +1491,7 @@ pub(crate) fn export_prepared_vtu(
             write_surface_vtu_frame_to(field, which, w, cancel).map(|_| ())
         })
         .map_err(SolveFailure::plain)?;
-    Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash, note: None })
+    Ok(VtuExport { path, bytes, volumetric: false, solve_hash: done.staleness.solve_hash, note: None, warnings: done.summary.warnings })
 }
 
 #[cfg(test)]

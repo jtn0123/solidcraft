@@ -1,7 +1,11 @@
 # Acceptance limits: thin-shell studies
 
-Three rounds of work. The first two (2026-12-24) come first, as they were written; what changed on 2026-12-25 is
-under [Third round](#third-round), with the results of the current solver.
+Six rounds of work. The first two (2026-12-24) come first, as they were written; what changed on 2026-12-25 is
+under [Third round](#third-round), and walls that meet in a T (2026-12-26) are under
+[Fourth round](#fourth-round-walls-that-meet-in-a-t-2026-12-26). What a review of these found, and small holes with small elements, are under
+[Fifth round](#fifth-round-what-the-review-found-2026-12-26), and what a second review found is under
+[Sixth round](#sixth-round-what-the-second-review-found-2026-12-26). The third round's results are those of the current solver, but for S2 and S10 (new ones in the fifth
+round). The fourth round's are too, but for those that the sixth lists again.
 
 Written 2026-12-24, before the solver was changed. Two graders had run D1 and D2 on the old solver
 (peak stress 12.9 % and 28 % low); D3 and D4 they had run for the deflection. None of the B cases had
@@ -106,7 +110,7 @@ What the misses were:
   The nodes were to be moved onto the round hole at the end, and that was given up without a word when it
   squeezed elements too much. The rim is now rounded each time it is divided, and the elements beside it are
   evened out. If an element still turned over, the flat sides stay and a warning says that the stress there can
-  read 20 % or more too high.
+  read 20 % or more too high. (That still happened with an element size set by hand; see the fifth round.)
 - **B6.** The warning "reads too low by about 11 %" came up on a result within 3.1 %. The stress falls to one side
   only beside the corner of a clamp, and the rule took that for a peak between nodes. It now looks at five nodes.
 - **A1.** The mean stress round the clamped edge was right within 1 %, but it scattered by ±10 % from node to
@@ -244,5 +248,267 @@ With the element limit set too low there are too few elements whatever the size.
   reference was found for how much.
 - Bends with an inside radius under a quarter of the thickness are only warned about.
 - A tube's inside under pressure reads low when the wall is thick. The warning gives the size by Lamé's solution, from 8 % up.
-- A sharp inside corner cut in a flat sheet has no finite peak, and no warning says so.
-- Not checked: free-form surfaces, shells that meet in a T, walls of uneven thickness (warned) and any measurement.
+- A sharp inside corner cut in a flat sheet has no finite peak. A warning says so since the fourth round, when the study's peak is there.
+- Not checked: free-form surfaces, walls of uneven thickness (warned) and any measurement. Walls that meet in a T: see the fourth round.
+
+## Fourth round: walls that meet in a T, 2026-12-26
+
+**Why:** a web that ends at a flange shares no nodes with it, because its edge ends half a thickness or a whole one from the
+surface that stands for the flange. Each wall bent alone and nothing said so. A T-section (flange 40 × 2, web 30 × 2, 200 mm long, one
+end fixed, 10 N along the web at the other) bent 2.80 mm (flange underside and one web side picked) or 2.91 mm (flange top and one web side).
+Beam theory gives 0.01046 mm, and the solid study 0.0117 mm. That is wrong **by a factor of over 200**.
+
+**Limits, written before the first run of the new code:** as in the other rounds, 10 % for a peak or named stress and 5 % for a deflection or a
+frequency, at the automatic element size and at two sizes set by hand. No reference below is weaker than that. Where no theory exists (a gusset,
+ribs that cross) the different ways to pick the same joint must agree within the same 10 and 5 %.
+
+| Case | Reference |
+|---|---|
+| T1 T-section as above, five ways to pick it, offsets 0, 0.5 and −0.5, automatic, 8 and 4 mm | I = 13,304 mm⁴; FL³/(3EI) + FL/(G A_web) = 10.46 µm; at the web's tip half way 1.815 MPa |
+| T2 I-section, flanges 40 × 2, web 40 × 2, 300 mm, one end fixed, 20 N along the web | I = 81,280 mm⁴; 12.00 µm with the shear of the web; at the flange half way 0.812 MPa |
+| T3 Plate 200 × 120 × 2 with a rib 20 × 2 along its middle, resting on both short ends, 10 kPa | exact folded-plate theory, own series (each strip bends by Lévy's solution and stretches by Airy's; J. E. Goldberg, H. L. Leve, *Theory of prismatic folded plate structures*, IABSE Publications, 1957, for the method), the rib's edge half a plate below its middle: 26.41 µm at the rib, 116.9 µm at the free edges, 21.98 MPa at the rib's tip |
+| T4 Natural frequencies of the T-section, 300 mm, one end fixed | up and down along the web 305.9 Hz (Euler-Bernoulli); sideways with twist 194.0 Hz (own Ritz solution of the coupled equations, S. Timoshenko, *Vibration Problems in Engineering*, with J = Σbt³/3) |
+| T5 Strip 100 × 20 × 1 clamped at both ends, an upright 50 mm high in its middle, 1 N sideways at its top, ν = 0 | beams: joint moment F(h + t/2), turn ML/(16EI): 172.8 µm at the top, 15.0 MPa at the upright's foot, 7.60 MPa in the strip beside it, where the moment jumps from +M/2 to −M/2 |
+| T6 Tube R 20, t 1, 60 mm high, standing on a round plate R 60, t 1 clamped at its rim, 10 N down on the tube | circular plate with a ring load and the tube's resistance to turning at its foot (Timoshenko and Woinowsky-Krieger, §16 and §115): 12.73 µm at the tube, 6.00 MPa in the plate outside the tube, 3.20 MPa at the rim |
+| T7 T-section, 300 mm, with the web slanted by 30°, and with the web at the flange's edge | beam with unsymmetrical bending, read where web and flange meet. Added after the first run: twist per length F·e/(G·Σbt³/3) about that line, e the way from it to the centroid |
+| T8 The bracket B8 and the box S2, each wall picked on another skin | as B8 and S2 |
+
+**Guards:** the folded bracket B8 and the box sections S2 and S10 keep their numbers to the last digit printed; a slot of 0.1 mm
+between two walls is never bridged; walls that cannot be joined are refused with their names; the warning about a sharp inside corner comes up at a corner of 90° in a flat sheet
+(M. L. Williams, *Stress singularities resulting from various boundary conditions in angular corners of plates in extension*, J. Appl. Mech. 19, 1952: the stress grows as r^−0.456)
+and not at a filleted corner, a hole or an outside corner.
+
+### What was built
+
+Each free edge of the picked shell looks ahead for another picked wall. If one lies within 1.5 thicknesses, from middle to middle, and the
+part is solid in between, each node of the edge is tied by a rigid link, in displacement and rotation, to a node made exactly opposite it on the wall.
+Whether there is material in between is asked of the part's own surface, not of the distance. The pairs stay through every refinement. No stress
+is averaged across a joint, and elements there are as small as at a fold.
+
+### Results
+
+All runs of a case: every way to pick it, at the automatic size and at the two sizes set by hand.
+
+| Case | Runs | Deflection or frequency | Stress |
+|---|---:|---|---|
+| T1 | 25 | −1.6 to +3.0 % (10.29 to 10.77 µm; it was 2,800 and 2,910 µm) | −2.0 to +0.6 % |
+| T2, automatic, 10 and 5 mm | 9 | −1.5 to +0.4 % | −1.3 to +3.3 % |
+| T3, automatic, 10 and 5 mm | 9 | at the rib −3.0 to −0.9 %, at the free edges −0.5 to +0.3 % | −0.6 to +3.0 % |
+| T4, automatic, 10 and 5 mm | 4 | sideways with twist −0.8 to −0.3 %, up and down −2.1 to −1.5 % | |
+| T5, automatic, 4 and 2 mm | 6 | −0.1 to +2.2 % | upright's foot +0.1 to +1.6 %; strip 0.0 % (one of the two picks) |
+| T6, automatic, 6 and 3 mm | 9 | +1.4 to +3.1 % | plate at the tube **+9.4 %** at the automatic size, +8.8 % at 6 mm, −2.8 % at 3 mm (two of the three picks); rim +1.4 to +1.8 % |
+| T7, automatic, 6 and 3 mm | 24 | sideways −2.9 to +0.6 %, down **−4.8** to +4.0 %, twist −2.0 to +1.9 % | |
+| T8 bracket, automatic, 6 and 3 mm | 6 | −4.0 to −3.8 % | +5.8 to +8.5 % |
+| T8 box, automatic, three picks | 3 | −0.3 to −0.0 % | −0.3 to +0.0 % |
+
+Where no theory exists, against the first way to pick the same joint:
+
+| Case | Runs | Deflection | Stress |
+|---|---:|---|---|
+| Two ribs that cross on a plate | 12 | −0.3 to +0.3 % | beside the crossing −0.6 to +0.0 %, at it 0.0 to +4.5 % |
+| Gusset in the corner of a bracket, ν = 0 | 6 | −0.4 to +2.4 % | above it 0.0 to +0.3 %; against the beam above it −3.8 to −3.6 % |
+
+The gusset more than halves the bracket's deflection.
+
+**Guards.** The 61 shell tests of before print the same numbers to the last digit, B8, S2 and S10 among them. A slot of 0.1 mm and one of
+0.02 mm between two walls are not bridged: the part then follows the beam without that web within 1.5 % (stress 0.1 %). Two blocks that touch,
+picked as in T1, are joined (−1.0 %). T1 turned and shifted in space, with rounded coordinates, reads −1.0 to +2.1 % against the part as drawn.
+Two walls with nothing between them are refused in a static and in a modal study: "the shell's faces make 2 separate pieces: 'S'; 'N'". A web on a pad 7 mm deep is refused with both faces, the way between them and the place. Both messages say what to do.
+
+**Sharp corner.** An L-shaped sheet with a corner of 90° is warned at the automatic size, 4, 1 and 0.5 mm. Its peak is 103, 160, 161 and
+213 MPa. From 1 to 0.5 mm it grows by 1.32; r^−0.456 gives 1.37. (At 4 mm the solver's own refinement goes as deep as at 1 mm.) The warning does not come
+up at fillets of 2, 4 and 10 mm, at the holes and outside corners of the other cases, or at a sharp corner that carries no load.
+
+### First runs and what was changed after them
+
+No limit was moved. These readings were outside at first:
+
+- **The reading was wrong, not the solver.** T1 was first averaged over the flange's whole end, whose free edges sag: +4.6 to +6.0 %. It is read at the web, as the theory
+  means it. T2 was first compared with the middle of the flange (0.775 MPa) and is now compared with the 0.812 MPa of the table. T5 first
+  averaged nodes of the upright into the strip (+49 %). T7 was first read 1 mm beside the line about which the section twists (sideways −12.2 %), and the place of that line was wrong for the slanted web.
+  The gusset's beam check first compared von Mises in a wide strip with a beam's stress along it (−10.1 %); it now uses ν = 0.
+- **T7, twist.** The first reading was the slope of the flange at the loaded end, against F·e·L/(G·Σbt³/3). The clamp takes 4 to 6 % off it and the flange's own sag adds up to 10 %,
+  and the web's slope there read 9 to 11 % low. The twist per length over the middle third has neither.
+- **T7, load.** Picked on the flange's underside, the section twisted up to 6 % too much: the part of the end face over the joint has no element, and
+  its load was missing. That load now goes to the joint. Mended in the solver.
+- **T7, corner.** With the web at the flange's edge, flange underside and web side picked, 5.8 to 6.4 % too much deflection at 6 and 3 mm;
+  slanted, 5.2 to 5.3 %: a corner of 2 × 2 mm belonged to neither wall. The middles of both walls now go on to one another, as at a fold. Mended in the solver.
+- **Ribs that cross** differed by up to 15 % at the crossing for the same reason, and the test was given 20 % for a while. After that mend it is 4.5 % and the test holds 10 %.
+- **Gusset.** A false warning said that loads and reactions differ. Elements at a fold had turned over when the nodes were moved to the middle
+  of the wall. Mended for shells with joints; see below.
+- **The turned part** was given 2 % at first, tighter than this round's limits, and read +2.1 %. It holds the 5 % of the table.
+
+### Known gaps of the fourth round
+
+- An edge that ends 1.5 to 4 thicknesses from a wall in one piece of material with it is refused. Further away it is not looked at, but pieces that then do not
+  hang together are refused, because the part goes on between them.
+- The corner between two walls is filled at offset 0 only.
+- The slanted web reads up to 7.5 % apart from its two sides, about half of it each way from theory: its slanted end moves the middle of the web by half a thickness times tan 30°.
+- The peak stress at the toe of a gusset or at the end of a rib was not checked. A sharp end of that kind has no finite peak in theory either, and gets no warning.
+- Not checked: buckling (shells are refused there), walls of different thickness (a study has one), a curved wall on a curved one, and measurements.
+
+## Fifth round: what the review found, 2026-12-26
+
+A reviewer went through the fourth round and found wrong answers without a warning. An earlier comparison had found one more, at small holes. The
+limits are those of the other rounds, and were written before the runs they judge. One was moved after a miss; it is named below, and the sixth round moved it back.
+
+### Wrong answers without a warning, mended
+
+- **A wall that was not picked.** The T-section of T1 with half of the flange's underside and one web side picked bent 19 µm at the web and 40 µm at most
+  (10.5 µm is right). The solver now looks through the part from every face that is not picked. A wall of which neither side is picked, and whose
+  middle lies further from the shell than a wall's edge does, is named in a warning with its thickness and place.
+- **Pressure on a curved face across from a joint.** The strip that lies over the joint carried nothing (flat faces were right). A tube with a ring rib moved in 19 % too
+  little. The strip's pressure now acts on the joint. Where that cannot be done, the warning about pressure that is left out comes up however small the
+  strip is; elsewhere from 5 % of the face.
+- **A thickness typed far too large.** The T-section with 20 mm typed on its 2 mm walls was solved without a word, 13 times too stiff. The measurement leaves out
+  a strip beside each joint, and that strip grew with the typed thickness. It goes by the wall itself now.
+- **Small holes with small elements.** The rim of a hole that comes as a square was moved out to the circle, and the elements inside did not follow. The solver then gave the
+  rounding up. The peak read 8 to 12 times the right value, and the warning advised smaller elements, which makes it worse.
+  Where the old way fails, the rim's move is now spread into the twelve rows of nodes next to it.
+
+### Refusals and false alarms, mended
+
+- **Fillets.** The T-section with fillets was refused when a fillet was picked together with the flange's far side, which is what the refusal told the user to do.
+- **Pieces with their own supports** are solved. Pieces are refused when one of them has no support, when the part goes on from them at a face that is
+  neither picked nor on a fixed support, or when they look like the two sides of one wall. (A large fillet that was not picked slipped through until the sixth round.)
+- **A thickness typed too small.** The T-section with 0.5 mm was refused with a hint to pick the faces in between, where there are none. The refusal now names the wall's 2 mm.
+- **Both sides of one wall.** The warning came up for a web above a plate and one below it, picked on opposite sides. The two faces must now lie across each other.
+
+### Folds without a joint
+
+At a fold the middles of the two walls now go on until they cross, also in a shell without joints. The fourth round had left that off so that S2 and S10 kept their numbers.
+
+| Case | Before | Now |
+|---|---|---|
+| S2 deflection, stress | −1.4, −1.3 % | −0.3, −0.2 % |
+| S10 corner: automatic, 5 and 2.5 mm | −0.7, +6.1, +3.1 % | −0.1, +0.6, −0.1 % |
+| S10 long wall | +0.3, +1.9, +2.0 % | −0.5, −0.2, −0.2 % |
+
+All other cases print the same numbers. The gusset study with the gusset left out lost its false warning "loads and reactions differ". The test now holds S10 within 2 %.
+
+### New cases
+
+| Case | Reference | Result |
+|---|---|---|
+| T9 Tube, outside R 30, t 2, 60 mm high, foot fixed, a ring rib 2 × 8 at half its height; rib inside and 1 MPa outside, and the other way round; automatic, 4 and 2 mm | long tube with a line load round it (Timoshenko) on a ring (Lamé): 1.157 and 1.326 µm at the rib | loaded side picked −0.0 to +0.4 %. Sides next to the rib picked: rib outside −3.8 to −2.7 %, rib inside **−6.6 to −5.6 %, missed**, mended in the sixth round |
+| T9 Curved panel R 100, 40°, t 2, with a rib along it, 0.1 MPa on its back; three ways to pick it, automatic and 4 mm | force: pressure times the chord's area, within 0.5 %; deflection: the first way | force 0.0 % (it was −1.5 %); deflection −0.7 to +0.8 % |
+| T9 T-section with a bulging end face under pressure, two ways | force along the section, within 0.5 % | −0.2, +0.2 % (it was −3.3 %) |
+| T1 with fillets of 1, 2 and 3 mm, automatic and 4 mm, 24 runs | beam theory for the section with its fillets | deflection −2.1 to +1.9 % |
+| T1 with fillets of 3 mm, flange top and web picked, no fillet | | refused; the hint names the fillet, and with it the study solves |
+| T1 with 8, 20 and 100 mm typed; with 0.5 mm | | warned, refused; each names 2 mm |
+| T1 with half of the flange, only the flange or only the web, five picks | | warned; each names the wall that is missing |
+| Two fins of 2 mm on a thick block that is held between them, 5 N on each, ν = 0 | cantilever | deflection +0.2 %, stress +0.0 %, no warning. Refused when the block is held at its side only, and when the fins are two bodies and one of them is not held |
+| Plate with a web above and one below, picked on opposite sides, two ways | beam theory | deflection −1.3 %, no warning |
+
+**The miss.** Written down beforehand was 5 % for every pick. With the rib inside and the near sides picked the tube moved 5.6 to 6.6 % too little. At the fold the
+rib's shell went on to the middle of the tube's wall, so the ring was 9 mm wide instead of 8; theory with 9 mm gives −4.8 %. The test's limit for near sides was
+then set to 8 %. The sixth round mended it and set the limit back to 5 %.
+
+**Holes that come as squares**, pulled, an element size set by hand; limit 2 % of the formula of D5. The holes in the smaller plate are in the tests, those in the plates of B12 and B14 were run once.
+
+| Hole | 2 mm | 1 mm | 0.5 mm |
+|---|---:|---:|---:|
+| 3 mm in 100 × 50 × 1 | −1.3 % | −0.2 % | +0.4 % |
+| 4 mm in 100 × 50 × 1 | −0.4 % | +0.6 % | +0.8 % |
+| 3 mm in the plate of B14 | −0.8 % | −0.5 % (it was +707 %) | −0.2 % |
+| 4 mm in the plate of B12 | +0.5 % (it was +753 %) | +0.6 % (it was +1070 %) | not run, about 1.7 million elements |
+
+Holes that come as triangles read −0.2 and −0.0 % at 2 mm. At the automatic size B12 and B14 keep their −2.1 and −3.6 %. A cut-out that is square in the CAD data keeps its corners, whether its
+sides are four faces or one without an exact surface, and gets the warning about a sharp corner. A round hole so close to the sheet's edge that its rim cannot move still keeps its flat sides. If
+the peak is there, the study gives no safety factor, and the warning says so. It advises to leave the element size empty, and then to solve the part as a solid.
+
+**Warnings on the older cases.** The new one about a wall that is left out comes up in three older studies, rightly each time: the bracket without its gusset, the tube whose upper 40 % is not picked,
+and the box with one side missing. All others are as silent as before.
+
+### Known gaps of the fifth round
+
+- A wall that was left out is only noticed when it is at most four shell thicknesses thick, neither of its sides is picked or on a fixed support, and its middle is further from the shell than 1.25 shell
+  thicknesses and than its own thickness. A thicker part, or a narrow strip beside a picked wall, is not noticed. Small bosses are left out on purpose, see the sixth round.
+- Fillets that are not picked: joined up to a radius of the thickness with the flange's far side picked, and up to half the thickness with its near sides. Above that they must be picked,
+  both of them with the near sides. The shell has no metal in the fillet, so the stress there was not checked.
+- The sharp corner of a cut-out is only warned about when the peak is there. In a plate of 100 × 50 × 1 with elements of 2 mm or the automatic size the clamp read higher than the corners of a square cut-out of 2.8 mm, and
+  nothing said that the corners are not resolved.
+- The runs through the application were not repeated with the solver of this round or the next.
+
+## Sixth round: what the second review found, 2026-12-26
+
+A second reviewer went through the fifth round and found one wrong answer without a refusal, two false alarms, a needless refusal and a reading that was low without a warning. The limits
+are those of the other rounds: 5 % for a deflection or a frequency, 10 % for a stress, written before the runs. None was moved, and the one that the fifth round had moved to 8 % is back at 5 %.
+
+### Pieces of a shell with a fillet between them
+
+The T-section 50 × 3, web 40 × 3, 250 mm long, with fillets of 9 mm on both sides of the web, one of them not picked, was solved in two pieces. It bent 87 % too much. A ray through one wall
+came out at the fillet that was not picked, so that fillet counted as the wall's other side and did not part the pieces. Now a face counts as the other side only for the piece that it lies across from, and a
+wall that was left out and touches two pieces parts them, whatever its shape.
+
+| Fillets | One fillet, or both, not picked | Flange's far side and web without the fillet | All picked: near sides; far side with one fillet |
+|---|---|---|---:|
+| 3 mm (t) | refused | solved, +0.9 % | −0.2; −1.6 % |
+| 6 mm (2 t) | refused | refused | +2.0; −1.3 % |
+| 9 mm (3 t) | refused | refused | +5.5; +0.2 % |
+| 12 mm (4 t) | refused | refused | **+9.7**; +2.3 % |
+
+Each refusal names the fillet or says to pick the faces in between, such as a fillet. A forgotten fillet is no longer taken for a wall of another thickness with the advice to change a thickness that is right:
+the walls beside it are asked too. From 3 t on the right picks get the warning about an uneven wall. The two readings over 5 % are not new; the shell has no metal in the fillet. Two fins that each have their own
+support are solved as before.
+
+### A support that also lists faces on the other side of a wall
+
+Fins on a block, one side of each picked, and every top face of the block fixed: this was refused, because some of those faces touch only the side of a fin that was not picked. Such a face is now left out with a note
+that names it, if the support's other faces hold the wall everywhere straight across from it. The same holds when something that is not in the shell stands on that face too, such as a fin that was not picked. The fins then read as with the right faces alone: stress +0.0 %, deflection +0.2 %. If the wall is not held there, the study is
+refused, and the message says to give the face that meets the picked side, or to pick the wall's other side. If only such faces are given for several pieces, the refusal is the one about pieces. A symmetry support keeps the refusal.
+
+### Small bosses
+
+The warning about a wall that is left out came up for a solid boss of 6 × 6 × 10 mm on a plate of 100 × 60 × 2, where the shell is right without it. A boss is now left out in silence when it stands on the shell in one place, touches nothing
+else and no support, is compact (not a rib: its foot fills at least 35 % of the circle round it), and that circle takes up at most 1 % of the wall, all of them together at most 3 %. With gravity or in a frequency study a
+warning names them when together they weigh more than 2 % of the wall. It gives their share and says that the natural frequencies, or the stress and deflection from weight, can be up to about five times that share off. (A weight in the
+middle of a clamped plate bends it 4.4 times as much as the same weight spread out.) For the 6 × 6 × 10 boss it says 15 %; a check against the solid found +0.4 % in frequency and −1.8 % in deflection.
+
+Those shares follow from the 5 % for the deflection. Against the solid plate with its bosses the bending of the plate without them is up to 2.6 % (one 6 × 6 near the clamp), 4.4 % (one in the middle, under pressure) and
+4.5 % (four of 5 × 5) off. A review then found a worse one: a clamped disc of 40.5 mm radius under pressure with a boss of 8 mm in its middle, just under the 1 %, is 6.2 % off, over the 5 %, and nothing says so. The share was not lowered, because the boss of
+6 × 6 on the plate, which is right, would be named again. With four of 6 × 6 it is 7.3 %, and those are named. Ribs, posts between two plates, gussets, a tube of 20 mm radius, a boss of 8 × 8, one at the plate's edge or on the clamp are named as before.
+
+### Ring ribs with the sides next to them picked
+
+A rib between two picked halves of a wall shared its edge with one of them, and went on to the middle of the wall as at a fold. A rib that stands within 10° of square to the wall now ends at the wall's skin and is
+tied there, as when the wall's far side is picked.
+
+| Pressure on the far side, 5 % | Fifth round | Now |
+|---|---|---|
+| T9 tube, rib inside; automatic, 4, 3 and 2 mm | −6.6 to −5.6 % | −1.9 to −0.8 % |
+| T9 tube, rib outside | −3.8 to −2.7 % | +0.6 to +1.7 % |
+| Tube R 45, t 3, 90 mm high, rib 12 mm at a third of its height, near sides against the far side | the reviewer: −5.9 to −7.6 % against a solid | rib inside −1.1 to +0.1 %, outside +0.7 to +2.7 % |
+
+First every rib that leans by less than 60° was treated so. The slanted web of T7 (30°) then twisted 6.0 % too much at 3 mm and missed its 5 %, where the old way gives −1.1 to +0.3 %. So the new way is kept to upright ribs, and T7 reads as in the
+fourth round.
+
+Other cases with near sides picked changed too (all sizes; the ones not listed print the same numbers):
+
+| Case | Before | Now |
+|---|---|---|
+| T1 deflection, stress | −1.6 to +3.0, −2.0 to +0.6 % | −1.0 to +3.0, −1.7 to +0.6 % |
+| T2 deflection, stress | −1.5 to +0.4, −1.3 to +3.3 % | +0.1 to +0.4, +0.2 to +3.3 % |
+| T3 at the rib, stress | −3.0 to −0.9, −0.6 to +3.0 % | −3.1 to −1.0, −0.6 to +3.6 % |
+| T4 sideways, up and down | −0.8 to −0.3, −2.1 to −1.5 % | −0.8 to −0.5, −1.7 to −1.5 % |
+| T5 deflection, upright's foot | −0.1 to +2.2, +0.1 to +1.6 % | −0.1 to +0.0, +0.1 to +0.5 % |
+| T6 deflection, stress at the rim | +1.4 to +3.1, +1.4 to +1.8 % | +0.4 to +1.8, +1.0 to +1.4 % |
+| Crossing ribs: deflection, stress at the crossing | −0.3 to +0.3, 0.0 to +4.5 % | −1.6 to +0.2, −0.4 to +0.2 % |
+| Gusset: deflection, stress above it | −0.4 to +2.4, 0.0 to +0.3 % | −0.4 to +1.2, −0.0 to +0.5 % |
+
+**Fillets beside such a rib.** Found while this was checked: with the near sides and both fillets picked, the pressure over the rib went missing without a warning. A curved panel with a rib and fillets of 1 mm (half the
+thickness) lost 3.3 % of the force; it is now −0.0 % off. The end of the fillet carries that strip up to a radius of about the thickness. For larger fillets a warning gives the share that is left out, however small, and says to pick the loaded side instead.
+
+### Smaller things
+
+- In a frequency study the warning about a wall that is left out names the natural frequencies, not stress and deflection.
+- Tests: `a_fillet_that_is_left_out_is_named` and `a_small_boss_is_not_a_wall_that_is_left_out` are new. `a_wall_that_is_left_out_is_reported`, `pieces_with_their_own_supports_are_solved`,
+  `picks_that_cannot_be_joined_are_refused` and `pressure_acts_on_a_round_wall_over_a_joint` have more cases. Each fails with the fifth round's solver.
+
+### Known gaps of the sixth round
+
+- **A ring rib with fillets of the thickness or more.** The shell has no metal in the fillet, so the tube beside the rib moves too much: with T9, the rib inside and the loaded side picked by 15 % at a radius of 2 mm and by 24 % at 3 mm, against a solid
+  of our own at 1.2 mm, read 4.2 mm from the rib's middle. There is no warning. Without fillets the same reading is 2 to 4 % off. Solve such a part as a solid when the movement at the rib decides.
+- A rib that leans by more than 10° still goes on to the middle of the wall when the sides next to it are picked. A leaning ring is then half a wall too high, as in the fifth round.
+- A boss flush with the plate's edge is still named, and one on a narrow neck is not. Separate pieces with a boss on one of them are refused. The stress at a boss's foot is not in the shell. Where a boss is square and the plate is
+  picked on the boss's side, the study is refused; pick the other side.

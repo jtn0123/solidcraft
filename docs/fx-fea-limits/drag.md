@@ -220,7 +220,7 @@ References for the cube with an edge in front: arXiv:2608.18890, Eq. 16 (a fit t
 | D11 blind | Cube, edge in front, Re 300 | 1.062 | 1.002 | -5.6 % | 10 % | yes | met |
 | D12 blind | Cube, edge in front, Re 1000 | 0.956 | 0.904 | -5.5 % | 10 % | yes | met |
 | D13 blind | Disc Re 2000 | 1.17 | 1.134 | -3.1 % | 10 % | yes | met |
-| | Sphere Re 20 000 | 0.486 (tables 0.45) | 0.408 | -16 % (-9 %) | none | yes | reported |
+| | Sphere Re 20 000 | 0.442 (tables 0.45) | 0.408 | -8 % (-9 %) | none | yes | reported |
 | | Sphere Re 60 000 | | refused: the grid can not resolve this flow | | none | | reported |
 | | Sphere Re 7050, worker before | 0.3903 | 0.4111 | +5.3 % | none | | reported |
 
@@ -229,6 +229,9 @@ A stricter statistical rule (means of 4 to 6 blocks) was tried on the recorded r
 settled run from an unsettled one. Time: 1145 s and 1069 s on two threads
 in two runs of it, over the 15 minutes. By processor time on three threads, the other heated bodies would take 12 (Re 3540) to 27 minutes (cube at Re 5000) on two.
 Memory was at most 2815 MB, within the 3 GB.
+
+The reference at Re 20 000 was corrected in December 2026. The first record gave 0.486 and -16 %, from the part of the standard curve that ends
+at Re 12 000. The part for 12 000 to 44 000 gives 0.442.
 
 Cubes above Re 1000 have no limit: the published values (0.63 to 1.05) differ too much. They read 1.103 at Re 2639 and 1.117 at Re 5000, above all of them.
 The cube at Re 1000 moved from 0.973 to 1.006 with the finer cells, away from the reference.

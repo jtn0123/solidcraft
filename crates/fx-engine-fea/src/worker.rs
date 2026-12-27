@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use fx_fea_types::{
     CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_NOTCH_SUPPORT,
-    CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS, CAP_SHELL_OFFSET_END_LOAD, CAP_THERMAL_BOUNDARY_HEAT,
-    CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireDropVelocityMode, WireError, WireErrorCode, WireJob,
-    WireMeanStressCorrection, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField, WireTieSuggestion, WireVolumeField,
-    WireWorkerInfo,
+    CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS, CAP_FATIGUE_STRENGTH_CYCLES, CAP_SHELL_OFFSET_END_LOAD,
+    CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireDropVelocityMode,
+    WireError, WireErrorCode, WireJob, WireMeanStressCorrection, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField,
+    WireTieSuggestion, WireVolumeField, WireWorkerInfo,
 };
 
 /// What to do about a worker in another protocol version or missing a required solver capability.
@@ -1635,6 +1635,11 @@ pub fn required_capabilities(job: &WireJob) -> Vec<&'static str> {
         // Older workers read a compressed point as a pulled one, and give it no mean stress when
         // the other end of the cycle pulls it.
         caps.push(CAP_FATIGUE_SIGNED_STRESS);
+        // Older workers call a life infinite for any material below its endurance strength.
+        let limits = |b: &WireBody| b.material.has_endurance_limit();
+        if !(if job.bodies.is_empty() { job.material.has_endurance_limit() } else { job.bodies.iter().all(limits) }) {
+            caps.push(CAP_FATIGUE_STRENGTH_CYCLES);
+        }
     }
     let has_offset_shell =
         job.shell.as_ref().is_some_and(|s| s.offset != 0.0) || job.bodies.iter().any(|b| b.shell.as_ref().is_some_and(|s| s.offset != 0.0));
@@ -4320,6 +4325,7 @@ exit 1",
             min_fatigue_sf: 2.0,
             design_cycles: 1e4,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(1.5),
             body_results: vec![
                 fx_fea_types::WireFatigueBodySummary {
@@ -4566,6 +4572,14 @@ exit 1",
             WireBody { id: "B".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },
         ];
         assert_eq!(required_capabilities(&fat), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SIGNED_STRESS]);
+        // Steel studies still run on a worker that calls every life below S_e infinite; aluminium ones do not.
+        fat.bodies[1].material.young_pa = 68.9e9;
+        assert_eq!(
+            required_capabilities(&fat),
+            [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SIGNED_STRESS, CAP_FATIGUE_STRENGTH_CYCLES]
+        );
+        topper.material.young_pa = 68.9e9;
+        assert!(required_capabilities(&topper).contains(&CAP_FATIGUE_STRENGTH_CYCLES));
 
         // Offset shell (single-body and multi-body) vs centered shell.
         let mut shell_centered = base.clone();

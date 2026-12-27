@@ -1070,10 +1070,13 @@ fn mean_stress_label(m: WireMeanStressCorrection) -> &'static str {
     }
 }
 
-/// Cycles to failure: `Infinite (≥10⁹)` when the worker says so (`infinite`), at least the
+/// Cycles to failure: `Infinite (≥10⁹)` when the worker says so (`infinite`), longer than the cycles the
+/// strength is known at for a material without an endurance limit, at least the
 /// [`INFINITE_LIFE_CYCLES`] display cap for a finite life at it, else the cycles.
-fn cycles_label(cycles: f64, infinite: bool) -> String {
-    if infinite {
+fn cycles_label(f: &WireFatigueSummary, cycles: f64, infinite: bool) -> String {
+    if f.longer_than(cycles) {
+        format!("Longer than {} cycles", fmt_sig(cycles))
+    } else if infinite {
         "Infinite (≥10⁹)".to_owned()
     } else if !cycles.is_finite() {
         "Unknown".to_owned()
@@ -1084,9 +1087,15 @@ fn cycles_label(cycles: f64, infinite: bool) -> String {
     }
 }
 
+/// The row label of the safety factor against `S_e`, which is not a margin on infinite life for a
+/// material without an endurance limit.
+fn endurance_label(f: &WireFatigueSummary) -> String {
+    f.life_beyond_cycles.map_or_else(|| "Infinite-life endurance SF".to_owned(), |n| format!("Safety factor against S_e (at {} cycles)", fmt_sig(n)))
+}
+
 /// The most damaged point: where it is, its cycle, and how far its life moves with the stress.
-fn governing_rows(out: &mut String, g: &WireFatigueGoverning) {
-    let life = |cycles: f64| cycles_label(cycles, cycles == INFINITE_LIFE_CYCLES);
+fn governing_rows(out: &mut String, f: &WireFatigueSummary, g: &WireFatigueGoverning) {
+    let life = |cycles: f64| cycles_label(f, cycles, cycles == INFINITE_LIFE_CYCLES);
     let [x, y, z] = g.position_m.map(|v| fmt_sig(v * 1e3));
     row(out, "Most damaged point", &format!("({x}, {y}, {z}) mm"));
     let mean = if g.mean_trace_pa < 0.0 && g.mean_pa <= 0.0 { "compressive (no credit taken)".to_owned() } else { mpa(g.mean_pa) };
@@ -1101,8 +1110,8 @@ fn governing_rows(out: &mut String, g: &WireFatigueGoverning) {
 }
 
 /// The life with the allowance for small notches, which decides nothing.
-fn notch_row(out: &mut String, e: &WireFatigueNotchEstimate) {
-    let life = cycles_label(e.life_cycles, e.life_cycles == INFINITE_LIFE_CYCLES);
+fn notch_row(out: &mut String, f: &WireFatigueSummary, e: &WireFatigueNotchEstimate) {
+    let life = cycles_label(f, e.life_cycles, e.life_cycles == INFINITE_LIFE_CYCLES);
     let radius = e.notch_radius_m.map(|r| format!(", notch radius {} mm", fmt_sig(r * 1e3))).unwrap_or_default();
     row(
         out,
@@ -1190,21 +1199,21 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         let _ = writeln!(
             out,
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {} (static yield exceeded — S–N verdict unreliable)</strong> {}</div>",
-            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
             html_escape(&detail)
         );
     } else if !f.max_damage.is_finite() {
         let _ = writeln!(
             out,
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> Fatigue damage could not be evaluated for the design life of {} cycles.</div>",
-            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
             fmt_sig(f.design_cycles)
         );
     } else if damage_exceeded && !at_endurance_limit {
         let _ = writeln!(
             out,
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> Damage exceeds 1: the part is expected to fail before the design life of {} cycles.</div>",
-            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
             fmt_sig(f.design_cycles)
         );
     } else if !endurance_mismatch_bodies.is_empty() {
@@ -1214,22 +1223,31 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {} (shared S–N curve exceeds body yield strength)</strong> \
              The shared S–N endurance limit exceeds the material yield strength of {}, so fatigue margins for the design life of {} cycles \
              may overstate life on weaker bodies.</div>",
-            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
             html_escape(&names.join(", ")),
             fmt_sig(f.design_cycles)
         );
     } else if at_endurance_limit {
-        out.push_str(
+        let sides = if f.life_beyond_cycles.is_some() { "a finite life and one past the cycles S_e is known at" } else { "finite and infinite life" };
+        let _ = writeln!(
+            out,
             "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Fatigue at the endurance limit</strong> \
-             Roundoff can switch the prediction between finite and infinite life. Verify the stress and endurance limit before assessing design life.</div>\n",
+             Roundoff can switch the prediction between {sides}. Verify the stress and endurance limit before assessing design life.</div>",
         );
     } else if assessment.status == SafetyStatus::Diagnostic {
         out.push_str("<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Diagnostic fatigue estimate</strong> Verify stress convergence before assessing design life.</div>\n");
+    } else if f.longer_than(f.min_life_cycles) && f.design_cycles > f.min_life_cycles {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner warn\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> The strength is known no further, so the design life of {} cycles is not shown to be reached.</div>",
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
+            fmt_sig(f.design_cycles)
+        );
     } else {
         let _ = writeln!(
             out,
             "<div class=\"banner ok\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> The part reaches the design life of {} cycles.</div>",
-            html_escape(&cycles_label(f.min_life_cycles, f.infinite_life)),
+            html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
             fmt_sig(f.design_cycles)
         );
     }
@@ -1277,25 +1295,25 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
         row(out, "Max Damage D", withheld_label(assessment.status));
         row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), withheld_label(assessment.status));
         if f.endurance_safety_factor.is_some_and(|v| v.is_finite()) {
-            row(out, "Infinite-life endurance SF", withheld_label(assessment.status));
+            row(out, &endurance_label(f), withheld_label(assessment.status));
         }
     } else {
         let shortest = if f.median_life_cycles.is_some() { "Min Life Cycles (design curve)" } else { "Min Life Cycles" };
-        row(out, shortest, &cycles_label(f.min_life_cycles, f.infinite_life));
+        row(out, shortest, &cycles_label(f, f.min_life_cycles, f.infinite_life));
         if let Some(cycles) = f.median_life_cycles {
-            row(out, "Min Life Cycles (median curve)", &cycles_label(cycles, cycles == INFINITE_LIFE_CYCLES));
+            row(out, "Min Life Cycles (median curve)", &cycles_label(f, cycles, cycles == INFINITE_LIFE_CYCLES));
         }
         row(out, "Design life", &format!("{} cycles", fmt_sig(f.design_cycles)));
         row(out, "Max Damage D", &fmt_sig(f.max_damage));
         row(out, &format!("Safety factor (at {} cycles)", fmt_sig(f.design_cycles)), &fmt_sig(f.min_fatigue_sf));
         if let Some(endurance_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
-            row(out, "Infinite-life endurance SF", &fmt_sig(endurance_sf));
+            row(out, &endurance_label(f), &fmt_sig(endurance_sf));
         }
         if let Some(g) = &f.governing {
-            governing_rows(out, g);
+            governing_rows(out, f, g);
         }
         if let Some(e) = &f.notch_estimate {
-            notch_row(out, e);
+            notch_row(out, f, e);
         }
     }
     out.push_str("</table>\n");
@@ -1355,7 +1373,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
                 let body_infinite =
                     b.max_damage.is_finite() && b.max_damage == 0.0 && b.min_cycles.is_finite() && b.min_cycles >= INFINITE_LIFE_CYCLES;
                 let end = b.endurance_safety_factor.filter(|v| v.is_finite()).map_or_else(|| "—".to_owned(), fmt_sig);
-                (cycles_label(b.min_cycles, body_infinite), fmt_sig(b.max_damage), fmt_sig(b.min_safety_factor), end)
+                (cycles_label(f, b.min_cycles, body_infinite), fmt_sig(b.max_damage), fmt_sig(b.min_safety_factor), end)
             };
             let _ = writeln!(
                 out,
@@ -4454,6 +4472,7 @@ mod tests {
             min_fatigue_sf: 0.8,
             design_cycles: 1e6,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.8),
             body_results: Vec::new(),
             governing: None,
@@ -5572,6 +5591,7 @@ mod tests {
             min_fatigue_sf: 1.35,
             design_cycles: 10_000.0,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.8),
             body_results: vec![
                 WireFatigueBodySummary {
@@ -5707,6 +5727,7 @@ mod tests {
             min_fatigue_sf: 2.4728,
             design_cycles: 1e6,
             infinite_life: true,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(2.4728),
             body_results: Vec::new(),
             governing: None,
@@ -5806,6 +5827,31 @@ mod tests {
             assert!(converged_html.contains(needle), "converged fatigue control lacks `{needle}`");
         }
         assert!(!converged_html.contains("Fatigue verdict WITHHELD"));
+
+        // 4. The same bar in a metal without an endurance limit: no life is called infinite, and a design
+        //    life past the cycles of its strength is not shown to be reached.
+        let mut aluminium = done.clone();
+        if let Some(f) = aluminium.summary.fatigue.as_mut() {
+            (f.min_life_cycles, f.infinite_life, f.life_beyond_cycles) = (5e8, false, Some(5e8));
+        }
+        let html = render_html_report(&input(&st, &aluminium, Some(&converged), &info));
+        for needle in [
+            "banner ok\" id=\"fatigue-summary\"",
+            "Shortest life Longer than 5.0000e8 cycles",
+            "The part reaches the design life of 1.0000e6 cycles.",
+            "<th>Safety factor against S_e (at 5.0000e8 cycles)</th><td>2.4728</td>",
+        ] {
+            assert!(html.contains(needle), "report without an endurance limit lacks `{needle}`");
+        }
+        assert!(!html.contains("Infinite"), "nothing is infinite");
+        if let Some(f) = aluminium.summary.fatigue.as_mut() {
+            f.design_cycles = 1e9;
+        }
+        let html = render_html_report(&input(&st, &aluminium, Some(&converged), &info));
+        assert!(
+            html.contains("banner warn\" id=\"fatigue-summary\"") && html.contains("the design life of 1.0000e9 cycles is not shown to be reached")
+        );
+        assert!(!html.contains("The part reaches the design life"));
     }
 
     #[test]
@@ -5826,6 +5872,7 @@ mod tests {
                 min_fatigue_sf: endurance,
                 design_cycles: 1e7,
                 infinite_life: infinite,
+                life_beyond_cycles: None,
                 endurance_safety_factor: Some(endurance),
                 body_results: Vec::new(),
                 governing: None,
@@ -5884,6 +5931,7 @@ mod tests {
             min_fatigue_sf: 1.3043,
             design_cycles: 1e6,
             infinite_life: true,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(1.3043),
             body_results: vec![
                 WireFatigueBodySummary {
@@ -5976,6 +6024,7 @@ mod tests {
             min_fatigue_sf: 1.0,
             design_cycles: 500.0,
             infinite_life: false,
+            life_beyond_cycles: None,
             endurance_safety_factor: Some(0.4444),
             body_results: Vec::new(),
             governing: None,

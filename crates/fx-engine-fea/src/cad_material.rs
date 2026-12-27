@@ -17,6 +17,8 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_engine::Session;
 use solidcraft_exchange::Snapshot;
 
+use crate::material_needs as needs;
+
 /// Typical isotropic room-temperature data for the built-in library materials, by library name:
 /// `(name, Young's modulus Pa, Poisson's ratio, yield strength Pa, thermal conductivity W/(m·K),
 /// coefficient of thermal expansion 1/K, specific heat J/(kg·K))`. Brittle materials have no
@@ -163,13 +165,14 @@ pub fn cad_material_for_body(session: &Session, body: &str) -> Option<WireMateri
 /// The CAD material of an adapted snapshot body: its card's elastic data, else the built-in
 /// library values for its assigned material.
 #[must_use]
-pub fn snapshot_cad_material(snapshot: &Snapshot, adapted: &AdaptedBody) -> Option<WireMaterial> {
-    adapted.snapshot_material.clone().or_else(|| {
-        let body = snapshot.bodies.iter().find(|b| b.name.0 == adapted.body_name)?;
-        let name = body.material.as_ref()?;
+pub fn snapshot_cad_material(snapshot: &Snapshot, adapted: &AdaptedBody) -> CadMaterialInfo {
+    let name = snapshot.bodies.iter().find(|b| b.name.0 == adapted.body_name).and_then(|b| b.material.as_ref());
+    let material = adapted.snapshot_material.clone().or_else(|| {
+        let name = name?;
         let density = snapshot.materials.iter().find(|m| m.name == *name).and_then(|m| m.density_kg_m3);
         builtin_elastic_material(&name.0, density)
-    })
+    });
+    CadMaterialInfo { assigned: name.map(|n| n.0.clone()), material }
 }
 
 /// Directional (unequal-axis) thermal properties on `body`'s CAD material card in `doc` (straight
@@ -313,6 +316,54 @@ pub fn directional_thermal_warnings(
     warnings
 }
 
+/// Library materials whose yield strength is that of one alloy, though their name is a metal's:
+/// `(library name, yield strength Pa, alloy)`.
+const GENERIC_ALLOYS: &[(&str, f64, &str)] = &[("Aluminum", 276e6, "6061-T6"), ("Titanium", 880e6, "Ti-6Al-4V")];
+
+/// The alloy behind the yield strength of `material`, when it is a library material named after a
+/// metal only.
+#[must_use]
+pub fn generic_alloy(material: &WireMaterial) -> Option<&'static str> {
+    GENERIC_ALLOYS.iter().find(|(name, yield_pa, _)| material.name == *name && material.yield_pa == Some(*yield_pa)).map(|(.., alloy)| *alloy)
+}
+
+/// Largest relative difference between two values that count as the same data: handbooks round
+/// expansion coefficients that far apart.
+const SAME_VALUE_REL: f64 = 0.03;
+
+/// Whether `a` and `b` give `study` the same answer: elastic data and yield strength, and each other
+/// property its analysis reads.
+fn same_data(study: &FeaStudy, a: &WireMaterial, b: &WireMaterial) -> bool {
+    let close = |a: f64, b: f64| (a - b).abs() <= SAME_VALUE_REL * a.abs().max(b.abs());
+    let close_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => close(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    close(a.young_pa, b.young_pa)
+        && close(a.poisson, b.poisson)
+        && close_opt(a.yield_pa, b.yield_pa)
+        && (!(needs::reads_density(study) || needs::needs_mass(study)) || close_opt(a.density_kg_m3, b.density_kg_m3))
+        && (!needs::needs_conductivity(study) || close_opt(a.conductivity_w_m_k, b.conductivity_w_m_k))
+        && (!needs::needs_specific_heat(study) || close_opt(a.specific_heat_j_kg_k, b.specific_heat_j_kg_k))
+        && (!needs::needs_expansion(study) || close_opt(a.thermal_expansion_1_k, b.thermal_expansion_1_k))
+}
+
+/// The note that `body` is one material in the design and was solved with another's data (`solved`).
+/// `None` without an assigned material, when the data are the same, or when the study reads no material
+/// (airflow that heats nothing).
+#[must_use]
+pub fn other_material_note(study: &FeaStudy, body: &str, cad: &CadMaterialInfo, solved: &WireMaterial) -> Option<String> {
+    let assigned = cad.assigned.as_deref()?;
+    if (study.analysis.is_cfd() && !needs::needs_conductivity(study)) || cad.material.as_ref().is_some_and(|m| same_data(study, m, solved)) {
+        return None;
+    }
+    Some(if assigned.eq_ignore_ascii_case(solved.name.trim()) {
+        format!("`{body}` was solved with the study's own values for {}, not the design's", solved.name)
+    } else {
+        format!("`{body}` is {assigned} in the design, but was solved as {}", solved.name)
+    })
+}
+
 /// The material `study` solves with: the CAD body's (`cad`) when the study follows it and it has
 /// elastic data, else the study's own.
 #[must_use]
@@ -320,5 +371,62 @@ pub fn effective_material(study: &FeaStudy, cad: Option<&WireMaterial>) -> WireM
     match cad {
         Some(m) if study.use_cad_material => m.clone(),
         _ => study.material.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library(name: &str) -> WireMaterial {
+        builtin_elastic_material(name, Some(1000.0)).unwrap()
+    }
+
+    fn assigned(name: &str) -> CadMaterialInfo {
+        CadMaterialInfo { assigned: Some(name.to_owned()), material: builtin_elastic_material(name, Some(1000.0)) }
+    }
+
+    fn study(analysis: serde_json::Value) -> FeaStudy {
+        serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "body": "Bar", "material": fallback_material(), "mesh": {}, "analysis": analysis, "constraints": [], "loads": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_body_solved_as_another_material_is_named_with_both() {
+        let of = study(serde_json::json!({"kind": "static"}));
+        let steel = fallback_material();
+        let note = |cad: &CadMaterialInfo, solved: &WireMaterial| other_material_note(&of, "Bar", cad, solved);
+        assert_eq!(note(&assigned("ABS Plastic"), &steel).as_deref(), Some("`Bar` is ABS Plastic in the design, but was solved as Structural Steel"));
+        // Also when the design's has no elastic data.
+        assert_eq!(note(&assigned("Oak"), &steel).as_deref(), Some("`Bar` is Oak in the design, but was solved as Structural Steel"));
+        // The same data under another name, and no material in the design, say nothing.
+        assert_eq!(note(&assigned("Steel"), &steel), None);
+        assert_eq!(note(&assigned("Aluminum"), &WireMaterial { name: "Aluminum 6061-T6".into(), ..library("Aluminum") }), None);
+        assert_eq!(note(&CadMaterialInfo::default(), &steel), None);
+        // The same name with other values.
+        let weaker = WireMaterial { yield_pa: Some(145e6), ..library("Aluminum") };
+        assert_eq!(
+            note(&assigned("Aluminum"), &weaker).as_deref(),
+            Some("`Bar` was solved with the study's own values for Aluminum, not the design's")
+        );
+
+        // Only what the analysis reads counts: a specific heat no stress study uses, or the solid of cold air.
+        let warmer = WireMaterial { specific_heat_j_kg_k: Some(2000.0), ..library("Aluminum") };
+        assert_eq!(note(&assigned("Aluminum"), &warmer), None);
+        let transient = study(serde_json::json!({"kind": "transient_thermal", "end_time_s": 1.0, "dt_s": 0.1}));
+        assert!(other_material_note(&transient, "Bar", &assigned("Aluminum"), &warmer).is_some());
+        let air = study(serde_json::json!({"kind": "cfd_flow"}));
+        assert_eq!(other_material_note(&air, "Bar", &assigned("ABS Plastic"), &steel), None);
+    }
+
+    #[test]
+    fn only_a_metals_plain_name_needs_its_alloy_named() {
+        assert_eq!(generic_alloy(&library("Aluminum")), Some("6061-T6"));
+        assert_eq!(generic_alloy(&library("Titanium")), Some("Ti-6Al-4V"));
+        assert_eq!(generic_alloy(&library("Steel")), None);
+        assert_eq!(generic_alloy(&WireMaterial { yield_pa: Some(145e6), ..library("Aluminum") }), None, "its own card's strength");
+        assert_eq!(generic_alloy(&WireMaterial { name: "Aluminum 6061-T6".into(), ..library("Aluminum") }), None);
     }
 }

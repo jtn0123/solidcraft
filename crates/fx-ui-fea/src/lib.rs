@@ -3161,9 +3161,14 @@ pub fn fallback_material_note(session: &Session, study: &FeaStudy) -> Option<Str
         return None;
     }
     let world = single_body_world(session, study);
-    let cad = world.as_deref().and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, w));
-    let (material, from_cad) = fx_engine_fea::solved_material(study, cad);
-    (!from_cad).then(|| fx_engine_fea::fallback_material_warning(world.as_deref().unwrap_or(&study.body), &material))
+    let cad = world.as_deref().map(|w| body_cad_material(session, w)).unwrap_or_default();
+    let (material, from_cad) = fx_engine_fea::solved_material(study, cad.material);
+    (!from_cad).then(|| fx_engine_fea::fallback_material_warning(world.as_deref().unwrap_or(&study.body), cad.assigned.as_deref(), &material))
+}
+
+/// What the design says about the material of the body the world shows as `world`.
+pub(crate) fn body_cad_material(session: &Session, world: &str) -> fx_engine_fea::cad_material::CadMaterialInfo {
+    fx_engine_fea::cad_material::cad_material_info_world(&session.doc, &session.model.state(), world)
 }
 
 /// The current world name of the placement single-body `study` is bound to (copies renamed or
