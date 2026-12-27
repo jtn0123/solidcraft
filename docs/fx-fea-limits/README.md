@@ -19,6 +19,7 @@ describes the current version.
 | [joints.md](joints.md) | Bonded joints |
 | [nonlinear.md](nonlinear.md), [yield.md](yield.md) | Large deformation; yielding |
 | [vibration.md](vibration.md) | Harmonic response and random vibration |
+| [round-faces.md](round-faces.md) | Peak stress on holes, bores, fillets and notches, and the mesh on round faces |
 | [shells.md](shells.md) | Thin-shell studies |
 | [thermal.md](thermal.md) | Heat stress; time steps of heating and cooling |
 | [topology.md](topology.md) | Shape optimisation |

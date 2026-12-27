@@ -2720,11 +2720,18 @@ fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study
             ))
         }));
     }
-    if let Some(config) = study.fatigue.as_ref().filter(|_| summary.fatigue.is_some()) {
+    if let (Some(config), Some(result)) = (&study.fatigue, &summary.fatigue) {
         let materials: Vec<(&str, &WireMaterial)> = bodies.iter().map(|b| (b.label.as_str(), &b.material)).collect();
         let (note, warning) = fatigue_data::strength_remarks(config, &study.material, &materials);
         notes.extend(note);
-        add_warnings(&mut summary.warnings, warning.into_iter().collect());
+        let mut warnings: Vec<String> = warning.into_iter().collect();
+        match fatigue_data::surface_remark(config, &study.material, &materials, result) {
+            Some((text, true)) => warnings.push(text),
+            Some((text, false)) => notes.push(text),
+            None => {}
+        }
+        warnings.extend(fatigue_data::mean_stress_remark(config, &materials, result));
+        add_warnings(&mut summary.warnings, warnings);
     }
     add_warnings(&mut summary.notes, notes);
 }

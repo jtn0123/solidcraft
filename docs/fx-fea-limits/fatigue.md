@@ -435,4 +435,57 @@ No limit was changed. Ratios are the program's life over the published line's.
 - P1 to P5 compare one line with another: the assumed straight line with the handbook's fit. The scatter of real tests about those fits is not in them. Half of all parts fail before a median life.
 - S_e of steel is a rule, not a test, and the comparison is with a similar steel, not with A36.
 - Everything is for smooth, polished, axially loaded specimens. The results say so, with the usual size of the reduction for other surfaces (Shigley, Table 6–2). The program does not apply it.
-- Above zero mean stress the strengths on record were not compared with anything. P6 covers another alloy.
+- Above zero mean stress the strengths on record were not compared with anything in this round. P6 covers another alloy. Section 22 adds 6061-T6.
+
+## 22. Fifth round: loads that stay, tests for the quoted lives, surfaces and shells
+
+The published lives of sections 6 and 13 had been read before, so nothing here is blind. The limits F1 and F3 to F5 are the usual factor of 3
+on the unsafe side. No earlier limit was changed.
+
+**Loads that stay constant.** The program cycles every load of a study together. The new warning names what is cycled together when a result
+has more than one source of stress: loads, a thermal stress, moved supports. The advice (solve both ends, run fatigue at the larger one with
+R from the two) is exact when the stress at the critical spot keeps its direction, because the cycle there is then the same one. Where the
+direction turns, one R cannot describe the cycle.
+
+**Lives in a test.** The lives of TN 2324, 2389 (Tables 4 to 7, 75S-T6 and 4130), 2390, 2639, 3291 and TN D-111 were put in a data file of
+the worker, with the solved stress factors as fixed numbers. A script had compared them until now, and it was in no repository. Each row was
+compared with the text layer of the scanned reports, and two tables with the page images by eye.
+
+**The allowance for small notches, again.** The table of section 13 came from an earlier build of the program. All eleven specimens were
+solved again. The stress factors and the allowance at the root of the notch are the same. But the present program also counts the points on
+a symmetry cut just behind the notch. A cut carries stress, which the program takes for a load on the surface, so they get no allowance and
+can set the life: the stress with the allowance is then 0.84 to 0.91 of the peak in place of 0.54 to 0.91. That is on the safe side. The
+test uses the allowance at the root, which is the most it takes off.
+
+**Surfaces.** Marin's factors for steel (Shigley, Table 6–2; S_ut in MPa): machined 4.51 S_ut^−0.265, hot-rolled 57.7 S_ut^−0.718, as-forged
+272 S_ut^−0.995. The result warns unless the part would last with a forged surface (or one that keeps 70%, if that is less). It takes S_e as
+lowered already when it is no higher than the machined value: of the strengths on record, or of 0.5 S_ut and at most 700 MPa for another
+steel (Shigley, Eq. 6–8). The value it asks for is the machined or rolled share of that strength, or of S_e if S_e is less, so that value
+always ends the warning. A typed S_e of another metal has nothing to be compared with. The warning then says that the program cannot tell.
+
+**Shells.** The fatigue warning about a doubtful peak stress takes its size from the shell study. For an inside radius below a quarter of the
+thickness it works the missing stress out from curved-bar theory, down to a radius of 0.01 thickness.
+
+| # | Quantity | Limit | Result | Verdict |
+|---|---|---|---|---|
+| F1 | 495 notched sheets, life over measured life | at most 3, none infinite | Goodman at most 1.15, Smith–Watson–Topper at most 2.21 | Met |
+| F2 | 157 small notches | the numbers of section 13 | Plain: the same. With the allowance 66 within 3 times and 112 within 10 (were 61 and 106), 23 more than 3 times too long (were 22), 1 infinite | Changed, see above |
+| F3 | 6061-T6 on record against MIL-HDBK-5J at R = 0, handbook lives of 10⁵ to 10⁸, Goodman | at most 3 | 0.05 to 2.61 up to 6 × 10⁷, 3.20 at 10⁸ | **Miss at 10⁸**, the result warns |
+| F4 | The same at R = 0, Smith–Watson–Topper | at most 3 | 0.57 to 1.06 | Met |
+| F5 | The same at R = 0.5, 7 × 10⁶ to 10⁸ (below, the stress is above yield) | at most 3 | Goodman 0.01 to 0.39, Smith–Watson–Topper 0.32 to 0.40 | Met |
+| F6 | One load at the end with the larger stress, R = smaller / larger, against the true cycle of a constant and a changing load | 0.2% | within 0.2% in four cases | Met |
+| F7 | Shell with a small hole: life on the automatic mesh | factor 1.3 | 1.10 | Met |
+| F8 | The same on at most 1,500 elements: stress 0.68 of Heywood's, life infinite | a warning with the direction and the life at the higher stress | given | Met |
+| F9 | The same on at most 2,000 elements: the life at the stress that the warning names, over the hand value | factor 1.3 | 0.87 | Met |
+| F10 | Inside radius 0.05 to 0.2 thickness: peak raised by the share in the warning, against curved-bar theory | 10% | 4 to 7% above | Met |
+
+**Known limits after this round.**
+
+- The program still cannot keep a load constant while another changes. It only says so.
+- Goodman with the library's 6061-T6 is more than 3 times too long above about 8 × 10⁷ cycles at R = 0. The result warns there, with the size, and advises Smith–Watson–Topper.
+- The warning about loads that are cycled together stays when its advice was followed, because the program cannot see how the loads were chosen. It says that the life then stands.
+- For a typed S_e of a metal other than steel the surface warning cannot be ended either.
+- For a steel with S_ut below about 540 MPa, a typed polished S_e at the axial share of 0.425 S_ut gets only the note that S_e is taken to allow for the surface.
+- A36 and Ti-6Al-4V were compared at R = −1 only.
+- No lives of machined, rolled or forged specimens were compared. The surface factors are Shigley's, for steel.
+- A shell has no check of the notch radius of its own. It relies on the checks of the shell study.

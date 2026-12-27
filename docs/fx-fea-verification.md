@@ -154,6 +154,23 @@ The estimate covers the tie only. It does not include the error of the mesh itse
 
 **Other studies.** Nonlinear static, thermal stress and random vibration studies use the dual tie with this check. In a random vibration study it adds the squares of the modes' stresses at each node, with and without the correction, taking for each joint the modes that stress that joint. If artificial springs still hold a body at the end of a nonlinear study, no estimate is made and a warning names the joints. Modal, buckling and harmonic studies use the dual tie too but report no stress. Drop tests, topology optimisation and shell models refuse bonded faces.
 
+### Peak stress on round faces
+
+The mesher works on the flat facets of a part and moves its points onto the true round faces at the end. Until 2026-12-27 it left some of them behind, and the peak stress there read too high: by up to 90% with very small elements at a narrow notch, and by 6 to 28% on 9 of 16 default meshes of a plain bore, 3 of them without a warning. Which ones depended on rounding errors in the corners of the facets. The worker now moves those points the rest of the way and mends the elements round them.
+
+The references are our own converged plane-stress figures, with Poisson's ratio 0. The table gives the largest principal stress; "fine" is an element for every 180°/32 of the round. The limits were 3%, 2% for "fine", and 5% too high for the U notch:
+
+| Case | Automatic size, before | Automatic size, now | Fine, before | Fine, now |
+|---|---:|---:|---:|---:|
+| Flat bar with fillets of 4 mm | −1.3% | −1.3% | +11.6% | +0.5% |
+| Plate with a 10 mm hole | −1.1% | −1.1% | +24.9% | +0.2% |
+| Plate with half-round notches of 5 mm | −1.9% | −1.9% | +19.3% | +0.1% |
+| Plate with U notches of 0.5 mm | −8.7% | **+5.9%** | +90.3% | +0.4% |
+
+**One miss:** the U notch at the automatic size is 5.9% high, and no warning says so. Nine such notches with radii of 0.4 to 1 mm read 0.7 to 4.9% above our finer meshes; before, −9.8 to +6.3%. The elements there are few, one for about 36° of the round. The sixteen bores now agree within 1%, and a test holds six of them to that.
+
+Where points still stay beside a round face, a warning says so and what to do. That happened at two of 69 very small element sizes on the U notch (r·π/38.6 and /44.29), which read 208 and 89% too high, and with linear elements there at 13 of 75. The repair can add a fifth to the meshing time and 6% to the size of the solve on a part with many small holes. All cases, times and limits are in [round-faces.md](fx-fea-limits/round-faces.md).
+
 ### Mode shapes and reporting
 
 Require three elastic modes in order and no rigid modes. For each mode, stack the surface displacement vectors into u and the reference vectors (sin(nπx/2L), 0, 0) into v. The modal assurance criterion MAC = (u·v)²/[(u·u)(v·v)] ignores overall sign and scale but penalizes transverse motion. It weights surface nodes equally and gives no direct check of interior motion.
@@ -268,6 +285,19 @@ Require summary life and damage within 0.1%. For each positive factor n, scale t
 
 Load the same bar with ±200 MPa at R = 0 and ±100 MPa at R = −2, and with 200 MPa at R = −0.5. The curve N = 1000(450/S)³ is entered as two measured points. A pushed bar at R = 0 must have the life of its amplitude alone. The cycle −100 MPa at R = −2 and the cycle 200 MPa at R = −0.5 are the same, and must give the same life. Require life within 0.1% for Goodman and Smith–Watson–Topper.
 
+#### A constant load beside a changing one
+
+Every load of a study is cycled together. Worker tests put a constant stress beside a changing one on a bar of A36 steel (400 and 170 MPa, Goodman) and compare the reported life with the hand calculation of the true cycle.
+
+| Constant stress | Changing stress, R | Reported life over the true life |
+|---|---|---|
+| −100 MPa | 0 to 300 MPa, 0 | infinite; by hand 926,000 cycles |
+| −50 MPa | ±250 MPa, −1 | 7.8 |
+| +80 MPa | 0 to 240 MPa, 0 | 0.38 |
+| +60 MPa | ±200 MPa, −1 | 0.40 |
+
+Each must carry the warning that names both loads, with the direction of the error. The ratios are asserted within 2%. The study that it advises, with the loads as they are at the end with the larger stress and R = smaller / larger stress, must give the true life within 0.2%, with both loads kept and with one load in their place. With both kept the warning stays, and must end with "If you have done that, this life stands". A single load on several faces, gravity alone and a temperature change alone must give no such warning. A bolt preload beside another load must be named as one that stays on, also at R = 0. An end-to-end test runs the first case in the application: the warning must be in the command result and in the report, and the advised study must give 926,000 cycles within 1%.
+
 #### Notched aluminium sheet
 
 NACA tested smooth and notched sheets of the same stock. [TN 2324](https://ntrs.nasa.gov/citations/19930083007) gives the smooth lives, [TN 2389](https://ntrs.nasa.gov/citations/19930083340), [TN 2390](https://ntrs.nasa.gov/citations/19930083075) and [TN 2639](https://ntrs.nasa.gov/citations/19930083512) the notched ones. The only fatigue input is a line through the smooth failures at R = −1. The worker solves the notch.
@@ -282,7 +312,7 @@ The test uses 75S-T6 sheet with a 3 in. hole in a 4.5 in. width. Five specimens 
 | 10, 22 | 227,700 | 247,900 | 1.09 |
 | 20, 32 | 46,000 | 46,500 | 1.01 |
 
-A wider comparison outside the test covers 495 failed specimens: aluminium 75S-T6 and SAE 4130 steel with stress factors 1.5, 2, 4 and 5, and aluminium 24S-T3 with 1.5 and 5. Limits were set before these lives were read.
+A worker test (`notched_sheet_lives_are_not_dangerously_long`) covers 495 failed specimens: aluminium 75S-T6 and SAE 4130 steel with stress factors 1.5, 2, 4 and 5, and aluminium 24S-T3 with 1.5 and 5. It holds every published life, and the solved stress factor of each shape, so it solves nothing itself. It asserts the numbers below. Limits were set before these lives were read.
 
 - **No notched life was dangerously long.** The largest ratio of predicted to measured life was 1.15 with Goodman and 2.21 with Smith–Watson–Topper. No failed specimen was given infinite life.
 - **Most lives were far too short**, and missed the limits set for them. The median ratio for fully reversed load was 0.23 to 0.44 for aluminium with factor 1.5, 0.07 to 0.18 for 75S-T6 with factor 2, and below 0.1 for 4130 steel. At factors 4 and 5 most lives were too short by more than a factor of 10, many by 1000 or more. The elastic peak stress covers a very small volume, and no notch-sensitivity factor is applied.
@@ -303,22 +333,23 @@ On a curve that flattens out, a scatter in life takes almost nothing off the str
 | 8.5 | 275,000 | 102,000 | 3,610 | 19,800 |
 | 8 | 1,920,000 | 175,000 | 6,200 | 34,000 |
 
-A wider comparison outside the test covers 157 failed specimens: notched round bars of 75S-T6 in rotating bending ([TN 3291](https://ntrs.nasa.gov/citations/19930084110)) and the sheets of TN D-111 in 24S-T3, 75S-T6 and SAE 4130 steel. Limits and the rule for the reported life were set before these lives were compared.
+A worker test (`small_notch_lives_are_safe_without_the_allowance_and_not_with_it`) covers 157 failed specimens: notched round bars of 75S-T6 in rotating bending ([TN 3291](https://ntrs.nasa.gov/citations/19930084110)) and the sheets of TN D-111 in 24S-T3, 75S-T6 and SAE 4130 steel. Limits and the rule for the reported life were set before these lives were compared.
 
-The lives were compared blind only once. Reviews then found faults, and the code was changed twice: first the allowance at corners and on smooth parts, later the design curve and the choice of the line on which the allowance is read. No constant of the method and no limit was changed. The numbers below come from repeats with the changed code, which are checks and not second blind runs. The table did not change. The design curve is stricter than in the first comparison.
+The lives were compared blind only once. Reviews then found faults, and the code was changed twice: first the allowance at corners and on smooth parts, later the design curve and the choice of the line on which the allowance is read. No constant of the method and no limit was changed. The numbers below come from repeats with the changed code, which are checks and not second blind runs. The design curve is stricter than in the first comparison. The test asserts the table, with the solved stress factors and the allowance at the root of each notch as fixed numbers.
 
 | Predicted over measured life | Plain | With the allowance |
 |---|---|---|
-| Within a factor 3 | 28 | 61 |
-| Within a factor 10 | 69 | 106 |
-| More than 3 times too long | 1 | 22 |
+| Within a factor 3 | 28 | 66 |
+| Within a factor 10 | 69 | 112 |
+| More than 3 times too long | 1 | 23 |
 | Infinite, but failed | 0 | 1 |
 
 - **The allowance is closer on average and less safe.** It broke the rule, so the reported life stays without it.
 - **The plain life was up to 3.16 times too long**, just above the limit of 3. On 11 more bars, seen before the limits were set and left out of the table, it was up to 4.0 times too long.
 - **No notched specimen failed before its design life** without the allowance.
 - **With the allowance, 2 of 157 failed before their design life**, the worst at about half of it.
-- **Smooth sheet with a tensile mean stress:** none of 59 specimens of 75S-T6 and none of 34 of 4130 steel failed before the design life. This comparison was not blind. The shortest life was 1.3 times the design life. Without a number of tests, 7 of the 59 failed early.
+- **Models cut at the notch.** The specimens were solved as a quarter or an eighth of the whole. There the points on the cut just behind the notch get no allowance, and the worker's life with the allowance is shorter than in the table. That errs on the safe side.
+- **Smooth sheet with a tensile mean stress:** none of 59 specimens of 75S-T6 and none of 34 of 4130 steel failed before the design life. This comparison was not blind. The shortest life was 1.3 times the design life. Without a number of tests, 7 of the 59 failed early. The worker test `smooth_sheet_lives_with_a_mean_stress_are_typical_and_design_lives_are_safe` asserts this, and the lives of the two sections above on smooth sheet.
 
 #### Smooth sheet with a tensile mean stress
 
@@ -336,11 +367,30 @@ The panel fills in strengths for A36 steel, 6061-T6 aluminium and annealed Ti-6A
 
 A unit test covers the whole lines by hand calculation: 1.18 to 2.79 for aluminium from 10⁴ to 10⁸ cycles, 0.47 to 0.95 for titanium up to 4 × 10⁶, and 1.06 to 1.13 for steel up to 10⁶. This was not a blind check, because S_e of aluminium was chosen with its line in view ([record](fx-fea-limits/fatigue.md)).
 
-At 97% of S_e only steel gets an infinite life. Aluminium and titanium get "longer than" 5 × 10⁸ and 10⁷ cycles. Each result must name the source of the strengths and say that they hold for a polished specimen. These checks are for smooth bars under axial load. They say nothing about welds, castings, surface finish or other alloys.
+At 97% of S_e only steel gets an infinite life. Aluminium and titanium get "longer than" 5 × 10⁸ and 10⁷ cycles. Each result must name the source of the strengths, and warn in the command result and the report that they hold for a polished surface. These checks are for smooth bars under axial load. They say nothing about welds, castings or other alloys.
+
+**With a mean stress.** The line for 6061-T6 (log N = 20.68 − 9.84 log(S_max (1 − R)^0.63), ksi) also covers R = 0 and 0.5, up to 10⁸ cycles. A worker test compares lives of up to the yield strength with it. The limit is a factor of 3 on the long side.
+
+| R, handbook lives | Goodman over handbook | Smith–Watson–Topper over handbook |
+|---|---|---|
+| −1, 10⁵ to 10⁸ | 1.51 to 2.79 | the same |
+| 0, 10⁵ to 6 × 10⁷ | 0.05 to 2.61 | 0.57 to 1.06, up to 10⁸ |
+| 0, 10⁸ | **3.20, outside the limit, with a warning** | 1.06 |
+| 0.5, 7 × 10⁶ to 10⁸ | 0.01 to 0.39 | 0.32 to 0.40 |
+
+An end-to-end test solves a bar at R = 0 and 134 MPa (Goodman 3.20, Smith–Watson–Topper 1.06), at R = 0 and 170 MPa (1.14 and 0.86) and at R = 0.5 and 230 MPa (0.10 and 0.37). Only the first Goodman life is more than 3 times too long, and only that result must warn, with the size and the advice to use Smith–Watson–Topper.
+
+**With a real surface.** The same test pulls and pushes a bar of library steel with 171 MPa. The result must say that S_e is a polished surface's, and ask for 157 MPa if machined or 133 MPa if hot-rolled (Marin's factors, 4.51 S_ut^−0.265 and 57.7 S_ut^−0.718 in MPa, Shigley, Table 6–2). Typed in, these must end the warning and shorten the life by the 2 and 5.5 times that it names, within 5% (1.93 and 5.42 times). This checks the arithmetic, not the factors: no lives of rough specimens were compared. A unit test takes the strengths on record and 25 typed steels (S_ut 450 to 2000 MPa, S_e 0.45 to 0.65 of it) and enters every value that a warning names: the warning must end. For a typed S_e of another metal the warning must say that the program cannot tell, and name no value.
+
+#### Life at a hole in a shell
+
+A 0.2 × 0.1 m sheet, 1 mm thick, has a hole of 5 mm. Its stress goes from 0 to 300 MPa at the hole (Heywood's stress factor), which by hand gives 556,000 cycles (500 and 200 MPa, Goodman). On the automatic mesh the life must be within a factor of 1.3 (609,000 cycles), with no mesh warning. With at most 1,500 elements the stress reads a third low and the life infinite. The result must then warn, and give the life at the higher stress.
+
+The size in this warning is the one that the shell study gives. With at most 2,000 elements the peak reads 0.90 of Heywood's and the shell study says 13% low. The fatigue warning must say 13% too, and its 484,000 cycles must be within a factor of 1.3 of the hand value. Only where the shell study says "at a hole by half" does the warning take twice the stress. For a bend with an inside radius of 0.2, 0.15, 0.1 and 0.05 times the thickness the size comes from curved-bar theory. The peak raised by it must be within 10% of the theory (4 to 7% above). At a sharp inside corner, or at a hole that kept the flat sides of the CAD data, there is no size. The result must say that the life is not the part's. An end-to-end test does the same for a sheet that the application meshes: 15% in both warnings, and the raised peak at 0.97 of Heywood's.
 
 #### Sensitivity to the assumed fatigue curve
 
-This illustration and the two sections above are outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration and the three sections above are outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -524,13 +574,13 @@ Shell studies were compared with plate and shell theory at the automatic mesh, w
 | Sheet-metal bends with an inside radius of once and half the thickness | +3.5, +3.6% | |
 | Pulled plates with holes of 20, 5, 4 and 3 mm | −1.6, −0.8, −2.1, −3.6% | |
 | Bent plate with a hole of 40 mm | −0.7% | |
-| Scordelis-Lo roof | | −3.1% |
+| Scordelis-Lo roof (published linear value; see "Roofs" below) | | −3.1% |
 
 The remaining case is the first natural frequency of the slender tube, −0.2%.
 
 The ring and the bracket read high partly because beam theory leaves out what a clamp does to a wall with ν = 0.3.
 
-The application meshes curved faces differently from those tests, so the cases were also run on its own meshes: at the automatic size all were within 7%. `shell_peaks_on_the_applications_own_mesh` in the end-to-end tests keeps five of them: the clamped tube (+2.9%), a tube with the pressure on its bore (−1.3%), a plate whose small hole is only a square in the CAD mesh (−1.4%), a bend as tight as the sheet is thick (+2.0%) and the deflection of the slender tube (+0.2%). It also checks the warning for a wrong shell thickness.
+The application meshes curved faces differently from those tests, so the cases A1 to A15 of [shells.md](fx-fea-limits/shells.md) also run on its own meshes. They were repeated on 2026-12-27 with the solver that this page describes: at the automatic size the peak stresses are −3.8 to +7.0% off, the deflections −2.9 to +1.1%, without a warning. Two end-to-end tests hold them. `shell_peaks_on_the_applications_own_mesh` has the clamped tube (+2.9%), a tube with the pressure on its bore (−1.3%), a plate whose small hole is only a square in the CAD mesh (−1.4%), a bend as tight as the sheet is thick (+2.0%), the deflection of the slender tube (+0.2%) and the warning for a wrong shell thickness (A7). It also joins a flange and a web with a CAD union: this T-section bends 1.1 and 1.3% less than the 10.46 µm of beam theory, with its sides picked next to the web and away from it, and the stress at the web's tip reads 1.9 and 1.7% low. `shell_cases_on_the_applications_own_mesh` has the other cases, the angle and the ring rib of the tables below (−4.4 to +2.3% and −2.6 to −0.4%), and three of the warnings below.
 
 **Walls that meet in a T.** A web that ends at a flange shares no mesh points with it. Until 2026-12-26 each wall bent alone, and nothing said so: a small T-section bent 2.8 mm where beam theory gives 0.0105 mm. Such walls are now tied together. The limits are the same, 10% for stress and 5% for deflections and frequencies, and were written before the first run. The table gives the lowest and highest reading over every way to pick the faces, at the automatic mesh:
 
@@ -548,20 +598,55 @@ The application meshes curved faces differently from those tests, so the cases w
 | Tube with a ring rib, pressure on the side away from the rib, rib inside and outside, three ways each | shell and ring theory | | −0.8 to +1.7% |
 | Plate with a web above and one below, picked on opposite sides, two ways | beam theory | | −1.3% |
 | Two fins on a block, each held on its own | beam theory | +0.0% | +0.2% |
+| Angle with an inside fillet of half, one, two and three times the thickness, two ways (stress half way along) | beam theory | −7.2 to +3.3% | −0.5 to +1.6% |
+| Tube with a ring rib whose fillets, up to the wall's thickness, are not picked; the tube beside the rib, limit 10% | solid model | | −8.9 to +8.1% |
 
-The ring rib **missed** its 5% at first: with the sides next to it picked, the tube moved 5.6 to 6.6% too little (a reviewer saw up to 7.6% on another tube), because the shell of the rib reached to the middle of the tube's wall. The test was given 8% for such picks for a while. That is mended and the 5% are back: −1.9 to +1.7% at the automatic size and with elements of 4, 3 and 2 mm. A ring rib with fillets as large as the wall is thick still misses: the tube beside the rib moves 15% too much, without a warning (24% at one and a half times the thickness). The tube on a plate reads highest in the plate beside its foot; with elements of 3 mm that is −2.8%. The same cases at two element sizes set by hand (the box only at the automatic size) and the first one also with the skins at the offsets 0.5 and −0.5 stay within the limits. Ribs that cross and a gusset have no published solution. There, different ways to pick the faces agree within 0.5% in stress and 2% in deflection.
+The ring rib **missed** its 5% at first: with the sides next to it picked, the tube moved 5.6 to 6.6% too little (a reviewer saw up to 7.6% on another tube), because the shell of the rib reached to the middle of the tube's wall. The test was given 8% for such picks for a while. That is mended and the 5% are back: −1.9 to +1.7% at the automatic size and with elements of 4, 3 and 2 mm. The tube on a plate reads highest in the plate beside its foot; with elements of 3 mm that is −2.8%. The same cases at two element sizes set by hand (the box only at the automatic size) and the first one also with the skins at the offsets 0.5 and −0.5 stay within the limits. Ribs that cross and a gusset have no published solution. There, different ways to pick the faces agree within 0.5% in stress and 2% in deflection.
+
+**Metal in fillets and corners.** Until 2026-12-27 the shell left it out: the angle bent 13% too much with a fillet as large as its thickness, and the tube moved 15% too much beside a ring rib with such fillets, both without a word. The metal now counts. A T-section with a flange of 50 × 3 mm and all its fillets picked deflects −1.6 to −0.3% off beam theory up to a fillet of three times the thickness. At four times it bends 6.5% too much with the near sides picked. That misses the 5%, and a warning says that the wall is uneven. At the clamp the angle's peak is held within 10% of beam theory only with ν = 0; with ν = 0.3 it reads 2 to 24% above it. The solid model of the tube is our own. Without fillets it is within 0.5% of ring and shell theory.
+
+One miss stays, with a warning. When the fillet of a ring rib is picked, the shell joins the rib at the fillet's far edge, and the tube beside the rib moves too much under pressure. With a rib of 12 mm on a tube of 30 mm radius and 2 mm wall it is 39, 53 and 66% for fillets of 2, 3 and 4 mm inside the tube, and the warning says "up to roughly" 50, 80 and 100%. Outside it is 13, 24 and 26%, and the warning says 20, 30 and 50%. 161 solid models (radius 15 to 50 and rib 3 to 10 times the thickness) were compared once, and a test holds 40 of them. The number was at most 1 point too small for fillets up to three thicknesses and 14 points at four. For a low rib that is nearly all fillet it can be three times too large. Without a warning the tube was up to 13% off.
 
 Tests also hold these: a slot of 0.02 mm between two walls is not bridged; walls that cannot be joined, and picked faces that do not hang together, are refused with the names of the faces, in static and modal studies, unless each piece is held on its own and the part does not go on between them (also not through a fillet that was not picked, from one to four times the thickness in radius); a support may list faces that meet only the other side of a wall, if the wall is held right across from them; pressure on a curved face acts on the strip over a joint too, also between the fillets of a rib, or a warning says that it does not; and the warning about a sharp inside corner in a sheet comes up at a corner of 90° and not at a fillet, a hole or an outside corner.
 
-A wall of which neither side was picked is named in a warning. With half of the flange missing the T-section bends up to four times too much, and until 2026-12-26 nothing said so. It is not noticed when it is thicker than four shell thicknesses. A small boss or standoff is not named, because the result is within about 5% without it (6.2% in the worst case found); larger ones, ribs, posts and tubes are.
+A wall of which neither side was picked is named in a warning. With half of the flange missing the T-section bends up to four times too much, and until 2026-12-26 nothing said so. Metal more than four shell thicknesses thick (a thick web, a pad, a thick end) gets a warning of its own since 2026-12-27: it gives the place and the thickness, and says that the deflection reads too large. It stays silent about a block or a frame that holds the shell. A small boss or standoff is not named, because the result is within about 5% without it (6.2% in the worst case found); larger ones, ribs, posts and tubes are.
 
 An element size set by hand changes little, because elements at holes, folds, supports and on curved walls stay small. Tests hold the clamped tube at 10 to 50 mm, the slender tube at 20 mm, a clamped plate at 1 and 30 mm, a plate with a hole at 36 mm and the duct at 2.5 and 5 mm within the limits, without a warning. Small holes that come as squares from the CAD mesh are held within 2%, 3 and 4 mm wide, with elements of 2, 1 and 0.5 mm; until 2026-12-26 they read 8 to 12 times too high. If such a rim still cannot be rounded and the peak is there, the study gives no safety factor and says so. One miss is known: a tube of radius 50 mm and wall 0.5 mm with pressure on the bore read 12% high without a warning at 1.5 times the automatic size.
 
-When the element limit is set too low, a warning says which way the result is off and by how much. The size is rough: a peak at a hole that read 29% low was reported as about 19% low.
+When the element limit is set too low, a warning says which way the result is off and by how much. For a peak that reads low it gives the likeliest size and a range, such as "by about 19 % (it can be 10 to 50 %)" for a peak at a hole that read 29% low. In the test, pulled plates with holes of 14 to 60 mm and 140 to 940 elements, the peaks were 7 to 51% low and always inside the range. The likeliest size alone was 0.5 to 2.3 times the real one. For a peak that reads high the warning says how much lower the real one can be. Bent plates with a hole that read 11 to 223% too high were all inside what it said.
+
+**Walls that bend far.** A shell study is linear. A thin wall held all round also stretches once it bends by about half its thickness, and that makes it stiffer. Since 2026-12-27 a study whose walls move by more than a tenth of their thickness is solved once more with the way they moved taken into account. The results stay the linear ones. When the deflection or the peak stress is more than 10% off, a warning says which way, by how much, and what to do. The table takes the real values that follow from the second solve, before the warning rounds them, and compares them with published ones. The limits are 5% for the deflection and 10% for the stress:
+
+| Case | Reference | Deflection | Peak stress |
+|---|---|---:|---:|
+| Clamped square plate, real deflection 0.7 to 1.9 times the thickness | Levy, NACA Report 740, Table 5 | −2.5 to −1.0% | −1.5 to +1.3% |
+| Simply supported square plate whose edges cannot move in, 1.0 to 1.8 times | Levy, NACA Report 737, Table 9 | −0.4 to −0.2% | |
+| The same, edges free to move in | Kaiser, quoted in Report 737 | +4.2% | |
+| Clamped round plate, real deflection 0.7 to 3 times the thickness | the solutions that NACA Report 744 compares, up to 6% apart | inside their range, or up to 1.4% below it | |
+| Shallow clamped domes, 0.6 and 2.4 thicknesses high, pushed in and pulled out; shown deflection over the real one | Kaplan and Fung, NACA TN 3212, Tables 1 and 4 | −0.7 to +2.6% | |
+| Strip pulled or pushed along its length; the same ratio | Timoshenko and Gere | −0.7 to +0.2% | |
+| Flat arch that gets softer; the same ratio | Timoshenko and Gere | −0.0 to +0.1% | |
+
+For example, a 1 mm steel panel of 300 × 300 mm, clamped all round, under 5 kPa: the study shows 2.0 times too much deflection and a peak stress 36% too high, and says so. Where a bent wall is about to buckle or snap through, the warning says that it gives way and gives no number. The domes are silent at 7 and 8% off and warned from 13% on. Strips that bend by 29 times their thickness with a free end, plates with an edge that may slide, and plates that move by a fifth of their thickness get no warning.
+
+**Roofs.** The Scordelis-Lo roof of the first table is a linear test case: its published deflection leaves out that the roof bends by more than its thickness under the published load. The study reads 3.1% below that published value, and says that the deflection reads about 18% too large and the peak stress about 13% too high for the real roof. A solid model of our own, with 47,729 nodes and large deformation on, gives the same 18 and 13%. Under a tenth of the load, where the roof hardly bends, the study is within the same 5% of the published value and gives no warning. One test holds all of this. Until 2026-12-27 that test asked for no warning under the full load; it was changed because the warning is true.
+
+**Walls that are pushed together.** A wall that hardly bends can still buckle. Since 2026-12-27 a warning says that it "buckles or nearly does" when a perfect wall would buckle under 1.25 times the loads. It gives no number and names a Buckling study on the solid. Tests hold these cases silent at 75% of the load that theory gives and warned at 100%:
+
+| Case | Buckles by theory at | The warning starts at |
+|---|---:|---:|
+| Strip 100 × 20 × 1 mm, clamped at one end and pushed | 82 N (Euler) | 80% |
+| Plate 300 × 300 × 1 mm on simple supports, pushed on one edge | 2410 N | 80% |
+| Round post, 10 mm across, 0.5 mm wall, 400 mm long, clamped at one end | 521 N (Euler) | 97% |
+| Tube of 50 mm radius, 0.5 mm wall, 300 mm long, ends held round, pressure from outside | 0.326 MPa (von Mises) | 86% |
+
+The strip under 200 N and the same tube with both ends clamped under 1 MPa are warned too; until then they were silent with safety factors of 21.7 and 1.43. This is a check, not a buckling study: it does not say what the wall holds, and real thin walls buckle earlier than theory says. TN 3212 also has tests. Five magnesium domes gave way at pressures at which the study says that its deflection is 18 to 33% too small because the wall gets softer. That the wall gives way it says only from 1.2 to 1.7 times those pressures.
+
+**Time.** On the automatic mesh the check made studies of 1,500 to 24,000 elements up to 1.9 times as long, by about a second at most. With a finer element size set by hand it runs on the automatic mesh where that has less than a third of the elements, and added up to 14% on 130,000 to 390,000 elements. The solve time that is shown includes it.
 
 Other warnings that the tests assert: a shell thickness that is not the wall's (also beside a joint, up to 50 times too large), an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
 
-Not checked: the corners of a clamped box section (about 10% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss, free-form surfaces, a round wall on a round one, and measurements.
+Not checked: the corners of a clamped box section (about 10% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss (beside a ring rib the stress read up to about 12% low against the solid model). The corner of a clamped plate that is pushed in its own plane has no finite peak in theory: the stress rises with every finer mesh, and no warning says so. Also not checked: free-form surfaces, a round wall on a round one, and measurements.
 
 ## Nonlinear analytical benchmarks
 

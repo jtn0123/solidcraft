@@ -6344,7 +6344,10 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
             let notes = texts(&summary["notes"]);
             let source: Vec<_> = notes.iter().filter(|n| n.starts_with("Fatigue strengths filled in for")).collect();
             assert_eq!(source.len(), 1, "{name}: {notes:?}");
-            assert!(source[0].contains(known.alloy) && source[0].contains(known.source) && source[0].contains("smooth polished specimen"));
+            assert!(source[0].contains(known.alloy) && source[0].contains(known.source));
+            // Both are too near the strength for a real surface.
+            let surface: Vec<_> = texts(&summary["warnings"]).into_iter().filter(|w| w.contains("that of a smooth polished surface")).collect();
+            assert!(surface.len() == 1 && surface[0].contains("if hot-rolled"), "{name}: {}", summary["warnings"]);
             let named = notes.iter().find(|n| n.starts_with(&format!("{name} means")));
             assert_eq!(named.map(|n| n.contains(alloy.unwrap_or("nothing"))), alloy.map(|_| true), "{name}: {notes:?}");
         }
@@ -6354,6 +6357,7 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
             "{name} at 0.97 S_e: {} cycles, infinite {}, beyond {}",
             fatigue["min_life_cycles"], fatigue["infinite_life"], fatigue["life_beyond_cycles"]
         );
+        assert!([&html, &below_html].iter().all(|h| h.contains("that of a smooth polished surface")), "{name}: the report");
         assert_eq!(fatigue["infinite_life"], known_to.is_none(), "{name}");
         assert_eq!(fatigue["life_beyond_cycles"].as_f64(), known_to, "{name}");
         assert_eq!(below_html.contains("Infinite ("), known_to.is_none(), "{name}");
@@ -6362,6 +6366,145 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
             assert_eq!(fatigue["min_life_cycles"].as_f64(), Some(cycles));
         }
     }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// The library's 6061-T6 with a mean stress against the fatigue line of MIL-HDBK-5J, Figure 3.6.2.2.8, which covers R = -1,
+/// 0 and 0.5: no life more than 3 times too long, or the result says so. Then the strength that the surface warning asks
+/// for: typed in, it ends the warning and shortens the life by what the warning said.
+#[test]
+fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
+    use cad_geom::det;
+    const KSI: f64 = 6.894_757e6;
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("mean-and-surface");
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    let slides: Vec<Value> =
+        ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "bar", "name": "Bar", "body": "Bar", "use_cad_material": true,
+            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000}, "constraints": slides
+        }),
+    );
+    let mut solve = |material: &str, stress: f64, fatigue: Value| {
+        run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": material}));
+        let pull = json!([{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [stress * 1e-4, 0.0, 0.0]}]);
+        run(&mut s, "sim.study.update", json!({"id": "bar", "loads": pull, "fatigue": fatigue}));
+        let mut result = run(&mut s, "sim.solve", json!({"study_id": "bar", "worker_bin": worker, "cache_dir": cache}));
+        let summary = result["summary"].take();
+        (summary["fatigue"]["min_life_cycles"].as_f64().unwrap(), summary)
+    };
+
+    // (R, S_max, correction, life over the handbook's)
+    for (r, stress, correction, range) in [
+        (0.0, 134e6, "goodman", 3.1..3.3),
+        (0.0, 134e6, "smith_watson_topper", 1.0..1.2),
+        (0.0, 170e6, "goodman", 0.9..1.4),
+        (0.0, 170e6, "smith_watson_topper", 0.7..1.0),
+        (0.5, 230e6, "goodman", 0.05..0.15),
+        (0.5, 230e6, "smith_watson_topper", 0.3..0.42),
+    ] {
+        let handbook = det::powf(10.0, 20.68 - 9.84 * det::log10(stress / KSI * det::powf(1.0 - r, 0.63)));
+        let strengths = json!({
+            "load_ratio": r, "mean_stress": correction, "ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8, "design_cycles": 1e6
+        });
+        let (life, summary) = solve("Aluminum", stress, strengths);
+        eprintln!(
+            "6061-T6, R = {r}, {:.0} MPa, {correction}: {life:.3e} cycles, handbook {handbook:.3e} (ratio {:.2})",
+            stress * 1e-6,
+            life / handbook
+        );
+        assert!(range.contains(&(life / handbook)), "R = {r}, {correction}: {life}, handbook {handbook}");
+        let said = texts(&summary["warnings"]).iter().filter(|w| w.contains("about 3.2 times too long for aluminium 6061-T6")).count();
+        assert_eq!(said, usize::from(life > 3.0 * handbook), "{}", summary["warnings"]);
+    }
+
+    let steel = |se: f64| json!({"load_ratio": -1.0, "ultimate_pa": 400e6, "endurance_pa": se, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let surface = |summary: &Value, list: &str, text: &str| texts(&summary[list]).iter().filter(|w| w.contains(text)).count();
+    let (polished, warned) = solve("Steel", 171e6, steel(170e6));
+    assert_eq!(surface(&warned, "warnings", "near S_e by about 2.0 times if machined and 5.5 times if hot-rolled"), 1, "{}", warned["warnings"]);
+    assert_eq!(surface(&warned, "warnings", "enter S_e as 157 MPa if machined or 133 MPa if hot-rolled"), 1);
+    for (se, times) in [(157e6, 1.9), (133e6, 5.5)] {
+        let (life, summary) = solve("Steel", 171e6, steel(se));
+        eprintln!("Steel at 171 MPa: {polished:.3e} cycles with S_e 170 MPa, {life:.3e} with {:.0} ({:.2} times)", se * 1e-6, polished / life);
+        assert!((polished / life / times - 1.0).abs() < 0.05, "{polished} {life}");
+        assert_eq!((surface(&summary, "warnings", "polished"), surface(&summary, "notes", "allow for the surface")), (0, 1), "{summary}");
+    }
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// What the worker says about a life reaches the command's result and the report. A constant push of 100 MPa beside a pull
+/// that changes from 0 to 300 MPa, at R = 0: the life reads infinite for 9.26e5 cycles, by hand 150 / (1 - 50/400) = 171.4
+/// MPa on the line from 360 to 170 MPa. The study that the warning asks for keeps both loads, at R = -100 / 200. Then a
+/// sheet with a hole, whose mesh is held too coarse for the peak that its life rests on.
+#[test]
+fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("doubtful-fatigue");
+    let mut s = strict_session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 2, "corner": [0, 200, 0], "body_name": "Sheet"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 4, "base": [100, 250, -1], "operation": "cut", "targets": ["Sheet"]}));
+    let slides = |body: &str, sides: &[&str]| -> Vec<Value> {
+        sides.iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("{body}:{side}")]})).collect()
+    };
+    let force =
+        |name: &str, face: &str, newton: f64| json!({"kind": "force_on_faces", "name": name, "face_names": [face], "force_n": [newton, 0.0, 0.0]});
+    let fatigue = |r: f64| json!({"load_ratio": r, "ultimate_pa": 400e6, "endurance_pa": 170e6, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let both = vec![force("Pull", "F1:+x", 30e3), force("Weight", "F1:+x", -10e3)];
+    let bar = json!({
+        "body": "Bar", "constraints": slides("F1", &["-x", "-y", "-z"]),
+        "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000}
+    });
+    let sheet = json!({
+        "body": "Sheet", "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F2:-x"]}],
+        "shell": {"face_names": ["F2:+z"], "thickness_m": 0.002, "offset": 0.0}, "mesh": {"max_tets": 2000}
+    });
+    let mut solve = |id: &str, part: &Value, loads: Vec<Value>, r: f64| {
+        let mut study = json!({"id": id, "name": id, "use_cad_material": true, "loads": loads, "fatigue": fatigue(r)});
+        study.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+        run(&mut s, "sim.study.create", study);
+        let summary = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": worker, "cache_dir": cache}))["summary"].take();
+        let path = cache.join(format!("{id}.html"));
+        run(&mut s, "sim.report.html", json!({"study_id": id, "out_path": path, "worker_bin": worker, "cache_dir": cache}));
+        let warnings: Vec<String> = texts(&summary["warnings"]).iter().map(ToString::to_string).collect();
+        (summary["fatigue"].clone(), warnings, std::fs::read_to_string(path).unwrap())
+    };
+    let together = |warnings: &[String]| warnings.iter().filter(|w| w.contains("are taken to rise and fall together")).cloned().collect::<Vec<_>>();
+
+    let (fatigue, warnings, html) = solve("as-set", &bar, both.clone(), 0.0);
+    assert_eq!(fatigue["infinite_life"], true);
+    let [said] = &together(&warnings)[..] else { panic!("{warnings:?}") };
+    for part in ["'Pull' and 'Weight'", "between 0 and 1 times", "many times too long", "give R = smaller stress / larger stress"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(html.contains(&fx_engine_fea::report_html::html_escape(said)), "the report");
+    for (id, loads, said) in [("advised", both, 1), ("one-load", vec![force("Net", "F1:+x", 20e3)], 0)] {
+        let (fatigue, warnings, _) = solve(id, &bar, loads, -0.5);
+        let life = fatigue["min_life_cycles"].as_f64().unwrap();
+        eprintln!("{id}: {life:.3e} cycles, by hand 9.26e5");
+        assert!((life / 9.26e5 - 1.0).abs() < 0.01, "{id}: {life}");
+        assert_eq!(together(&warnings).iter().filter(|w| w.ends_with("If you have done that, this life stands")).count(), said, "{warnings:?}");
+    }
+
+    // Fully reversed, so the amplitude is the peak. Heywood for the hole, on the net section: 2 + 0.9^3.
+    let (fatigue, warnings, html) = solve("sheet", &sheet, vec![force("Pull", "F2:+x", 16e3)], -1.0);
+    let share = |start: &str, before: &str| {
+        let said = warnings.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("no `{start}`: {warnings:?}"));
+        (said, said.split_once(before).unwrap().1.split('%').next().unwrap().trim().parse::<f64>().unwrap())
+    };
+    let (_, own) = share("The peak stress probably reads too low", "by about ");
+    let (said, named) = share("Fatigue: the shortest life rests on a peak stress", "is really ");
+    let (peak, heywood) = (fatigue["governing"]["amplitude_pa"].as_f64().unwrap() * (1.0 + 0.01 * named), 2.729 * 16e3 / (0.09 * 0.002));
+    eprintln!("sheet: {named}% higher is {:.2} of the stress by hand", peak / heywood);
+    assert!(named == own && (peak / heywood - 1.0).abs() < 0.1, "{own} {named}: {peak} Pa, by hand {heywood}");
+    assert!(html.contains(&fx_engine_fea::report_html::html_escape(said)), "the report");
     let _ = std::fs::remove_dir_all(cache);
 }
 
@@ -6627,8 +6770,8 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
 /// Woinowsky-Krieger, §115: 1.8157 p R / t across the edge), a tube whose pressure is on the bore
 /// while the shell is on the outside (the same, with the bore's radius), a pulled plate whose small
 /// hole has only a few sides in the CAD mesh (Heywood), and a sheet with a bend as tight as it is
-/// thick (Winkler's curved bar). Each to 10 %, without a warning; and the deflection of a tube of
-/// 1 m by 20 mm to 5 %. The worker's own tests build regular facets, on which these can be right
+/// thick (Winkler's curved bar). Each to 10 %, without a warning; and the deflections of a tube of
+/// 1 m by 20 mm and of a T-section, whose web is joined to its flange, to 5 %. The worker's own tests build regular facets, on which these can be right
 /// while they are wrong here. A shell thicker than the wall is reported. See "Thin shells" in
 /// docs/fx-fea-verification.md.
 #[test]
@@ -6702,6 +6845,280 @@ fn shell_peaks_on_the_applications_own_mesh() {
     assert!(warnings.is_empty(), "shell-slender: {warnings:?}");
     let (_, _, warnings) = solve("shell-thick", "Tube", 0.002, &["F1:side"], "F1:bottom", pressure);
     assert!(warnings.iter().any(|w| w.contains("is 2 mm thick") && w.contains("measures about 1 mm")), "{warnings:?}");
+
+    // A cantilever of a flange of 40 mm by 2 mm and a web of 30 mm by 2 mm in one piece, 200 mm long, with 10 N at its end:
+    // beam theory with shear in the web. The web's end moves with the beam; the flange's sides sag besides.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 200, "height": 2, "corner": [800, 0, -2], "body_name": "Tee"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 200, "height": 30, "corner": [819, 0, -32], "operation": "join", "targets": ["Tee"]}));
+    for (id, skins) in
+        [("shell-tee-near", &["F13:-z#[F13:-x,F14:-x]", "F13:-z#[F13:+x,F14:+x]", "F14:-x"][..]), ("shell-tee-far", &["F13:+z", "F14:+x"])]
+    {
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": "Tee",
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "shell": {"face_names": skins, "thickness_m": 0.002, "offset": 0.0},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F13:-y"]}],
+                "loads": [{"kind": "force_on_faces", "name": "End", "face_names": ["F13:+y"], "force_n": [0.0, 0.0, -10.0]}]
+            }),
+        );
+        let solved = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+        assert_eq!(solved["summary"]["warnings"].to_string(), "[]", "{id}");
+        let field = fx_engine_fea::worker::load_cached_surface_field(solved["staleness"]["solve_hash"].as_str().unwrap(), Some(&cd)).unwrap();
+        let [down, stress] = ["disp_z", "von_mises_avg"].map(|name| field.field(0, name).unwrap().values.clone());
+        let mean = |at: &dyn Fn([f64; 3]) -> bool, of: &dyn Fn(usize, f64) -> f64| {
+            let places = field.positions_m.iter().map(|p| p.map(|c| 1e3 * f64::from(c))).enumerate().filter(|(_, p)| at(*p));
+            let found: Vec<f64> = places.map(|(i, p)| of(i, p[1])).collect();
+            assert!(!found.is_empty(), "{id}");
+            found.iter().sum::<f64>() / found.len() as f64
+        };
+        let moved = mean(&|p| p[1] > 199.999 && p[2] < -3.0, &|i, _| -f64::from(down[i]));
+        let tip = mean(&|p| p[2] < -31.999 && (p[1] - 100.0).abs() < 20.0, &|i, y| f64::from(stress[i]) * 100.0 / (200.0 - y));
+        for (what, got, expected, limit) in [("end", moved, 10.46e-6, 0.05), ("stress at the web's tip half-way", tip, 1.815e6, 0.10)] {
+            eprintln!("{id}: {what} {got:.4e} against {expected:.4e}, {:+.2} %", 100.0 * (got / expected - 1.0));
+            assert!((got / expected - 1.0).abs() <= limit, "{id}: {what} {got} against {expected}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// More shell studies on the triangles the application really makes, at the automatic element size: the cases A2, A3, A5,
+/// A6 and A8 to A15 of docs/fx-fea-limits/shells.md, and walls that a CAD union, cut or fillet joins: a
+/// tube with a ring rib inside and outside, and an angle whose inner sides and fillet are picked. Peaks to 10 %,
+/// deflections to 5 %, no warning. The references are those of that page. What a shell cannot do is told.
+#[test]
+fn shell_cases_on_the_applications_own_mesh() {
+    let _worker_lane = acquire_worker_test_lane();
+    let wb = locate_fea_worker().to_string_lossy().into_owned();
+    let cache = temp_cache_dir("shell-cases");
+    let cd = cache.to_string_lossy().into_owned();
+    let mut s = strict_session();
+    // Each body's name, where its corner or the middle of its foot lies, and whether it is made, joined or cut away.
+    let place = |mut p: Value, body: &str, how: &str| {
+        if how == "new" {
+            p["body_name"] = json!(body);
+        } else {
+            p["operation"] = json!(how);
+            p["targets"] = json!([body]);
+        }
+        p
+    };
+    let brick = |s: &mut Session, body: &str, how: &str, corner: [f64; 3], [l, w, h]: [f64; 3]| {
+        run(s, "solid.box", place(json!({"length": l, "width": w, "height": h, "corner": corner}), body, how));
+    };
+    let drum = |s: &mut Session, body: &str, how: &str, base: [f64; 3], [r, h]: [f64; 2]| {
+        run(s, "solid.cylinder", place(json!({"radius": r, "height": h, "base": base}), body, how));
+    };
+    // F1 to F6: plates with a hole.
+    for (body, x, size, r) in
+        [("A2", 0.0, [200.0, 100.0, 1.0], 10.0), ("A3", 300.0, [200.0, 100.0, 2.0], 2.5), ("A5", 600.0, [300.0, 100.0, 1.0], 1.5)]
+    {
+        brick(&mut s, body, "new", [x, 0.0, 0.0], size);
+        drum(&mut s, body, "cut", [x + 0.5 * size[0], 50.0, -1.0], [r, 4.0]);
+    }
+    brick(&mut s, "A6", "new", [1000.0, 0.0, 0.0], [100.0, 100.0, 1.0]);
+    drum(&mut s, "A8", "new", [0.0, 300.0, 0.0], [50.0, 1.0]);
+    // F9 to F18: a can, a quarter ring, a hemisphere and a bracket.
+    drum(&mut s, "A9", "new", [200.0, 300.0, 0.0], [50.0, 100.0]);
+    drum(&mut s, "A9", "cut", [200.0, 300.0, 0.0], [48.0, 98.0]);
+    drum(&mut s, "A10", "new", [400.0, 300.0, 0.0], [50.0, 10.0]);
+    drum(&mut s, "A10", "cut", [400.0, 300.0, 0.0], [49.0, 10.0]);
+    brick(&mut s, "A10", "intersect", [400.0, 300.0, 0.0], [60.0, 60.0, 10.0]);
+    for (how, r) in [("new", 50.0), ("cut", 49.0)] {
+        run(&mut s, "solid.sphere", place(json!({"radius": r, "center": [600, 300, 0]}), "A11", how));
+    }
+    brick(&mut s, "A11", "intersect", [500.0, 200.0, 0.0], [200.0, 200.0, 60.0]);
+    brick(&mut s, "A12", "new", [800.0, 300.0, 0.0], [50.0, 30.0, 80.0]);
+    brick(&mut s, "A12", "cut", [802.0, 300.0, 0.0], [48.0, 30.0, 78.0]);
+    // F19 to F24: tubes.
+    for (body, x, [r, t, h]) in [("A13", 0.0, [25.0, 1.0, 200.0]), ("A14", 200.0, [30.0, 0.5, 60.0]), ("A15", 400.0, [100.0, 5.0, 200.0])] {
+        drum(&mut s, body, "new", [x, 600.0, 0.0], [r, h]);
+        drum(&mut s, body, "cut", [x, 600.0, 0.0], [r - t, h]);
+    }
+    // F25 to F34: two tubes with a ring rib, and an angle with a fillet as large as it is thick.
+    drum(&mut s, "RibIn", "new", [200.0, 900.0, 0.0], [30.0, 60.0]);
+    drum(&mut s, "RibIn", "cut", [200.0, 900.0, 0.0], [28.0, 29.0]);
+    drum(&mut s, "RibIn", "cut", [200.0, 900.0, 31.0], [28.0, 29.0]);
+    drum(&mut s, "RibIn", "cut", [200.0, 900.0, 0.0], [20.0, 60.0]);
+    drum(&mut s, "RibOut", "new", [400.0, 900.0, 29.0], [38.0, 2.0]);
+    drum(&mut s, "RibOut", "join", [400.0, 900.0, 0.0], [30.0, 60.0]);
+    drum(&mut s, "RibOut", "cut", [400.0, 900.0, 0.0], [28.0, 60.0]);
+    brick(&mut s, "Angle", "new", [600.0, 900.0, 0.0], [20.0, 200.0, 20.0]);
+    brick(&mut s, "Angle", "cut", [602.0, 900.0, 2.0], [18.0, 200.0, 18.0]);
+    run(&mut s, "solid.fillet", json!({"edges": [[602, 1000, 2]], "radius": 2}));
+
+    // F35 to F46: a tube with a ring rib inside and fillets as large as the wall is thick, a flange with a thick web,
+    // a large thin panel, a strip, and a round cap that is 2.42 mm high in the middle of its 1 mm wall.
+    drum(&mut s, "RibFillet", "new", [800.0, 900.0, 0.0], [30.0, 60.0]);
+    drum(&mut s, "RibFillet", "cut", [800.0, 900.0, 0.0], [28.0, 29.0]);
+    drum(&mut s, "RibFillet", "cut", [800.0, 900.0, 31.0], [28.0, 29.0]);
+    drum(&mut s, "RibFillet", "cut", [800.0, 900.0, 0.0], [16.0, 60.0]);
+    run(&mut s, "solid.fillet", json!({"edges": [[828, 900, 31], [828, 900, 29]], "radius": 2}));
+    brick(&mut s, "ThickWeb", "new", [0.0, 1200.0, 0.0], [120.0, 200.0, 2.0]);
+    brick(&mut s, "ThickWeb", "join", [0.0, 1200.0, -30.0], [16.0, 200.0, 30.0]);
+    brick(&mut s, "Panel", "new", [200.0, 1200.0, 0.0], [300.0, 300.0, 1.0]);
+    brick(&mut s, "Strip", "new", [600.0, 1200.0, 0.0], [100.0, 20.0, 1.0]);
+    let round = (100.0 * 100.0 + 2.42 * 2.42) / (2.0 * 2.42);
+    for (how, r) in [("new", round + 0.5), ("cut", round - 0.5)] {
+        run(&mut s, "solid.sphere", place(json!({"radius": r, "center": [900.0, 1400.0, -round]}), "Cap", how));
+    }
+    drum(&mut s, "Cap", "intersect", [900.0, 1400.0, -20.0], [100.0, 40.0]);
+    let mut solve = |id: &str, body: &str, t: f64, skins: &[&str], held: &[&str], load: &Value| {
+        run(
+            &mut s,
+            "sim.study.create",
+            json!({
+                "id": id, "name": id, "body": body,
+                "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "shell": {"face_names": skins, "thickness_m": t, "offset": 0.0},
+                "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": held}],
+                "loads": [load]
+            }),
+        );
+        let solved = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}));
+        let warnings = solved["summary"]["warnings"].to_string();
+        // A study whose name starts with "warns" must say something, every other nothing.
+        assert_eq!(warnings == "[]", !id.starts_with("warns"), "{id}: {warnings}");
+        let hash = solved["staleness"]["solve_hash"].as_str().unwrap().to_owned();
+        let field = fx_engine_fea::worker::load_cached_surface_field(&hash, Some(&cd)).unwrap();
+        let [x, y, z, vm] = ["disp_x", "disp_y", "disp_z", "von_mises_avg"].map(|name| field.field(0, name).unwrap().values.clone());
+        // Place in mm, displacement in m, stress.
+        let nodes: Vec<([f64; 3], [f64; 3], f64)> =
+            (0..vm.len()).map(|i| (field.positions_m[i].map(|c| 1e3 * f64::from(c)), [x[i], y[i], z[i]].map(f64::from), f64::from(vm[i]))).collect();
+        (solved["summary"]["max_von_mises_pa"].as_f64().unwrap(), solved["summary"]["max_displacement_m"].as_f64().unwrap(), nodes, warnings)
+    };
+    let mut ok = true;
+    let mut check = |what: &str, got: f64, expected: f64, limit: f64| {
+        let off = got / expected - 1.0;
+        eprintln!("{what}: {got:.4e} against {expected:.4e}, {:+.2} %", 100.0 * off);
+        ok &= off.abs() <= limit;
+    };
+    let force = |face: &str, f: [f64; 3]| json!({"kind": "force_on_faces", "name": "Load", "face_names": [face], "force_n": f});
+    let pressure = |faces: &[&str], p: f64| json!({"kind": "pressure", "name": "Load", "face_names": faces, "pressure_pa": p});
+    let across = 0.79f64.sqrt();
+    // The peak, and where there is a formula the largest displacement.
+    let hole = |f: f64, [w, d, t]: [f64; 3]| (2.0 + cad_geom::det::powi(1.0 - d / w, 3)) * f / ((w - d) * t);
+    let tube = |r: f64, t: f64| 1.8157 * 1e5 * r / t * across;
+    let sides = ["F7:-x", "F7:+x", "F7:-y", "F7:+y"];
+    for (id, t, skins, held, load, peak, travel) in [
+        ("A2", 0.001, &["F1:+z"][..], &["F1:-x"][..], force("F1:+x", [1000.0, 0.0, 0.0]), hole(1000.0, [0.1, 0.02, 0.001]), None),
+        ("A3", 0.002, &["F3:+z"], &["F3:-x"], force("F3:+x", [1000.0, 0.0, 0.0]), hole(1000.0, [0.1, 0.005, 0.002]), None),
+        ("A5", 0.001, &["F5:+z"], &["F5:-x"], force("F5:+x", [500.0, 0.0, 0.0]), hole(500.0, [0.1, 0.003, 0.001]), None),
+        ("A6", 0.001, &["F7:+z"], &sides, pressure(&["F7:+z"], 1e3), 2.736e6, Some(6.880e-6)),
+        ("A8", 0.001, &["F8:top"], &["F8:side"], pressure(&["F8:top"], 1e3), 1.6665e6, Some(5.332e-6)),
+        ("A9", 0.002, &["F9:side", "F9:top"], &["F9:bottom"], pressure(&["F9:side", "F9:top"], -1e5), 40.03e6, None),
+        ("A11", 0.001, &["F14:side"], &["F16:-z"], pressure(&["F14:side"], -1e5), 5.046e6, None),
+        ("A14", 0.0005, &["F21:side"], &["F21:bottom"], pressure(&["F21:side"], -1e5), tube(0.03, 0.0005), None),
+        ("A15", 0.005, &["F23:side"], &["F23:bottom"], pressure(&["F23:side"], -1e5), tube(0.1, 0.005), None),
+    ] {
+        let (got, moved, ..) = solve(id, id, t, skins, held, &load);
+        check(&format!("{id} peak"), got, peak, 0.10);
+        if let Some(travel) = travel {
+            check(&format!("{id} deflection"), moved, travel, 0.05);
+        }
+    }
+    // The peak, and the mean of a displacement at the loaded end.
+    type Node = ([f64; 3], [f64; 3], f64);
+    let mean = |nodes: &[Node], at: &dyn Fn([f64; 3]) -> bool, of: &dyn Fn(&Node) -> f64| {
+        let found: Vec<f64> = nodes.iter().filter(|n| at(n.0)).map(of).collect();
+        assert!(!found.is_empty());
+        found.iter().sum::<f64>() / found.len() as f64
+    };
+    let (peak, _, nodes, _) = solve("A10", "A10", 0.001, &["F11:side#[F13:-x]", "F11:side#[F13:-y]"], &["F13:-x"], &force("F13:-y", [1.0, 0.0, 0.0]));
+    check("A10 peak", peak, 29.70e6, 0.10);
+    check("A10 deflection", mean(&nodes, &|p| p[1] < 300.001, &|n| n.1[0]), 0.5716e-3, 0.05);
+    let (peak, _, nodes, _) = solve("A12", "A12", 0.002, &["F17:-x", "F17:+z"], &["F17:-z"], &force("F17:+x", [0.0, 0.0, -10.0]));
+    check("A12 peak", peak, 24.50e6, 0.10);
+    check("A12 deflection", mean(&nodes, &|p| p[0] > 849.999, &|n| -n.1[2]), 0.5722e-3, 0.05);
+    let (peak, _, nodes, _) = solve("A13", "A13", 0.001, &["F19:side"], &["F19:bottom"], &force("F19:top", [100.0, 0.0, 0.0]));
+    check("A13 peak", peak, 14.75e6, 0.10);
+    check("A13 deflection", mean(&nodes, &|p| p[2] > 199.999, &|n| n.1[0]), 32.23e-6, 0.05);
+
+    // Beam theory for the angle, at its end and half-way.
+    let scaled = |n: &Node| n.2 * 100.0 / (1100.0 - n.0[1]);
+    let d = 0.5f64.sqrt();
+    let inner = ["F33:-x", "F33:-z", "F34:blend(F33:-x|F33:-z)"];
+    for (id, skins) in [("angle-inside", &inner[..]), ("angle-outside", &["F32:-x", "F32:-z"])] {
+        let (_, _, nodes, _) = solve(id, "Angle", 0.002, skins, &["F32:-y"], &force("F32:+y", [10.0 * d, 0.0, 10.0 * d]));
+        check(&format!("{id} deflection"), mean(&nodes, &|p| p[1] > 1099.999, &|n| d * (n.1[0] + n.1[2])), 111.74e-6, 0.05);
+        let peak = nodes.iter().filter(|n| (n.0[1] - 1000.0).abs() < 4.0).map(scaled).fold(0.0, f64::max);
+        check(&format!("{id} stress half-way"), peak, 6.756e6, 0.10);
+    }
+    // The tube's movement at the ring rib, 1 MPa on the side away from it.
+    for (id, body, x, skins, loaded, foot, sign, expected) in [
+        ("ring-in-far", "RibIn", 200.0, &["F25:side", "F26:top"][..], "F25:side", "F25:bottom", -1.0, 1.157e-6),
+        ("ring-in-near", "RibIn", 200.0, &["F26:side", "F27:side", "F26:top"], "F25:side", "F25:bottom", -1.0, 1.157e-6),
+        ("ring-out-far", "RibOut", 400.0, &["F31:side", "F29:top"], "F31:side", "F30:bottom", 1.0, 1.326e-6),
+        (
+            "ring-out-near",
+            "RibOut",
+            400.0,
+            &["F30:side#[F29:top,F30:top]", "F30:side#[F29:bottom,F30:bottom]", "F29:top"],
+            "F31:side",
+            "F30:bottom",
+            1.0,
+            1.326e-6,
+        ),
+    ] {
+        let (_, _, nodes, _) = solve(id, body, 0.002, skins, &[foot], &pressure(&[loaded], 1e6));
+        let from = |p: [f64; 3]| [p[0] - x, p[1] - 900.0];
+        let at_rib = |p: [f64; 3]| (p[2] - 30.0).abs() < 1.1 && (cad_geom::det::hypot(from(p)[0], from(p)[1]) - 29.0).abs() < 1.1;
+        let out = |n: &Node| sign * (from(n.0)[0] * n.1[0] + from(n.0)[1] * n.1[1]) / cad_geom::det::hypot(from(n.0)[0], from(n.0)[1]);
+        check(&format!("{id} movement at the rib"), mean(&nodes, &at_rib, &out), expected, 0.05);
+    }
+    assert!(ok);
+
+    // What the shell cannot do is told: a rib joined at the far edge of its picked fillet, a thick web that is not picked,
+    // a panel that bends by more than its thickness, a strip that is pushed with more than twice what buckles it, and a
+    // cap that is pulled out by a fifth of its thickness, where NACA TN 3212 (Tables 1 and 4) gives 15.1 % too much.
+    let sides = ["F42:-x", "F42:+x", "F42:-y", "F42:+y"];
+    let rib = ["F35:side", "F37:bottom", "F39:blend(F37:bottom|F37:side)"];
+    let _ = solve("ring-fillet", "RibFillet", 0.002, &rib[..2], &["F35:bottom"], &pressure(&["F35:side"], 1e6));
+    for (id, body, t, skins, held, load, said) in [
+        (
+            "warns-ring",
+            "RibFillet",
+            0.002,
+            &rib[..],
+            &["F35:bottom"][..],
+            pressure(&["F35:side"], 1e6),
+            "the tube moves too much under the pressure, by up to roughly 50 %",
+        ),
+        (
+            "warns-web",
+            "ThickWeb",
+            0.002,
+            &["F40:-z"],
+            &["F40:-y"],
+            force("F40:+y", [0.0, 0.0, -1.0]),
+            "The shell leaves out thick metal of the part at",
+        ),
+        (
+            "warns-panel",
+            "Panel",
+            0.001,
+            &["F42:+z"],
+            &sides,
+            pressure(&["F42:+z"], 5e3),
+            "The deflection reads about 2.0 times too large, and the peak stress about 3",
+        ),
+        (
+            "warns-strip",
+            "Strip",
+            0.001,
+            &["F43:+z"],
+            &["F43:-x"],
+            force("F43:+x", [-200.0, 0.0, 0.0]),
+            "under this load the wall buckles or nearly does, which this study leaves out. The safety factor is far too high.",
+        ),
+        ("warns-cap", "Cap", 0.001, &["F44:side"], &["F46:side"], pressure(&["F44:side"], -18203.0), "The deflection reads about 15 % too large"),
+    ] {
+        let (_, _, _, warnings) = solve(id, body, t, skins, held, &load);
+        eprintln!("{id}: {warnings}");
+        assert!(warnings.contains(said), "{id}: {warnings}");
+    }
     let _ = std::fs::remove_dir_all(&cache);
 }
 

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
-use fx_engine_fea::fatigue_data::{HandbookStrengths, SURFACE_NOTE, StrengthOrigin, handbook_strengths, shared_handbook_strengths, strength_origin};
+use fx_engine_fea::fatigue_data::{
+    HandbookStrengths, PartSurface, StrengthOrigin, handbook_strengths, part_surface, shared_handbook_strengths, strength_origin,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
 use fx_fea_types::{
@@ -3121,7 +3123,7 @@ fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materi
         Some(StrengthOrigin::Handbook(of)) => {
             let text = tr!("ui.fx_fea.fatigue_source", alloy = of.alloy, source = of.source);
             let line = egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap();
-            ui.add(line).backing_on_hover_text(SURFACE_NOTE);
+            ui.add(line);
             let Some((_, other)) = materials.iter().find(|(_, m)| handbook_strengths(m) != Some(of)) else { return };
             tr!("ui.fx_fea.fatigue_other_alloy", material = &other.name)
         }
@@ -3133,6 +3135,23 @@ fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materi
     {
         *next = cfg;
     }
+}
+
+/// What `S_e` comes to on a machined and on a hot-rolled surface, where the factors for steel have a size for it.
+fn show_surface_strengths(cfg: &WireFatigueConfig, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let surface = part_surface(cfg, materials.iter().map(|(_, m)| m));
+    let (PartSurface::Polished([machined, rolled]) | PartSurface::Unknown([machined, rolled])) = surface else { return };
+    if rolled >= 0.98 * cfg.endurance_pa {
+        return;
+    }
+    let [machined, rolled] = [machined, rolled].map(|pa| format!("{:.0} MPa", pa * 1e-6));
+    let text = if matches!(surface, PartSurface::Unknown(_)) {
+        tr!("ui.fx_fea.fatigue_surface_typed", machined = &machined, rolled = &rolled)
+    } else {
+        tr!("ui.fx_fea.fatigue_surface", machined = &machined, rolled = &rolled)
+    };
+    ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap());
 }
 
 /// The strengths of an evaluation that waits for them, with the reason. Returns it with what was typed.
@@ -3246,6 +3265,7 @@ fn show_fatigue_section(
             let falling = next.sn_curve.is_empty() && (next.scatter.is_some() || scatter.is_some());
             show_strengths(drafts, &study.id, &mut next, StrengthLimits::Study { falling }, ui);
             show_strength_origin(&mut next, &study.material, materials, ui);
+            show_surface_strengths(&next, materials, ui);
             let points_edited = show_sn_curve(drafts, &study.id, &next, &mut points, ui);
             show_fatigue_options(drafts, &study.id, &mut next, &mut scatter, ui);
             ui.horizontal(|ui| {
@@ -11150,6 +11170,8 @@ mod tests {
     fn enabling_fatigue_takes_the_strengths_on_record_and_names_their_source() {
         const SOURCE: &str = "ui.fx_fea.fatigue_source";
         const USE_KNOWN: &str = "ui.fx_fea.fatigue_use_known";
+        const SURFACE: &str = "ui.fx_fea.fatigue_surface";
+        const SURFACE_TYPED: &str = "ui.fx_fea.fatigue_surface_typed";
         for (preset, strengths) in [(0, (400e6, 170e6, 1e6)), (1, (310e6, 82e6, 5e8)), (2, (945e6, 283e6, 1e7))] {
             let mut p = FatiguePanel::without();
             p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(preset), "use_cad_material": false})).unwrap();
@@ -11158,6 +11180,7 @@ mod tests {
             let cfg = p.saved();
             assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles), strengths);
             assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy") && !p.shows(USE_KNOWN) && p.drafts.is_empty());
+            assert!(p.shows(SURFACE));
             p.undo();
             assert!(p.study().fatigue.is_none() && p.drafts.is_empty());
         }
@@ -11171,9 +11194,13 @@ mod tests {
         assert_eq!(p.click(USE_KNOWN).0, 1);
         assert_eq!((p.saved().ultimate_pa, p.saved().endurance_cycles), (310e6, 5e8));
         assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy"));
-        // Typing over one ends the source.
+        // Typing over one ends the source. 80 MPa is no more than a machined surface of this alloy has.
+        assert!(p.shows(SURFACE));
         assert_eq!(p.enter("82", 0, "80").0, 1);
-        assert!(!p.shows(SOURCE));
+        assert!(!p.shows(SOURCE) && !p.shows(SURFACE) && !p.shows(SURFACE_TYPED));
+        // For another alloy's strengths the panel cannot tell which surface they are for.
+        assert_eq!(p.enter("310", 0, "570").0, 1);
+        assert!(!p.shows(SURFACE) && p.shows(SURFACE_TYPED));
         // An older version's guess for this material.
         let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5});
         p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": guess})).unwrap();

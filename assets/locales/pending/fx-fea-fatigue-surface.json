@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fx_fea.fatigue_surface": "S_e is for a smooth polished surface. Machined: about {machined}. Hot-rolled: about {rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "If S_e is for a smooth polished surface, lower it once for the real one: to about {machined} if machined, {rolled} if hot-rolled."
+  },
+  "ar": {
+    "ui.fx_fea.fatigue_surface": "قيمة S_e لسطح أملس مصقول. سطح مشغَّل آليًا: نحو {machined}. سطح مدلفن على الساخن: نحو {rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "إذا كانت قيمة S_e لسطح أملس مصقول، فاخفضها مرة واحدة لتناسب السطح الفعلي: إلى نحو {machined} لسطح مشغَّل آليًا، و{rolled} لسطح مدلفن على الساخن."
+  },
+  "de": {
+    "ui.fx_fea.fatigue_surface": "S_e gilt für eine glatte, polierte Oberfläche. Spanend bearbeitet: etwa {machined}. Warmgewalzt: etwa {rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "Gilt S_e für eine glatte, polierte Oberfläche, senken Sie den Wert einmal für die echte: auf etwa {machined} bei spanender Bearbeitung, {rolled} bei Warmwalzung."
+  },
+  "he": {
+    "ui.fx_fea.fatigue_surface": "הערך S_e הוא למשטח חלק ומלוטש. עיבוד שבבי: כ־{machined}. ערגול חם: כ־{rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "אם S_e הוא למשטח חלק ומלוטש, הנמיכו אותו פעם אחת עבור המשטח האמיתי: לכ־{machined} בעיבוד שבבי, {rolled} בערגול חם."
+  },
+  "ja": {
+    "ui.fx_fea.fatigue_surface": "S_e は滑らかな研磨面の値です。機械加工面: 約 {machined}。熱間圧延面: 約 {rolled}。",
+    "ui.fx_fea.fatigue_surface_typed": "S_e が滑らかな研磨面の値なら、実際の表面に合わせて一度だけ下げてください。機械加工面: 約 {machined}、熱間圧延面: 約 {rolled}。"
+  },
+  "ko": {
+    "ui.fx_fea.fatigue_surface": "S_e는 매끄럽게 연마한 표면의 값입니다. 기계 가공면: 약 {machined}. 열간 압연면: 약 {rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "S_e가 매끄럽게 연마한 표면의 값이면 실제 표면에 맞게 한 번만 낮추십시오. 기계 가공면: 약 {machined}, 열간 압연면: 약 {rolled}."
+  },
+  "vi": {
+    "ui.fx_fea.fatigue_surface": "S_e là của bề mặt nhẵn, đã đánh bóng. Bề mặt gia công cơ: khoảng {machined}. Bề mặt cán nóng: khoảng {rolled}.",
+    "ui.fx_fea.fatigue_surface_typed": "Nếu S_e là của bề mặt nhẵn, đã đánh bóng, hãy giảm một lần cho bề mặt thật: còn khoảng {machined} nếu gia công cơ, {rolled} nếu cán nóng."
+  },
+  "zh": {
+    "ui.fx_fea.fatigue_surface": "S_e 适用于光滑抛光表面。机加工表面：约 {machined}。热轧表面：约 {rolled}。",
+    "ui.fx_fea.fatigue_surface_typed": "如果 S_e 适用于光滑抛光表面，请针对实际表面降低一次：机加工约为 {machined}，热轧约为 {rolled}。"
+  }
+}
