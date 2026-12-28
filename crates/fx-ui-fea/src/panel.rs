@@ -11296,7 +11296,7 @@ mod tests {
         assert_eq!(p.enter("82", 0, "80").0, 1);
         assert!(!p.shows(SOURCE) && p.shows(USED) && p.saved().surface == Some(Surface::Machined));
         // An older version's guess for this material.
-        let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5});
+        let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5, "surface": null});
         p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": guess})).unwrap();
         assert!(p.shows("ui.fx_fea.fatigue_old_guess") && !p.shows(SOURCE));
         assert_eq!(p.click(USE_KNOWN).0, 1);
@@ -11313,7 +11313,7 @@ mod tests {
         const UNSAID: &str = "ui.fx_fea.fatigue_surface_unsaid";
         const USED: &str = "ui.fx_fea.fatigue_surface_used";
         const CURVE: &str = "ui.fx_fea.fatigue_surface_curve";
-        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6}));
+        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": null}));
         assert!(p.saved().surface.is_none() && p.shows(UNSAID) && !p.shows(USED));
         for (label, surface, share) in [
             ("ui.fx_fea.fatigue_surface_rolled", FatigueSurface::HotRolled, 0.781),

@@ -6312,9 +6312,11 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
                 "load_ratio": -1.0, "ultimate_pa": known.ultimate_pa, "endurance_pa": known.endurance_pa,
                 "endurance_cycles": known.endurance_cycles, "design_cycles": 1e6
             });
+            // A command that says no surface gets the metal's usual one, as the panel gives it; `null` leaves it unsaid.
             if is_default {
-                fatigue["surface"] = json!(known.surface);
                 fatigue["mean_stress"] = json!(known.mean_stress);
+            } else {
+                fatigue["surface"] = Value::Null;
             }
             let slides: Vec<Value> =
                 ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
@@ -6425,7 +6427,8 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     ] {
         let handbook = det::powf(10.0, 20.68 - 9.84 * det::log10(stress / KSI * det::powf(1.0 - r, 0.63)));
         let strengths = json!({
-            "load_ratio": r, "mean_stress": correction, "ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8, "design_cycles": 1e6
+            "load_ratio": r, "mean_stress": correction, "surface": null, "ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8,
+            "design_cycles": 1e6
         });
         let (life, summary) = solve("Aluminum", stress, strengths);
         eprintln!(
@@ -6450,7 +6453,7 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
         assert!(!texts(&summary["warnings"]).iter().any(|w| w.contains("too long")), "{}", summary["warnings"]);
     }
 
-    let steel = |se: f64| json!({"load_ratio": -1.0, "ultimate_pa": 400e6, "endurance_pa": se, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let steel = |se: f64| json!({"load_ratio": -1.0, "surface": null, "ultimate_pa": 400e6, "endurance_pa": se, "design_cycles": 1e6});
     let surface = |summary: &Value, list: &str, text: &str| texts(&summary[list]).iter().filter(|w| w.contains(text)).count();
     let (polished, warned) = solve("Steel", 171e6, steel(170e6));
     assert_eq!(surface(&warned, "warnings", "near S_e by about 2.0 times if machined and 5.5 times if hot-rolled"), 1, "{}", warned["warnings"]);
@@ -6479,10 +6482,17 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     let (_, polished) = solve("Steel", 24.0 * KSI, rolled.clone());
     assert_eq!(polished["fatigue"]["infinite_life"], true);
     rolled["surface"] = json!("hot_rolled");
-    let (life, summary) = solve("Steel", 24.0 * KSI, rolled);
+    let (life, summary) = solve("Steel", 24.0 * KSI, rolled.clone());
     eprintln!("Rolled plate at 24 ksi: {life:.3e} cycles, tests 9.4e4 to 3.0e5");
     assert!((93.9e3..296.2e3).contains(&life), "{life}");
     assert_eq!(surface(&summary, "notes", fx_engine_fea::fatigue_data::WELD_NOTE), 1);
+    // Table 11 there: eight sets of such plates had 16.84 ksi at 2e6 cycles on average, 116 MPa. That is below S_e of the
+    // rolled surface at 1e6 cycles, 133 MPa, but no infinite life: by hand 1000 x (116.1/360)^(log 3000 / log(113.4/360)).
+    let (life, summary) = solve("Steel", 16.84 * KSI, rolled.clone());
+    eprintln!("Rolled plate at 16.84 ksi: {life:.3e} cycles, tests 2e6");
+    assert!((life / 2.55e6 - 1.0).abs() < 0.02 && summary["fatigue"]["infinite_life"] == false, "{life}");
+    assert_eq!(surface(&summary, "notes", "falls on to 113 MPa at 3 million cycles, and life is infinite only below that"), 1, "{summary}");
+    assert_eq!(solve("Steel", 112e6, rolled).1["fatigue"]["infinite_life"], true);
     let _ = std::fs::remove_dir_all(cache);
 }
 
@@ -6504,7 +6514,7 @@ fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
     };
     let force =
         |name: &str, face: &str, newton: f64| json!({"kind": "force_on_faces", "name": name, "face_names": [face], "force_n": [newton, 0.0, 0.0]});
-    let fatigue = |r: f64| json!({"load_ratio": r, "ultimate_pa": 400e6, "endurance_pa": 170e6, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let fatigue = |r: f64| json!({"load_ratio": r, "surface": null, "ultimate_pa": 400e6, "endurance_pa": 170e6, "design_cycles": 1e6});
     let both = vec![force("Pull", "F1:+x", 30e3), force("Weight", "F1:+x", -10e3)];
     let bar = json!({
         "body": "Bar", "constraints": slides("F1", &["-x", "-y", "-z"]),
@@ -6582,8 +6592,7 @@ fn an_old_studys_made_up_strengths_are_kept_and_called_a_guess() {
     let (cache, second) = (temp_cache_dir("old-guess"), temp_cache_dir("old-guess-vtu"));
     let mut s = axial_bar_session();
     run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "ABS Plastic"}));
-    let old =
-        json!({"load_ratio": -1.0, "ultimate_pa": 250e6 * 1.4, "endurance_pa": 250e6 * 1.4 * 0.5, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let old = json!({"load_ratio": -1.0, "surface": null, "ultimate_pa": 250e6 * 1.4, "endurance_pa": 250e6 * 1.4 * 0.5, "endurance_cycles": 1e6});
     run(&mut s, "sim.study.update", json!({"id": "trust-bar", "fatigue": old}));
     let to = |cache: &PathBuf, file: &str| json!({"study_id": "trust-bar", "out_path": cache.join(file), "worker_bin": worker, "cache_dir": cache});
 
@@ -6698,6 +6707,7 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
                     "load_ratio": -1.0,
                     "ultimate_pa": 400e6,
                     "endurance_pa": 200e6,
+                    "surface": null,
                     "endurance_cycles": 1e6,
                     "design_cycles": 1e6,
                     "mean_stress": "goodman"
@@ -6765,6 +6775,7 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
                     "load_ratio": 0.0,
                     "ultimate_pa": 400e6,
                     "endurance_pa": 200e6,
+                    "surface": null,
                     "endurance_cycles": 1e6,
                     "design_cycles": 1e6,
                     "mean_stress": "goodman"

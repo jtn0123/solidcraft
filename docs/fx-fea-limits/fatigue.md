@@ -484,7 +484,8 @@ The known limits are at the end of section 23.
 ## 23. Sixth round: a surface setting and loads that stay constant
 
 An independent grading found lives 3 to 8 times too long, or infinite, at default settings: a polished specimen's S_e for a rolled or machined part, a
-constant load cycled with the others, and Goodman with 6061-T6 at a mean stress. G1 to G3 were limits before the lives of the plates were read.
+constant load cycled with the others, and Goodman with 6061-T6 at a mean stress. G1 to G3 were limits before the lives of the plates were read. G11 and
+G12 were added after the review of this round, with its cases in view.
 
 **Surface.** The study stores the surface, and the application sends the lowered S_e. The solver knows nothing of it. Decisions:
 
@@ -492,6 +493,8 @@ constant load cycled with the others, and Goodman with 6061-T6 at a mean stress.
 - *Curves are not lowered.* A measured curve belongs to the surface of its specimens, and the program does not know which that was. It says so, as a warning where the surface would take 10% or more.
 - *Start values.* A36 as hot-rolled, its usual form. Everything else, typed strengths included, as machined. A stored study without the setting solves as before and warns.
 - *Other metals.* The factors are for steel. For 6061-T6 a machined surface takes 1.4% off, and a rolled one 6%. Where they take nothing off a rough surface, the result warns.
+- *End of the curve (after the review).* A polished steel's curve ends at 10⁶ cycles, and life below it is infinite. For a hot-rolled or forged steel the same line now goes on to 3 × 10⁶, which is 113.4 MPa for A36 in place of 132.8. Bulletin 327 found that plates which bore 2 to 3 million cycles were not likely to fail, and one broke after 1.7 million. No finite life changes, and neither does a curve that was entered to end later.
+- *Commands (after the review).* A study made over MCP without a surface gets the start value, as in the panel, and the reply says so. Before, only a warning told of the polished strength.
 - *Cycles of S_e.* The share is taken off S_e at whatever cycles it was entered for. Shigley takes it at 10⁶ and less below, so an S_e at fewer cycles is lowered too much. That is safe.
 
 **Rolled plates.** Bulletin 327 of the University of Illinois Engineering Experiment Station (Wilson, Bruckner, Coombe and Wilde, 1941) was read
@@ -513,10 +516,13 @@ less that. T is what the study shows anyway. Everything after this step uses the
 | G8 | Steady torque with reversed bending, safety factor against the closed form | 2% | 0.998 | Met |
 | G9 | Constant heat and a changing wall, and the other way round: amplitude and mean | 0.1% | within | Met |
 | G10 | A constant and a changing load against one load with the same cycle: notch with allowance, tied blocks, shell | 10⁻⁵ | within | Met |
+| G11 | A36, hot-rolled, at the 116 MPa that eight sets of rolled plates bore for 2 × 10⁶ cycles on average | at most 3 | 1.27. Infinite before the curve went on to 3 × 10⁶ | Met |
+| G12 | Bending allowed for ever beside a steady torque, A36 polished, over that of shaft tests (NASA RP-1123, Eq. 16) | at most 1 | at most 1 up to a steady shear of 0.63 of its yield; 1.44 at 0.88 | **Missed near yield**, the result warns |
 
 **Known limits after this round.**
 
-- An infinite life of rolled A36 between 118 and 133 MPa reversed is not proven: the bulletin puts the strength at 2 × 10⁶ cycles at 118 MPa, and no plate was tested below 138.
+- Life of rolled A36 is infinite below 113 MPa reversed. The bulletin's strengths at 2 × 10⁶ cycles were 101 to 134 MPa: three of the eight sets are below 113, two of them by less than 2 MPa. No plate was tested below 138.
+- A steady torque counts by its principal tension. That is safe for smooth shafts (G12), but not proven with a shoulder or a keyway. Shigley's DE-Goodman formula counts √3 times as much. A 20 mm shaft of polished A36 under a steady 200 N·m and a reversed 100 N·m has 127.3 MPa of each: 4.2 × 10⁵ cycles here and 8.9 × 10³ by Shigley, 47 times less. Where that formula would at least halve the life, the result warns and gives its life. The rule itself was kept, because it gives the same cycle the same life whether one load or two make it (G10).
 - No lives of ground, machined or forged specimens were compared, and rolled ones of one steel only.
 - A36 with a mean stress comes out 2 to 20 times too short. Ti-6Al-4V was compared at R = −1 only.
 - One surface serves every body of the study.

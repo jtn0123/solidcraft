@@ -93,6 +93,12 @@ const STEEL_MOST_PA: f64 = 700e6;
 const ROUNDING_PA: f64 = 0.5e6;
 /// Young's modulus by which a steel is told apart, as the worker does (Pa).
 const STEEL_YOUNG_PA: std::ops::RangeInclusive<f64> = 180e9..=220e9;
+/// Where the curve of a steel with a rough surface ends, and life below it is infinite. A polished specimen's ends at 10^6
+/// cycles, but plates as they were rolled broke after up to 1.7 million, and those that withstood 2 to 3 million were
+/// found not likely to fail (University of Illinois Bulletin 327).
+const ROUGH_ENDURANCE_CYCLES: f64 = 3e6;
+/// An S_e entered for fewer cycles than this is no endurance limit, and is left alone.
+const LEAST_KNEE_CYCLES: f64 = 1e5;
 
 fn same(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs()
@@ -191,9 +197,59 @@ pub fn used_endurance_pa(config: &WireFatigueConfig) -> f64 {
     }
 }
 
+fn is_rough(surface: FatigueSurface) -> bool {
+    matches!(surface, FatigueSurface::HotRolled | FatigueSurface::Forged)
+}
+
+/// The strength (Pa) at [`ROUGH_ENDURANCE_CYCLES`] of a steel part with a rough surface that has `used_pa` at the cycles
+/// of `config`: the same line, continued. `None` where the line ends there or later, or no line is assumed.
+fn continued_pa<'a>(config: &WireFatigueConfig, used_pa: f64, materials: impl IntoIterator<Item = &'a WireMaterial>) -> Option<f64> {
+    let (start, first) = (crate::ASSUMED_CURVE_START * config.ultimate_pa, crate::MIN_ENDURANCE_CYCLES);
+    let ends_early = (LEAST_KNEE_CYCLES..ROUGH_ENDURANCE_CYCLES).contains(&config.endurance_cycles);
+    let is_line = config.sn_curve.is_empty() && used_pa < start && ends_early;
+    if !is_line || !materials.into_iter().any(|m| STEEL_YOUNG_PA.contains(&m.young_pa)) {
+        return None;
+    }
+    let further = det::log10(ROUGH_ENDURANCE_CYCLES / first) / det::log10(config.endurance_cycles / first);
+    // Below what a number can hold, the strength entered is as good.
+    Some(start * det::powf(used_pa / start, further)).filter(|pa| *pa > 0.0)
+}
+
+/// The strength (Pa) at which the curve of a study ends, and the cycles there: the one used, or for a steel with a rough
+/// surface a lower one later on the same line. `materials`: what the bodies are solved with.
+#[must_use]
+pub fn curve_end<'a>(config: &WireFatigueConfig, materials: impl IntoIterator<Item = &'a WireMaterial>) -> (f64, f64) {
+    let used = used_endurance_pa(config);
+    let later = config.surface.filter(|s| is_rough(*s)).and_then(|_| continued_pa(config, used, materials));
+    later.map_or((used, config.endurance_cycles), |pa| (pa, ROUGH_ENDURANCE_CYCLES))
+}
+
 /// The settings as the solver gets them, which knows of no surface. This is the only place that lowers the strength.
-pub(crate) fn solver_config(config: &WireFatigueConfig) -> WireFatigueConfig {
-    WireFatigueConfig { endurance_pa: used_endurance_pa(config), surface: None, ..config.clone() }
+pub(crate) fn solver_config<'a>(config: &WireFatigueConfig, materials: impl IntoIterator<Item = &'a WireMaterial>) -> WireFatigueConfig {
+    let (endurance_pa, endurance_cycles) = curve_end(config, materials);
+    WireFatigueConfig { endurance_pa, endurance_cycles, surface: None, ..config.clone() }
+}
+
+/// The surface that a command gives a study when it says none: the usual one of the metal, as the panel does. `None`
+/// where `S_e` is not to be lowered: with a measured curve, and where it is low enough to be of the real surface.
+pub(crate) fn usual_surface(config: &WireFatigueConfig, materials: &[&WireMaterial]) -> Option<FatigueSurface> {
+    if !config.sn_curve.is_empty() || part_surface(config, materials.iter().copied()) == PartSurface::Lowered {
+        return None;
+    }
+    let known = on_record(config).or_else(|| shared_handbook_strengths(materials.iter().copied()));
+    Some(known.map_or(FatigueSurface::Machined, |h| h.surface))
+}
+
+/// What a command tells of the surface that it filled in, or kept, because it was given none.
+pub(crate) fn unsaid_surface_text(config: &WireFatigueConfig, surface: FatigueSurface, is_kept: bool) -> String {
+    format!(
+        "`fatigue.surface` was not given, so {} {}: {:.0} of the {:.0} MPa of `endurance_pa` are used. Give the real surface, or \"polished\" if \
+         `endurance_pa` allows for it already",
+        if is_kept { "the study keeps the one it had," } else { "the part is taken as" },
+        surface_words(surface),
+        used_endurance_pa(config) * 1e-6,
+        config.endurance_pa * 1e-6
+    )
 }
 
 fn surface_words(surface: FatigueSurface) -> &'static str {
@@ -218,11 +274,20 @@ fn chosen_surface_remark(config: &WireFatigueConfig, chosen: FatigueSurface, own
     if chosen == FatigueSurface::Polished {
         return (format!("Fatigue: S_e = {used} is used as entered: the part is polished, or S_e allows for its surface already"), false);
     }
-    let is_rough = matches!(chosen, FatigueSurface::HotRolled | FatigueSurface::Forged);
-    if share >= NO_SIZE && is_rough {
+    let (end, _) = curve_end(config, materials());
+    let falls_on = if end < used_endurance_pa(config) {
+        format!(
+            ". The curve then falls on to {:.0} MPa at 3 million cycles, and life is infinite only below that, because steel plates as they were rolled \
+             still broke after 1.7 million",
+            end * 1e-6
+        )
+    } else {
+        String::new()
+    };
+    if share >= NO_SIZE && is_rough(chosen) {
         let text = format!(
             "Fatigue: S_e = {used} is not lowered for the {what} surface, because Shigley gives no size for a material this soft, so this life can be too \
-             long. Enter an S_e tested with the real surface and choose {AS_ENTERED}"
+             long. Enter an S_e tested with the real surface and choose {AS_ENTERED}{falls_on}"
         );
         return (text, true);
     }
@@ -243,6 +308,7 @@ fn chosen_surface_remark(config: &WireFatigueConfig, chosen: FatigueSurface, own
     if typed && !matches!(part_surface(config, materials()), PartSurface::Polished(_)) {
         let _ = write!(text, ". If {entered} allows for the surface already, it is lowered twice: then choose {AS_ENTERED}");
     }
+    text += &falls_on;
     (text, false)
 }
 
@@ -323,7 +389,9 @@ pub(crate) fn surface_remark(
     );
     let has_size = rolled < NO_SIZE * se;
     let less = |lower: f64| 100.0 * (1.0 - lower / se);
-    let lasts = result.endurance_safety_factor.is_some_and(|sf| sf * surface_factor(FORGED, config.ultimate_pa).min(ROUGH_ON_SOFT) >= 1.0);
+    let forged = se * surface_factor(FORGED, config.ultimate_pa).min(ROUGH_ON_SOFT);
+    let forged = continued_pa(config, forged, materials()).unwrap_or(forged);
+    let lasts = result.endurance_safety_factor.is_some_and(|sf| sf * forged >= se);
     if lasts {
         text += "its fatigue safety factors read too high";
         if has_size {
@@ -577,10 +645,13 @@ mod tests {
         ];
         expect(said(&a36, &steel, 0.8), true, &sizes);
         expect(said(&a36, &steel, 1.2), true, &["An infinite life can really be finite"]);
-        // A forged surface keeps 0.70 of the strength.
-        expect(said(&a36, &steel, 1.40), true, &sizes);
+        // A forged surface keeps 0.701 of the strength at 1e6 cycles, and on the same line 360 x (119.1/360)^(3.477/3) = 99.9
+        // of the 170 MPa at 3e6: a factor of 1.70.
+        for sf in [1.40, 1.45, 1.69] {
+            expect(said(&a36, &steel, sf), true, &sizes);
+        }
         expect(
-            said(&a36, &steel, 1.45),
+            said(&a36, &steel, 1.71),
             false,
             &["read too high: S_e is about 8% lower if machined and 22% if hot-rolled", "would last with a forged surface too"],
         );
@@ -668,10 +739,12 @@ mod tests {
 
     /// Table 6-2 by hand, for A36 (400 MPa) and a steel of 1000 MPa: `a S_ut^b`. The strength is lowered once, whatever the
     /// cycles it holds for, and never for a measured curve; what the solver gets has no surface left to lower it again.
+    /// With a rough surface it gets a later point of the same line.
     #[test]
     fn the_surface_lowers_the_strength_once() {
         let steel = fallback_material();
         let a36 = config(handbook_strengths(&steel).unwrap());
+        let solver_config = |cfg: &WireFatigueConfig| solver_config(cfg, [&steel]);
         for (surface, at_400, at_1000) in [
             (FatigueSurface::Polished, 1.0, 1.0),
             (FatigueSurface::Ground, 0.949, 0.878),
@@ -683,9 +756,14 @@ mod tests {
             for endurance_cycles in [1e5, 1e6, 5e8] {
                 let chosen = WireFatigueConfig { surface: Some(surface), endurance_cycles, ..a36.clone() };
                 let sent = solver_config(&chosen);
-                assert!((sent.endurance_pa / 170e6 - at_400).abs() < 1e-3 && sent.surface.is_none(), "{sent:?}");
+                let goes_on = is_rough(surface) && endurance_cycles < 3e6;
+                assert_eq!(sent.endurance_cycles, if goes_on { 3e6 } else { endurance_cycles }, "{surface:?}");
+                // What the line that the solver draws has at the cycles that were entered.
+                let slope = det::log10(sent.endurance_pa / 360e6) / det::log10(sent.endurance_cycles / 1e3);
+                let there = 360e6 * det::powf(endurance_cycles / 1e3, slope);
+                assert!((there / 170e6 - at_400).abs() < 1e-3 && sent.surface.is_none(), "{sent:?}");
                 assert_eq!(solver_config(&sent), sent);
-                assert_eq!(WireFatigueConfig { endurance_pa: 170e6, surface: chosen.surface, ..sent }, chosen);
+                assert_eq!(WireFatigueConfig { endurance_pa: 170e6, endurance_cycles, surface: chosen.surface, ..sent }, chosen);
             }
             let measured = WireFatigueConfig {
                 surface: Some(surface),
@@ -693,9 +771,76 @@ mod tests {
                 ..a36.clone()
             };
             assert_eq!(used_endurance_pa(&measured), 170e6);
+            assert_eq!(solver_config(&measured), WireFatigueConfig { surface: None, ..measured.clone() });
         }
         // A study stored before the setting keeps its strength, and what it sends.
         assert_eq!(solver_config(&a36), a36);
+    }
+
+    /// University of Illinois Bulletin 327, Table 11: eight sets of steel plates as they were rolled had 14.7 to 19.4 ksi at
+    /// 2e6 cycles, 16.8 on average (116 MPa). Ended at 1e6 cycles the curve of A36 (132.8 MPa there) gave that an infinite
+    /// life. By hand it falls on to 360 x (132.8/360)^(log 3000 / 3) = 113.4 MPa at 3e6.
+    #[test]
+    fn a_rough_steel_is_not_given_an_infinite_life_where_rolled_plates_broke() {
+        const KSI: f64 = 6.894_757e6;
+        let steel = fallback_material();
+        let aluminium = builtin_elastic_material("Aluminum", None).unwrap();
+        let rolled = WireFatigueConfig { surface: Some(FatigueSurface::HotRolled), ..config(handbook_strengths(&steel).unwrap()) };
+        let (end, cycles) = curve_end(&rolled, [&steel]);
+        assert!((end / 113.4e6 - 1.0).abs() < 1e-3 && cycles == 3e6, "{end} at {cycles}");
+        let tests = [16.2, 16.3, 16.6, 19.4, 18.0, 16.7, 14.7, 16.8].map(|s| s * KSI);
+        let average = tests.iter().sum::<f64>() / 8.0;
+        assert!(end < average && average < used_endurance_pa(&rolled), "{average}");
+        let life = |pa: f64| 1e3 * det::powf(pa / 360e6, det::log10(3e3) / det::log10(end / 360e6));
+        assert!((life(average) / 2e6 - 1.27).abs() < 0.02, "{}", life(average));
+        // Three sets were weaker than the point where it ends: 111.7 and 112.4 MPa, and one of 101 MPa.
+        let mut weaker: Vec<f64> = tests.into_iter().filter(|s| *s <= end).collect();
+        weaker.sort_by(f64::total_cmp);
+        assert!(weaker.len() == 3 && (weaker[0] / 101.4e6 - 1.0).abs() < 1e-3 && weaker[1] > 0.98 * end, "{weaker:?}");
+        // One body of steel is enough; no other metal has a limit that could end early, and other surfaces keep their point.
+        assert_eq!(curve_end(&rolled, [&aluminium, &steel]), (end, cycles));
+        assert_eq!(curve_end(&rolled, [&aluminium]), (used_endurance_pa(&rolled), 1e6));
+        for (surface, endurance_cycles) in [(FatigueSurface::Machined, 1e6), (FatigueSurface::HotRolled, 1e4), (FatigueSurface::HotRolled, 3e6)] {
+            let other = WireFatigueConfig { surface: Some(surface), endurance_cycles, ..rolled.clone() };
+            assert_eq!(curve_end(&other, [&steel]), (used_endurance_pa(&other), endurance_cycles), "{surface:?}");
+        }
+        // Whatever numbers a study may hold, what is sent is a strength that the solver takes.
+        for (ultimate_pa, endurance_pa) in [(1.0, 1e-9), (1e12, 1e-200), (400e6, 400e6), (400e6, 1.0), (1e-3, 9e-4)] {
+            for endurance_cycles in [1e5, 1e5 + 1.0, 2.999_999e6, 1e300] {
+                let odd = WireFatigueConfig { ultimate_pa, endurance_pa, endurance_cycles, ..rolled.clone() };
+                let sent = solver_config(&odd, [&steel]);
+                assert_eq!(crate::fatigue_problem(&sent), None, "{odd:?} -> {sent:?}");
+            }
+        }
+    }
+
+    /// What a command-made study is given that names no surface: what the panel would, and nothing where the strength is
+    /// not to be lowered.
+    #[test]
+    fn a_study_that_names_no_surface_gets_the_usual_one() {
+        use FatigueSurface::{HotRolled, Machined};
+        let library = |name: &str| builtin_elastic_material(name, None).unwrap();
+        let (steel, aluminium, brass) = (library("Steel"), library("Aluminum"), library("Brass"));
+        let a36 = config(handbook_strengths(&steel).unwrap());
+        let of = config(handbook_strengths(&aluminium).unwrap());
+        let typed = |ultimate_pa: f64, endurance_pa: f64| WireFatigueConfig { ultimate_pa, endurance_pa, ..a36.clone() };
+        let measured = WireFatigueConfig { sn_curve: vec![fx_fea_types::WireSnPoint { cycles: 1e5, amplitude_pa: 250e6 }], ..a36.clone() };
+        for (cfg, bodies, expected) in [
+            (&a36, &[&steel][..], Some(HotRolled)),
+            (&of, &[&aluminium], Some(Machined)),
+            // The strengths of A36 for whatever body, and typed ones for bodies of A36, of two metals and of one without a record.
+            (&a36, &[&aluminium], Some(HotRolled)),
+            (&typed(400e6, 190e6), &[&steel], Some(HotRolled)),
+            (&typed(500e6, 240e6), &[&steel, &aluminium], Some(Machined)),
+            (&typed(500e6, 140e6), &[&brass], Some(Machined)),
+            // No higher than on a machined surface: lowered already. A curve is of the surface of its specimens.
+            (&typed(400e6, 133e6), &[&steel], None),
+            (&measured, &[&steel], None),
+        ] {
+            assert_eq!(usual_surface(cfg, bodies), expected, "{cfg:?}");
+        }
+        let text = unsaid_surface_text(&WireFatigueConfig { surface: Some(HotRolled), ..a36 }, HotRolled, false);
+        assert!(text.contains("taken as hot-rolled: 133 of the 170 MPa of `endurance_pa` are used"), "{text}");
     }
 
     /// A named surface: the strength used and why, and a word where it may be lowered twice, where it is not lowered and
@@ -714,6 +859,11 @@ mod tests {
         let bar: &[(&str, &WireMaterial)] = &[("Bar", &steel)];
         let used = ["S_e = 133 MPa is used: the 170 MPa of the study times 0.78 for a hot-rolled surface", "Marin's factor for steel, in Shigley"];
         expect(a36.clone(), rolled, bar, false, &used, &[twice, rough]);
+        let falls_on = "The curve then falls on to 113 MPa at 3 million cycles, and life is infinite only below that";
+        expect(a36.clone(), rolled, bar, false, &[falls_on], &[]);
+        expect(a36.clone(), FatigueSurface::Forged, bar, false, &["S_e = 119 MPa is used", "falls on to 100 MPa at 3 million"], &[]);
+        expect(a36.clone(), rolled, &[("Pin", &aluminium)], false, &[used[0]], &["falls on"]);
+        expect(a36.clone(), machined, bar, false, &["S_e = 157 MPa"], &["falls on"]);
         expect(a36.clone(), FatigueSurface::Polished, bar, false, &["S_e = 170 MPa is used as entered"], &[twice]);
         // One surface serves every body, and one of them is no steel.
         expect(a36.clone(), rolled, &[("Bar", &steel), ("Pin", &aluminium)], false, &[used[0], rough], &[twice]);
@@ -733,7 +883,7 @@ mod tests {
         expect(typed, machined, &[("Bar", &aluminium)], false, &[twice, rough], &[]);
         // Too soft for a factor: the strength stays, and the result says so.
         let soft = WireFatigueConfig { ultimate_pa: 200e6, endurance_pa: 90e6, ..a36.clone() };
-        expect(soft.clone(), rolled, bar, true, &["S_e = 90 MPa is not lowered", "no size for a material this soft"], &[]);
+        expect(soft.clone(), rolled, bar, true, &["S_e = 90 MPa is not lowered", "no size for a material this soft", "falls on to 81 MPa"], &[]);
         expect(soft, machined, bar, false, &["times 1.00"], &[]);
         // A measured curve is not lowered; whether it should be is said, as a warning where that is much.
         let measured = WireFatigueConfig { sn_curve: vec![fx_fea_types::WireSnPoint { cycles: 1e5, amplitude_pa: 250e6 }], ..a36 };

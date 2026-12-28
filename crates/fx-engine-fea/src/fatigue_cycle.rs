@@ -66,7 +66,7 @@ pub fn takes_constant_loads(analysis: &WireAnalysisType) -> bool {
 }
 
 /// What is wrong with the constant loads of a study, if anything: a study whose stresses do not add up, a name that is
-/// not one load of it, or nothing left to change.
+/// not one load of it, a support that does not move, or nothing left to change.
 #[must_use]
 pub fn constant_problem(study: &FeaStudy) -> Option<String> {
     let constant = study.fatigue.as_ref()?.constant.as_ref().filter(|c| **c != WireFatigueConstant::default())?;
@@ -97,6 +97,12 @@ pub fn constant_problem(study: &FeaStudy) -> Option<String> {
         }
     }
     let sources = stress_sources(study);
+    if let Some(name) = constant.supports.iter().find(|n| !sources.contains(&StressSource::Support(n))) {
+        return Some(format!(
+            "`fatigue.constant.supports` names `{name}`, which does not move, so it adds no stress that could stay constant: name a load, a support \
+             that is set to move its face, or the temperature"
+        ));
+    }
     let all_stay = !sources.is_empty() && sources.iter().all(|s| s.stays(constant));
     all_stay.then(|| "`fatigue.constant` lists every load, so nothing changes and there is no fatigue: leave out the ones that come and go".into())
 }
@@ -111,12 +117,12 @@ fn followed(name: &str, before: &[&str], after: &[&str]) -> Option<String> {
     (before.len() == after.len() && !before.contains(now)).then(|| (*now).to_owned())
 }
 
-/// Keeps the constant loads of `after` in step with its loads and supports, which an edit of `before` changed. Where that
-/// ends the choice, or a load came that it was not made for, the study is as if nothing was said, so its result warns
+/// Keeps the constant loads of `after` in step with its loads and supports, which an edit of `before` changed; a support
+/// that no longer moves goes too. Where that ends the choice, or a load came that it was not made for, the study is as if nothing was said, so its result warns
 /// again. Returns what to tell of that.
 pub(crate) fn follow_constant(before: &FeaStudy, after: &mut FeaStudy) -> Option<String> {
     let constant = after.fatigue.as_ref()?.constant.clone()?;
-    let kept = {
+    let mut kept = {
         let names = |study: &'_ FeaStudy| -> [Vec<String>; 2] {
             [study.loads.iter().map(|l| l.name().to_owned()).collect(), study.constraints.iter().map(|c| c.name().to_owned()).collect()]
         };
@@ -133,6 +139,7 @@ pub(crate) fn follow_constant(before: &FeaStudy, after: &mut FeaStudy) -> Option
     };
     let none = WireFatigueConstant::default();
     let sources = stress_sources(after);
+    kept.supports.retain(|name| sources.contains(&StressSource::Support(name)));
     let count = |c: &WireFatigueConstant| c.loads.len() + c.supports.len() + usize::from(c.temperature);
     let is_new = constant == none && sources.len() > stress_sources(before).len();
     let is_over = constant != none && (kept == none || sources.iter().all(|s| s.stays(&kept)));
@@ -142,7 +149,7 @@ pub(crate) fn follow_constant(before: &FeaStudy, after: &mut FeaStudy) -> Option
             "The study no longer says which loads stay constant in the fatigue cycle, so all of them rise and fall together. Say it again in its fatigue settings",
         )
     } else {
-        lost.then_some("A load that stays constant in the fatigue cycle is gone from the study and from its fatigue settings")
+        lost.then_some("A load or moved support that stays constant in the fatigue cycle is gone from the study and from its fatigue settings")
     };
     if let Some(fatigue) = &mut after.fatigue {
         fatigue.constant = if is_new || is_over { None } else { Some(kept) };
@@ -200,6 +207,8 @@ mod tests {
             (&["Pull", "Weight"], json!({"loads": ["Weight", "Weight"]}), "twice"),
             (&["Pull", "Weight", "Weight"], json!({"loads": ["Weight"]}), "2 have that name"),
             (&["Pull"], json!({"supports": ["Lift"]}), "`Lift`, which is no support"),
+            (&["Pull"], json!({"supports": ["Clamp"]}), "`Clamp`, which does not move, so it adds no stress"),
+            (&["Pull", "Weight"], json!({"loads": ["Weight"], "supports": ["Jack", "Roller"]}), "`Roller`, which does not move"),
             (&["Pull"], json!({"loads": ["Pull"], "supports": ["Jack"]}), "nothing changes"),
             (&["Pull"], json!({"temperature": true}), "needs a thermal stress study"),
         ] {
@@ -246,6 +255,14 @@ mod tests {
         assert_eq!(run(&["Pull", "Weight"], weight, &|s| drop(s.loads.remove(1))), (None, true));
         let both = json!({"loads": ["Weight"], "supports": ["Jack"]});
         assert_eq!(run(&["Pull", "Weight"], both.clone(), &|s| drop(s.loads.remove(1))), (named(&[], &["Jack"]), true));
+        // The jack stays, but no longer moves its face.
+        let rest = |s: &mut FeaStudy| {
+            if let WireConstraint::Displacement { values_m, .. } = &mut s.constraints[1] {
+                values_m[0] = Some(0.0);
+            }
+        };
+        assert_eq!(run(&["Pull", "Weight"], both.clone(), &rest), (named(&["Weight"], &[]), true));
+        assert_eq!(run(&["Pull", "Weight"], json!({"supports": ["Jack"]}), &rest), (None, true));
         // The last changing load goes.
         assert_eq!(run(&["Pull", "Weight"], both, &|s| drop(s.loads.remove(0))), (None, true));
         // That none stays constant was said of the loads of then.

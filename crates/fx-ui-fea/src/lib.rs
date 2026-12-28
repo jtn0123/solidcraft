@@ -38,6 +38,7 @@ pub use fx_engine_fea::material_needs::{
 use fx_engine_fea::optimize::OptimizeRequest;
 use fx_engine_fea::sweep::SweepRequest;
 use fx_engine_fea::worker::{CancelHandle, CheckOutcome, CompletedSolve, ConvergeRequest, FeaCheckJob, FeaConvergeJob, FeaSolveJob, FeaSuggestJob};
+pub use fx_engine_fea::{single_body_cad_material, solve_materials};
 use fx_fea_types::{
     ConvergenceReport, FeaBodyKey, FeaStudy, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable, SweepReport, WireAnalysisType,
     WireConstraint, WireError, WireLoad, WireLocalMeshSize, WireMaterial, WireProgress, WireTieSuggestion, default_buckle_modes,
@@ -3178,41 +3179,10 @@ pub fn single_body_world(session: &Session, study: &FeaStudy) -> Option<String> 
     fx_engine_fea::assembly::single_body_world_name(&session.doc, &session.model.state(), study)
 }
 
-/// The CAD material of single-body `study`'s bound placement ([`single_body_world`]) when the
-/// study follows its CAD material, else `None`.
-#[must_use]
-pub fn single_body_cad_material(session: &Session, study: &FeaStudy) -> Option<WireMaterial> {
-    if !study.use_cad_material {
-        return None;
-    }
-    single_body_world(session, study).and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, &w))
-}
-
 /// The mass density (kg/m³) `study` would solve with ([`solve_material`]).
 #[must_use]
 pub fn solve_density(session: &Session, study: &FeaStudy) -> Option<f64> {
     solve_material(session, study).density_kg_m3
-}
-
-/// Every body `study` analyses with the material it would solve with in `session`, labelled, in
-/// order: the one body of a single-body study, else each of [`FeaStudy::bodies`] (a body whose
-/// instance is gone keeps its own or the study's material).
-#[must_use]
-pub fn solve_materials(session: &Session, study: &FeaStudy) -> Vec<(String, WireMaterial)> {
-    if !study.is_multibody() {
-        return vec![(study.body.clone(), solve_material(session, study))];
-    }
-    let live = fx_engine_fea::assembly::list_live_bodies(&session.doc, &session.model.state());
-    study
-        .bodies
-        .iter()
-        .enumerate()
-        .map(|(i, body)| {
-            let world = live.iter().find(|e| e.key == body.key).map(|e| e.world_name.as_str());
-            let cad = world.filter(|_| body.use_cad_material).and_then(|w| fx_engine_fea::cad_material::cad_material_for_body(session, w));
-            (fx_engine_fea::assembly::study_body_label(study, i), fx_engine_fea::body_solved_material(study, body, cad).0)
-        })
-        .collect()
 }
 
 /// [`study_readiness_with`] for the materials `study` would solve with in `session`, then

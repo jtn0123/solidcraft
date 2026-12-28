@@ -46,7 +46,7 @@ use fx_fea_types::{
 use serde_json::Value;
 
 use crate::fatigue_cycle::{StressSource, stress_sources};
-use crate::fatigue_data::{WELD_NOTE, used_endurance_pa as used_se};
+use crate::fatigue_data::{WELD_NOTE, curve_end, used_endurance_pa as used_se};
 use crate::worker::CompletedSolve;
 
 /// Largest screenshot embedded (bytes).
@@ -1142,7 +1142,7 @@ fn scatter_label(s: &WireFatigueScatter, measured: bool) -> String {
     format!("{share}% of parts survive, for a standard deviation of {sd} in log10(life), {basis}")
 }
 
-fn surface_label(cfg: &WireFatigueConfig) -> String {
+fn surface_label<'a>(cfg: &WireFatigueConfig, materials: impl IntoIterator<Item = &'a WireMaterial>) -> String {
     let how = match cfg.surface {
         None => return "Not said: S_e is used as entered".into(),
         Some(FatigueSurface::Polished) => return "Polished, or already allowed for in S_e: S_e is used as entered".into(),
@@ -1153,7 +1153,9 @@ fn surface_label(cfg: &WireFatigueConfig) -> String {
     };
     let used = used_se(cfg);
     if cfg.sn_curve.is_empty() {
-        format!("{how}: S_e = {} is used, {:.2} of the {} entered", mpa(used), used / cfg.endurance_pa, mpa(cfg.endurance_pa))
+        let (end, cycles) = curve_end(cfg, materials);
+        let falls_on = if end < used { format!(". The curve falls on to {} at {} cycles", mpa(end), fmt_sig(cycles)) } else { String::new() };
+        format!("{how}: S_e = {} is used, {:.2} of the {} entered{falls_on}", mpa(used), used / cfg.endurance_pa, mpa(cfg.endurance_pa))
     } else {
         format!("{how}: the measured curve and S_e are used as entered")
     }
@@ -1305,7 +1307,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     if let Some(cfg) = input.study.fatigue.as_ref() {
         let curve_label = if !f.body_results.is_empty() { "S–N strength curve (shared across all bodies)" } else { "S–N strength curve" };
         row(out, curve_label, &format!("S_ut = {}, S_e = {} at {} cycles", mpa(cfg.ultimate_pa), mpa(used_se(cfg)), fmt_sig(cfg.endurance_cycles)));
-        row(out, "Surface", &surface_label(cfg));
+        row(out, "Surface", &surface_label(cfg, report_bodies(input).iter().map(|(_, m)| *m)));
         if let Some(constant) = constant_label(input.study, cfg) {
             row(out, "Loads that stay constant", &constant);
         }
@@ -4602,6 +4604,11 @@ mod tests {
             (
                 serde_json::json!({"surface": "hot_rolled", "constant": {"loads": ["Dead <load>"]}}),
                 ["Hot-rolled: S_e = 132.8", "<th>Loads that stay constant</th><td>Dead &lt;load&gt;</td>"],
+            ),
+            // The point that the solver's curve ends at is the one reported.
+            (
+                serde_json::json!({"surface": "hot_rolled"}),
+                ["0.78 of the 170 MPa entered. The curve falls on to 113.", " MPa at 3.0000e6 cycles</td>"],
             ),
             (serde_json::json!({"surface": "forged", "constant": {}}), ["Forged: S_e = 119", "None: all rise and fall together"]),
             (

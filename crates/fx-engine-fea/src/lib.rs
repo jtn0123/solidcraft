@@ -309,13 +309,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches), surface? (polished | ground | machined | hot_rolled | forged: lowers endurance_pa by Marin's factor; polished where it allows for the surface already), constant? ({loads?, supports?, temperature?}: what keeps its value while the rest rises and falls, by name; {}: nothing does)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches), surface? (polished | ground | machined | hot_rolled | forged: lowers endurance_pa by Marin's factor; polished where it allows for the surface already; omitted: the usual one of the metal, reported; null: not lowered, with a warning), constant? ({loads?, supports? (ones that move their face), temperature?}: what keeps its value while the rest rises and falls, by name; {}: nothing does)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts?, fatigue?, clear_fatigue?, shell?, clear_shell? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts?, fatigue? (as for sim.study.create, in full; without surface it keeps the one it has), clear_fatigue?, shell?, clear_shell? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -1685,7 +1685,8 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
         contacts: params.contacts.unwrap_or_default(),
     };
     // The stored study says how its drop velocity runs (none given: the older rule, reported).
-    let param_warnings = study.analysis.resolve_drop_velocity_mode(&study.id).into_iter().collect();
+    let mut param_warnings: Vec<String> = study.analysis.resolve_drop_velocity_mode(&study.id).into_iter().collect();
+    param_warnings.extend(settle_surface(s, p, None, &mut study));
     validate_study(CREATE_CMD, &study)?;
 
     data.studies.push(study.clone());
@@ -1873,6 +1874,7 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(fatigue) = params.fatigue {
         updated.fatigue = Some(fatigue);
+        param_warnings.extend(settle_surface(s, p, data.studies.get(idx), &mut updated));
     } else if params.clear_fatigue.unwrap_or(false) {
         updated.fatigue = None;
     } else if let Some(before) = data.studies.get(idx) {
@@ -2771,6 +2773,52 @@ pub fn solved_material(study: &FeaStudy, cad: Option<WireMaterial>) -> (WireMate
     (cad_material::effective_material(study, cad.as_ref()), from_cad)
 }
 
+/// The CAD material of single-body `study`'s bound placement when the study follows its CAD material, else `None`.
+#[must_use]
+pub fn single_body_cad_material(session: &Session, study: &FeaStudy) -> Option<WireMaterial> {
+    if !study.use_cad_material {
+        return None;
+    }
+    let world = assembly::single_body_world_name(&session.doc, &session.model.state(), study)?;
+    cad_material::cad_material_for_body(session, &world)
+}
+
+/// Every body `study` analyses with the material it would solve with in `session`, labelled, in
+/// order: the one body of a single-body study, else each of [`FeaStudy::bodies`] (a body whose
+/// instance is gone keeps its own or the study's material).
+#[must_use]
+pub fn solve_materials(session: &Session, study: &FeaStudy) -> Vec<(String, WireMaterial)> {
+    if !study.is_multibody() {
+        return vec![(study.body.clone(), solved_material(study, single_body_cad_material(session, study)).0)];
+    }
+    let live = assembly::list_live_bodies(&session.doc, &session.model.state());
+    let of = |(i, body): (usize, &FeaStudyBody)| {
+        let world = live.iter().find(|e| e.key == body.key).map(|e| e.world_name.as_str());
+        let cad = world.filter(|_| body.use_cad_material).and_then(|w| cad_material::cad_material_for_body(session, w));
+        (assembly::study_body_label(study, i), body_solved_material(study, body, cad).0)
+    };
+    study.bodies.iter().enumerate().map(of).collect()
+}
+
+/// Gives the fatigue settings of a command `p` the surface that they do not name, and returns what to tell of it: the one
+/// the study had (`before`), else the usual one of its metal. A surface of `null` leaves it unsaid.
+fn settle_surface(session: &Session, p: &Value, before: Option<&FeaStudy>, study: &mut FeaStudy) -> Option<String> {
+    if p.get("fatigue")?.get("surface").is_some() {
+        return None;
+    }
+    let had = before.and_then(|b| b.fatigue.as_ref());
+    let surface = match had {
+        Some(config) => config.surface,
+        None => {
+            let materials = solve_materials(session, study);
+            fatigue_data::usual_surface(study.fatigue.as_ref()?, &materials.iter().map(|(_, m)| m).collect::<Vec<_>>())
+        }
+    }?;
+    let config = study.fatigue.as_mut()?;
+    config.surface = Some(surface);
+    Some(fatigue_data::unsaid_surface_text(config, surface, had.is_some()))
+}
+
 /// An invalid-input solve failure (the caller's to fix).
 pub(crate) fn invalid_input(message: impl Into<String>, owner: Option<&str>, hint: &str) -> SolveFailure {
     SolveFailure::from_wire(WireError {
@@ -3006,7 +3054,7 @@ fn solve_prepared_inner(
     let require_cache_commit = export_volume_vtu;
     let export_volume_vtu = export_volume_vtu || study.analysis.is_cfd();
     let job = WireJob {
-        fatigue: study.fatigue.as_ref().map(fatigue_data::solver_config),
+        fatigue: study.fatigue.as_ref().map(|config| fatigue_data::solver_config(config, prepared.bodies().map(|b| &b.material))),
         shell: if study.is_multibody() { None } else { study.shell.clone() },
         contacts: study.contacts.clone(),
         protocol_version: PROTOCOL_VERSION,
@@ -5727,7 +5775,7 @@ mod tests {
         let mut s = bar_session();
         let bc: Value = serde_json::from_str(BASE_BC).unwrap();
         let load = |name: &str| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]});
-        let bare = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6});
+        let bare = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": null});
         s.execute(
             "sim.study.create",
             &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc, "loads": [load("Pull"), load("Weight")], "fatigue": bare}),
@@ -5743,7 +5791,8 @@ mod tests {
         };
         let sent = |s: &Session| {
             let study = now(s);
-            let config = fatigue_data::solver_config(study.fatigue.as_ref().unwrap());
+            let materials = solve_materials(s, &study);
+            let config = fatigue_data::solver_config(study.fatigue.as_ref().unwrap(), materials.iter().map(|(_, m)| m));
             let keys = match check_study_status(&s.doc.to_json(), &study, default_exchange_tolerance(), Some(NO_WORKER), None) {
                 CheckOutcome::Stale { keys } => keys,
                 other => panic!("never solved: {}", check_label(&other)),
@@ -5757,7 +5806,12 @@ mod tests {
         let shown = set(&mut s, json!({"surface": "hot_rolled"}));
         assert_eq!((&shown["surface"], &shown["endurance_pa"]), (&json!("hot_rolled"), &json!(170e6)), "the study shows what was entered");
         let (rolled, rolled_keys) = sent(&s);
-        assert!((rolled["endurance_pa"].as_f64().unwrap() / 132.8e6 - 1.0).abs() < 1e-3, "{rolled}");
+        // 132.8 MPa at the 10^6 cycles of the study, and on the same line 113.4 at 3 million.
+        assert!((rolled["endurance_pa"].as_f64().unwrap() / 113.4e6 - 1.0).abs() < 1e-3 && rolled["endurance_cycles"] == 3e6, "{rolled}");
+        set(&mut s, json!({"surface": "machined"}));
+        let machined = sent(&s).0;
+        assert!((machined["endurance_pa"].as_f64().unwrap() / 156.7e6 - 1.0).abs() < 1e-3 && machined["endurance_cycles"] == 1e6, "{machined}");
+        set(&mut s, json!({"surface": "hot_rolled"}));
         assert!(rolled.get("surface").is_none(), "the solver need not know: {rolled}");
         assert_ne!(rolled_keys.solve_hash, old_keys.solve_hash, "the stored result is stale");
         assert_eq!(rolled_keys.stiffness_hash, old_keys.stiffness_hash);
@@ -5787,6 +5841,53 @@ mod tests {
         let told = s.execute("sim.study.update", &json!({"id": "fat", "loads": [load("Pull")]})).unwrap();
         assert!(now(&s).fatigue.unwrap().constant.is_none());
         assert!(told["param_warnings"][0].as_str().unwrap().contains("no longer says which loads stay constant"), "{told}");
+        // The clamp does not move, so naming it would end the warning about loads that rise and fall together for nothing.
+        let clamp = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "constant": {"supports": [now(&s).constraints[0].name()]}});
+        let refused = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": clamp})).unwrap_err().to_string();
+        assert!(refused.contains("does not move, so it adds no stress"), "{refused}");
+    }
+
+    /// A study made by a command that names no surface gets the usual one of its metal, as in the panel, and is told; a
+    /// later command that names none keeps the one the study has. An old study, or one told `null`, stays as it is.
+    #[test]
+    fn a_command_that_names_no_surface_is_told_which_one_is_used() {
+        let mut s = bar_session();
+        let steel = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6});
+        let said = |reply: &Value| -> (Value, Vec<String>) {
+            let warnings = reply["param_warnings"].as_array().into_iter().flatten().map(|w| w.as_str().unwrap().to_owned()).collect();
+            (reply["study"]["fatigue"]["surface"].clone(), warnings)
+        };
+        let create = |s: &mut Session, id: &str, fatigue: &Value| {
+            said(&s.execute("sim.study.create", &json!({"id": id, "name": id, "body": "Bar", "fatigue": fatigue})).unwrap())
+        };
+        let update =
+            |s: &mut Session, id: &str, fatigue: &Value| said(&s.execute("sim.study.update", &json!({"id": id, "fatigue": fatigue})).unwrap());
+        let (surface, told) = create(&mut s, "plain", &steel);
+        assert!(surface == "hot_rolled" && told.len() == 1, "{surface} {told:?}");
+        assert!(told[0].contains("`fatigue.surface` was not given, so the part is taken as hot-rolled: 133 of the 170 MPa"), "{told:?}");
+        // The same settings again, and another load ratio: the surface stays, said or not.
+        let half = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "load_ratio": 0.5});
+        for (given, kept) in [(json!("ground"), "ground"), (json!("hot_rolled"), "hot-rolled")] {
+            let mut named = steel.clone();
+            named["surface"] = given.clone();
+            assert_eq!(update(&mut s, "plain", &named), (given.clone(), Vec::new()));
+            let (surface, told) = update(&mut s, "plain", &half);
+            assert!(surface == given && told.len() == 1 && told[0].contains(&format!("keeps the one it had, {kept}")), "{surface} {told:?}");
+        }
+        // `null` is how a command leaves it unsaid, and so is every study stored before there was a surface.
+        let mut unsaid = steel.clone();
+        unsaid["surface"] = Value::Null;
+        assert_eq!(update(&mut s, "plain", &unsaid), (Value::Null, Vec::new()));
+        assert_eq!(update(&mut s, "plain", &half), (Value::Null, Vec::new()));
+        // Fatigue turned on later, a strength low enough for the real surface, and a measured curve.
+        s.execute("sim.study.update", &json!({"id": "plain", "clear_fatigue": true})).unwrap();
+        assert_eq!(update(&mut s, "plain", &steel).0, "hot_rolled");
+        let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 170e6}]);
+        for (id, more) in [("low", json!({"endurance_pa": 133e6})), ("measured", json!({"sn_curve": curve}))] {
+            let mut fatigue = steel.clone();
+            fatigue.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            assert_eq!(create(&mut s, id, &fatigue), (Value::Null, Vec::new()), "{id}");
+        }
     }
 
     #[test]
