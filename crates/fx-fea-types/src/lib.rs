@@ -27,6 +27,9 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub const CAP_CFD_BODY_PORTS: &str = "cfd_body_ports";
 /// Capability: drop test honours explicit [`WireDropVelocityMode`] and reports observed floor contact.
 pub const CAP_DROP_VELOCITY_MODE: &str = "drop_velocity_mode";
+/// Capability: fatigue keeps the loads named in [`WireFatigueConfig::constant`] at their set value
+/// while the others go through the load cycle.
+pub const CAP_FATIGUE_CONSTANT_LOADS: &str = "fatigue_constant_loads";
 /// Capability: fatigue `min_fatigue_sf` is evaluated at `design_cycles` with proportional load scaling.
 pub const CAP_FATIGUE_DESIGN_LIFE_SF: &str = "fatigue_design_life_sf";
 /// Capability: fatigue evaluates per-body material limits and populates `body_results`.
@@ -57,6 +60,7 @@ pub const CAP_VOLUME_ALIGNED_FIELDS: &str = "volume_aligned_fields";
 pub const WORKER_CAPABILITIES: &[&str] = &[
     CAP_CFD_BODY_PORTS,
     CAP_DROP_VELOCITY_MODE,
+    CAP_FATIGUE_CONSTANT_LOADS,
     CAP_FATIGUE_DESIGN_LIFE_SF,
     CAP_FATIGUE_MEASURED_CURVE,
     CAP_FATIGUE_NOTCH_SUPPORT,
@@ -1596,6 +1600,35 @@ pub fn default_design_cycles() -> f64 {
     1e6
 }
 
+/// The sources of stress that keep their set value while the others go through the load cycle: the
+/// amplitude then comes from the others alone, and the constant ones add to the mean stress.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WireFatigueConstant {
+    /// Names of the mechanical loads that stay constant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads: Vec<String>,
+    /// Names of the supports whose set movement stays constant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supports: Vec<String>,
+    /// The temperature change of a thermal stress study stays constant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub temperature: bool,
+}
+
+/// The surface of the part, which lowers the endurance limit of smooth polished specimens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FatigueSurface {
+    /// Polished, or the endurance limit already allows for the surface: it is used as entered.
+    Polished,
+    Ground,
+    /// Machined or cold drawn.
+    Machined,
+    HotRolled,
+    Forged,
+}
+
 /// High-cycle fatigue (S–N) settings: the constant-amplitude load cycle scales the solved
 /// stress between `R · σ` and `σ` (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1630,6 +1663,15 @@ pub struct WireFatigueConfig {
     /// Also estimate the life with Neuber's allowance for small notches in this material group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notch_material: Option<WireNotchMaterial>,
+    /// Which loads stay constant while the others go through the load cycle. Absent: nothing was said
+    /// about it, so all rise and fall together, with a warning. Present and empty: none stays constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<WireFatigueConstant>,
+    /// The surface of the part. The program lowers `endurance_pa` by it before it solves and sends no
+    /// surface to the worker. Absent in studies stored before: `endurance_pa` is used as entered, with
+    /// a warning if it looks like a polished specimen's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<FatigueSurface>,
 }
 
 /// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
@@ -5644,6 +5686,8 @@ mod phase5c_tests {
             sn_curve: Vec::new(),
             scatter: None,
             notch_material: None,
+            constant: None,
+            surface: None,
         }
     }
 

@@ -125,6 +125,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
         &[
             "cfd_body_ports",
             "drop_velocity_mode",
+            "fatigue_constant_loads",
             "fatigue_design_life_sf",
             "fatigue_measured_curve",
             "fatigue_notch_support",

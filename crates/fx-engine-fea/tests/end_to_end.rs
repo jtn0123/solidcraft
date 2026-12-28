@@ -6285,7 +6285,8 @@ fn texts(value: &Value) -> Vec<&str> {
 /// lives are compared with the fatigue lines of MIL-HDBK-5J (6061-T6 at Fig. 3.6.2.2.8, annealed Ti-6Al-4V
 /// bar at Fig. 5.4.1.1.8(a)) and of SAE 1015 normalised (Shigley, Table A-23), limits P4 and P5 of
 /// `docs/fx-fea-limits/fatigue.md`. Below S_e only steel has an infinite life, and every result names the
-/// source of its strengths and what a real surface takes from them.
+/// source of its strengths and what a real surface takes from them. With the usual surface of the metal, which the
+/// panel fills in too, the lives are shorter.
 #[test]
 fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
     use cad_geom::det;
@@ -6305,8 +6306,18 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
         run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": name}));
         let material = fx_engine_fea::cad_material::cad_material_info(&s.doc, "Bar").material.expect("library data");
         let known = fx_engine_fea::fatigue_data::handbook_strengths(&material).expect("strengths on record");
-        let mut solve = |stress: f64| {
+        let mut solve = |stress: f64, is_default: bool| {
             let _ = s.execute("sim.study.delete", &json!({"id": "bar"}));
+            let mut fatigue = json!({
+                "load_ratio": -1.0, "ultimate_pa": known.ultimate_pa, "endurance_pa": known.endurance_pa,
+                "endurance_cycles": known.endurance_cycles, "design_cycles": 1e6
+            });
+            // A command that says no surface gets the metal's usual one, as the panel gives it; `null` leaves it unsaid.
+            if is_default {
+                fatigue["mean_stress"] = json!(known.mean_stress);
+            } else {
+                fatigue["surface"] = Value::Null;
+            }
             let slides: Vec<Value> =
                 ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
             run(
@@ -6317,10 +6328,7 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
                     "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
                     "constraints": slides,
                     "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [stress * 1e-4, 0.0, 0.0]}],
-                    "fatigue": {
-                        "load_ratio": -1.0, "ultimate_pa": known.ultimate_pa, "endurance_pa": known.endurance_pa,
-                        "endurance_cycles": known.endurance_cycles, "design_cycles": 1e6
-                    }
+                    "fatigue": fatigue
                 }),
             );
             let html = cache.join(format!("{name}.html"));
@@ -6331,7 +6339,7 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
             (result["summary"].clone(), std::fs::read_to_string(html).unwrap())
         };
 
-        let (summary, html) = solve(stress);
+        let (summary, html) = solve(stress, false);
         let life = summary["fatigue"]["min_life_cycles"].as_f64().unwrap();
         eprintln!("{name} at {:.0} MPa fully reversed: {life:.3e} cycles, handbook {handbook:.3e} (ratio {:.2})", stress * 1e-6, life / handbook);
         assert!((1.0 / 3.0..=3.0).contains(&(life / handbook)), "{name}: {life}, handbook {handbook}");
@@ -6339,7 +6347,14 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
         assert!(!html.contains("Infinite (") && !html.contains("Longer than"), "{name}");
         assert!(texts(&summary["warnings"]).iter().any(|w| w.contains("fails before its design life")), "{name}: {}", summary["warnings"]);
 
-        let (below, below_html) = solve(0.97 * known.endurance_pa);
+        // The strengths, the surface and the mean stress correction that a new study gets: no longer than the published life.
+        let (summary_default, _) = solve(stress, true);
+        let default_life = summary_default["fatigue"]["min_life_cycles"].as_f64().unwrap();
+        eprintln!("{name} with its usual surface: {default_life:.3e} cycles (ratio {:.2})", default_life / handbook);
+        assert!((0.1..=3.0).contains(&(default_life / handbook)) && default_life < 1.02 * life, "{name}: {default_life}, handbook {handbook}");
+        assert!(!texts(&summary_default["warnings"]).iter().any(|w| w.contains("surface")), "{name}: {}", summary_default["warnings"]);
+
+        let (below, below_html) = solve(0.97 * known.endurance_pa, false);
         for summary in [&summary, &below] {
             let notes = texts(&summary["notes"]);
             let source: Vec<_> = notes.iter().filter(|n| n.starts_with("Fatigue strengths filled in for")).collect();
@@ -6370,8 +6385,9 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
 }
 
 /// The library's 6061-T6 with a mean stress against the fatigue line of MIL-HDBK-5J, Figure 3.6.2.2.8, which covers R = -1,
-/// 0 and 0.5: no life more than 3 times too long, or the result says so. Then the strength that the surface warning asks
-/// for: typed in, it ends the warning and shortens the life by what the warning said.
+/// 0 and 0.5: no life more than 3 times too long, or the result says so, and none at all with what a new study gets. Then
+/// the surface that the warning asks for: chosen, or its strength typed in, it ends the warning and shortens the life by
+/// what the warning said. Last, plates of structural steel as they were rolled.
 #[test]
 fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     use cad_geom::det;
@@ -6411,7 +6427,8 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     ] {
         let handbook = det::powf(10.0, 20.68 - 9.84 * det::log10(stress / KSI * det::powf(1.0 - r, 0.63)));
         let strengths = json!({
-            "load_ratio": r, "mean_stress": correction, "ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8, "design_cycles": 1e6
+            "load_ratio": r, "mean_stress": correction, "surface": null, "ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8,
+            "design_cycles": 1e6
         });
         let (life, summary) = solve("Aluminum", stress, strengths);
         eprintln!(
@@ -6423,25 +6440,66 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
         let said = texts(&summary["warnings"]).iter().filter(|w| w.contains("about 3.2 times too long for aluminium 6061-T6")).count();
         assert_eq!(said, usize::from(life > 3.0 * handbook), "{}", summary["warnings"]);
     }
+    // Where Goodman was worst, at 1e8 cycles, with what a new study of this metal gets.
+    for (r, range) in [(-1.0, 1.3..2.6), (-0.5, 0.9..1.8), (-0.2, 0.6..1.3), (0.0, 0.5..1.0), (0.5, 0.25..0.4)] {
+        let stress = KSI * det::powf(10.0, (20.68 - 8.0) / 9.84) / det::powf(1.0 - r, 0.63);
+        let new = json!({
+            "load_ratio": r, "mean_stress": "smith_watson_topper", "surface": "machined", "ultimate_pa": 310e6, "endurance_pa": 82e6,
+            "endurance_cycles": 5e8, "design_cycles": 1e6
+        });
+        let (life, summary) = solve("Aluminum", stress, new);
+        eprintln!("6061-T6 as a new study, R = {r}, {:.0} MPa: {life:.3e} cycles, handbook 1e8", stress * 1e-6);
+        assert!(range.contains(&(life / 1e8)), "R = {r}: {life}");
+        assert!(!texts(&summary["warnings"]).iter().any(|w| w.contains("too long")), "{}", summary["warnings"]);
+    }
 
-    let steel = |se: f64| json!({"load_ratio": -1.0, "ultimate_pa": 400e6, "endurance_pa": se, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let steel = |se: f64| json!({"load_ratio": -1.0, "surface": null, "ultimate_pa": 400e6, "endurance_pa": se, "design_cycles": 1e6});
     let surface = |summary: &Value, list: &str, text: &str| texts(&summary[list]).iter().filter(|w| w.contains(text)).count();
     let (polished, warned) = solve("Steel", 171e6, steel(170e6));
     assert_eq!(surface(&warned, "warnings", "near S_e by about 2.0 times if machined and 5.5 times if hot-rolled"), 1, "{}", warned["warnings"]);
-    assert_eq!(surface(&warned, "warnings", "enter S_e as 157 MPa if machined or 133 MPa if hot-rolled"), 1);
+    assert_eq!(
+        surface(&warned, "warnings", "Choose the surface in the fatigue settings: S_e is then 157 MPa if machined or 133 MPa if hot-rolled"),
+        1
+    );
+    for (name, used, times) in [("machined", "157", 1.9), ("hot_rolled", "133", 5.5)] {
+        let mut chosen = steel(170e6);
+        chosen["surface"] = json!(name);
+        let (life, summary) = solve("Steel", 171e6, chosen);
+        eprintln!("Steel at 171 MPa: {polished:.3e} cycles as entered, {life:.3e} if {name} ({:.2} times)", polished / life);
+        assert!((polished / life / times - 1.0).abs() < 0.05, "{polished} {life}");
+        let note = format!("Fatigue: S_e = {used} MPa is used: the 170 MPa of the study times");
+        assert_eq!((surface(&summary, "warnings", "surface"), surface(&summary, "notes", &note)), (0, 1), "{summary}");
+    }
     for (se, times) in [(157e6, 1.9), (133e6, 5.5)] {
         let (life, summary) = solve("Steel", 171e6, steel(se));
         eprintln!("Steel at 171 MPa: {polished:.3e} cycles with S_e 170 MPa, {life:.3e} with {:.0} ({:.2} times)", se * 1e-6, polished / life);
         assert!((polished / life / times - 1.0).abs() < 0.05, "{polished} {life}");
         assert_eq!((surface(&summary, "warnings", "polished"), surface(&summary, "notes", "allow for the surface")), (0, 1), "{summary}");
     }
+    // University of Illinois Bulletin 327 (1941), Tables 16 and 31: six plates at 24 ksi, pushed and pulled equally, broke
+    // after 93,900 to 296,200 cycles. A polished specimen's strength says that they last for ever.
+    let mut rolled = steel(170e6);
+    let (_, polished) = solve("Steel", 24.0 * KSI, rolled.clone());
+    assert_eq!(polished["fatigue"]["infinite_life"], true);
+    rolled["surface"] = json!("hot_rolled");
+    let (life, summary) = solve("Steel", 24.0 * KSI, rolled.clone());
+    eprintln!("Rolled plate at 24 ksi: {life:.3e} cycles, tests 9.4e4 to 3.0e5");
+    assert!((93.9e3..296.2e3).contains(&life), "{life}");
+    assert_eq!(surface(&summary, "notes", fx_engine_fea::fatigue_data::WELD_NOTE), 1);
+    // Table 11 there: eight sets of such plates had 16.84 ksi at 2e6 cycles on average, 116 MPa. That is below S_e of the
+    // rolled surface at 1e6 cycles, 133 MPa, but no infinite life: by hand 1000 x (116.1/360)^(log 3000 / log(113.4/360)).
+    let (life, summary) = solve("Steel", 16.84 * KSI, rolled.clone());
+    eprintln!("Rolled plate at 16.84 ksi: {life:.3e} cycles, tests 2e6");
+    assert!((life / 2.55e6 - 1.0).abs() < 0.02 && summary["fatigue"]["infinite_life"] == false, "{life}");
+    assert_eq!(surface(&summary, "notes", "falls on to 113 MPa at 3 million cycles, and life is infinite only below that"), 1, "{summary}");
+    assert_eq!(solve("Steel", 112e6, rolled).1["fatigue"]["infinite_life"], true);
     let _ = std::fs::remove_dir_all(cache);
 }
 
 /// What the worker says about a life reaches the command's result and the report. A constant push of 100 MPa beside a pull
 /// that changes from 0 to 300 MPa, at R = 0: the life reads infinite for 9.26e5 cycles, by hand 150 / (1 - 50/400) = 171.4
-/// MPa on the line from 360 to 170 MPa. The study that the warning asks for keeps both loads, at R = -100 / 200. Then a
-/// sheet with a hole, whose mesh is held too coarse for the peak that its life rests on.
+/// MPa on the line from 360 to 170 MPa. Told that the push stays constant, as the warning asks, the same study gives those
+/// cycles, and so does one with both loads at R = -100 / 200. Then a sheet with a hole, whose mesh is held too coarse for the peak that its life rests on.
 #[test]
 fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
     let _worker_lane = acquire_worker_test_lane();
@@ -6456,7 +6514,7 @@ fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
     };
     let force =
         |name: &str, face: &str, newton: f64| json!({"kind": "force_on_faces", "name": name, "face_names": [face], "force_n": [newton, 0.0, 0.0]});
-    let fatigue = |r: f64| json!({"load_ratio": r, "ultimate_pa": 400e6, "endurance_pa": 170e6, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let fatigue = |r: f64| json!({"load_ratio": r, "surface": null, "ultimate_pa": 400e6, "endurance_pa": 170e6, "design_cycles": 1e6});
     let both = vec![force("Pull", "F1:+x", 30e3), force("Weight", "F1:+x", -10e3)];
     let bar = json!({
         "body": "Bar", "constraints": slides("F1", &["-x", "-y", "-z"]),
@@ -6466,35 +6524,52 @@ fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
         "body": "Sheet", "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F2:-x"]}],
         "shell": {"face_names": ["F2:+z"], "thickness_m": 0.002, "offset": 0.0}, "mesh": {"max_tets": 2000}
     });
-    let mut solve = |id: &str, part: &Value, loads: Vec<Value>, r: f64| {
-        let mut study = json!({"id": id, "name": id, "use_cad_material": true, "loads": loads, "fatigue": fatigue(r)});
+    let mut solve = |id: &str, part: &Value, loads: Vec<Value>, r: f64, constant: Option<Value>| {
+        let mut fatigue = fatigue(r);
+        if let Some(constant) = constant {
+            fatigue["constant"] = constant;
+        }
+        let mut study = json!({"id": id, "name": id, "use_cad_material": true, "loads": loads, "fatigue": fatigue});
         study.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
         run(&mut s, "sim.study.create", study);
         let summary = run(&mut s, "sim.solve", json!({"study_id": id, "worker_bin": worker, "cache_dir": cache}))["summary"].take();
         let path = cache.join(format!("{id}.html"));
         run(&mut s, "sim.report.html", json!({"study_id": id, "out_path": path, "worker_bin": worker, "cache_dir": cache}));
         let warnings: Vec<String> = texts(&summary["warnings"]).iter().map(ToString::to_string).collect();
-        (summary["fatigue"].clone(), warnings, std::fs::read_to_string(path).unwrap())
+        let notes: Vec<String> = texts(&summary["notes"]).iter().map(ToString::to_string).collect();
+        (summary["fatigue"].clone(), warnings, notes, std::fs::read_to_string(path).unwrap())
     };
     let together = |warnings: &[String]| warnings.iter().filter(|w| w.contains("are taken to rise and fall together")).cloned().collect::<Vec<_>>();
 
-    let (fatigue, warnings, html) = solve("as-set", &bar, both.clone(), 0.0);
+    let (fatigue, warnings, _, html) = solve("as-set", &bar, both.clone(), 0.0, None);
     assert_eq!(fatigue["infinite_life"], true);
     let [said] = &together(&warnings)[..] else { panic!("{warnings:?}") };
-    for part in ["'Pull' and 'Weight'", "between 0 and 1 times", "many times too long", "give R = smaller stress / larger stress"] {
+    let settings = "Say in the fatigue settings which of them stay constant, or that none does";
+    for part in ["'Pull' and 'Weight'", "between 0 and 1 times", "many times too long", settings] {
         assert!(said.contains(part), "{part}: {said}");
     }
     assert!(html.contains(&fx_engine_fea::report_html::html_escape(said)), "the report");
-    for (id, loads, said) in [("advised", both, 1), ("one-load", vec![force("Net", "F1:+x", 20e3)], 0)] {
-        let (fatigue, warnings, _) = solve(id, &bar, loads, -0.5);
+    let (none, warnings, ..) = solve("none-constant", &bar, both.clone(), 0.0, Some(json!({})));
+    assert!(none["infinite_life"] == true && together(&warnings).is_empty(), "{warnings:?}");
+    let weight = json!({"loads": ["Weight"]});
+    for (id, loads, r, constant) in [
+        ("constant", both.clone(), 0.0, Some(weight)),
+        ("net-ratio", both, -0.5, Some(json!({}))),
+        ("one-load", vec![force("Net", "F1:+x", 20e3)], -0.5, None),
+    ] {
+        let is_constant = id == "constant";
+        let (fatigue, warnings, notes, html) = solve(id, &bar, loads, r, constant);
         let life = fatigue["min_life_cycles"].as_f64().unwrap();
         eprintln!("{id}: {life:.3e} cycles, by hand 9.26e5");
         assert!((life / 9.26e5 - 1.0).abs() < 0.01, "{id}: {life}");
-        assert_eq!(together(&warnings).iter().filter(|w| w.ends_with("If you have done that, this life stands")).count(), said, "{warnings:?}");
+        assert!(together(&warnings).is_empty(), "{id}: {warnings:?}");
+        let note = "Fatigue: 'Weight' stays constant, and 'Pull' rises and falls between 0 and 1 times the set value";
+        assert_eq!(notes.iter().any(|n| n.starts_with(note)), is_constant, "{notes:?}");
+        assert_eq!(html.contains("<th>Loads that stay constant</th><td>Weight</td>"), is_constant, "{id}: the report");
     }
 
     // Fully reversed, so the amplitude is the peak. Heywood for the hole, on the net section: 2 + 0.9^3.
-    let (fatigue, warnings, html) = solve("sheet", &sheet, vec![force("Pull", "F2:+x", 16e3)], -1.0);
+    let (fatigue, warnings, _, html) = solve("sheet", &sheet, vec![force("Pull", "F2:+x", 16e3)], -1.0, None);
     let share = |start: &str, before: &str| {
         let said = warnings.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("no `{start}`: {warnings:?}"));
         (said, said.split_once(before).unwrap().1.split('%').next().unwrap().trim().parse::<f64>().unwrap())
@@ -6517,8 +6592,7 @@ fn an_old_studys_made_up_strengths_are_kept_and_called_a_guess() {
     let (cache, second) = (temp_cache_dir("old-guess"), temp_cache_dir("old-guess-vtu"));
     let mut s = axial_bar_session();
     run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "ABS Plastic"}));
-    let old =
-        json!({"load_ratio": -1.0, "ultimate_pa": 250e6 * 1.4, "endurance_pa": 250e6 * 1.4 * 0.5, "endurance_cycles": 1e6, "design_cycles": 1e6});
+    let old = json!({"load_ratio": -1.0, "surface": null, "ultimate_pa": 250e6 * 1.4, "endurance_pa": 250e6 * 1.4 * 0.5, "endurance_cycles": 1e6});
     run(&mut s, "sim.study.update", json!({"id": "trust-bar", "fatigue": old}));
     let to = |cache: &PathBuf, file: &str| json!({"study_id": "trust-bar", "out_path": cache.join(file), "worker_bin": worker, "cache_dir": cache});
 
@@ -6633,6 +6707,7 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
                     "load_ratio": -1.0,
                     "ultimate_pa": 400e6,
                     "endurance_pa": 200e6,
+                    "surface": null,
                     "endurance_cycles": 1e6,
                     "design_cycles": 1e6,
                     "mean_stress": "goodman"
@@ -6700,6 +6775,7 @@ fn phase5c_solidcraft_fatigue_volumetric_cut_and_shell_gates() {
                     "load_ratio": 0.0,
                     "ultimate_pa": 400e6,
                     "endurance_pa": 200e6,
+                    "surface": null,
                     "endurance_cycles": 1e6,
                     "design_cycles": 1e6,
                     "mean_stress": "goodman"
