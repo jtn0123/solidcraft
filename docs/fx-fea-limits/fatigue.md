@@ -434,7 +434,7 @@ No limit was changed. Ratios are the program's life over the published line's.
 
 - P1 to P5 compare one line with another: the assumed straight line with the handbook's fit. The scatter of real tests about those fits is not in them. Half of all parts fail before a median life.
 - S_e of steel is a rule, not a test, and the comparison is with a similar steel, not with A36.
-- Everything is for smooth, polished, axially loaded specimens. The results say so, with the usual size of the reduction for other surfaces (Shigley, Table 6–2). The program does not apply it.
+- Everything is for smooth, polished, axially loaded specimens. The results say so, with the usual size of the reduction for other surfaces (Shigley, Table 6–2). Since section 23 the program applies it.
 - Above zero mean stress the strengths on record were not compared with anything in this round. P6 covers another alloy. Section 22 adds 6061-T6.
 
 ## 22. Fifth round: loads that stay, tests for the quoted lives, surfaces and shells
@@ -442,7 +442,7 @@ No limit was changed. Ratios are the program's life over the published line's.
 The published lives of sections 6 and 13 had been read before, so nothing here is blind. The limits F1 and F3 to F5 are the usual factor of 3
 on the unsafe side. No earlier limit was changed.
 
-**Loads that stay constant.** The program cycles every load of a study together. The new warning names what is cycled together when a result
+**Loads that stay constant.** The program cycled every load of a study together (until section 23). The new warning names what is cycled together when a result
 has more than one source of stress: loads, a thermal stress, moved supports. The advice (solve both ends, run fatigue at the larger one with
 R from the two) is exact when the stress at the critical spot keeps its direction, because the cycle there is then the same one. Where the
 direction turns, one R cannot describe the cycle.
@@ -479,13 +479,48 @@ thickness it works the missing stress out from curved-bar theory, down to a radi
 | F9 | The same on at most 2,000 elements: the life at the stress that the warning names, over the hand value | factor 1.3 | 0.87 | Met |
 | F10 | Inside radius 0.05 to 0.2 thickness: peak raised by the share in the warning, against curved-bar theory | 10% | 4 to 7% above | Met |
 
+The known limits are at the end of section 23.
+
+## 23. Sixth round: a surface setting and loads that stay constant
+
+An independent grading found lives 3 to 8 times too long, or infinite, at default settings: a polished specimen's S_e for a rolled or machined part, a
+constant load cycled with the others, and Goodman with 6061-T6 at a mean stress. G1 to G3 were limits before the lives of the plates were read.
+
+**Surface.** The study stores the surface, and the application sends the lowered S_e. The solver knows nothing of it. Decisions:
+
+- *Once.* The study keeps S_e as entered, so storing it again lowers nothing. Where S_e was typed, and it could allow for the surface already, a note says that it would be lowered twice.
+- *Curves are not lowered.* A measured curve belongs to the surface of its specimens, and the program does not know which that was. It says so, as a warning where the surface would take 10% or more.
+- *Start values.* A36 as hot-rolled, its usual form. Everything else, typed strengths included, as machined. A stored study without the setting solves as before and warns.
+- *Other metals.* The factors are for steel. For 6061-T6 a machined surface takes 1.4% off, and a rolled one 6%. Where they take nothing off a rough surface, the result warns.
+- *Cycles of S_e.* The share is taken off S_e at whatever cycles it was entered for. Shigley takes it at 10⁶ and less below, so an S_e at fewer cycles is lowered too much. That is safe.
+
+**Rolled plates.** Bulletin 327 of the University of Illinois Engineering Experiment Station (Wilson, Bruckner, Coombe and Wilde, 1941) was read
+from the copy in the Internet Archive, because the university's own site did not let the reader in. Tables 11, 16 (no eccentricity) and 31 (type I)
+were used: unwelded plates with their rolling skin, tested along their length. Rows of welded plates were not.
+
+**Constant loads.** With T the stress of all loads and V that of the changing ones, from a second solve, the amplitude is (1 − R)/2 × V and the mean T
+less that. T is what the study shows anyway. Everything after this step uses the one cycle.
+
+| # | Quantity | Limit | Result | Verdict |
+|---|---|---|---|---|
+| G1 | A36, hot-rolled, 17 rolled plates broken at R = −1, life over measured life | at most 3 | 0.41 to 2.32, median 0.99 | Met |
+| G2 | The same, 5 plates at R = 0 | at most 3 | 0.05 to 0.43: 2 to 20 times too short | Met |
+| G3 | Infinite life for a plate that broke | none | none. As polished 11 of 17, as machined 5 | Met |
+| G4 | 6061-T6 at 10⁸ handbook cycles, R = −1, −0.5, −0.2, 0, 0.5: polished, Goodman (before) | at most 3 | 2.79, 3.42, 3.51, 3.20, 0.39 | **Missed** |
+| G5 | The same, machined, Goodman | at most 3 | 3.04 at R = −0.2 | **Missed** |
+| G6 | The same, machined, Smith–Watson–Topper (new studies) | at most 3 | 2.42, 1.63, 1.20, 0.93, 0.36 | Met |
+| G7 | Four bars with a constant and a changing load, life against the hand value | 1% | equal to 4 digits | Met |
+| G8 | Steady torque with reversed bending, safety factor against the closed form | 2% | 0.998 | Met |
+| G9 | Constant heat and a changing wall, and the other way round: amplitude and mean | 0.1% | within | Met |
+| G10 | A constant and a changing load against one load with the same cycle: notch with allowance, tied blocks, shell | 10⁻⁵ | within | Met |
+
 **Known limits after this round.**
 
-- The program still cannot keep a load constant while another changes. It only says so.
-- Goodman with the library's 6061-T6 is more than 3 times too long above about 8 × 10⁷ cycles at R = 0. The result warns there, with the size, and advises Smith–Watson–Topper.
-- The warning about loads that are cycled together stays when its advice was followed, because the program cannot see how the loads were chosen. It says that the life then stands.
-- For a typed S_e of a metal other than steel the surface warning cannot be ended either.
-- For a steel with S_ut below about 540 MPa, a typed polished S_e at the axial share of 0.425 S_ut gets only the note that S_e is taken to allow for the surface.
-- A36 and Ti-6Al-4V were compared at R = −1 only.
-- No lives of machined, rolled or forged specimens were compared. The surface factors are Shigley's, for steel.
+- An infinite life of rolled A36 between 118 and 133 MPa reversed is not proven: the bulletin puts the strength at 2 × 10⁶ cycles at 118 MPa, and no plate was tested below 138.
+- No lives of ground, machined or forged specimens were compared, and rolled ones of one steel only.
+- A36 with a mean stress comes out 2 to 20 times too short. Ti-6Al-4V was compared at R = −1 only.
+- One surface serves every body of the study.
+- In a nonlinear study a constant load cannot be named. Where thin walls bend far, the result only says that the stresses do not add up.
+- For a steel with S_ut below about 540 MPa and no surface chosen, a typed polished S_e at the axial share of 0.425 S_ut gets only the note that S_e is taken to allow for the surface.
+- Welds and the size of the part are named in a note, not calculated.
 - A shell has no check of the notch radius of its own. It relies on the checks of the shell study.

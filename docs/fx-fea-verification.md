@@ -287,16 +287,23 @@ Load the same bar with ±200 MPa at R = 0 and ±100 MPa at R = −2, and with 20
 
 #### A constant load beside a changing one
 
-Every load of a study is cycled together. Worker tests put a constant stress beside a changing one on a bar of A36 steel (400 and 170 MPa, Goodman) and compare the reported life with the hand calculation of the true cycle.
+Worker tests put a constant stress beside a changing one on a bar of A36 steel (400 and 170 MPa, Goodman). The hand calculation is the life of the true cycle: 926,000, 28,700, 41,800 and 50,200 cycles.
 
-| Constant stress | Changing stress, R | Reported life over the true life |
-|---|---|---|
-| −100 MPa | 0 to 300 MPa, 0 | infinite; by hand 926,000 cycles |
-| −50 MPa | ±250 MPa, −1 | 7.8 |
-| +80 MPa | 0 to 240 MPa, 0 | 0.38 |
-| +60 MPa | ±200 MPa, −1 | 0.40 |
+| Constant stress | Changing stress, R | Life over the true life, constant load named | Not said which stays constant |
+|---|---|---|---|
+| −100 MPa | 0 to 300 MPa, 0 | 1.00 | infinite |
+| −50 MPa | ±250 MPa, −1 | 1.00 | 7.8 |
+| +80 MPa | 0 to 240 MPa, 0 | 1.00 | 0.38 |
+| +60 MPa | ±200 MPa, −1 | 1.00 | 0.40 |
 
-Each must carry the warning that names both loads, with the direction of the error. The ratios are asserted within 2%. The study that it advises, with the loads as they are at the end with the larger stress and R = smaller / larger stress, must give the true life within 0.2%, with both loads kept and with one load in their place. With both kept the warning stays, and must end with "If you have done that, this life stands". A single load on several faces, gravity alone and a temperature change alone must give no such warning. A bolt preload beside another load must be named as one that stays on, also at R = 0. An end-to-end test runs the first case in the application: the warning must be in the command result and in the report, and the advised study must give 926,000 cycles within 1%.
+With the constant load named, the limit is 1%, for the life, the life from single elements and every point of the exported map. The result must say in a note which load stays and which changes, and give no warning. If the study does not say, the result must warn, name both loads and give the direction of the error; these ratios are asserted within 2%. The way round it for nonlinear studies, one cycle with R = smaller / larger stress, must give the true life within 0.2%.
+
+- **One cycle, two ways.** A notched plate with the allowance for small notches, two tied blocks and a shell are each solved with a constant and a changing load, and with one load that makes the same cycle. Every number of the summary and every exported fatigue field must agree within 10⁻⁵.
+- **A turning shaft.** Steady torque of 200 N·m and reversed bending of 100 N·m on a 20 mm shaft: 1/SF = σ_a/S_e + τ_m/S_ut, solved at 0.998 of it (limit 2%). With both cycled together it would be 0.674. The steady torque counts as its principal tension. Tests of smooth bars found no effect of it at all (Sines, NACA TN 3495, p. 13). Shigley's DE-Goodman formula counts √3 times as much, which is stricter.
+- **Heat and a moved wall.** A bar between walls is heated (−120 MPa) and pulled by one of them (300 MPa). With the heat constant the cycle must be 150 MPa about 30 MPa, with the wall constant 60 about 240 MPa, both within 0.1%.
+- **What is refused:** a name that the study does not have or has twice, every load constant, and a constant load in a nonlinear study. A shell that bends so far that the two stresses do not add up must say so.
+
+An end-to-end test runs the first case in the application. Unsaid, the warning must be in the command result and in the report. With the push named as constant the life must be 926,000 cycles within 1%, without the warning and with the note, and the report must list the load. With "none" the warning must be gone.
 
 #### Notched aluminium sheet
 
@@ -357,30 +364,46 @@ A worker test (`a_tensile_mean_stress_on_smooth_sheet_gives_the_measured_median_
 
 #### Strengths of the library metals
 
-The panel fills in strengths for A36 steel, 6061-T6 aluminium and annealed Ti-6Al-4V only. An end-to-end test (`published_fatigue_lives_of_the_library_metals_with_their_own_strengths`) assigns each metal in the design, pulls a 10 mm square bar fully reversed with these strengths, and compares the life with a published line. The limit is a factor of 3 either way.
+The panel fills in strengths for A36 steel, 6061-T6 aluminium and annealed Ti-6Al-4V only. An end-to-end test (`published_fatigue_lives_of_the_library_metals_with_their_own_strengths`) assigns each metal in the design, pulls a 10 mm square bar fully reversed with these strengths, and compares the life with a published line. The limit is a factor of 3 either way. The last column has the surface and the mean stress correction that a new study gets, for which the limit is a factor of 3 on the long side.
 
-| Metal, stress | Program | Published line | Ratio |
-|---|---|---|---|
-| Aluminium, 170 MPa | 202,000 | 131,000 (6061-T6, MIL-HDBK-5J, Fig. 3.6.2.2.8) | 1.54 |
-| Titanium, 450 MPa | 206,000 | 301,000 (annealed Ti-6Al-4V bar, MIL-HDBK-5J, Fig. 5.4.1.1.8(a)) | 0.68 |
-| Steel, 250 MPa | 28,700 | 26,400 (SAE 1015 normalised, S_ut 414 MPa, Shigley, Table A–23) | 1.09 |
+| Metal, stress | Program, polished | Published line | Ratio | Ratio with the usual surface |
+|---|---|---|---|---|
+| Aluminium, 170 MPa | 202,000 | 131,000 (6061-T6, MIL-HDBK-5J, Fig. 3.6.2.2.8) | 1.54 | 1.45 (machined) |
+| Titanium, 450 MPa | 206,000 | 301,000 (annealed Ti-6Al-4V bar, MIL-HDBK-5J, Fig. 5.4.1.1.8(a)) | 0.68 | 0.21 (machined) |
+| Steel, 250 MPa | 28,700 | 26,400 (SAE 1015 normalised, S_ut 414 MPa, Shigley, Table A–23) | 1.09 | 0.47 (hot-rolled) |
 
 A unit test covers the whole lines by hand calculation: 1.18 to 2.79 for aluminium from 10⁴ to 10⁸ cycles, 0.47 to 0.95 for titanium up to 4 × 10⁶, and 1.06 to 1.13 for steel up to 10⁶. This was not a blind check, because S_e of aluminium was chosen with its line in view ([record](fx-fea-limits/fatigue.md)).
 
-At 97% of S_e only steel gets an infinite life. Aluminium and titanium get "longer than" 5 × 10⁸ and 10⁷ cycles. Each result must name the source of the strengths, and warn in the command result and the report that they hold for a polished surface. These checks are for smooth bars under axial load. They say nothing about welds, castings or other alloys.
+At 97% of S_e only steel gets an infinite life. Aluminium and titanium get "longer than" 5 × 10⁸ and 10⁷ cycles. Each result must name the source of the strengths. Without a surface setting it must warn, in the command result and the report, that they hold for a polished surface. With one it must not. These checks are for smooth bars under axial load. They say nothing about welds, castings or other alloys.
 
 **With a mean stress.** The line for 6061-T6 (log N = 20.68 − 9.84 log(S_max (1 − R)^0.63), ksi) also covers R = 0 and 0.5, up to 10⁸ cycles. A worker test compares lives of up to the yield strength with it. The limit is a factor of 3 on the long side.
 
-| R, handbook lives | Goodman over handbook | Smith–Watson–Topper over handbook |
-|---|---|---|
-| −1, 10⁵ to 10⁸ | 1.51 to 2.79 | the same |
-| 0, 10⁵ to 6 × 10⁷ | 0.05 to 2.61 | 0.57 to 1.06, up to 10⁸ |
-| 0, 10⁸ | **3.20, outside the limit, with a warning** | 1.06 |
-| 0.5, 7 × 10⁶ to 10⁸ | 0.01 to 0.39 | 0.32 to 0.40 |
+| R, handbook lives | Goodman, polished | Smith–Watson–Topper, polished | Smith–Watson–Topper, machined (new studies) |
+|---|---|---|---|
+| −1, 10⁵ to 10⁸ | 1.51 to 2.79 | the same | 1.42 to 2.42 |
+| −0.5, 10⁵ to 10⁸ | **3.42 at 10⁸** | | 0.96 to 1.63 |
+| −0.2, 10⁵ to 10⁸ | **3.51 at 10⁸** | | 0.70 to 1.20 |
+| 0, 10⁵ to 10⁸ | 0.05 to 2.61 up to 6 × 10⁷, **3.20 at 10⁸** | 0.57 to 1.06 | 0.55 to 0.93 |
+| 0.5, 7 × 10⁶ to 10⁸ | 0.01 to 0.39 | 0.32 to 0.40 | 0.29 to 0.36 |
 
-An end-to-end test solves a bar at R = 0 and 134 MPa (Goodman 3.20, Smith–Watson–Topper 1.06), at R = 0 and 170 MPa (1.14 and 0.86) and at R = 0.5 and 230 MPa (0.10 and 0.37). Only the first Goodman life is more than 3 times too long, and only that result must warn, with the size and the advice to use Smith–Watson–Topper.
+The handbook line was drawn for R = −1, 0 and 0.5. At −0.5 and −0.2 it is read from its formula. The numbers in bold are outside the limit, and the machined surface alone does not end that: Goodman is still at 3.04 at R = −0.2. That is why new studies of this alloy use Smith–Watson–Topper.
 
-**With a real surface.** The same test pulls and pushes a bar of library steel with 171 MPa. The result must say that S_e is a polished surface's, and ask for 157 MPa if machined or 133 MPa if hot-rolled (Marin's factors, 4.51 S_ut^−0.265 and 57.7 S_ut^−0.718 in MPa, Shigley, Table 6–2). Typed in, these must end the warning and shorten the life by the 2 and 5.5 times that it names, within 5% (1.93 and 5.42 times). This checks the arithmetic, not the factors: no lives of rough specimens were compared. A unit test takes the strengths on record and 25 typed steels (S_ut 450 to 2000 MPa, S_e 0.45 to 0.65 of it) and enters every value that a warning names: the warning must end. For a typed S_e of another metal the warning must say that the program cannot tell, and name no value.
+An end-to-end test solves a bar at R = 0 and 134 MPa (Goodman 3.20, Smith–Watson–Topper 1.06), at R = 0 and 170 MPa (1.14 and 0.86) and at R = 0.5 and 230 MPa (0.10 and 0.37). Only the first Goodman life is more than 3 times too long, and only that result must warn, with the size and the advice to use Smith–Watson–Topper. Then it solves the five load ratios of the table at 10⁸ handbook cycles with the settings of a new study.
+
+**With a real surface.** The same test pulls and pushes a bar of library steel with 171 MPa. Without a surface setting the result must say that S_e is a polished surface's, and name the setting with 157 MPa if machined or 133 MPa if hot-rolled (Marin's factors, 4.51 S_ut^−0.265 and 57.7 S_ut^−0.718 in MPa, Shigley, Table 6–2). Chosen in the study, or typed in as S_e, these must end the warning and shorten the life by the 2 and 5.5 times that it names, within 5%. A unit test takes the strengths on record and 25 typed steels (S_ut 450 to 2000 MPa, S_e 0.45 to 0.65 of it) and enters every value that a warning names: the warning must end. For a typed S_e of another metal the warning must say that the program cannot tell, and name no value. Other tests hold that the strength is lowered once however often the study is stored, that a measured curve is not lowered, and that a study without the setting is sent to the solver as before.
+
+#### Plates as they were rolled
+
+The library's A36 with the hot-rolled surface (S_e 133 MPa) is compared with axial tests of carbon-steel plates with their rolling skin: Wilson, Bruckner, Coombe and Wilde, *Fatigue Tests of Welded Joints in Structural Steel Plates*, University of Illinois Engineering Experiment Station Bulletin 327 (1941), Tables 11, 16 and 31. The plates were 3/4 and 7/8 in. thick, with a tensile strength of 405 to 438 MPa. The limit is 3 times the measured life, or shorter.
+
+| Load | Plates that broke | Program over measured life | Median |
+|---|---|---|---|
+| Pushed and pulled equally, 138 to 207 MPa | 17, after 46,000 to 1.7 million cycles | 0.41 to 2.32 | 0.99 |
+| From zero to 221 to 310 MPa | 5, after 155,000 to 1.4 million cycles | 0.05 to 0.43 | 0.06 |
+
+From zero to tension the lives are 2 to 20 times too short. Six plates at R = 0 and 0.5 had not broken after 2 to 4 million cycles, and the program lets them all break earlier. As a polished part the same steel would last for ever in 11 of the 17 reversed tests, and as a machined one in 5.
+
+No plate was tested below 138 MPa reversed. The bulletin puts the strength at 2 million cycles at 118 MPa, so an infinite life between 118 and 133 MPa is not proven. No ground, machined or forged specimens were compared, and no other steel. An end-to-end test solves one of these stresses in the application, 24 ksi (165 MPa) reversed: polished it must be infinite, and hot-rolled between the 93,900 and 296,200 cycles of the six plates (218,000).
 
 #### Life at a hole in a shell
 

@@ -2,8 +2,9 @@
 
 use fx_fea_types::{
     ConvergenceReport, FeaBodyKey, FeaStudy, FeaStudyBody, OptimizeConstraints, OptimizeObjective, OptimizeReport, OptimizeVariable,
-    SafetyAssessment, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireFatigueScatter, WireLimits,
-    WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireSnPoint, WireTie, WireTieSuggestion, WireWorkerInfo,
+    SafetyAssessment, StalenessKeys, SweepReport, WireAnalysisType, WireConstraint, WireContact, WireFatigueConfig, WireFatigueConstant,
+    WireFatigueScatter, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireShellSection, WireSnPoint, WireTie,
+    WireTieSuggestion, WireWorkerInfo,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,7 @@ fn known_fatigue_fields<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Op
     let points = given.get("sn_curve").and_then(serde_json::Value::as_array);
     let unknown = unknown_field::<WireFatigueConfig>("fatigue", &given)
         .or_else(|| unknown_field::<WireFatigueScatter>("fatigue.scatter", given.get("scatter")?))
+        .or_else(|| unknown_field::<WireFatigueConstant>("fatigue.constant", given.get("constant")?))
         .or_else(|| points?.iter().find_map(|point| unknown_field::<WireSnPoint>("fatigue.sn_curve", point)));
     if let Some(problem) = unknown {
         return Err(serde::de::Error::custom(problem));
@@ -183,7 +185,8 @@ pub struct SimStudyCreateParams {
     pub contacts: Option<Vec<WireContact>>,
     /// High-cycle fatigue (S–N) evaluation of the stress result (static, thermal stress or
     /// nonlinear static): `{ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?,
-    /// design_cycles?, mean_stress?}`.
+    /// design_cycles?, mean_stress?, surface?, constant?}`. Without `surface` the strength is used as
+    /// entered, and without `constant` every load rises and falls: both with a warning.
     #[serde(default, deserialize_with = "known_fatigue_fields")]
     pub fatigue: Option<WireFatigueConfig>,
     /// Thin-wall shell idealization of the single body: `{thickness_m, offset?, face_names?}`.

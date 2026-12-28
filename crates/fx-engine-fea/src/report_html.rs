@@ -36,14 +36,17 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use fx_fea_types::{
-    ConvergenceReport, ConvergenceVerdict, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, WireAnalysisType,
-    WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueGoverning, WireFatigueNotchEstimate,
-    WireFatigueScatter, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint, WireHarmonicSummary, WireIncrementPoint,
-    WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary, WireModeInfo, WireNonlinearSummary, WirePsdSummary,
-    WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary, WireTransientThermalSummary, WireWorkerInfo,
+    ConvergenceReport, ConvergenceVerdict, FatigueSurface, FeaStudy, ImpactConvergence, PROTOCOL_VERSION, SafetyAssessment, SafetyStatus,
+    WireAnalysisType, WireBucklingSummary, WireCfdSummary, WireDropHistoryPoint, WireDropSummary, WireDropVelocityMode, WireFatigueConfig,
+    WireFatigueGoverning, WireFatigueNotchEstimate, WireFatigueScatter, WireFatigueSummary, WireFlowAxis, WireFlowMode, WireHarmonicPoint,
+    WireHarmonicSummary, WireIncrementPoint, WireLocalMeshSize, WireMaterial, WireMeanStressCorrection, WireMeshQuality, WireModalSummary,
+    WireModeInfo, WireNonlinearSummary, WirePsdSummary, WireStreamline, WireSymmetryAxis, WireThermalSummary, WireTimeTempPoint, WireTopologySummary,
+    WireTransientThermalSummary, WireWorkerInfo,
 };
 use serde_json::Value;
 
+use crate::fatigue_cycle::{StressSource, stress_sources};
+use crate::fatigue_data::{WELD_NOTE, used_endurance_pa as used_se};
 use crate::worker::CompletedSolve;
 
 /// Largest screenshot embedded (bytes).
@@ -1139,6 +1142,38 @@ fn scatter_label(s: &WireFatigueScatter, measured: bool) -> String {
     format!("{share}% of parts survive, for a standard deviation of {sd} in log10(life), {basis}")
 }
 
+fn surface_label(cfg: &WireFatigueConfig) -> String {
+    let how = match cfg.surface {
+        None => return "Not said: S_e is used as entered".into(),
+        Some(FatigueSurface::Polished) => return "Polished, or already allowed for in S_e: S_e is used as entered".into(),
+        Some(FatigueSurface::Ground) => "Ground",
+        Some(FatigueSurface::Machined) => "Machined or cold-drawn",
+        Some(FatigueSurface::HotRolled) => "Hot-rolled",
+        Some(FatigueSurface::Forged) => "Forged",
+    };
+    let used = used_se(cfg);
+    if cfg.sn_curve.is_empty() {
+        format!("{how}: S_e = {} is used, {:.2} of the {} entered", mpa(used), used / cfg.endurance_pa, mpa(cfg.endurance_pa))
+    } else {
+        format!("{how}: the measured curve and S_e are used as entered")
+    }
+}
+
+/// Which loads stay constant while the others rise and fall, if the study says so.
+fn constant_label(study: &FeaStudy, cfg: &WireFatigueConfig) -> Option<String> {
+    let constant = cfg.constant.as_ref()?;
+    let names: Vec<String> = stress_sources(study)
+        .into_iter()
+        .filter(|s| s.stays(constant))
+        .map(|s| match s {
+            StressSource::Load(name) => name.to_owned(),
+            StressSource::Temperature => "temperature change".to_owned(),
+            StressSource::Support(name) => format!("movement of {name}"),
+        })
+        .collect();
+    Some(if names.is_empty() { "None: all rise and fall together".to_owned() } else { names.join(", ") })
+}
+
 fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigueSummary, assessment: &SafetyAssessment) {
     const YIELD_TOL: f64 = 1.0 + 1e-6;
     let sf_withheld = !matches!(assessment.status, SafetyStatus::Converged | SafetyStatus::Diagnostic);
@@ -1159,13 +1194,13 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     let at_endurance_limit = crate::fatigue_at_endurance_limit(f);
     let damage_exceeded = f.max_damage > 1.0 && !crate::fatigue_failure_is_roundoff(f);
     let endurance_mismatch_bodies: Vec<(&str, f64)> = match input.study.fatigue.as_ref() {
-        Some(cfg) if cfg.endurance_pa.is_finite() && cfg.endurance_pa > 0.0 && !f.body_results.is_empty() => f
+        Some(cfg) if used_se(cfg).is_finite() && used_se(cfg) > 0.0 && !f.body_results.is_empty() => f
             .body_results
             .iter()
             .filter_map(|b| {
                 let y = b.yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
                 let stressed = !b.max_von_mises_pa.is_finite() || b.max_von_mises_pa > 0.0;
-                (stressed && cfg.endurance_pa > y * YIELD_TOL).then_some((b.body_name.as_str(), y))
+                (stressed && used_se(cfg) > y * YIELD_TOL).then_some((b.body_name.as_str(), y))
             })
             .collect(),
         _ => Vec::new(),
@@ -1246,9 +1281,10 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     } else {
         let _ = writeln!(
             out,
-            "<div class=\"banner ok\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> The part reaches the design life of {} cycles.</div>",
+            "<div class=\"banner ok\" id=\"fatigue-summary\"><strong>Shortest life {}</strong> The part reaches the design life of {} cycles.{}</div>",
             html_escape(&cycles_label(f, f.min_life_cycles, f.infinite_life)),
-            fmt_sig(f.design_cycles)
+            fmt_sig(f.design_cycles),
+            if sum.notes.iter().any(|n| n == WELD_NOTE) { " This is for the plain metal: welds usually fail far sooner." } else { "" }
         );
     }
 
@@ -1268,11 +1304,11 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
     row(out, "Mean stress correction", mean_stress_label(f.mean_stress));
     if let Some(cfg) = input.study.fatigue.as_ref() {
         let curve_label = if !f.body_results.is_empty() { "S–N strength curve (shared across all bodies)" } else { "S–N strength curve" };
-        row(
-            out,
-            curve_label,
-            &format!("S_ut = {}, S_e = {} at {} cycles", mpa(cfg.ultimate_pa), mpa(cfg.endurance_pa), fmt_sig(cfg.endurance_cycles)),
-        );
+        row(out, curve_label, &format!("S_ut = {}, S_e = {} at {} cycles", mpa(cfg.ultimate_pa), mpa(used_se(cfg)), fmt_sig(cfg.endurance_cycles)));
+        row(out, "Surface", &surface_label(cfg));
+        if let Some(constant) = constant_label(input.study, cfg) {
+            row(out, "Loads that stay constant", &constant);
+        }
         let source = match (cfg.sn_curve.first(), cfg.sn_curve.last()) {
             (Some(first), Some(last)) => format!(
                 "Measured, {} points: {} at {} cycles to {} at {} cycles",
@@ -1333,7 +1369,7 @@ fn fatigue_results(out: &mut String, input: &HtmlReportInput<'_>, f: &WireFatigu
              exceeds the material yield strength of {}. Because every body is evaluated against the same shared S_ut and S_e, weaker \
              bodies can show zero damage even near or above static yield; evaluate weaker materials in separate studies with their own \
              S–N curve.</p>",
-            html_escape(&mpa(cfg.endurance_pa)),
+            html_escape(&mpa(used_se(cfg))),
             html_escape(&parts.join(", "))
         );
     }
@@ -4545,6 +4581,40 @@ mod tests {
             assert!(!html.contains("of parts survive") && !html.contains("confidence"), "{tests:?}");
         }
 
+        // The strength used, why, and what stays constant.
+        let mut cycled = st.clone();
+        cycled.loads = serde_json::from_value(serde_json::json!([
+            {"kind": "force_on_faces", "name": "Pull", "face_names": ["F"], "force_n": [1.0, 0.0, 0.0]},
+            {"kind": "force_on_faces", "name": "Dead <load>", "face_names": ["F"], "force_n": [1.0, 0.0, 0.0]}
+        ]))
+        .unwrap();
+        let mut rows = |more: serde_json::Value| {
+            let mut fatigue = serde_json::json!({"ultimate_pa": 400e6, "endurance_pa": 170e6});
+            for (key, value) in more.as_object().unwrap() {
+                fatigue[key] = value.clone();
+            }
+            cycled.fatigue = serde_json::from_value(fatigue).unwrap();
+            render_html_report(&input(&cycled, &done, None, &info))
+        };
+        let curve = serde_json::json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 170e6}]);
+        for (more, needles) in [
+            (serde_json::json!({}), ["S_e = 170 MPa at 1.0000e6 cycles", "<th>Surface</th><td>Not said: S_e is used as entered</td>"]),
+            (
+                serde_json::json!({"surface": "hot_rolled", "constant": {"loads": ["Dead <load>"]}}),
+                ["Hot-rolled: S_e = 132.8", "<th>Loads that stay constant</th><td>Dead &lt;load&gt;</td>"],
+            ),
+            (serde_json::json!({"surface": "forged", "constant": {}}), ["Forged: S_e = 119", "None: all rise and fall together"]),
+            (
+                serde_json::json!({"surface": "machined", "sn_curve": curve}),
+                ["S_e = 170 MPa at 1.0000e6 cycles", "Machined or cold-drawn: the measured curve and S_e are used as entered"],
+            ),
+        ] {
+            let html = rows(more);
+            for needle in needles {
+                assert!(html.contains(needle), "report lacks `{needle}`");
+            }
+        }
+
         // Infinite life, and no fatigue or shell at all.
         if let Some(f) = done.summary.fatigue.as_mut() {
             f.min_life_cycles = 1e12;
@@ -5717,6 +5787,8 @@ mod tests {
             sn_curve: Vec::new(),
             scatter: None,
             notch_material: None,
+            constant: None,
+            surface: None,
         });
         let mut done = completed();
         done.summary.fatigue = Some(WireFatigueSummary {
@@ -5844,6 +5916,11 @@ mod tests {
             assert!(html.contains(needle), "report without an endurance limit lacks `{needle}`");
         }
         assert!(!html.contains("Infinite"), "nothing is infinite");
+        assert!(!html.contains("plain metal"));
+        // Where it may be welded, the verdict itself says what it leaves out.
+        aluminium.summary.notes.push(WELD_NOTE.to_owned());
+        let html = render_html_report(&input(&st, &aluminium, Some(&converged), &info));
+        assert!(html.contains("The part reaches the design life of 1.0000e6 cycles. This is for the plain metal: welds usually fail far sooner."));
         if let Some(f) = aluminium.summary.fatigue.as_mut() {
             f.design_cycles = 1e9;
         }
@@ -5916,6 +5993,8 @@ mod tests {
             sn_curve: Vec::new(),
             scatter: None,
             notch_material: None,
+            constant: None,
+            surface: None,
         });
 
         // 1. Multi-body yielded polymer under steel S–N curve (07_mb_fat_yielded_polymer):
@@ -6012,6 +6091,8 @@ mod tests {
             sn_curve: Vec::new(),
             scatter: None,
             notch_material: None,
+            constant: None,
+            surface: None,
         });
         let mut lc_done = completed();
         lc_done.summary.max_von_mises_pa = 450e6;

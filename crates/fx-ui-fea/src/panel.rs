@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Color32, Id, Rect, RichText, Stroke, Vec2, pos2};
 use fx_engine_fea::assembly::{LiveBodyEntry, study_body_label};
+use fx_engine_fea::fatigue_cycle::{StressSource, constant_problem, stress_sources, takes_constant_loads};
 use fx_engine_fea::fatigue_data::{
-    HandbookStrengths, PartSurface, StrengthOrigin, handbook_strengths, part_surface, shared_handbook_strengths, strength_origin,
+    HandbookStrengths, StrengthOrigin, WELD_NOTE, handbook_strengths, shared_handbook_strengths, strength_origin, surface_share, used_endurance_pa,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fx_fea_types::WireStage;
@@ -15,12 +16,13 @@ use fx_fea_types::{
     WireMeshSettings, WireModalSummary, WireNonlinearSummary, WireStressJumpStats, WireThermalSummary, WireTie, WireTieSuggestion,
     default_reference_temp_c,
 };
+use fx_fea_types::{
+    FatigueSurface, WireFatigueConfig, WireFatigueConstant, WireFatigueScatter, WireFatigueSummary, WireMeanStressCorrection, WireNotchMaterial,
+    WireShellSection, WireSnPoint,
+};
 use fx_fea_types::{ImpactConvergence, SafetyAssessment, SafetyStatus};
 use fx_fea_types::{OptimizeObjective, OptimizePoint, OptimizeReport, SweepPoint, SweepReport, WireTopologySummary};
 use fx_fea_types::{WireCfdSummary, WireFlowAxis, WireFlowMode, WireSymmetryAxis};
-use fx_fea_types::{
-    WireFatigueConfig, WireFatigueScatter, WireFatigueSummary, WireMeanStressCorrection, WireNotchMaterial, WireShellSection, WireSnPoint,
-};
 use fx_fea_types::{WireHarmonicPoint, WireHarmonicSummary, WireSurfaceField, WireTimeTempPoint, WireTransientThermalSummary};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -2711,9 +2713,9 @@ fn show_analysis_section(
 }
 
 /// The `sim.study.update` params switching `study` to `kind` (its default settings). Contact
-/// pairs solve only in a nonlinear study, a fatigue (S–N) evaluation only after a stress solve
-/// and the panel's thin-wall shell only in a static or modal one, so leaving one drops them in
-/// the same update.
+/// pairs solve only in a nonlinear study, fatigue loads stay constant only in a linear one, a fatigue
+/// (S–N) evaluation comes only after a stress solve and the panel's thin-wall shell only in a static or
+/// modal study, so leaving one drops them in the same update.
 #[must_use]
 pub fn kind_switch_params(study: &FeaStudy, kind: StudyKind) -> Value {
     let analysis = kind.default_analysis();
@@ -2721,8 +2723,12 @@ pub fn kind_switch_params(study: &FeaStudy, kind: StudyKind) -> Value {
     if kind != StudyKind::Nonlinear && !study.contacts.is_empty() {
         params["contacts"] = json!([]);
     }
-    if study.fatigue.is_some() && !fx_engine_fea::supports_fatigue(&analysis) {
-        params["clear_fatigue"] = json!(true);
+    if let Some(fatigue) = &study.fatigue {
+        if !fx_engine_fea::supports_fatigue(&analysis) {
+            params["clear_fatigue"] = json!(true);
+        } else if fatigue.constant.is_some() && !takes_constant_loads(&analysis) {
+            params["fatigue"] = json!(WireFatigueConfig { constant: None, ..fatigue.clone() });
+        }
     }
     if study.shell.is_some() && !matches!(kind, StudyKind::Static | StudyKind::Modal) {
         params["clear_shell"] = json!(true);
@@ -2810,15 +2816,17 @@ pub fn shell_update(study: &FeaStudy, next: &WireShellSection) -> Option<(String
     (valid && study.shell.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "shell": next})))
 }
 
-/// A new fatigue (S–N) evaluation: fully reversed, Goodman, a design life of 10⁶ cycles, with the strengths
-/// on record for the alloy every body is made of. `None` when there are none: they are not guessed.
+/// A new fatigue (S–N) evaluation: fully reversed, a design life of 10⁶ cycles, with the strengths, the usual
+/// surface and the mean stress correction on record for the alloy every body is made of. `None` when there are none:
+/// they are not guessed.
 #[must_use]
 pub fn default_fatigue(materials: &[(String, WireMaterial)]) -> Option<WireFatigueConfig> {
     let known = shared_handbook_strengths(materials.iter().map(|(_, m)| m))?;
-    Some(with_strengths(&blank_fatigue(), known))
+    Some(WireFatigueConfig { mean_stress: known.mean_stress, ..with_strengths(&blank_fatigue(), known) })
 }
 
-/// A new evaluation without strengths, which no study takes.
+/// A new evaluation without strengths, which no study takes. Most tables give those of polished specimens, and few parts
+/// are polished.
 fn blank_fatigue() -> WireFatigueConfig {
     WireFatigueConfig {
         load_ratio: fx_fea_types::default_load_ratio(),
@@ -2830,11 +2838,19 @@ fn blank_fatigue() -> WireFatigueConfig {
         sn_curve: Vec::new(),
         scatter: None,
         notch_material: None,
+        constant: None,
+        surface: Some(FatigueSurface::Machined),
     }
 }
 
 fn with_strengths(cfg: &WireFatigueConfig, known: &HandbookStrengths) -> WireFatigueConfig {
-    WireFatigueConfig { ultimate_pa: known.ultimate_pa, endurance_pa: known.endurance_pa, endurance_cycles: known.endurance_cycles, ..cfg.clone() }
+    WireFatigueConfig {
+        ultimate_pa: known.ultimate_pa,
+        endurance_pa: known.endurance_pa,
+        endurance_cycles: known.endurance_cycles,
+        surface: Some(known.surface),
+        ..cfg.clone()
+    }
 }
 
 /// The load ratio choices: fully reversed (`R = -1`), zero-based (`R = 0`) or a custom ratio.
@@ -2852,7 +2868,9 @@ const MEAN_STRESS_CHOICES: [(&str, WireMeanStressCorrection); 5] = [
 /// the engine would accept it.
 #[must_use]
 pub fn fatigue_update(study: &FeaStudy, next: &WireFatigueConfig) -> Option<(String, Value)> {
-    let valid = fx_engine_fea::fatigue_problem(next).is_none() && fx_engine_fea::supports_fatigue(&study.analysis);
+    let with_next = FeaStudy { fatigue: Some(next.clone()), ..study.clone() };
+    let valid =
+        fx_engine_fea::fatigue_problem(next).is_none() && fx_engine_fea::supports_fatigue(&study.analysis) && constant_problem(&with_next).is_none();
     (valid && study.fatigue.as_ref() != Some(next)).then(|| ("sim.study.update".to_owned(), json!({"id": study.id, "fatigue": next})))
 }
 
@@ -3137,21 +3155,87 @@ fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materi
     }
 }
 
-/// What `S_e` comes to on a machined and on a hot-rolled surface, where the factors for steel have a size for it.
-fn show_surface_strengths(cfg: &WireFatigueConfig, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) {
+/// The surface of the part, with the strength that it leaves. A study stored before the setting has none, and says so.
+fn show_surface(cfg: &mut WireFatigueConfig, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let surface = part_surface(cfg, materials.iter().map(|(_, m)| m));
-    let (PartSurface::Polished([machined, rolled]) | PartSurface::Unknown([machined, rolled])) = surface else { return };
-    if rolled >= 0.98 * cfg.endurance_pa {
+    let small = |text: &str| RichText::new(text).size(t.font_small);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(small(tr!("ui.fx_fea.fatigue_surface")).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.fatigue_surface_tip"));
+        for (label, surface) in [
+            (tr!("ui.fx_fea.fatigue_surface_polished"), FatigueSurface::Polished),
+            (tr!("ui.fx_fea.fatigue_surface_ground"), FatigueSurface::Ground),
+            (tr!("ui.fx_fea.fatigue_surface_machined"), FatigueSurface::Machined),
+            (tr!("ui.fx_fea.fatigue_surface_rolled"), FatigueSurface::HotRolled),
+            (tr!("ui.fx_fea.fatigue_surface_forged"), FatigueSurface::Forged),
+        ] {
+            if ui.selectable_label(cfg.surface == Some(surface), small(label)).clicked() {
+                cfg.surface = Some(surface);
+            }
+        }
+    });
+    if !(cfg.ultimate_pa > 0.0 && cfg.endurance_pa > 0.0) {
         return;
     }
-    let [machined, rolled] = [machined, rolled].map(|pa| format!("{:.0} MPa", pa * 1e-6));
-    let text = if matches!(surface, PartSurface::Unknown(_)) {
-        tr!("ui.fx_fea.fatigue_surface_typed", machined = &machined, rolled = &rolled)
-    } else {
-        tr!("ui.fx_fea.fatigue_surface", machined = &machined, rolled = &rolled)
+    let mpa = |pa: f64| format!("{:.0} MPa", pa * 1e-6);
+    let Some(surface) = cfg.surface else {
+        let of = |surface| mpa(cfg.endurance_pa * surface_share(surface, cfg.ultimate_pa));
+        let [machined, rolled] = [FatigueSurface::Machined, FatigueSurface::HotRolled].map(of);
+        warning_text(ui, &tr!("ui.fx_fea.fatigue_surface_unsaid", machined = &machined, rolled = &rolled));
+        return;
     };
-    ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap());
+    let text = if surface == FatigueSurface::Polished {
+        return;
+    } else if cfg.sn_curve.is_empty() {
+        let share = format!("{:.2}", surface_share(surface, cfg.ultimate_pa));
+        tr!("ui.fx_fea.fatigue_surface_used", used = &mpa(used_endurance_pa(cfg)), entered = &mpa(cfg.endurance_pa), share = &share)
+    } else {
+        tr!("ui.fx_fea.fatigue_surface_curve").to_owned()
+    };
+    ui.add(egui::Label::new(small(&text).color(t.text_dim)).wrap());
+}
+
+/// Which loads stay constant while the others go through the load cycle, where more than one thing makes stress and their
+/// stresses add up: a chip for each, and one for none of them. The last changing one cannot stay constant too.
+fn show_constant_loads(cfg: &mut WireFatigueConfig, study: &FeaStudy, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let small = |text: &str| RichText::new(text).size(t.font_small);
+    let sources = stress_sources(study);
+    if sources.len() < 2 || !takes_constant_loads(&study.analysis) {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(small(tr!("ui.fx_fea.fatigue_constant")).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.fatigue_constant_tip"));
+        let given = cfg.constant.clone();
+        let constant = given.clone().unwrap_or_default();
+        let is_none = given.as_ref() == Some(&WireFatigueConstant::default());
+        if ui.selectable_label(is_none, small(tr!("ui.fx_fea.fatigue_constant_none"))).clicked() {
+            cfg.constant = Some(WireFatigueConstant::default());
+        }
+        let changing = sources.iter().filter(|s| !s.stays(&constant)).count();
+        for (i, source) in sources.iter().enumerate() {
+            let (label, is_unique) = match *source {
+                StressSource::Load(name) => (name.to_owned(), study.loads.iter().filter(|l| l.name() == name).count() == 1),
+                StressSource::Temperature => (tr!("ui.fx_fea.fatigue_constant_temperature").to_owned(), true),
+                StressSource::Support(name) => {
+                    (tr!("ui.fx_fea.fatigue_constant_support", name = name), study.constraints.iter().filter(|c| c.name() == name).count() == 1)
+                }
+            };
+            let stays = source.stays(&constant);
+            let enabled = stays || (is_unique && changing > 1);
+            let tip = if is_unique { tr!("ui.fx_fea.fatigue_constant_tip") } else { tr!("ui.fx_fea.fatigue_constant_rename") };
+            let chip = ui.push_id(("fx_fea_constant_chip", i), |ui| {
+                ui.add_enabled(enabled, egui::Button::selectable(stays, small(&label))).backing_on_hover_text(tip).clicked()
+            });
+            if chip.inner {
+                let mut next = constant.clone();
+                source.set(&mut next, !stays);
+                cfg.constant = Some(next);
+            }
+        }
+    });
+    if cfg.constant.is_none() {
+        warning_text(ui, tr!("ui.fx_fea.fatigue_constant_unsaid"));
+    }
 }
 
 /// The strengths of an evaluation that waits for them, with the reason. Returns it with what was typed.
@@ -3171,12 +3255,13 @@ fn show_new_fatigue(
     };
     warning_text(ui, &text);
     show_strengths(drafts, study_id, &mut new, StrengthLimits::New, ui);
+    show_surface(&mut new, ui);
     new
 }
 
 /// The fatigue (S–N) evaluation, folded: an enable toggle, the load ratio, the mean stress
-/// correction, the ultimate and endurance strengths, the measured curve, the design curve, the notch
-/// material and the design life (cycles). `materials`: what the bodies are solved with
+/// correction, the loads that stay constant, the ultimate and endurance strengths, the surface, the
+/// measured curve, the design curve, the notch material and the design life (cycles). `materials`: what the bodies are solved with
 /// ([`crate::solve_materials`]). Enabled for a material without strengths on record, it stays a draft
 /// until both are typed, and then reaches the study as one change.
 fn show_fatigue_section(
@@ -3261,11 +3346,12 @@ fn show_fatigue_section(
                     next.mean_stress = *m;
                 }
             });
+            show_constant_loads(&mut next, study, ui);
             // A design curve below an assumed one needs it to fall.
             let falling = next.sn_curve.is_empty() && (next.scatter.is_some() || scatter.is_some());
             show_strengths(drafts, &study.id, &mut next, StrengthLimits::Study { falling }, ui);
             show_strength_origin(&mut next, &study.material, materials, ui);
-            show_surface_strengths(&next, materials, ui);
+            show_surface(&mut next, ui);
             let points_edited = show_sn_curve(drafts, &study.id, &next, &mut points, ui);
             show_fatigue_options(drafts, &study.id, &mut next, &mut scatter, ui);
             ui.horizontal(|ui| {
@@ -3351,13 +3437,18 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     lines
 }
 
-/// The fatigue (S–N) results card.
-fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, value_color: Color32) {
+/// The fatigue (S–N) results card. A part that passes and may be welded says that its life is that of the plain metal.
+fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, notes: &[String], value_color: Color32) {
     let t = Tokens::get();
     ui.add_space(t.space_2);
     ui.label(RichText::new("Fatigue (S–N)").strong().size(t.font_small).color(t.text));
-    for (text, warn) in fatigue_result_lines(f) {
+    let lines = fatigue_result_lines(f);
+    let passes = lines.iter().all(|(_, warn)| !warn);
+    for (text, warn) in lines {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
+    }
+    if passes && notes.iter().any(|n| n == WELD_NOTE) {
+        hint(ui, tr!("ui.fx_fea.fatigue_plain_metal"));
     }
 }
 
@@ -5777,7 +5868,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
             if assessment.status == SafetyStatus::Diagnostic {
                 ui.label(RichText::new(tr!("ui.fx_fea.fatigue_diagnostic")).size(t.font_small).color(t.warning));
             }
-            show_fatigue_results(ui, f, value_color);
+            show_fatigue_results(ui, f, &sum.notes, value_color);
         } else {
             ui.label(RichText::new(tr!("ui.fx_fea.fatigue_withheld")).size(t.font_small).color(t.warning));
         }
@@ -10966,6 +11057,7 @@ mod tests {
         let fatigue = default_fatigue(&materials).unwrap();
         assert_eq!((fatigue.load_ratio, fatigue.mean_stress, fatigue.design_cycles), (-1.0, WireMeanStressCorrection::Goodman, 1e6));
         assert_eq!((fatigue.ultimate_pa, fatigue.endurance_pa, fatigue.endurance_cycles), (400e6, 170e6, 1e6));
+        assert_eq!(fatigue.surface, Some(FatigueSurface::HotRolled), "the usual form of A36");
         // This was 400 MPa and half of it for a material without a yield strength: a guess.
         let no_yield = WireMaterial { yield_pa: None, ..study.material.clone() };
         assert_eq!(default_fatigue(&[("Bar".to_owned(), no_yield)]), None);
@@ -11170,17 +11262,22 @@ mod tests {
     fn enabling_fatigue_takes_the_strengths_on_record_and_names_their_source() {
         const SOURCE: &str = "ui.fx_fea.fatigue_source";
         const USE_KNOWN: &str = "ui.fx_fea.fatigue_use_known";
-        const SURFACE: &str = "ui.fx_fea.fatigue_surface";
-        const SURFACE_TYPED: &str = "ui.fx_fea.fatigue_surface_typed";
-        for (preset, strengths) in [(0, (400e6, 170e6, 1e6)), (1, (310e6, 82e6, 5e8)), (2, (945e6, 283e6, 1e7))] {
+        const USED: &str = "ui.fx_fea.fatigue_surface_used";
+        use {FatigueSurface as Surface, WireMeanStressCorrection as Mean};
+        for (preset, strengths, surface, mean) in [
+            (0, (400e6, 170e6, 1e6), Surface::HotRolled, Mean::Goodman),
+            (1, (310e6, 82e6, 5e8), Surface::Machined, Mean::SmithWatsonTopper),
+            (2, (945e6, 283e6, 1e7), Surface::Machined, Mean::Goodman),
+        ] {
             let mut p = FatiguePanel::without();
             p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(preset), "use_cad_material": false})).unwrap();
             p.click("Fatigue (S–N)");
             assert_eq!(p.click("Enable").0, 1);
             let cfg = p.saved();
             assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles), strengths);
+            assert_eq!((cfg.surface, cfg.mean_stress), (Some(surface), mean));
             assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy") && !p.shows(USE_KNOWN) && p.drafts.is_empty());
-            assert!(p.shows(SURFACE));
+            assert!(p.shows(USED) && !p.shows("ui.fx_fea.fatigue_surface_unsaid"));
             p.undo();
             assert!(p.study().fatigue.is_none() && p.drafts.is_empty());
         }
@@ -11193,14 +11290,11 @@ mod tests {
         assert!(p.shows("ui.fx_fea.fatigue_other_alloy"));
         assert_eq!(p.click(USE_KNOWN).0, 1);
         assert_eq!((p.saved().ultimate_pa, p.saved().endurance_cycles), (310e6, 5e8));
+        assert_eq!(p.saved().surface, Some(Surface::Machined), "the surface comes with the strengths");
         assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy"));
-        // Typing over one ends the source. 80 MPa is no more than a machined surface of this alloy has.
-        assert!(p.shows(SURFACE));
+        // Typing over one ends the source and keeps the surface.
         assert_eq!(p.enter("82", 0, "80").0, 1);
-        assert!(!p.shows(SOURCE) && !p.shows(SURFACE) && !p.shows(SURFACE_TYPED));
-        // For another alloy's strengths the panel cannot tell which surface they are for.
-        assert_eq!(p.enter("310", 0, "570").0, 1);
-        assert!(!p.shows(SURFACE) && p.shows(SURFACE_TYPED));
+        assert!(!p.shows(SOURCE) && p.shows(USED) && p.saved().surface == Some(Surface::Machined));
         // An older version's guess for this material.
         let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5});
         p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": guess})).unwrap();
@@ -11210,6 +11304,92 @@ mod tests {
         // The cycles S_e holds for can be typed.
         assert_eq!(p.enter("5e8", 0, "1e8").0, 1);
         assert_eq!(p.saved().endurance_cycles, 1e8);
+    }
+
+    /// The surface is one click and one step to undo. A study stored without one warns until it is chosen, and a measured
+    /// curve is not lowered.
+    #[test]
+    fn the_surface_is_chosen_in_the_panel() {
+        const UNSAID: &str = "ui.fx_fea.fatigue_surface_unsaid";
+        const USED: &str = "ui.fx_fea.fatigue_surface_used";
+        const CURVE: &str = "ui.fx_fea.fatigue_surface_curve";
+        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6}));
+        assert!(p.saved().surface.is_none() && p.shows(UNSAID) && !p.shows(USED));
+        for (label, surface, share) in [
+            ("ui.fx_fea.fatigue_surface_rolled", FatigueSurface::HotRolled, 0.781),
+            ("ui.fx_fea.fatigue_surface_forged", FatigueSurface::Forged, 0.701),
+            ("ui.fx_fea.fatigue_surface_machined", FatigueSurface::Machined, 0.922),
+            ("ui.fx_fea.fatigue_surface_ground", FatigueSurface::Ground, 0.949),
+        ] {
+            assert_eq!(p.click(label).0, 1);
+            let cfg = p.saved();
+            assert_eq!((cfg.surface, cfg.endurance_pa), (Some(surface), 170e6), "S_e stays as entered");
+            assert!((used_endurance_pa(&cfg) / 170e6 - share).abs() < 1e-3);
+            assert!(p.shows(USED) && !p.shows(UNSAID));
+        }
+        assert_eq!(p.click("ui.fx_fea.fatigue_surface_ground").0, 0, "it is chosen already");
+        p.undo();
+        assert_eq!(p.saved().surface, Some(FatigueSurface::Machined), "one step");
+        assert_eq!(p.click("ui.fx_fea.fatigue_surface_polished").0, 1);
+        assert!(!p.shows(USED) && !p.shows(UNSAID) && used_endurance_pa(&p.saved()) == 170e6);
+
+        let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 170e6}]);
+        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "hot_rolled", "sn_curve": curve}));
+        assert!(p.shows(CURVE) && !p.shows(USED) && used_endurance_pa(&p.saved()) == 170e6);
+    }
+
+    /// Where more than one thing makes stress, each has a tick for staying constant. One of them must go on changing.
+    #[test]
+    fn the_loads_that_stay_constant_are_ticked_in_the_panel() {
+        const UNSAID: &str = "ui.fx_fea.fatigue_constant_unsaid";
+        const NONE: &str = "ui.fx_fea.fatigue_constant_none";
+        let load = |name: &str| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]});
+        let set = |p: &mut FatiguePanel, params: Value| {
+            let mut params = params;
+            params["id"] = json!("fat");
+            p.session.execute("sim.study.update", &params).unwrap();
+        };
+        let constant = |p: &FatiguePanel| p.saved().constant.map(|c| c.loads);
+        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "machined"}));
+        set(&mut p, json!({"loads": [load("Pull")]}));
+        assert!(!p.shows(NONE) && !p.shows(UNSAID), "one load alone rises and falls");
+        set(&mut p, json!({"loads": [load("Pull"), load("Weight")]}));
+        assert!(p.shows(NONE) && p.shows("Pull") && p.shows("Weight") && p.shows(UNSAID));
+
+        assert_eq!(p.click("Weight").0, 1);
+        assert!(constant(&p) == Some(vec!["Weight".to_owned()]) && !p.shows(UNSAID));
+        assert_eq!(p.click("Pull").0, 0, "nothing would change any more");
+        p.undo();
+        assert!(constant(&p).is_none() && p.shows(UNSAID), "one step");
+        assert_eq!(p.click(NONE).0, 1);
+        assert!(constant(&p) == Some(Vec::new()) && !p.shows(UNSAID));
+        p.click("Weight");
+        assert_eq!(p.click("Weight").0, 1);
+        assert_eq!(constant(&p), Some(Vec::new()), "ticked off again: none stays constant");
+
+        // The choice follows a new name, and a study whose stresses do not add up has none.
+        p.click("Weight");
+        set(&mut p, json!({"loads": [load("Pull"), load("Dead load")]}));
+        assert_eq!(constant(&p), Some(vec!["Dead load".to_owned()]));
+        let before = p.saved();
+        p.session.execute("sim.study.update", &kind_switch_params(&p.study(), StudyKind::Nonlinear)).unwrap();
+        assert_eq!(p.saved(), WireFatigueConfig { constant: None, ..before });
+        assert!(!p.shows(NONE) && !p.shows(UNSAID));
+
+        // Two loads of one name cannot be told apart.
+        let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "machined"}));
+        set(&mut p, json!({"loads": [load("Pull"), load("Pull")]}));
+        assert_eq!(p.click("Pull").0, 0);
+
+        // A moved support and a temperature change make stress too.
+        let jack = json!({"kind": "displacement", "name": "Jack", "face_names": ["F1:+x"], "values_m": [0.001, null, null]});
+        set(&mut p, json!({"loads": [], "constraints": [named_bc(0, "F1:-x"), jack], "analysis": {"kind": "thermal_stress"}}));
+        assert_eq!(p.click("ui.fx_fea.fatigue_constant_support").0, 1);
+        assert_eq!(p.saved().constant.unwrap().supports, ["Jack"]);
+        assert_eq!(p.click("ui.fx_fea.fatigue_constant_temperature").0, 0, "the last one goes on changing");
+        p.click(NONE);
+        assert_eq!(p.click("ui.fx_fea.fatigue_constant_temperature").0, 1);
+        assert!(p.saved().constant.unwrap().temperature);
     }
 
     /// Without strengths on record nothing is guessed: the panel asks for both, the study has no fatigue
@@ -11234,6 +11414,7 @@ mod tests {
         assert_eq!(p.enter("8", 0, "40").0, 1);
         let cfg = p.saved();
         assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles, cfg.load_ratio), (40e6, 12e6, 1e6, -1.0));
+        assert_eq!(cfg.surface, Some(FatigueSurface::Machined), "tables hold polished bars, and few parts are polished");
         assert!(!p.shows(ASKS) && !p.shows("ui.fx_fea.fatigue_source") && p.drafts.is_empty());
         p.undo();
         assert_eq!(p.study(), before, "one step");
@@ -11454,7 +11635,7 @@ mod tests {
         assert_eq!(design[1], ("ui.fx_fea.fatigue_median_life".to_owned(), false));
         assert_eq!(design[6], ("ui.fx_fea.fatigue_notch_life".to_owned(), false));
         assert_eq!(design.len(), 7);
-        let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, Color32::WHITE));
+        let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, &[], Color32::WHITE));
         assert!(actions.is_empty());
         for needle in [
             "Fatigue (S–N)",
@@ -11481,6 +11662,13 @@ mod tests {
         assert!(pass_lines.iter().all(|(_, warn)| !warn), "passing finite design life must not warn: {pass_lines:?}");
         assert_eq!(pass_lines[2].0, "Min Design-Life SF (at 1.00e4 cycles): 1.25");
         assert_eq!(pass_lines[3].0, "Endurance Limit SF (∞ life): 0.800");
+        // A part that passes and may be welded says that its life is that of the plain metal. One that fails, or that
+        // nobody welds, does not.
+        let welds = [WELD_NOTE.to_owned()];
+        for (summary, notes, says) in [(&finite_pass, &welds[..], true), (&finite_pass, &[], false), (&f, &welds, false)] {
+            let (_, texts) = body_frame(|ui, _| show_fatigue_results(ui, summary, notes, Color32::WHITE));
+            assert_eq!(texts.iter().any(|t| t == "ui.fx_fea.fatigue_plain_metal"), says, "{texts:?}");
+        }
 
         (f.min_life_cycles, f.max_damage, f.min_fatigue_sf, f.infinite_life, f.endurance_safety_factor) = (1e12, 0.0, 2.5, true, None);
         let lines = fatigue_result_lines(&f);

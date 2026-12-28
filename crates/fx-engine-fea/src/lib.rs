@@ -12,6 +12,7 @@ pub mod converge;
 pub mod export_iso;
 pub mod export_vtu;
 pub mod exports;
+pub mod fatigue_cycle;
 pub mod fatigue_data;
 pub mod jobs;
 pub mod material_needs;
@@ -308,7 +309,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches), surface? (polished | ground | machined | hot_rolled | forged: lowers endurance_pa by Marin's factor; polished where it allows for the surface already), constant? ({loads?, supports?, temperature?}: what keeps its value while the rest rises and falls, by name; {}: nothing does)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
@@ -1352,6 +1353,9 @@ fn validate_study_fields(cmd: &str, study: &FeaStudy) -> Result<()> {
     validate_preload_loads(cmd, study)?;
     if let Some(fatigue) = &study.fatigue {
         validate_fatigue(cmd, fatigue, &study.analysis)?;
+        if let Some(problem) = fatigue_cycle::constant_problem(study) {
+            return Err(bad(cmd, problem));
+        }
     }
     if let Some(shell) = &study.shell {
         if study.is_multibody() {
@@ -1871,6 +1875,8 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
         updated.fatigue = Some(fatigue);
     } else if params.clear_fatigue.unwrap_or(false) {
         updated.fatigue = None;
+    } else if let Some(before) = data.studies.get(idx) {
+        param_warnings.extend(fatigue_cycle::follow_constant(before, &mut updated));
     }
     if let Some(shell) = params.shell {
         updated.shell = Some(shell);
@@ -2730,6 +2736,7 @@ fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study
             Some((text, false)) => notes.push(text),
             None => {}
         }
+        notes.extend(fatigue_data::scope_notes(config, &study.material, &materials));
         warnings.extend(fatigue_data::mean_stress_remark(config, &materials, result));
         add_warnings(&mut summary.warnings, warnings);
     }
@@ -2999,7 +3006,7 @@ fn solve_prepared_inner(
     let require_cache_commit = export_volume_vtu;
     let export_volume_vtu = export_volume_vtu || study.analysis.is_cfd();
     let job = WireJob {
-        fatigue: study.fatigue.clone(),
+        fatigue: study.fatigue.as_ref().map(fatigue_data::solver_config),
         shell: if study.is_multibody() { None } else { study.shell.clone() },
         contacts: study.contacts.clone(),
         protocol_version: PROTOCOL_VERSION,
@@ -5615,8 +5622,13 @@ mod tests {
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 4}})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 360e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7}})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "notch_material": "titanium"})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "surface": "rolled"})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "constant": {"loads": ["No such load"]}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "constant": {"temperature": true}})),
             // Misspelt settings are refused at every level, not dropped.
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scater": {"log_life_sd": 0.2, "survival_percent": 97.7}})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "surface_finish": "ground"})),
+            ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "constant": {"load": []}})),
             ("fatigue", json!({"ultimate_pa": 400e6, "endurance_pa": 200e6, "scatter": {"log_life_sd": 0.2, "survival_percent": 97.7, "test": 9}})),
             (
                 "fatigue",
@@ -5706,6 +5718,75 @@ mod tests {
         s.execute("sim.study.update", &json!({"id": "fat", "clear_shell": true, "clear_fatigue": true})).unwrap();
         let cleared = studies(&s).into_iter().next().unwrap();
         assert!(cleared.shell.is_none() && cleared.fatigue.is_none());
+    }
+
+    /// The study keeps the surface and the strength as entered, and the solver gets the strength that the surface leaves,
+    /// lowered once. What says neither solves, and is keyed, as before there was a setting.
+    #[test]
+    fn the_surface_and_the_constant_loads_reach_the_solver_and_the_result_key() {
+        let mut s = bar_session();
+        let bc: Value = serde_json::from_str(BASE_BC).unwrap();
+        let load = |name: &str| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]});
+        let bare = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6});
+        s.execute(
+            "sim.study.create",
+            &json!({"id": "fat", "name": "Fat", "body": "Bar", "constraints": bc, "loads": [load("Pull"), load("Weight")], "fatigue": bare}),
+        )
+        .unwrap();
+        let now = |s: &Session| studies(s).into_iter().next().unwrap();
+        let set = |s: &mut Session, more: Value| {
+            let mut fatigue = bare.clone();
+            for (key, value) in more.as_object().unwrap() {
+                fatigue[key] = value.clone();
+            }
+            s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap()["study"]["fatigue"].clone()
+        };
+        let sent = |s: &Session| {
+            let study = now(s);
+            let config = fatigue_data::solver_config(study.fatigue.as_ref().unwrap());
+            let keys = match check_study_status(&s.doc.to_json(), &study, default_exchange_tolerance(), Some(NO_WORKER), None) {
+                CheckOutcome::Stale { keys } => keys,
+                other => panic!("never solved: {}", check_label(&other)),
+            };
+            (serde_json::to_value(config).unwrap(), keys)
+        };
+        let (old, old_keys) = sent(&s);
+        assert_eq!(old["endurance_pa"], 170e6);
+        assert!(old.get("surface").is_none() && old.get("constant").is_none(), "an old study is sent as it was: {old}");
+
+        let shown = set(&mut s, json!({"surface": "hot_rolled"}));
+        assert_eq!((&shown["surface"], &shown["endurance_pa"]), (&json!("hot_rolled"), &json!(170e6)), "the study shows what was entered");
+        let (rolled, rolled_keys) = sent(&s);
+        assert!((rolled["endurance_pa"].as_f64().unwrap() / 132.8e6 - 1.0).abs() < 1e-3, "{rolled}");
+        assert!(rolled.get("surface").is_none(), "the solver need not know: {rolled}");
+        assert_ne!(rolled_keys.solve_hash, old_keys.solve_hash, "the stored result is stale");
+        assert_eq!(rolled_keys.stiffness_hash, old_keys.stiffness_hash);
+        // Storing it again does not lower it again.
+        let again = now(&s).fatigue.unwrap();
+        s.execute("sim.study.update", &json!({"id": "fat", "fatigue": again})).unwrap();
+        assert_eq!(sent(&s), (rolled, rolled_keys));
+        set(&mut s, json!({"surface": "polished"}));
+        assert_eq!(sent(&s).0, old, "a polished part is what a study without a surface was taken for");
+        // A measured curve belongs to the surface of its specimens.
+        let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 170e6}]);
+        set(&mut s, json!({"surface": "hot_rolled", "sn_curve": curve}));
+        assert_eq!((&sent(&s).0["endurance_pa"], &sent(&s).0["sn_curve"]), (&json!(170e6), &curve));
+
+        set(&mut s, json!({"constant": {"loads": ["Weight"]}}));
+        let (weight, weight_keys) = sent(&s);
+        assert_eq!(weight["constant"], json!({"loads": ["Weight"]}));
+        assert_ne!(weight_keys.solve_hash, old_keys.solve_hash);
+        // That none stays constant is sent too: it ends the warning.
+        set(&mut s, json!({"constant": {}}));
+        assert_eq!(sent(&s).0["constant"], json!({}));
+
+        // The choice follows the loads, and an edit that ends it says so.
+        set(&mut s, json!({"constant": {"loads": ["Weight"]}}));
+        s.execute("sim.study.update", &json!({"id": "fat", "loads": [load("Pull"), load("Dead load")]})).unwrap();
+        assert_eq!(now(&s).fatigue.unwrap().constant.unwrap().loads, ["Dead load"]);
+        let told = s.execute("sim.study.update", &json!({"id": "fat", "loads": [load("Pull")]})).unwrap();
+        assert!(now(&s).fatigue.unwrap().constant.is_none());
+        assert!(told["param_warnings"][0].as_str().unwrap().contains("no longer says which loads stay constant"), "{told}");
     }
 
     #[test]

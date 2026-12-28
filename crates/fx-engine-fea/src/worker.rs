@@ -9,11 +9,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use fx_fea_types::{
-    CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_NOTCH_SUPPORT,
-    CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS, CAP_FATIGUE_STRENGTH_CYCLES, CAP_SHELL_OFFSET_END_LOAD,
-    CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody, WireDropVelocityMode,
-    WireError, WireErrorCode, WireJob, WireMeanStressCorrection, WireProgress, WireResultSummary, WireSuggestTiesRequest, WireSurfaceField,
-    WireTieSuggestion, WireVolumeField, WireWorkerInfo,
+    CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE, CAP_FATIGUE_CONSTANT_LOADS, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE,
+    CAP_FATIGUE_NOTCH_SUPPORT, CAP_FATIGUE_PER_BODY, CAP_FATIGUE_SCATTER, CAP_FATIGUE_SIGNED_STRESS, CAP_FATIGUE_STRENGTH_CYCLES,
+    CAP_SHELL_OFFSET_END_LOAD, CAP_THERMAL_BOUNDARY_HEAT, CAP_VOLUME_ALIGNED_FIELDS, PROTOCOL_VERSION, StalenessKeys, WireAnalysisType, WireBody,
+    WireDropVelocityMode, WireError, WireErrorCode, WireJob, WireMeanStressCorrection, WireProgress, WireResultSummary, WireSuggestTiesRequest,
+    WireSurfaceField, WireTieSuggestion, WireVolumeField, WireWorkerInfo,
 };
 
 /// What to do about a worker in another protocol version or missing a required solver capability.
@@ -1619,6 +1619,9 @@ pub fn required_capabilities(job: &WireJob) -> Vec<&'static str> {
         _ => {}
     }
     if let Some(fatigue) = &job.fatigue {
+        if fatigue.constant.is_some() {
+            caps.push(CAP_FATIGUE_CONSTANT_LOADS);
+        }
         caps.push(CAP_FATIGUE_DESIGN_LIFE_SF);
         if !fatigue.sn_curve.is_empty() || fatigue.mean_stress == WireMeanStressCorrection::SmithWatsonTopper {
             caps.push(CAP_FATIGUE_MEASURED_CURVE);
@@ -1676,6 +1679,11 @@ pub fn check_worker_capabilities(info: &WireWorkerInfo, job: &WireJob) -> Result
     let missing = info.missing_capabilities(&required);
     if !missing.is_empty() {
         let noun = if missing.len() == 1 { "capability" } else { "capabilities" };
+        let hint = if missing.contains(&CAP_FATIGUE_CONSTANT_LOADS) {
+            format!("This solver is too old to keep a load constant while others change in a fatigue study. {UPDATE_WORKER_HINT}")
+        } else {
+            UPDATE_WORKER_HINT.to_owned()
+        };
         return Err(SolveFailure::from_wire(WireError {
             protocol_version: PROTOCOL_VERSION,
             code: WireErrorCode::ProtocolMismatch,
@@ -1686,7 +1694,7 @@ pub fn check_worker_capabilities(info: &WireWorkerInfo, job: &WireJob) -> Result
                 missing.join(", ")
             ),
             owner: None,
-            hint: Some(UPDATE_WORKER_HINT.into()),
+            hint: Some(hint),
             free_motions: Vec::new(),
         }));
     }
@@ -4553,11 +4561,20 @@ exit 1",
             sn_curve: Vec::new(),
             scatter: None,
             notch_material: None,
+            constant: None,
+            surface: None,
         });
         assert_eq!(required_capabilities(&fat), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_SIGNED_STRESS]);
         let mut topper = fat.clone();
         topper.fatigue.as_mut().unwrap().mean_stress = WireMeanStressCorrection::SmithWatsonTopper;
         assert_eq!(required_capabilities(&topper), [CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_MEASURED_CURVE, CAP_FATIGUE_SIGNED_STRESS]);
+        // That none stays constant is a field an older worker refuses too.
+        for constant in [fx_fea_types::WireFatigueConstant::default(), fx_fea_types::WireFatigueConstant { temperature: true, ..Default::default() }]
+        {
+            let mut stays = fat.clone();
+            stays.fatigue.as_mut().unwrap().constant = Some(constant);
+            assert_eq!(required_capabilities(&stays), [CAP_FATIGUE_CONSTANT_LOADS, CAP_FATIGUE_DESIGN_LIFE_SF, CAP_FATIGUE_SIGNED_STRESS]);
+        }
         let mut extras = fat.clone();
         if let Some(f) = extras.fatigue.as_mut() {
             f.scatter = Some(fx_fea_types::WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: None });
