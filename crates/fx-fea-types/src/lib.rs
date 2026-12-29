@@ -384,7 +384,7 @@ pub enum WireAnalysisType {
         #[serde(default = "default_psd_max_modes")]
         max_modes: u32,
     },
-    /// Steady incompressible airflow around (external wind tunnel) or through (internal duct)
+    /// Steady or time-averaged incompressible flow around (wind tunnel) or through (internal duct)
     /// the part on a Cartesian grid, optionally coupled to conduction in the solid (conjugate
     /// heat transfer, Phase 5A). Needs no supports or loads: the flow domain and the solid heat
     /// power are the boundary conditions. Surface frame 0 carries [`FIELD_VELOCITY_MAG`],
@@ -418,7 +418,7 @@ pub enum WireAnalysisType {
         /// Results and heat use this grid; a wind tunnel solves its air at the bodies on finer cells.
         #[serde(default)]
         cell_size_m: f64,
-        /// Most pseudo-time steps toward the steady state.
+        /// Maximum number of steps for the flow to converge.
         #[serde(default = "default_cfd_max_steps")]
         max_steps: u32,
         /// Solve the energy equation in fluid and solid (conjugate heat transfer).
@@ -430,7 +430,7 @@ pub enum WireAnalysisType {
         /// Heat generated uniformly in the solid in watts (used with thermal coupling).
         #[serde(default)]
         solid_heat_power_w: f64,
-        /// Smagorinsky large-eddy turbulence model.
+        /// Request the Smagorinsky model. The wind tunnel can enable it automatically. Internal flow ignores the request.
         #[serde(default)]
         turbulence: bool,
         /// Internal flow only: persistent names of the faces the fluid enters through (empty:
@@ -1048,6 +1048,10 @@ pub struct WireModalSummary {
     /// Sum of effective-mass ratios over all extracted modes along X/Y/Z.
     pub cumulative_mass_ratio: [f64; 3],
     pub rigid_body_mode_count: usize,
+    /// A geometry, discretization or eigensolver warning affects use of the frequencies
+    /// in design decisions. Older workers that did not check this leave it absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_requires_review: Option<bool>,
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
@@ -1679,6 +1683,7 @@ pub struct WireFatigueConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireFatigueBodySummary {
     pub body_name: String,
+    /// Higher of the two endpoint stresses in this body when the cycle check is present.
     pub max_von_mises_pa: f64,
     pub max_stress_amplitude_pa: f64,
     pub min_cycles: f64,
@@ -1739,9 +1744,30 @@ pub struct WireFatigueNotchEstimate {
     pub notch_radius_m: Option<f64>,
 }
 
+/// Highest von Mises stress over both ends of the cycle, including loads that stay constant.
+/// Each material is checked at its own peak, even when another body governs fatigue life.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFatigueCycle {
+    pub max_von_mises_pa: f64,
+    pub exceeds_yield: bool,
+    pub reaches_ultimate: bool,
+    pub requires_review: bool,
+}
+
+impl WireFatigueCycle {
+    /// A numerical life estimate does not qualify a part when the stress or cycle is in doubt.
+    #[must_use]
+    pub fn diagnostic(&self) -> bool {
+        self.requires_review || self.exceeds_yield || self.reaches_ultimate || !self.max_von_mises_pa.is_finite()
+    }
+}
+
 /// Fatigue (S–N) results of a solve with [`WireJob::fatigue`] (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireFatigueSummary {
+    /// Older results have only the static endpoint in the enclosing summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<WireFatigueCycle>,
     pub load_ratio: f64,
     pub mean_stress: WireMeanStressCorrection,
     /// Shortest predicted life over the part in cycles (`1e9` = infinite life: a display cap,
@@ -1964,6 +1990,12 @@ pub struct WireResultSummary {
     /// Volume-mesh quality statistics (Phase 2D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_quality: Option<WireMeshQuality>,
+    /// Whether displacement needs review independently of local stress. Missing evidence cannot qualify a displacement limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_requires_review: Option<bool>,
+    /// Geometry, contact or deformation assumptions need review even if consecutive meshes agree.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stress_requires_review: bool,
     /// Inter-element stress-jump error indicator (Phase 2D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stress_jump: Option<WireStressJumpStats>,
@@ -2045,8 +2077,12 @@ pub struct WireCfdSummary {
     pub fluid_cells: usize,
     /// Pseudo-time steps run.
     pub steps_run: u64,
-    /// The residuals fell below the steady-state tolerance.
+    /// The stopping test passed. With `convergence.averaged`, this means that
+    /// time averages settled. The instantaneous flow may still be changing.
     pub steady_converged: bool,
+    /// Actual Smagorinsky model use, including automatic activation. Absent in older results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smagorinsky_enabled: Option<bool>,
     pub max_velocity_m_s: f64,
     pub mean_inlet_pressure_pa: f64,
     pub mean_outlet_pressure_pa: f64,
@@ -2054,17 +2090,17 @@ pub struct WireCfdSummary {
     pub pressure_drop_pa: f64,
     /// Fluid force on the part along the flow direction in newtons.
     pub drag_force_n: f64,
-    /// Fluid force on the part across the flow direction in newtons.
+    /// Magnitude of the force perpendicular to the flow, in newtons. For direction see `total_force_n`.
     pub lift_force_n: f64,
-    /// Total fluid force on the part in newtons.
+    /// Signed X, Y and Z components of the total fluid force on the part in newtons.
     pub total_force_n: [f64; 3],
     /// Reynolds number of the flow: on a duct's hydraulic diameter, or on the widest extent across
     /// the flow of the largest body or group of bodies close together.
     pub reynolds_number: f64,
-    /// Coldest fluid temperature in degrees Celsius (thermal coupling only).
+    /// Lowest temperature in the fluid or solid in degrees Celsius (thermal coupling only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_temperature_c: Option<f64>,
-    /// Hottest fluid temperature in degrees Celsius (thermal coupling only).
+    /// Highest temperature in the fluid or solid in degrees Celsius (thermal coupling only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_temperature_c: Option<f64>,
     /// Hottest solid temperature in degrees Celsius (thermal coupling only).
@@ -2072,7 +2108,7 @@ pub struct WireCfdSummary {
     pub max_solid_temperature_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streamlines: Vec<WireStreamline>,
-    /// How the run to a steady state went: why it stopped and each monitored quantity's final
+    /// Why the flow run stopped and each monitored quantity's final
     /// residual. Absent from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<WireCfdConvergence>,
@@ -2087,6 +2123,12 @@ pub struct WireCfdSummary {
 }
 
 impl WireCfdSummary {
+    /// Whether convergence was checked on time averages. Older cached runs may lack a record.
+    #[must_use]
+    pub fn time_averaged(&self) -> Option<bool> {
+        self.convergence.as_ref().map(|r| r.averaged)
+    }
+
     /// Whether the part temperatures are indicative only: an older result whose fluid
     /// conductivity was raised ([`WireCfdSummary::fluid_conductivity_factor`] above 1), so the
     /// part runs cooler than it would. New solves leave the factor `None`, so this is `false`.
@@ -2100,32 +2142,36 @@ impl WireCfdSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireCfdStopReason {
-    /// Every monitored quantity settled below the tolerance: the flow is steady.
+    /// The monitored quantities or their time averages met the convergence criterion.
     Steady,
-    /// The step limit came first: the result is a snapshot of a flow still changing.
+    /// The step limit was reached before convergence.
     StepLimit,
 }
 
-/// One monitored quantity's final residual: its relative change over the last window (the
-/// spread of its values over the window over its largest magnitude so far).
+/// The last relative change of a monitored quantity over complete intervals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireCfdResidual {
-    /// `velocity`, `temperature` (with heat), `drag` (external flow) or `wall force` (internal).
+    /// The monitored quantity. A tunnel compares the total force vector
+    /// over short windows, or drag and side force over longer intervals.
+    /// Side-force change is a fraction of the earlier total force.
     pub quantity: String,
     pub value: f64,
+    /// Steps per comparison interval when different from the record's
+    /// window. A ringing force may need a longer mean than velocity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_steps: Option<u64>,
 }
 
 /// The convergence record of a CFD run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WireCfdConvergence {
     pub stop_reason: WireCfdStopReason,
-    /// The relative change every residual must stay below, two windows running, for the flow
-    /// to count as steady.
+    /// Tolerance on relative changes in the monitored quantities or their time averages.
     pub tolerance: f64,
-    /// Lattice time steps per residual window.
+    /// Steps per comparison interval unless overridden on a residual.
     pub window_steps: u64,
-    /// `true` when the residuals are those of running means (a turbulent flow that never stops
-    /// fluctuating is steady once its means settle).
+    /// `true` when the residuals measure changes in running averages. The instantaneous
+    /// flow can continue to fluctuate after those averages converge.
     #[serde(default, skip_serializing_if = "is_false")]
     pub averaged: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2133,6 +2179,13 @@ pub struct WireCfdConvergence {
 }
 
 impl WireCfdConvergence {
+    /// An acoustic oscillation can require a longer average for the force
+    /// than for velocity. Older reports carry only the common interval.
+    #[must_use]
+    pub fn force_interval_override(&self) -> Option<u64> {
+        self.residuals.iter().find(|x| x.quantity == "total force vector")?.window_steps
+    }
+
     /// The residual furthest from settling (the largest; a non-finite one first).
     #[must_use]
     pub fn largest_residual(&self) -> Option<&WireCfdResidual> {
@@ -2619,6 +2672,13 @@ pub struct ConvergenceLevel {
     pub min_scaled_jacobian: f64,
     pub solve_hash: String,
     pub elapsed_ms: u64,
+    /// The warnings raised on this mesh, even when refinement later resolves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub stress_requires_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_requires_review: Option<bool>,
 }
 
 /// Report of a 3-level (Coarse / Medium / Fine) mesh convergence study.
@@ -2680,9 +2740,11 @@ pub const FIELD_HEAT_FLUX_MAG: &str = "heat_flux_mag";
 pub const FIELD_HEAT_FLUX_X: &str = "heat_flux_x";
 pub const FIELD_HEAT_FLUX_Y: &str = "heat_flux_y";
 pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
-/// Phase 4A nonlinear surface fields: equivalent plastic strain (PEEQ, dimensionless) and
-/// contact pressure (Pa).
+/// Equivalent plastic strain (PEEQ, dimensionless, `""`) at each [`FieldLocation::Node`].
 pub const FIELD_PLASTIC_STRAIN: &str = "plastic_strain";
+/// Contact pressure (`"Pa"`) at each [`FieldLocation::TriangleCorner`]. Zero outside secondary
+/// faces. If multiple pairs cover the same face, each corner carries their maximum pressure.
+/// Older nodal fields cannot distinguish adjacent faces at a shared node.
 pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
 
 // Phase 5C fatigue (S–N) fields.
@@ -3344,7 +3406,7 @@ impl WireVolumeField {
 /// 4-stage chained staleness keys: `geometry -> mesh -> stiffness -> solve`.
 ///
 /// - `geometry_hash`: content hash of body triangulation + persistent face names + analytic surfaces only.
-/// - `mesh_hash`: `H(geometry_hash, mesh settings)`.
+/// - `mesh_hash`: `H(geometry_hash, mesh settings, solid mesh volume references)`.
 /// - `stiffness_hash`: `H(mesh_hash, material, constraints)`.
 /// - `solve_hash`: `H(stiffness_hash, protocol_version, solver_fingerprint, loads)`, plus the
 ///   analysis type for non-static studies (static keys are unchanged from Phase 2).
@@ -3393,12 +3455,28 @@ pub struct FeaStudy {
     /// High-cycle fatigue (S–N) evaluation of the stress result (Phase 5C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fatigue: Option<WireFatigueConfig>,
+    /// Set of effective materials for which the fatigue curve was entered or confirmed.
+    /// App metadata only. Never trust an unconfirmed curve after an alloy change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue_materials: Option<String>,
     /// Thin-wall shell idealization of the single body (Phase 5C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<WireShellSection>,
 }
 
 impl FeaStudy {
+    /// One fatigue curve serves every body. Keep its binding across a reorder or a
+    /// second instance of the same material. Use the name and mechanical data, so a
+    /// renamed alloy or a same-name material with different properties needs review.
+    #[must_use]
+    pub fn fatigue_material_key<'a>(materials: impl IntoIterator<Item = &'a WireMaterial>) -> String {
+        let identities: std::collections::BTreeSet<_> = materials
+            .into_iter()
+            .map(|m| (m.name.trim().to_lowercase(), m.young_pa.to_bits(), m.poisson.to_bits(), m.yield_pa.map(f64::to_bits)))
+            .collect();
+        hash_stage("fatigue-materials", "", &identities)
+    }
+
     /// Whether this is a Phase 3C multi-body study (else the single body [`FeaStudy::body`]).
     #[must_use]
     pub fn is_multibody(&self) -> bool {
@@ -3519,8 +3597,18 @@ pub fn compute_staleness_keys_with_material(
     effective_material: &WireMaterial,
     solver_fingerprint: &str,
 ) -> StalenessKeys {
-    // A shell idealization changes the mesh; without one the key is unchanged from Phase 4.
+    single_body_staleness(geometry_hash, study, effective_material, &[], solver_fingerprint)
+}
+
+fn single_body_staleness(
+    geometry_hash: &str,
+    study: &FeaStudy,
+    effective_material: &WireMaterial,
+    cad_volumes_m3: &[Option<f64>],
+    solver_fingerprint: &str,
+) -> StalenessKeys {
     let mesh_hash = match &study.shell {
+        None if !cad_volumes_m3.is_empty() => hash_stage("mesh-volume-v1", geometry_hash, &(&study.mesh, cad_volumes_m3)),
         None => hash_stage("mesh", geometry_hash, &study.mesh),
         Some(shell) => hash_stage("mesh", geometry_hash, &(&study.mesh, shell)),
     };
@@ -3533,7 +3621,8 @@ pub fn compute_staleness_keys_with_material(
 /// solved-with material (in [`FeaStudy::bodies`] order). A single-body study (no
 /// [`FeaStudy::bodies`]) keys exactly as [`compute_staleness_keys_with_material`] on its first
 /// entry. A multi-body study hashes every body's key and geometry, its mesh override, its
-/// effective material, and the study's ties, so changing any of them re-solves.
+/// effective material, and the study's ties, so changing any of them re-solves. For a prepared CAD
+/// study use [`compute_multibody_staleness_keys_with_volumes`] to include the mesh qualification inputs.
 #[must_use]
 pub fn compute_multibody_staleness_keys(
     body_geometry_hashes: &[String],
@@ -3541,19 +3630,36 @@ pub fn compute_multibody_staleness_keys(
     study: &FeaStudy,
     solver_fingerprint: &str,
 ) -> StalenessKeys {
+    compute_multibody_staleness_keys_with_volumes(body_geometry_hashes, effective_materials, &[], study, solver_fingerprint)
+}
+
+/// Keys for a prepared CAD study. Send one volume per body, in study order, including `None` wherever
+/// the worker must qualify against boundary facets. Even an all-absent list must differ from a cache
+/// made before references were recorded. Only the solid mesher uses these volumes.
+#[must_use]
+pub fn compute_multibody_staleness_keys_with_volumes(
+    body_geometry_hashes: &[String],
+    effective_materials: &[WireMaterial],
+    cad_volumes_m3: &[Option<f64>],
+    study: &FeaStudy,
+    solver_fingerprint: &str,
+) -> StalenessKeys {
+    let cad_volumes_m3 = if study.analysis.is_cfd() { &[] } else { cad_volumes_m3 };
     if !study.is_multibody() {
         let geometry = body_geometry_hashes.first().map_or("", String::as_str);
         let material = effective_materials.first().unwrap_or(&study.material);
-        return compute_staleness_keys_with_material(geometry, study, material, solver_fingerprint);
+        return single_body_staleness(geometry, study, material, cad_volumes_m3, solver_fingerprint);
     }
     let keyed: Vec<(&FeaBodyKey, Option<&String>)> = study.bodies.iter().enumerate().map(|(i, b)| (&b.key, body_geometry_hashes.get(i))).collect();
     let geometry_hash = hash_stage("geometry-multi", "", &keyed);
     let body_meshes: Vec<Option<&WireMeshSettings>> = study.bodies.iter().map(|b| b.mesh.as_ref()).collect();
     let body_shells: Vec<Option<&WireShellSection>> = study.bodies.iter().map(|b| b.shell.as_ref()).collect();
-    let mesh_hash = if study.shell.is_none() && body_shells.iter().all(Option::is_none) {
+    let mesh_hash = if study.shell.is_some() || body_shells.iter().any(Option::is_some) {
+        hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes, &study.shell, &body_shells))
+    } else if cad_volumes_m3.is_empty() {
         hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes))
     } else {
-        hash_stage("mesh-multi", &geometry_hash, &(&study.mesh, &body_meshes, &study.shell, &body_shells))
+        hash_stage("mesh-multi-volume-v1", &geometry_hash, &(&study.mesh, &body_meshes, cad_volumes_m3))
     };
     let stiffness_hash = hash_stage("stiffness-multi", &mesh_hash, &(effective_materials, &study.constraints, &study.ties));
     let solve_hash = solve_stage_hash(&stiffness_hash, study, solver_fingerprint);
@@ -3571,6 +3677,15 @@ fn solve_stage_hash(stiffness_hash: &str, study: &FeaStudy, solver_fingerprint: 
     // so storing the resolved mode later does not make its results stale.
     let analysis = study.analysis.with_resolved_drop_velocity_mode();
     if let Some(fatigue) = &study.fatigue {
+        // A material confirmation changes which fatigue verdicts may be used, even
+        // after an undo. Do not pick up a previous approval or convergence report.
+        if let Some(key) = &study.fatigue_materials {
+            return hash_stage(
+                "solve",
+                stiffness_hash,
+                &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &analysis, &study.contacts, fatigue, key),
+            );
+        }
         return hash_stage("solve", stiffness_hash, &(PROTOCOL_VERSION, solver_fingerprint, &study.loads, &analysis, &study.contacts, fatigue));
     }
     if analysis.is_static() && study.contacts.is_empty() {
@@ -3631,6 +3746,9 @@ pub struct SweepPoint {
     pub modeled_mass_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_displacement_m: Option<f64>,
+    /// A displacement-based decision needs an explicit clean result, including when applying a stored point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_requires_review: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_von_mises_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3641,6 +3759,9 @@ pub struct SweepPoint {
     /// First non-rigid natural frequency (modal studies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_freq_hz: Option<f64>,
+    /// A frequency-based decision needs an explicitly checked, reliable mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_requires_review: Option<bool>,
     /// Lowest positive buckling load factor (linear buckling studies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical_blf: Option<f64>,
@@ -3679,10 +3800,12 @@ impl SweepPoint {
             mass_kg: None,
             modeled_mass_kg: None,
             max_displacement_m: None,
+            displacement_requires_review: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
             safety_assessment: None,
             first_freq_hz: None,
+            frequency_requires_review: None,
             critical_blf: None,
             max_temperature_c: None,
             final_temperature_c: None,
@@ -3825,6 +3948,9 @@ pub struct OptimizePoint {
     pub modeled_mass_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_displacement_m: Option<f64>,
+    /// A displacement-based decision needs an explicit clean result, including when applying a stored point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_requires_review: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_von_mises_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3834,6 +3960,9 @@ pub struct OptimizePoint {
     pub safety_assessment: Option<SafetyAssessment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_freq_hz: Option<f64>,
+    /// A frequency-based decision needs an explicitly checked, reliable mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_requires_review: Option<bool>,
     /// The objective metric of this design (kg, m, Pa or Hz).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective_value: Option<f64>,
@@ -3868,10 +3997,12 @@ impl OptimizePoint {
             mass_kg: None,
             modeled_mass_kg: None,
             max_displacement_m: None,
+            displacement_requires_review: None,
             max_von_mises_pa: None,
             min_safety_factor: None,
             safety_assessment: None,
             first_freq_hz: None,
+            frequency_requires_review: None,
             objective_value: None,
             feasible: false,
             penalty: 0.0,
@@ -4013,6 +4144,7 @@ mod tests {
     fn sample_study() -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -4355,6 +4487,8 @@ mod tests {
             stress_is_nodal_averaged: true,
             worker_fingerprint: info.cache_fingerprint(),
             mesh_quality: None,
+            displacement_requires_review: None,
+            stress_requires_review: false,
             stress_jump: None,
             volume_vtu_file: None,
             modal: None,
@@ -4506,14 +4640,15 @@ mod tests {
             "applied_force_n":[1.0,0.0,0.0],"reaction_force_n":[-1.0,0.0,0.0],"equilibrium_error_rel":0.0,"strain_energy_j":0.0,
             "mesh_elapsed_ms":1,"solve_elapsed_ms":1,"warnings":[]}"#;
         let legacy: WireResultSummary = serde_json::from_str(legacy_json).unwrap();
-        assert!(legacy.mesh_quality.is_none() && legacy.stress_jump.is_none() && legacy.volume_vtu_file.is_none());
+        assert!(legacy.mesh_quality.is_none() && !legacy.stress_requires_review && legacy.stress_jump.is_none() && legacy.volume_vtu_file.is_none());
         let re = serde_json::to_string(&legacy).unwrap();
-        for key in ["mesh_quality", "stress_jump", "volume_vtu_file"] {
+        for key in ["mesh_quality", "stress_requires_review", "stress_jump", "volume_vtu_file"] {
             assert!(!re.contains(key), "unset `{key}` must not be serialized: {re}");
         }
 
         let mut full = legacy;
         full.mesh_quality = Some(quality);
+        full.stress_requires_review = true;
         full.stress_jump = Some(jump);
         full.volume_vtu_file = Some("mesh.vtu".into());
         let text = serde_json::to_string(&full).unwrap();
@@ -4554,6 +4689,9 @@ mod tests {
             min_scaled_jacobian: 0.4,
             solve_hash: format!("hash-{label}"),
             elapsed_ms: 12,
+            warnings: Vec::new(),
+            stress_requires_review: false,
+            displacement_requires_review: None,
         };
         for (verdict, tag) in [
             (ConvergenceVerdict::Converged, "converged"),
@@ -4635,6 +4773,7 @@ mod tests {
             modes: vec![mode(1, 0.0, true), mode(2, 812.5, false)],
             cumulative_mass_ratio: [0.1, 0.4, 0.9],
             rigid_body_mode_count: 1,
+            frequency_requires_review: Some(true),
         }
     }
 
@@ -4670,6 +4809,12 @@ mod tests {
         let modal = sample_modal_summary();
         let text = serde_json::to_string(&modal).unwrap();
         assert_eq!(serde_json::from_str::<WireModalSummary>(&text).unwrap(), modal);
+        let mut legacy_modal = serde_json::to_value(&modal).unwrap();
+        assert_eq!(legacy_modal["frequency_requires_review"], true);
+        legacy_modal.as_object_mut().unwrap().remove("frequency_requires_review");
+        let older: WireModalSummary = serde_json::from_value(legacy_modal.clone()).unwrap();
+        assert_eq!(older.frequency_requires_review, None);
+        assert_eq!(serde_json::to_value(older).unwrap(), legacy_modal);
         // Older workers may omit the rotation/rigid-body keys.
         let mut value = serde_json::to_value(&modal.modes[1]).unwrap();
         let obj = value.as_object_mut().unwrap();
@@ -4993,6 +5138,48 @@ mod tests {
     }
 
     #[test]
+    fn cad_volume_references_rekey_the_solid_mesh_per_body_in_study_order() {
+        let keys = |study: &FeaStudy, volumes: &[Option<f64>]| {
+            let count = study.bodies.len().max(1);
+            let hashes = vec!["same-geometry".to_owned(); count];
+            let materials = vec![study.material.clone(); count];
+            compute_multibody_staleness_keys_with_volumes(&hashes, &materials, volumes, study, "fp")
+        };
+        let changed = |old: &StalenessKeys, new: StalenessKeys| {
+            assert_eq!(new.geometry_hash, old.geometry_hash);
+            assert_ne!(new.mesh_hash, old.mesh_hash);
+            assert_ne!(new.stiffness_hash, old.stiffness_hash);
+            assert_ne!(new.solve_hash, old.solve_hash);
+        };
+        let single = sample_study();
+        let qualified = keys(&single, &[Some(1e-5)]);
+        changed(&qualified, keys(&single, &[Some(1e-5_f64.next_up())]));
+        changed(&qualified, keys(&single, &[None]));
+        // The legacy key cannot establish whether any volume was supplied to the old job.
+        let legacy = compute_staleness_keys("same-geometry", &single, "fp");
+        changed(&legacy, qualified);
+        changed(&legacy, keys(&single, &[None]));
+
+        let pair = two_body_study();
+        let base = keys(&pair, &[Some(1e-5), Some(2e-5)]);
+        changed(&base, keys(&pair, &[Some(2e-5), Some(1e-5)]));
+        changed(&base, keys(&pair, &[Some(1e-5), None]));
+        changed(&keys(&pair, &[None, Some(2e-5)]), keys(&pair, &[Some(2e-5), None]));
+        let mut renamed = pair.clone();
+        renamed.bodies[1].label = "Another label".into();
+        assert_eq!(base, keys(&renamed, &[Some(1e-5), Some(2e-5)]));
+
+        let mut shell = single.clone();
+        shell.shell = Some(WireShellSection { face_names: vec!["Skin".into()], offset: 0.0, thickness_m: 0.001 });
+        let mut flow = single;
+        flow.analysis = WireAnalysisType::cfd_default();
+        for study in [shell, flow] {
+            assert_eq!(keys(&study, &[Some(1e-5)]), compute_staleness_keys("same-geometry", &study, "fp"));
+            assert_eq!(keys(&study, &[None]), keys(&study, &[Some(1e-5)]));
+        }
+    }
+
+    #[test]
     fn tie_tolerance_stays_off_the_wire_when_default() {
         let text = serde_json::to_string(&WireTie {
             name: "T".into(),
@@ -5229,6 +5416,7 @@ mod nonlinear_tests {
     fn study() -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -5463,6 +5651,7 @@ mod transient_harmonic_tests {
     fn study() -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -5735,6 +5924,7 @@ mod phase5c_tests {
         assert!(serde_json::from_str::<WireFatigueConfig>(r#"{"ultimate_pa": 4e8}"#).is_err(), "Se is required");
 
         let summary = WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: WireMeanStressCorrection::Soderberg,
             min_life_cycles: 2.5e5,
@@ -6762,16 +6952,17 @@ mod phase5a_tests {
             fluid_cells: 26_000,
             steps_run: 900,
             steady_converged: true,
+            smagorinsky_enabled: None,
             max_velocity_m_s: 1.42,
             mean_inlet_pressure_pa: 0.8,
             mean_outlet_pressure_pa: 0.0,
             pressure_drop_pa: 0.8,
             drag_force_n: 0.012,
-            lift_force_n: -0.001,
+            lift_force_n: 0.001,
             total_force_n: [0.012, 0.0, -0.001],
             reynolds_number: 3300.0,
             min_temperature_c: Some(20.0),
-            max_temperature_c: Some(31.5),
+            max_temperature_c: Some(48.2),
             max_solid_temperature_c: Some(48.2),
             streamlines: vec![WireStreamline { points_m: vec![[0.0, 0.0, 0.0], [0.01, 0.001, 0.0]], speed_m_s: vec![1.0, 1.2] }],
             convergence: None,
@@ -6892,6 +7083,14 @@ mod phase5a_tests {
 
     #[test]
     fn cfd_convergence_record_roundtrips_and_older_summaries_parse() {
+        // Absence on older results is distinct from a worker that ran without a model.
+        assert!(serde_json::to_value(cfd_summary()).unwrap().get("smagorinsky_enabled").is_none());
+        for enabled in [false, true] {
+            let summary = WireCfdSummary { smagorinsky_enabled: Some(enabled), ..cfd_summary() };
+            let saved = serde_json::to_value(&summary).unwrap();
+            assert_eq!(saved["smagorinsky_enabled"], enabled);
+            assert_eq!(serde_json::from_value::<WireCfdSummary>(saved).unwrap(), summary);
+        }
         // An older worker's summary has no convergence record and still parses.
         let mut old = serde_json::to_value(cfd_summary()).unwrap();
         assert!(old.get("convergence").is_none(), "an absent record must not be written");
@@ -6904,9 +7103,9 @@ mod phase5a_tests {
             window_steps: 412,
             averaged: true,
             residuals: vec![
-                WireCfdResidual { quantity: "velocity".into(), value: 4.2e-3 },
-                WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2 },
-                WireCfdResidual { quantity: "drag".into(), value: 9.0e-3 },
+                WireCfdResidual { quantity: "velocity".into(), value: 4.2e-3, window_steps: None },
+                WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2, window_steps: None },
+                WireCfdResidual { quantity: "drag".into(), value: 9.0e-3, window_steps: Some(1236) },
             ],
         };
         assert_eq!(record.largest_residual().map(|r| r.quantity.as_str()), Some("temperature"));
@@ -6914,6 +7113,8 @@ mod phase5a_tests {
         let value = serde_json::to_value(&with).unwrap();
         assert_eq!(value["convergence"]["stop_reason"], "step_limit");
         assert_eq!(value["convergence"]["window_steps"], 412);
+        assert!(value["convergence"]["residuals"][0].get("window_steps").is_none());
+        assert_eq!(value["convergence"]["residuals"][2]["window_steps"], 1236);
         assert_eq!(value["convergence"]["averaged"], true);
         assert_eq!(value["convergence"]["residuals"][2]["quantity"], "drag");
         assert_eq!(serde_json::from_value::<WireCfdSummary>(value).unwrap(), with);
@@ -6927,8 +7128,8 @@ mod phase5a_tests {
         assert!(!text.contains("averaged") && !text.contains("residuals"), "{text}");
         let nan = WireCfdConvergence {
             residuals: vec![
-                WireCfdResidual { quantity: "velocity".into(), value: 0.5 },
-                WireCfdResidual { quantity: "drag".into(), value: f64::NAN },
+                WireCfdResidual { quantity: "velocity".into(), value: 0.5, window_steps: None },
+                WireCfdResidual { quantity: "drag".into(), value: f64::NAN, window_steps: None },
             ],
             ..steady
         };

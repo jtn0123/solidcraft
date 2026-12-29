@@ -100,14 +100,33 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     // Pins and the probe project through the viewport's one camera; built only when needed.
     let proj = app.plugins.fea.wants_projection().then(|| crate::viewport::projection(app, rect));
-    let project = |p: [f32; 3]| proj.as_ref().and_then(|pr| pr.on_screen_at([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]));
+    // Take one snapshot for the whole surface. A click beside a shell window can
+    // otherwise snap to a node behind it even though the pointer itself is clear.
+    let covers = proj.as_ref().map(|_| crate::shell::covered_rects(app)).unwrap_or_default();
+    let covered = |at| covers.iter().any(|r| r.contains(at));
+    let project = |p: [f32; 3]| proj.as_ref()?.on_screen_at([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]).filter(|at| !covered(*at));
     let pointer_covered = (app.plugins.fea.probe_mode || app.plugins.fea.path_mode)
-        && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| crate::shell::covered(app, p));
+        && ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|p| covered(p) || crate::shell::covered(app, p));
     let actions = fx_ui_fea::show(&mut app.plugins.fea, &app.session, ui, rect, &project, pointer_covered);
+    run_panel_actions(app, actions);
+}
+
+/// A successful edit can still invalidate the user's fatigue cycle. Keep the warning visible even when the panel
+/// sends more than one command in a frame.
+fn run_panel_actions(app: &mut SolveApp, actions: Vec<(String, serde_json::Value)>) {
+    let mut notices = Vec::new();
     for (cmd_id, params) in actions {
-        if let Err(why) = app.run(&cmd_id, params) {
-            app.set_status(why, true);
+        match app.run(&cmd_id, params) {
+            Ok(reply) => {
+                if let Some(warnings) = reply.get("param_warnings").and_then(serde_json::Value::as_array) {
+                    notices.extend(warnings.iter().filter_map(serde_json::Value::as_str).map(str::to_owned));
+                }
+            }
+            Err(why) => notices.push(why),
         }
+    }
+    if !notices.is_empty() {
+        app.set_status(notices.join("\n"), true);
     }
 }
 
@@ -140,6 +159,73 @@ pub(crate) fn covered_rects(app: &SolveApp) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_keeps_english_results_under_a_translated_ribbon() {
+        use serde_json::json;
+
+        crate::i18n::install();
+        let _host = solidcraft_ui_text::scope("ja");
+        let command = || solidcraft_ui_text::tr_command("sim.solve", "Run Simulation Study");
+        assert_ne!(command(), "Run Simulation Study");
+        let shared = command().to_owned();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "ja".into();
+        h.app.home.open = false;
+        set_open(&mut h.app, Some(true));
+        h.frames(2);
+        assert!(h.widget("Simulation (FEA)").is_some());
+        assert!(h.widget("No studies yet. Create one below.").is_some());
+        assert_eq!(solidcraft_ui_text::language(), "ja");
+        assert_eq!(command(), shared);
+        let flow = serde_json::from_value(json!({
+            "mode":"external", "grid_dims":[82,46,79], "cell_size_m":0.0011, "fluid_cells":280000,
+            "steps_run":1417, "steady_converged":true, "max_velocity_m_s":0.1, "mean_inlet_pressure_pa":0.8,
+            "mean_outlet_pressure_pa":0.0, "pressure_drop_pa":0.8, "drag_force_n":1.272e-6, "lift_force_n":4.537e-7,
+            "total_force_n":[1.272e-6,-4.537e-7,0.0], "reynolds_number":200.0, "min_temperature_c":20.0, "max_temperature_c":46.0
+        }))
+        .unwrap();
+        let lines = fx_ui_fea::panel::cfd_result_lines(&flow);
+        for text in ["Transverse force magnitude 4.537e-7 N", "Force (X, Y, Z) (1.272e-6, -4.537e-7, 0) N", "Fluid and solid 20 – 46 °C"] {
+            assert!(lines.iter().any(|(line, _)| line == text), "{lines:?}");
+        }
+        let fatigue = serde_json::from_value(json!({
+            "load_ratio":-1.0,"mean_stress":"goodman","min_life_cycles":1e9,"max_damage":0.0,
+            "min_fatigue_sf":2.0,"design_cycles":1e6,"infinite_life":true,
+            "cycle":{"max_von_mises_pa":260e6,"exceeds_yield":true,"reaches_ultimate":false,"requires_review":true}
+        }))
+        .unwrap();
+        let lines = fx_ui_fea::panel::fatigue_result_lines(&fatigue);
+        assert!(lines[0].0.contains("260 MPa") && lines.iter().all(|(_, warn)| *warn), "{lines:?}");
+    }
+
+    #[test]
+    fn replacing_constant_gravity_with_a_cyclic_pull_warns_in_the_panel() {
+        use serde_json::json;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 100, "width": 10, "height": 10, "body_name": "Bar"})).unwrap();
+        let pull = |name: &str, force: f64| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": [force, 0.0, 0.0]});
+        let gravity = json!({"kind": "gravity", "name": "Weight", "acceleration_m_s2": [0.0, 0.0, -9.81]});
+        let fatigue = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "constant": {"loads": ["Weight"]}});
+        h.app
+            .run(
+                "sim.study.create",
+                json!({
+                    "id": "bar", "name": "Bar", "body": "Bar", "loads": [gravity, pull("Pull", 1000.0)], "fatigue": fatigue
+                }),
+            )
+            .unwrap();
+        h.app.status = None;
+        let change = json!({"id": "bar", "loads": [pull("Axial", 16_500.0), pull("Pull", 1000.0)]});
+        run_panel_actions(&mut h.app, vec![("sim.study.update".into(), change), ("sim.study.list".into(), json!({}))]);
+        let status = h.app.status.as_ref().expect("a successful edit still has a warning");
+        assert!(status.2 && status.0.contains("no longer says which loads stay constant"), "{status:?}");
+        let study = &h.app.run("sim.study.list", json!({})).unwrap()["studies"][0];
+        assert_eq!(study["loads"][0]["name"], "Axial");
+        assert!(study["fatigue"].get("constant").is_none());
+    }
 
     /// A toast in the view's bottom-right corner used to sit under the Simulation card, peeking
     /// out from behind it: the card is an obstacle the toasts now keep clear of, in both places.

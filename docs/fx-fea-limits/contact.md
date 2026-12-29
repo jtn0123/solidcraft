@@ -333,3 +333,9 @@ What is left:
 Many nodes of the flat face open and close by turns while the solver iterates. A softer contact (a tenth and 1.5 % of the stiffness) was tried and did not help, nor did a limit on the iterations of the first solve. Pressure at single points: 6.2 to 7.9 MPa up to 4 mm from the middle (average 7.0), 3.0 to 15.5 MPa from 4 to 9 mm, 68 MPa at the edge; 197 of 600 points read as open.
 
 Dead times of the first solves on round faces: line 1.2 of 30 s, pin 5 to 8 of 36 s, shaft 2 of 15 s, with and without the shape of the faces.
+
+## Repeat check on a fully covered flat pad
+
+The [CAD pair test](../fx-fea-verification.md#a-flat-pad-on-two-materials) uses a 10 × 10 × 5 mm steel pad on a 30 × 30 × 5 mm plate, 10 MPa applied pressure and friction 0.2. The plate is the main face, the pad the secondary. Two threads on a busy Apple Silicon Mac took 176 s on the 3 GPa plate and 33 s on the steel plate with matched automatic sizes. The earlier independent meshes took 1060 s and 162 s. The integrated normal force stayed within 0.01% of 1000 N in these runs.
+
+This is one timing sample per configuration and a different size from the 20 mm pad above. It does not settle the slow reversed-face case. On the softer plate the maximum displacement changed 10.9% and the new contour still had open points inside the patch. A normal-force balance alone cannot establish the accuracy of surface pressure or edge displacements. The result warns about the interior pattern independently of the edge peak.

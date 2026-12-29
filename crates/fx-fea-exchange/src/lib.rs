@@ -24,6 +24,8 @@ pub enum ExchangeAdaptError {
     EmptyMesh(String),
     #[error("body `{0}` contains non-finite coordinate data")]
     NonFiniteGeometry(String),
+    #[error("body `{0}` has an invalid CAD volume. Check that it is a closed solid with a finite, positive volume and rebuild it before solving")]
+    InvalidCadVolume(String),
     #[error("body `{0}` has inconsistent face metadata: {1}")]
     InvalidFaceTopology(String, String),
 }
@@ -107,10 +109,12 @@ pub fn adapt_body(body: &Body, snapshot_material: Option<WireMaterial>) -> Resul
         ));
     }
 
-    let cad_volume_m3 = match body.mass {
-        Some(mass) if mass.volume.is_finite() && mass.volume > 0.0 => Some(mm3_to_m3(mass.volume)),
-        _ => None,
-    };
+    // Only actual absence permits the worker to use its faceted reference. Check after conversion too:
+    // a positive subnormal in mm³ can become zero in m³.
+    let cad_volume_m3 = body.mass.map(|mass| mm3_to_m3(mass.volume));
+    if cad_volume_m3.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+        return Err(ExchangeAdaptError::InvalidCadVolume(body.name.0.clone()));
+    }
 
     let geometry = WireGeometry { positions_m, tri_indices, tri_face, faces, cad_volume_m3, weld_distance_m: DEFAULT_WELD_DISTANCE_M };
     let geometry_hash = compute_geometry_hash(&geometry);
@@ -350,7 +354,8 @@ pub fn extract_isotropic_material(mat: &Material) -> Option<WireMaterial> {
 }
 
 /// Deterministic content hash over positions, triangle connectivity, per-triangle face tags,
-/// persistent face names, and analytic surface definitions.
+/// persistent face names, and analytic surface definitions. The CAD volume qualifies the solid mesh
+/// separately, so it first contributes to the mesh key.
 #[must_use]
 pub fn compute_geometry_hash(geo: &WireGeometry) -> String {
     let mut hasher = Sha256::new();
@@ -519,6 +524,26 @@ mod tests {
         let b = adapt_body(&body, None).unwrap();
         assert_eq!(a.geometry_hash, b.geometry_hash);
         assert_eq!(a.geometry_hash.len(), 64);
+    }
+
+    #[test]
+    fn cad_volume_must_be_valid_or_truly_absent_and_does_not_change_geometry() {
+        let mut body = make_test_body();
+        let initial = adapt_body(&body, None).unwrap();
+        body.mass.as_mut().unwrap().volume *= 2.0;
+        let changed = adapt_body(&body, None).unwrap();
+        assert_eq!(changed.geometry_hash, initial.geometry_hash);
+        assert_ne!(changed.geometry.cad_volume_m3, initial.geometry.cad_volume_m3);
+        for volume in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.0, 0.0, f64::from_bits(1)] {
+            body.mass.as_mut().unwrap().volume = volume;
+            let error = adapt_body(&body, None).unwrap_err();
+            assert!(matches!(&error, ExchangeAdaptError::InvalidCadVolume(name) if name == "Part1"), "{volume}: {error}");
+            assert!(error.to_string().contains("closed solid"), "{error}");
+        }
+        body.mass = None;
+        let absent = adapt_body(&body, None).unwrap();
+        assert_eq!(absent.geometry.cad_volume_m3, None);
+        assert_eq!(absent.geometry_hash, initial.geometry_hash);
     }
 
     fn card(props: Vec<Property>) -> Material {

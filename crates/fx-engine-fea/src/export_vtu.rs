@@ -16,7 +16,9 @@
 //!
 //! A nonlinear static result (Phase 4A) writes its final state (the last frame: every converged
 //! load increment's frame before it is history, not a mode) with the equivalent plastic strain as
-//! `PlasticStrain_PEEQ` and the contact pressure as `ContactPressure_Pa`.
+//! `PlasticStrain_PEEQ`. Each frame writes contact pressure as the triangle mean `ContactPressure_Pa`
+//! and three cell scalars `ContactPressureCorner0_Pa` through `ContactPressureCorner2_Pa` in connectivity
+//! order. Older results with nodal pressure keep `ContactPressure_Pa` as point data.
 //!
 //! A transient thermal result (Phase 4C) writes its final time (the last frame) with
 //! `Temperature_C` and `HeatFlux_W_m2`; a harmonic result writes the frame of its resonance peak
@@ -111,8 +113,10 @@ pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
 pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
 /// Point-data name of the equivalent plastic strain (dimensionless, 1 component).
 pub const VTU_PLASTIC_STRAIN: &str = "PlasticStrain_PEEQ";
-/// Point-data name of the contact pressure (Pa, 1 component).
+/// Contact pressure in Pa, averaged over each triangle for face-specific data or nodal for legacy results.
 pub const VTU_CONTACT_PRESSURE: &str = "ContactPressure_Pa";
+/// Contact pressure at each local triangle corner in the order of the VTK connectivity.
+pub const VTU_CONTACT_PRESSURE_CORNERS: [&str; 3] = ["ContactPressureCorner0_Pa", "ContactPressureCorner1_Pa", "ContactPressureCorner2_Pa"];
 /// Point-data scalar name of `log10(N)` fatigue life (1 component).
 pub const VTU_FATIGUE_LOG_LIFE: &str = "fatigue_log_life_log10_n_";
 /// Point-data scalar name of Miner fatigue damage (dimensionless, 1 component).
@@ -883,6 +887,13 @@ pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
         .filter_map(|name| node_fields.iter().find(|f| f.name == *name).copied())
         .collect();
     let unavg = field.field(shown, FIELD_VON_MISES_UNAVG).filter(|f| f.location == FieldLocation::TriangleCorner);
+    let corner_pressure =
+        frame.and_then(|frame| frame.fields.iter().find(|f| f.name == FIELD_CONTACT_PRESSURE && f.location == FieldLocation::TriangleCorner));
+    if let Some(p) = corner_pressure
+        && p.location.value_count(nv, nt) != Some(p.values.len())
+    {
+        return Err(format!("surface contact pressure has {} corner values for {nt} triangles, expected three per triangle", p.values.len()));
+    }
 
     let is_mode_frame = is_normalized_mode_frame(field, shown, write_modes);
     let mode_entries = if write_modes { collect_mode_exports(field) } else { Vec::new() };
@@ -985,7 +996,7 @@ pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
         out.push_str("      </PointData>\n")?;
     }
 
-    // Cell data: unaveraged von Mises (each triangle's largest corner) and CAD face index.
+    // Cell data stays local to each triangle, including along edges shared by contact and free faces.
     out.push_str("      <CellData Scalars=\"cad_face_id\">\n")?;
     if let Some(un) = unavg {
         out.open_array("Float32", VTU_VON_MISES_UNAVG_CELL, 1)?;
@@ -994,6 +1005,29 @@ pub fn write_surface_vtu_frame_to<W: std::io::Write + ?Sized>(
             out.push_f32(peak)?;
         }
         out.close_array()?;
+    }
+    if let Some(p) = corner_pressure {
+        let name = field_array_name(&p.name, &p.unit);
+        out.open_array("Float32", &name, 1)?;
+        for corners in p.values.as_chunks::<3>().0 {
+            // A linear triangle's area mean is the mean of its corners. Match push_f32's handling
+            // of nonfinite values and sum in f64 so even three large finite values cannot overflow.
+            let total: f64 = corners.iter().map(|&v| if v.is_finite() { f64::from(v) } else { 0.0 }).sum();
+            out.push_f32((total / 3.0) as f32)?;
+        }
+        out.close_array()?;
+        for (i, canonical) in VTU_CONTACT_PRESSURE_CORNERS.into_iter().enumerate() {
+            let corner_name = if name == VTU_CONTACT_PRESSURE {
+                canonical.to_owned()
+            } else {
+                field_array_name(&format!("{FIELD_CONTACT_PRESSURE}_corner_{i}"), &p.unit)
+            };
+            out.open_array("Float32", &corner_name, 1)?;
+            for &v in p.values.iter().skip(i).step_by(3) {
+                out.push_f32(v)?;
+            }
+            out.close_array()?;
+        }
     }
     out.open_array("Int32", "cad_face_id", 1)?;
     for f in &field.tri_face {
@@ -1271,10 +1305,10 @@ pub fn pvd_collection_string(files: &[String], timesteps: &[f64]) -> Result<Stri
 }
 
 /// The note a CFD volume export carries when it writes the coarse cached volume field instead of
-/// the full solver grid.
-pub const CFD_COARSE_VOLUME_NOTE: &str = "Coarse: written from the cached section-cut field (a resample of the CFD solver grid onto a small \
-tetrahedral grid), not the full solver grid. A result solved before the full grid was cached has only this. Solve the study again with \
-bypass_cache: true to write the full-resolution mesh.vtu; a grid too large for a volume .vtu stays coarse.";
+/// the full reporting grid. External flow is sampled onto a uniform grid for export.
+pub const CFD_COARSE_VOLUME_NOTE: &str = "Coarse grid from the cached section-cut field, sampled onto a small tetrahedral grid. \
+Solve the study again with bypass_cache: true to export the full reporting grid in mesh.vtu. \
+A grid too large for a volume .vtu stays coarse.";
 
 /// The volume `.vtu` of a prepared study: a verified cached `mesh.vtu` first; else, for CFD, the
 /// full mesh of one solve, or the coarse cached volume field with [`CFD_COARSE_VOLUME_NOTE`]; for a
@@ -2038,6 +2072,7 @@ mod tests {
         let xml = surface_vtu_string_with(&sf, true).unwrap();
         assert_eq!(array(&xml, VTU_PLASTIC_STRAIN), ["0", "0.012", "0", "0.004"]);
         assert_eq!(array(&xml, VTU_CONTACT_PRESSURE), ["0", "0", "30000000", "20000000"]);
+        assert!(!xml.split_once("</PointData>").unwrap().1.contains("ContactPressure"), "legacy nodal pressure stays in PointData");
         assert_eq!(array(&xml, "Displacement")[3], "0.0009", "the final increment's displacement is written");
         assert!(xml.contains("Scalars=\"von_mises_avg_pa\""));
         assert_eq!(array(&xml, "von_mises_unavg_cell_pa"), ["13000000", "11000000"]);
@@ -2056,6 +2091,73 @@ mod tests {
         let n = write_surface_vtu_with(&sf, true, &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().len(), n);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surface_vtu_keeps_contact_pressure_on_its_face_at_every_increment() {
+        let mut sf = nonlinear_field();
+        let increments = [0.25, 0.5, 1.0];
+        for (frame, scale) in sf.frames.iter_mut().zip(increments) {
+            let pressure = frame.fields.iter_mut().find(|f| f.name == FIELD_CONTACT_PRESSURE).unwrap();
+            pressure.location = FieldLocation::TriangleCorner;
+            pressure.unit = " pA ".into();
+            // Triangles [0, 1, 2] and [1, 3, 2] share two vertices. Only the second is loaded.
+            pressure.values = vec![0.0, 0.0, 0.0, scale * 3e6, scale * 6e6, scale * 12e6];
+            pressure.max_val = scale * 12e6;
+        }
+        let sf = WireSurfaceField::from_bytes(&sf.to_bytes().unwrap()).unwrap();
+        for (k, scale) in increments.into_iter().enumerate() {
+            let xml = surface_vtu_string_frame(&sf, VtuFrame::Single(k)).unwrap();
+            let (points, cells) = xml.split_once("</PointData>").unwrap();
+            assert!(!points.contains("ContactPressure") && !points.contains("ModeShape"));
+            let cells = cells.split_once("</CellData>").unwrap().0;
+            for (name, expected) in [
+                ("ContactPressure_Pa", 7e6),
+                ("ContactPressureCorner0_Pa", 3e6),
+                ("ContactPressureCorner1_Pa", 6e6),
+                ("ContactPressureCorner2_Pa", 12e6),
+            ] {
+                let values: Vec<f32> = array(cells, name).iter().map(|v| v.parse().unwrap()).collect();
+                assert_eq!(values, [0.0, scale * expected], "{name} at increment {k}");
+            }
+            assert_eq!(array(cells, "cad_face_id"), ["0", "1"]);
+            assert_eq!(array(&xml, "connectivity"), ["0", "1", "2", "1", "3", "2"]);
+            if k == sf.frames.len() - 1 {
+                assert_eq!(xml, surface_vtu_string_with(&sf, true).unwrap());
+                assert_eq!(array(cells, VTU_VON_MISES_UNAVG_CELL), ["13000000", "11000000"]);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_vtu_contact_pressure_normalizes_invalid_corners_before_averaging() {
+        let mut sf = field();
+        sf.frames[0].fields.push(NamedScalarField {
+            name: FIELD_CONTACT_PRESSURE.into(),
+            unit: "Pa".into(),
+            location: FieldLocation::TriangleCorner,
+            values: vec![f32::NAN, f32::INFINITY, 9.0, f32::MAX, f32::MAX, f32::MAX],
+            min_val: 0.0,
+            max_val: f32::MAX,
+        });
+        let xml = surface_vtu_string(&sf).unwrap();
+        for (name, expected) in [(VTU_CONTACT_PRESSURE, 3.0), (VTU_CONTACT_PRESSURE_CORNERS[0], 0.0), (VTU_CONTACT_PRESSURE_CORNERS[2], 9.0)] {
+            let values: Vec<f32> = array(&xml, name).iter().map(|v| v.parse().unwrap()).collect();
+            assert_eq!(values, [expected, f32::MAX]);
+        }
+        // An incompatible unit must never be stamped Pa.
+        sf.frames[0].fields.last_mut().unwrap().unit = "MPa".into();
+        let xml = surface_vtu_string(&sf).unwrap();
+        assert!(!xml.contains("ContactPressure"));
+        assert_eq!(array(&xml, "contact_pressure_mpa")[0], "3");
+        assert_eq!(array(&xml, "contact_pressure_corner_2_mpa")[0], "9");
+
+        for n in [5, 7] {
+            sf.frames[0].fields.last_mut().unwrap().values.resize(n, 0.0);
+            let mut buf = Vec::new();
+            let err = write_surface_vtu_frame_to(&sf, VtuFrame::Single(0), &mut buf, None).unwrap_err();
+            assert!(err.contains("three per triangle") && buf.is_empty(), "{err}");
+        }
     }
 
     /// A transient thermal result: one frame per stored time (`t = …`), the last the final time.
@@ -2223,6 +2325,7 @@ mod tests {
             modes: Vec::new(),
             cumulative_mass_ratio: [0.9; 3],
             rigid_body_mode_count: 0,
+            frequency_requires_review: Some(false),
         });
         sum.psd = Some(fx_fea_types::WirePsdSummary {
             direction: [0.0, 1.0, 0.0],
@@ -2539,6 +2642,7 @@ mod tests {
             modes: Vec::new(),
             cumulative_mass_ratio: [1.0; 3],
             rigid_body_mode_count: 0,
+            frequency_requires_review: Some(false),
         });
         assert!(is_mode_summary(&sum) && !is_frame_series_summary(&sum));
         assert_eq!(export_frame(&sum, &sf), VtuFrame::Modes);

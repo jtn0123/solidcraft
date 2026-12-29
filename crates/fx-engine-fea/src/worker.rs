@@ -4326,6 +4326,7 @@ exit 1",
             "Body `Block (Part:2)` has no CAD material with elastic data".into(),
         ];
         summary.fatigue = Some(fx_fea_types::WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
             min_life_cycles: 1e5,

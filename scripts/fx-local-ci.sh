@@ -2,6 +2,7 @@
 # Local macOS CI runner for the SolidCraft FEA fork.
 #
 # Usage: scripts/fx-local-ci.sh [OPTIONS]
+#   --focused                development check only, FEA libraries and six short CAD tests
 #   --quick                  skip CLI build, command label check, replays and CLI smoke check
 #   --full                   default checks plus solidcraft-ui-egui lib clippy and full
 #                            SolidCraft-FEA.app bundle (dist/SolidCraft-FEA/SolidCraft-FEA.app)
@@ -9,7 +10,7 @@
 #   --worker-dir PATH        path to fea-worker checkout (default: ../fea-worker)
 #   --allow-unpinned-worker  allow fea-worker HEAD/worktree/binary rev mismatch against
 #                            crates/fx-engine-fea/fea-worker.rev (warning only)
-#   --skip-replay            skip scripts/fx-fea-replay/verify_fea_fixes.py (explicit opt-out)
+#   --skip-replay            skip the FEA and flow replays (explicit opt-out)
 #   --skip-smoke             skip scripts/bundle-fea-macos.sh --cli-smoke-only check
 #   --install-hook           install .git/hooks/pre-push calling scripts/fx-local-ci.sh --quick
 #                            and exit
@@ -35,8 +36,10 @@ CURRENT_STEP_START=0
 SUMMARY_PRINTED=0
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
-  echo "Tests default to one thread. macOS requires 100 GiB free plus 40 GiB for builds."
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  echo "FEA tests default to up to three concurrent cases and two threads per solver."
+  echo "Set RUST_TEST_THREADS and FIELDCRAFT_THREADS to override. Other test groups default to one thread."
+  echo "macOS requires 100 GiB free plus 40 GiB for builds."
   echo "See docs/fork-merge-runbook.md for overrides."
 }
 
@@ -142,20 +145,12 @@ run_step() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --quick)
-      if [[ "$MODE" == "full" ]]; then
-        echo "error: --quick and --full cannot be combined" >&2
+    --focused|--quick|--full)
+      if [[ "$MODE" != "default" && "$MODE" != "${1#--}" ]]; then
+        echo "error: choose only one of --focused, --quick and --full" >&2
         exit 2
       fi
-      MODE="quick"
-      shift
-      ;;
-    --full)
-      if [[ "$MODE" == "quick" ]]; then
-        echo "error: --quick and --full cannot be combined" >&2
-        exit 2
-      fi
-      MODE="full"
+      MODE="${1#--}"
       shift
       ;;
     --jobs)
@@ -233,6 +228,14 @@ fi
 # Nested Cargo commands (including bundling) and test runners have separate limits.
 export CARGO_BUILD_JOBS="$JOBS"
 export SOLIDCRAFT_TEST_JOBS="${SOLIDCRAFT_TEST_JOBS:-1}"
+# Real-worker tests have their own three-lane limiter. Let them use it while leaving
+# other test groups serial. A caller's limits always win, including a single-job run.
+fea_lanes=3
+if (( JOBS < fea_lanes )); then fea_lanes="$JOBS"; fi
+fea_lanes="${RUST_TEST_THREADS:-$fea_lanes}"
+fea_solver_threads=2
+if (( JOBS == 1 )); then fea_solver_threads=1; fi
+fea_solver_threads="${FIELDCRAFT_THREADS:-$fea_solver_threads}"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
 export ACTION_MATRIX_JOBS="${ACTION_MATRIX_JOBS:-1}"
 export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-1}"
@@ -598,12 +601,41 @@ step_tests() {
     cd "$ROOT"
     export RUST_MIN_STACK=8388608
     export FX_FEA_WORKER_BIN="$WORKER_BIN"
-    cargo test --locked --offline -j "$JOBS" \
+    echo "FEA test threads=$fea_lanes, solver threads per worker=$fea_solver_threads"
+    # Both focused commands share Cargo's package selection and dependency features.
+    local fea_tests=(
+      env RUST_TEST_THREADS="$fea_lanes" FIELDCRAFT_THREADS="$fea_solver_threads"
+      cargo test --locked --offline -j "$JOBS"
       -p fx-fea-types -p fx-fea-exchange -p fx-engine-fea -p fx-ui-fea -p solidcraft-engine-app
+    )
+    if [[ "$MODE" == "focused" ]]; then
+      local cases=(
+        cad_to_worker_axial_bar_exact_gate
+        cad_to_worker_round_cantilever_with_automatic_mesh
+        phase2d_axial_bar_mesh_study_converges_and_exports_a_vtu_and_report
+        phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_withheld
+        an_alloy_change_prevents_a_green_fatigue_verdict_on_fresh_and_cached_results
+        a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported
+      )
+      "${fea_tests[@]}" --lib -- --quiet
+      check_build_space
+      # A renamed or ignored case must fail this check. Libtest exits successfully
+      # even if a filter matches zero tests.
+      "${fea_tests[@]}" --test end_to_end -- --exact "${cases[@]}" \
+        | tee "$WORK_TMP/focused.log"
+      if ! grep -Fq "test result: ok. ${#cases[@]} passed; 0 failed; 0 ignored;" "$WORK_TMP/focused.log"; then
+        echo "error: expected all ${#cases[@]} focused CAD tests to run and pass" >&2
+        exit 1
+      fi
+      exit 0
+    fi
+    "${fea_tests[@]}"
     # Share one dependency graph across the seam tests. Libtest matches any
     # filter after --, so fx_fea covers the hook as well as other FEA tests.
     check_build_space
-    cargo test --locked --offline -j "$JOBS" \
+    # As on the hosted seam job, leave the large UI test binary unoptimised.
+    # Dependencies and all production binaries keep their usual optimisation.
+    cargo test --locked --offline -j "$JOBS" --config 'profile.test.package.solidcraft-ui-egui.opt-level=0' \
       -p solidcraft-ui-egui -p solidcraft-engine -p solidcraft-viewport -p solidcraft-viewport-gpu --lib -- \
       fx_fea workspace::tests command_help::tests sim_study_list_is_read_on_a_copy \
       colour_tokens_tests::analysis_shader_colours_come_from_the_uniform \
@@ -637,6 +669,13 @@ step_replay_harness() {
     --cli "$APP_TARGET/debug/solidcraft-cli" \
     --solver "$WORKER_BIN" \
     --json-out "$replay_json"
+}
+
+step_flow_examples() {
+  local examples="$ROOT/scripts/fx-fea-replay/flow_examples.py"
+  local cli="$APP_TARGET/debug/solidcraft-cli"
+  python3 "$examples" --cli "$cli" --inspect
+  python3 "$examples" --cli "$cli" --worker "$WORKER_BIN" --threads 1 --limits
 }
 
 step_cli_smoke() {
@@ -680,6 +719,14 @@ step_full_macos_bundle() {
 echo "SolidCraft FEA local CI (mode=$MODE, jobs=$JOBS, worker=$WORKER_DIR)"
 
 echo "Test binaries=$SOLIDCRAFT_TEST_JOBS threads=$RUST_TEST_THREADS Rayon=$RAYON_NUM_THREADS disk reserve=${RESERVE_GIB}GiB build allowance=${GROWTH_GIB}GiB"
+if [[ "$MODE" == "focused" ]]; then
+  echo "Development check only. Use the default run for integration, UI, replay and packaging checks."
+  run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
+  run_step "FEA libraries and six CAD tests" step_tests
+  print_summary
+  exit 0
+fi
+
 run_step "Seam ledger & script/workflow linters" step_seam_and_linters
 run_step "Clear old build setups" step_clear_old_builds
 run_step "Worker pin parity & wire fixture diff" step_worker_parity_and_fixtures
@@ -695,8 +742,10 @@ if [[ "$MODE" != "quick" ]]; then
   # A missing harness is a failure here (step_replay_harness exits 1), never a silent skip.
   if [[ "$SKIP_REPLAY" -eq 1 ]]; then
     record_skip "Replay harness (verify_fea_fixes.py)" "--skip-replay"
+    record_skip "CFD designs and resolution limits" "--skip-replay"
   else
     run_step "Replay harness (verify_fea_fixes.py)" step_replay_harness
+    run_step "CFD designs and resolution limits" step_flow_examples
   fi
 
   if [[ "$SKIP_SMOKE" -eq 1 ]]; then
@@ -707,6 +756,7 @@ if [[ "$MODE" != "quick" ]]; then
 else
   record_skip "Build solidcraft-cli and check command labels" "--quick"
   record_skip "Replay harness (verify_fea_fixes.py)" "--quick"
+  record_skip "CFD designs and resolution limits" "--quick"
   record_skip "macOS CLI bundle smoke" "--quick"
 fi
 

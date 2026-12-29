@@ -308,3 +308,17 @@ All the default runs settled, in 3500 to 6700 steps (the last ones in 3500 to 87
 
 **What round 3 said of the settling rule was not the whole of it.** It said that the rule was not loosened. The 1 % that counts as settled was not. But since that round a run may also settle on longer
 means, over 100 to 125 or 150 to 175 body lengths where those over 50 to 75 still sway, on grids of up to 3 million cells. That accepts runs the old rule would have carried to the step limit.
+
+## CAD checks in air and water
+
+A 20 mm sphere in 20 °C air at 15.1578 m/s settled at step 8437 with 0.017892 N drag, Cd = 0.41176 on its projected circular area. The curve for Re 20,000 gives 0.44170, an error of −6.78%. For this range (12,000 to 44,000) the [standard sphere correlation](https://doi.org/10.1061/%28ASCE%29AS.1943-5525.0001059) is log₁₀ Cd = −1.9181 + 0.6370 x − 0.0636 x² with x = log₁₀ Re. One case is insufficient to extend the qualified speed range.
+
+The same sphere in water at Re 100 gave Cd = 1.1002. With flow in −X the signed force was −4.3455 µN along X, while drag was positive. A 70 × 20 mm submerged capsule had 6.6124 µN drag at Re 100 on its diameter. No reference is claimed for the capsule. Neither run includes an interface with air, a wave field or cavitation.
+
+### Grid sensitivity in air at 7.579 m/s
+
+The [symmetric wing test](../fx-fea-verification.md#wing-at-three-angles) uses a 20 mm chord at Re 10,000. The automatic grid gave nearly equal drag and opposite vertical forces at ±6°. Refining the +6° case reduced drag by 17.62% and increased vertical force by 9.90%. Symmetry alone cannot establish accuracy. At 0°, the magnitude of the vertical force fell from 1.05% to 0.61% of drag. Only the finer grid met the 1% target.
+
+### Grid sensitivity in water at 1 m/s
+
+On the same capsule at Re 19,924, the automatic and 1.50 mm reporting grids gave 54.27 and 53.15 mN drag. Both averages converged. The transverse magnitude changed from 8.45% to 14.01% of drag and Z changed sign. Treat lateral loads as unresolved. See the [component table and stopping criteria](../fx-fea-verification.md#submerged-capsule-on-two-grids).

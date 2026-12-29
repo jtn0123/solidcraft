@@ -247,6 +247,10 @@ pub struct SimStudyUpdateParams {
     /// settings the study had, if it is left out.
     #[serde(default, deserialize_with = "known_fatigue_fields")]
     pub fatigue: Option<WireFatigueConfig>,
+    /// Set only after checking that the current curve and surface suit every solved material.
+    /// Changing the alloy or editing other settings does not confirm the curve.
+    #[serde(default)]
+    pub confirm_fatigue_materials: Option<bool>,
     /// `true` turns the fatigue evaluation off (not together with `fatigue`).
     #[serde(default)]
     pub clear_fatigue: Option<bool>,
@@ -398,9 +402,8 @@ pub struct SimConvergeResult {
     pub report: ConvergenceReport,
     /// Interpretation of the Fine result after refinement and uncertainty checks.
     pub safety_assessment: SafetyAssessment,
-    /// The Fine level's result summary. When peak stress is suspect (`safety_factor_withheld`),
-    /// derived fatigue verdicts are withheld from `fine_summary.fatigue` (moved to
-    /// `diagnostic_fatigue`) and `fine_summary.min_safety_factor` is diagnostic only.
+    /// The Fine level's result summary. When `safety_factor_withheld` is true, `fine_summary.min_safety_factor`
+    /// is diagnostic only. When `fatigue_withheld` is true, the fatigue estimate moves to `diagnostic_fatigue`.
     pub fine_summary: WireResultSummary,
     /// The Fine level's staleness keys.
     pub staleness: StalenessKeys,
@@ -415,7 +418,8 @@ pub struct SimConvergeResult {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safety_factor_withheld: bool,
     /// `true` when derived fatigue verdicts (life cycles, damage, fatigue safety factors) were
-    /// withheld from `fine_summary.fatigue` because the underlying peak stress is suspect.
+    /// withheld from `fine_summary.fatigue` because the peak stress or load cycle needs review.
+    /// A cycle warning alone leaves the static safety factor unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fatigue_withheld: bool,
     /// Raw Fine-mesh fatigue numbers retained as diagnostics only when `fatigue_withheld` is `true`.

@@ -33,8 +33,8 @@ use solidcraft_engine::{Result, Session};
 
 use crate::schema::{SimOptimizeParams, SimOptimizeResult};
 use crate::sweep::{
-    SHELL_MASS_WARNING_PREFIX, SweepParameter, push_unique_warning, rebuild_errors, record_metrics, shell_mass_mismatch_rel, solve_for_metrics,
-    sweep_expression, tidy, user_parameter_values,
+    DISPLACEMENT_REVIEW_WARNING, FREQUENCY_REVIEW_WARNING, SHELL_MASS_WARNING_PREFIX, SweepParameter, push_unique_warning, rebuild_errors,
+    record_metrics, shell_mass_mismatch_rel, solve_for_metrics, sweep_expression, tidy, user_parameter_values,
 };
 use crate::worker::{CancelHandle, SolveFailure};
 use crate::{solve_error, try_load_studies, validate_path_text, validate_study};
@@ -170,6 +170,14 @@ pub fn uses_strength(objective: OptimizeObjective, constraints: &OptimizeConstra
     objective == OptimizeObjective::MinimizeStress || constraints.max_von_mises_pa.is_some() || constraints.min_safety_factor.is_some()
 }
 
+fn uses_displacement(objective: OptimizeObjective, constraints: &OptimizeConstraints) -> bool {
+    objective == OptimizeObjective::MinimizeDisplacement || constraints.max_displacement_m.is_some()
+}
+
+fn uses_frequency(objective: OptimizeObjective, constraints: &OptimizeConstraints) -> bool {
+    objective == OptimizeObjective::MaximizeFirstFrequency || constraints.min_first_freq_hz.is_some()
+}
+
 /// Fill `point`'s objective, violation and feasibility from its metrics.
 pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, constraints: &OptimizeConstraints) {
     if point.error.is_some() {
@@ -183,6 +191,16 @@ pub fn score_point(point: &mut OptimizePoint, objective: OptimizeObjective, cons
     let mut violation = constraint_violation(point, constraints);
     if point.objective_value.is_none() {
         violation += MISSING_METRIC_PENALTY;
+    }
+    if uses_displacement(objective, constraints) && point.displacement_requires_review != Some(false) {
+        // A numerical pass can guide the search but cannot qualify a design. A measured
+        // violation still counts in full, and a failed solve never reaches this branch.
+        point.provisional_feasibility = true;
+        push_unique_warning(&mut point.warnings, DISPLACEMENT_REVIEW_WARNING.into());
+    }
+    if uses_frequency(objective, constraints) && point.frequency_requires_review != Some(false) {
+        point.provisional_feasibility = true;
+        push_unique_warning(&mut point.warnings, FREQUENCY_REVIEW_WARNING.into());
     }
     if uses_strength(objective, constraints) {
         match &point.safety_assessment {
@@ -228,19 +246,31 @@ pub fn best_index(points: &[OptimizePoint], maximize: bool) -> Option<usize> {
 /// The winning design of `report` when it qualifies as a verified, feasible optimum: no error,
 /// every limit met (`feasible`), a finite objective value, and not provisional (neither fallback
 /// material, inferred faces, unsettled airflow, nor a decoupled fixed-thickness shell).
-/// Search convergence alone cannot establish peak stress convergence.
+/// Recheck the selected metrics and limits. An older report can lack displacement or frequency
+/// qualification or retain a feasible flag scored against a different limit.
 #[must_use]
 pub fn qualified_winner(report: &OptimizeReport) -> Option<&OptimizePoint> {
     if report.provisional_feasibility {
         return None;
     }
     let best = report.best()?;
-    if uses_strength(report.objective, &report.constraints)
-        && (best.safety_assessment.as_ref()?.status != SafetyStatus::Converged || constraint_violation(best, &report.constraints) > 0.0)
-    {
+    if uses_strength(report.objective, &report.constraints) && best.safety_assessment.as_ref()?.status != SafetyStatus::Converged {
         return None;
     }
-    (best.error.is_none() && best.feasible && !best.provisional_feasibility && best.objective_value.is_some_and(f64::is_finite)).then_some(best)
+    if uses_displacement(report.objective, &report.constraints) && best.displacement_requires_review != Some(false) {
+        return None;
+    }
+    if uses_frequency(report.objective, &report.constraints) && best.frequency_requires_review != Some(false) {
+        return None;
+    }
+    let objective = valid_objective_metric(report.objective, best)?;
+    (best.error.is_none()
+        && best.feasible
+        && !best.provisional_feasibility
+        && best.objective_value == Some(objective)
+        && check_constraints(&report.constraints).is_ok()
+        && constraint_violation(best, &report.constraints) == 0.0)
+        .then_some(best)
 }
 
 /// Why a search step stopped mid-run.
@@ -593,13 +623,11 @@ fn check_fit(study: &FeaStudy, objective: OptimizeObjective, constraints: &Optim
     if analysis.is_drop_test() {
         return Err("a single drop test cannot qualify an optimized design. Use sim.sweep to inspect diagnostic impact results.".into());
     }
-    let stress_wanted =
-        uses_strength(objective, constraints) || objective == OptimizeObjective::MinimizeDisplacement || constraints.max_displacement_m.is_some();
+    let stress_wanted = uses_strength(objective, constraints) || uses_displacement(objective, constraints);
     if stress_wanted && !reports_stress(analysis) {
         return Err("displacement, stress and safety factor need a Static, Thermal Stress or Nonlinear Static study".into());
     }
-    let frequency_wanted = objective == OptimizeObjective::MaximizeFirstFrequency || constraints.min_first_freq_hz.is_some();
-    if frequency_wanted && !analysis.is_modal() {
+    if uses_frequency(objective, constraints) && !analysis.is_modal() {
         return Err("the first natural frequency needs a Modal study".into());
     }
     Ok(())
@@ -738,24 +766,31 @@ fn solve_design(
         Ok((solve_study, prepared, completed)) => {
             let mut metrics = SweepPoint::new(0.0, "");
             record_metrics(&mut metrics, &solve_study, &prepared, &completed);
-            let mut point = OptimizePoint::new(iteration, values, expressions);
-            point.mass_kg = metrics.mass_kg;
-            point.modeled_mass_kg = metrics.modeled_mass_kg;
-            point.max_displacement_m = metrics.max_displacement_m;
-            point.max_von_mises_pa = metrics.max_von_mises_pa;
-            point.min_safety_factor = metrics.min_safety_factor;
-            point.safety_assessment = metrics.safety_assessment;
-            point.first_freq_hz = metrics.first_freq_hz;
-            // A nonlinear design solved short of (or past) the requested load is infeasible.
-            point.error = metrics.error;
-            point.cached = completed.cached;
-            point.warnings = metrics.warnings;
-            point.provisional_feasibility = metrics.provisional_feasibility;
-            Ok(point)
+            Ok(design_point(iteration, values, expressions, metrics, completed.cached))
         }
         Err(fail) if fail.is_cancelled() => Err(fail),
         Err(fail) => Ok(OptimizePoint::failed(iteration, values, expressions, fail.to_string())),
     }
+}
+
+/// Transfer measurements and their qualifications together, including on cache hits.
+fn design_point(iteration: u32, values: Vec<f64>, expressions: Vec<String>, metrics: SweepPoint, cached: bool) -> OptimizePoint {
+    let mut point = OptimizePoint::new(iteration, values, expressions);
+    point.mass_kg = metrics.mass_kg;
+    point.modeled_mass_kg = metrics.modeled_mass_kg;
+    point.max_displacement_m = metrics.max_displacement_m;
+    point.displacement_requires_review = metrics.displacement_requires_review;
+    point.max_von_mises_pa = metrics.max_von_mises_pa;
+    point.min_safety_factor = metrics.min_safety_factor;
+    point.safety_assessment = metrics.safety_assessment;
+    point.first_freq_hz = metrics.first_freq_hz;
+    point.frequency_requires_review = metrics.frequency_requires_review;
+    // A nonlinear design solved short of (or past) the requested load is infeasible.
+    point.error = metrics.error;
+    point.cached = cached;
+    point.warnings = metrics.warnings;
+    point.provisional_feasibility = metrics.provisional_feasibility;
+    point
 }
 
 /// Hears each finished design: its index, the design and the best design so far.
@@ -792,7 +827,7 @@ fn aggregate_optimize_warnings(study: &FeaStudy, evaluations: &[OptimizePoint], 
         push_unique_warning(
             &mut warnings,
             format!(
-                "Shell study: CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% across evaluated candidates; optimizing a wall-thickness parameter changes CAD solid mass without changing the shell section's fixed thickness",
+                "CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% of the larger mass across evaluated candidates. Varying the CAD wall thickness can leave the shell thickness unchanged.",
                 max_shell_rel * 100.0
             ),
         );
@@ -1084,6 +1119,7 @@ mod tests {
             analytic(objective, limits, |p| {
                 p.mass_kg = Some(0.08);
                 p.max_displacement_m = Some(1e-4);
+                p.displacement_requires_review = Some(false);
                 p.max_von_mises_pa = Some(3e7);
                 p.min_safety_factor = (status == SafetyStatus::Diagnostic).then_some(8.3);
                 p.safety_assessment =
@@ -1108,6 +1144,107 @@ mod tests {
             let valid = candidate(SafetyStatus::Unavailable, objective, &none);
             assert!(valid.feasible && !valid.provisional_feasibility);
         }
+    }
+
+    fn shell_report(metrics: SweepPoint, objective: OptimizeObjective, constraints: OptimizeConstraints) -> OptimizeReport {
+        let mut best = design_point(0, vec![2.0], vec!["2 mm".into()], metrics, true);
+        score_point(&mut best, objective, &constraints);
+        OptimizeReport {
+            study_id: "shell".into(),
+            study_name: "Shell".into(),
+            variables: vec![OptimizeVariable { name: "width".into(), min: 1., max: 3., initial: None }],
+            units: vec!["mm".into()],
+            objective,
+            constraints,
+            best_index: Some(0),
+            converged: true,
+            initial_objective: best.objective_value,
+            best_objective: best.objective_value,
+            warnings: Vec::new(),
+            provisional_feasibility: best.provisional_feasibility,
+            evaluations: vec![best],
+            valid_evaluations: 1,
+            termination_reason: None,
+        }
+    }
+
+    #[test]
+    fn frequency_review_blocks_apply_for_objectives_and_limits_even_on_stale_reports() {
+        let report = |objective, limit, hz, review| {
+            let mut metrics = SweepPoint::new(2.0, "2 mm");
+            metrics.mass_kg = Some(0.0157);
+            metrics.modeled_mass_kg = metrics.mass_kg;
+            metrics.first_freq_hz = Some(hz);
+            metrics.frequency_requires_review = review;
+            shell_report(metrics, objective, OptimizeConstraints { min_first_freq_hz: limit, ..Default::default() })
+        };
+        let mass = OptimizeObjective::MinimizeMass;
+        for (objective, limit) in [(mass, Some(150.0)), (OptimizeObjective::MaximizeFirstFrequency, None)] {
+            let mut clean = report(objective, limit, 164.0, Some(false));
+            assert!(qualified_winner(&clean).is_some());
+            for review in [Some(true), None] {
+                let mut screened = report(objective, limit, 170.0, review);
+                let best = screened.best().unwrap();
+                assert_eq!(best.frequency_requires_review, review);
+                assert_eq!(best.first_freq_hz, Some(170.0));
+                assert!(best.cached && best.feasible && best.provisional_feasibility);
+                assert!(best.warnings.iter().any(|w| w == FREQUENCY_REVIEW_WARNING));
+                let pair = [best.clone(), clean.best().unwrap().clone()];
+                assert_eq!(best_index(&pair, objective.maximizes()), Some(1));
+                assert!(qualified_winner(&screened).is_none());
+                screened.provisional_feasibility = false;
+                screened.evaluations[0].provisional_feasibility = false;
+                assert!(qualified_winner(&screened).is_none());
+                assert!(qualified_winner(&report(mass, None, 170.0, review)).is_some());
+            }
+            clean.evaluations[0].first_freq_hz = None;
+            assert!(qualified_winner(&clean).is_none());
+        }
+        let failed = report(mass, Some(150.0), 140.0, Some(true));
+        let missed = failed.best().unwrap();
+        assert!(!missed.feasible && !missed.provisional_feasibility && missed.penalty > 0.0);
+        assert!(qualified_winner(&failed).is_none());
+    }
+
+    #[test]
+    fn displacement_review_blocks_apply_for_objectives_and_limits_even_on_stale_reports() {
+        let report = |objective, limit, displacement, review| {
+            let constraints = OptimizeConstraints { max_displacement_m: limit, ..Default::default() };
+            let mut metrics = SweepPoint::new(2.0, "2 mm");
+            metrics.mass_kg = Some(0.0157);
+            metrics.modeled_mass_kg = metrics.mass_kg;
+            metrics.max_displacement_m = Some(displacement);
+            metrics.displacement_requires_review = review;
+            shell_report(metrics, objective, constraints)
+        };
+        // A linear shell reading of 50 µm appears to pass 75 µm. Its large-movement
+        // warning matters even when the modeled mass matches the CAD mass exactly.
+        let mass = OptimizeObjective::MinimizeMass;
+        for (objective, limit) in [(mass, Some(75e-6)), (OptimizeObjective::MinimizeDisplacement, None)] {
+            let mut verified = report(objective, limit, 50e-6, Some(false));
+            assert!(qualified_winner(&verified).is_some());
+            for review in [Some(true), None] {
+                let mut screened = report(objective, limit, 50e-6, review);
+                let best = screened.best().unwrap();
+                assert!(best.cached && best.feasible && best.provisional_feasibility);
+                assert_eq!(best.max_displacement_m, Some(50e-6));
+                assert!(best.warnings.iter().any(|w| w == DISPLACEMENT_REVIEW_WARNING));
+                assert!(qualified_winner(&screened).is_none());
+                screened.provisional_feasibility = false;
+                screened.evaluations[0].provisional_feasibility = false;
+                assert!(qualified_winner(&screened).is_none(), "stale feasibility flags must not qualify a point");
+            }
+            verified.evaluations[0].max_displacement_m = None;
+            assert!(qualified_winner(&verified).is_none(), "the saved objective cannot substitute for a missing measurement");
+        }
+        let mut stale = report(mass, Some(75e-6), 50e-6, Some(false));
+        stale.constraints.max_displacement_m = Some(40e-6);
+        assert!(qualified_winner(&stale).is_none());
+        let failed = report(mass, Some(75e-6), 96.69e-6, Some(true));
+        let missed = failed.best().unwrap();
+        assert!(!missed.feasible && !missed.provisional_feasibility && missed.penalty > 0.0);
+        assert!(qualified_winner(&failed).is_none());
+        assert!(qualified_winner(&report(mass, None, 50e-6, Some(true))).is_some(), "mass alone is independent of deflection");
     }
 
     #[test]
@@ -1567,6 +1704,17 @@ mod tests {
             worker_info: None,
             body_size_m: 0.1,
         };
+        let modal = json!({
+            "frequency_requires_review": false,
+            "total_mass_kg": 0.0157, "total_mass_axis_kg": [0.0157, 0.0157, 0.0157],
+            "center_of_mass_m": [0.05, 0.005, 0.01], "cumulative_mass_ratio": [0.9, 0.9, 0.9],
+            "rigid_body_mode_count": 0,
+            "modes": [{
+                "mode_number": 1, "frequency_hz": 163.90, "eigenvalue": 1.06e6, "is_rigid_body": false,
+                "participation": [0.0, 0.0, 0.1], "effective_mass_kg": [0.0, 0.0, 0.01],
+                "effective_mass_ratio": [0.0, 0.0, 0.6]
+            }]
+        });
         let modal_sum: fx_fea_types::WireResultSummary = serde_json::from_value(json!({
             "protocol_version": 4, "job_id": "j", "study_id": "bar", "node_count": 4, "element_count": 1,
             "dof_count": 12, "equation_count": 12, "factor_entries": 1, "mesh_volume_m3": 2.0e-6,
@@ -1575,16 +1723,7 @@ mod tests {
             "min_safety_factor": null, "applied_force_n": [0.0, 0.0, 0.0], "reaction_force_n": [0.0, 0.0, 0.0],
             "equilibrium_error_rel": 0.0, "strain_energy_j": 0.0, "mesh_elapsed_ms": 1, "solve_elapsed_ms": 1,
             "warnings": [],
-            "modal": {
-                "total_mass_kg": 0.0157, "total_mass_axis_kg": [0.0157, 0.0157, 0.0157],
-                "center_of_mass_m": [0.05, 0.005, 0.01], "cumulative_mass_ratio": [0.9, 0.9, 0.9],
-                "rigid_body_mode_count": 0,
-                "modes": [{
-                    "mode_number": 1, "frequency_hz": 163.90, "eigenvalue": 1.06e6, "is_rigid_body": false,
-                    "participation": [0.0, 0.0, 0.1], "effective_mass_kg": [0.0, 0.0, 0.01],
-                    "effective_mass_ratio": [0.0, 0.0, 0.6]
-                }]
-            }
+            "modal": modal
         }))
         .unwrap();
         let constraints = OptimizeConstraints { min_first_freq_hz: Some(150.0), ..Default::default() };
@@ -1604,14 +1743,8 @@ mod tests {
             };
             let mut metrics = SweepPoint::new(wall_mm, format!("{wall_mm} mm"));
             record_metrics(&mut metrics, &plan.study, prep, &completed);
-            let mut pt = OptimizePoint::new(iter, vec![wall_mm], vec![format!("{wall_mm} mm")]);
-            pt.mass_kg = metrics.mass_kg;
-            pt.modeled_mass_kg = metrics.modeled_mass_kg;
-            pt.first_freq_hz = metrics.first_freq_hz;
-            pt.warnings = metrics.warnings;
-            let solve_provisional = metrics.provisional_feasibility;
+            let mut pt = design_point(iter, vec![wall_mm], vec![format!("{wall_mm} mm")], metrics, completed.cached);
             score_point(&mut pt, OptimizeObjective::MinimizeMass, &constraints);
-            pt.provisional_feasibility = pt.feasible && solve_provisional;
             pt
         };
 

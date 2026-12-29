@@ -1611,6 +1611,7 @@ mod tests {
     fn study(constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),

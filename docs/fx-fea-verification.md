@@ -1,6 +1,6 @@
 # SolidCraft FEA verification protocol
 
-The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. Twenty-one tests compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
+The [end-to-end tests](../crates/fx-engine-fea/tests/end_to_end.rs) create solids and run `sim.solve` with the real worker. The analytical checks compare summaries and fields with independent formulas, including a cantilever with separate experimental checks and nine nonlinear benchmarks (yielding, contact and friction). Three compare modal frequencies with measurements on a clamped aluminium cantilever and three free-free steel specimens. One compares the drag of a sphere with the published standard curve. One compares stress concentration with photoelastic measurements on two polycarbonate plates. One compares stiffness and hole-edge stress with measurements on three types of perforated steel column. A pass covers only the listed geometries, loads and outputs. These checks give no general accuracy bound for local stress peaks, complex supports, material behaviour or contact.
 
 The limits as they were written before the runs, with every result, are in [fx-fea-limits](fx-fea-limits/README.md).
 
@@ -25,7 +25,21 @@ Run from the SolidCraft root with a clean sibling `../fea-worker` checkout at th
 )
 ```
 
-Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **forty tests passed, zero failed, zero ignored**. The three filters select thirty `analytical_` tests, the quarter cylinder and nine `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+Keep the app revision, local changes, worker version JSON and test output together. Require `worker_git_rev` to match the pin for its full reported length (at least eight characters). Accept only **41 tests passed, zero failed, zero ignored**. The three filters select 31 `analytical_` tests, the quarter cylinder and nine `experimental_` tests. Read the Princeton cantilever diagnostics even on a passing run. The edgewise tip and parts of the measured deflection profiles remain unresolved.
+
+### Short development checks
+
+With the release worker built at the pinned revision, use the focused command during development.
+
+```bash
+scripts/fx-local-ci.sh --focused
+```
+
+The focused run checks the FEA libraries and six CAD cases. It covers the axial bar, automatic meshing of a round cantilever, mesh convergence and export, an unresolved corner, fatigue after an alloy change, and shell fatigue with and without a risk of buckling. All six CAD cases must run and pass. Use `scripts/fx-local-ci.sh` for the full integration suite, UI checks, replays and CLI smoke test. Its FEA test stage defaults to three cases at once with two solver threads per case. A single-job run defaults to one of each. To limit parallelism explicitly, set `RUST_TEST_THREADS` and `FIELDCRAFT_THREADS`.
+
+On one Apple Silicon Mac, the same 609 focused checks took a median of 19.12 s with `--jobs 1` and 10.36 s with `--jobs 3`, 45.8% less time. After a warm-up, the job counts were 1, 3, 3, 1, 1 and 3. The full workspace checks ran in the background during all six trials. These times include the worker revision and protocol checks. A clean build and the full suite take longer.
+
+The worker's four shell-joint tests took 91.19, 79.41 and 87.10 s with one shared solver thread, and 47.97, 44.23 and 43.86 s with three. The median fell by 49%. The largest resident set increased from 2.06 GB to 2.80 GB. These alternating trials use the same release binary and fixtures on one Apple Silicon Mac. They measure that group only. Test assertions count the actual solves and elements, so other processes on the machine cannot change a numerical pass into a timing failure.
 
 ## Analytical acceptance matrix
 
@@ -158,7 +172,7 @@ The estimate covers the tie only. It does not include the error of the mesh itse
 
 The mesher works on the flat facets of a part and moves its points onto the true round faces at the end. Until 2026-12-27 it left some of them behind, and the peak stress there read too high: by up to 90% with very small elements at a narrow notch, and by 6 to 28% on 9 of 16 default meshes of a plain bore, 3 of them without a warning. Which ones depended on rounding errors in the corners of the facets. The worker now moves those points the rest of the way and mends the elements round them.
 
-The references are our own converged plane-stress figures, with Poisson's ratio 0. The table gives the largest principal stress; "fine" is an element for every 180°/32 of the round. The limits were 3%, 2% for "fine", and 5% too high for the U notch:
+The following table records the December 27 surface-repair tests, before the automatic sizing changes below. The references are our own converged plane-stress figures with Poisson's ratio 0. The table gives the largest principal stress; "fine" is an element for every 180°/32 of the round. The limits were 3%, 2% for "fine", and 5% too high for the U notch:
 
 | Case | Automatic size, before | Automatic size, now | Fine, before | Fine, now |
 |---|---:|---:|---:|---:|
@@ -167,9 +181,25 @@ The references are our own converged plane-stress figures, with Poisson's ratio 
 | Plate with half-round notches of 5 mm | −1.9% | −1.9% | +19.3% | +0.1% |
 | Plate with U notches of 0.5 mm | −8.7% | **+5.9%** | +90.3% | +0.4% |
 
-**One miss:** the U notch at the automatic size is 5.9% high, and no warning says so. Nine such notches with radii of 0.4 to 1 mm read 0.7 to 4.9% above our finer meshes; before, −9.8 to +6.3%. The elements there are few, one for about 36° of the round. The sixteen bores now agree within 1%, and a test holds six of them to that.
+**Earlier miss.** The U notch at the previous automatic size read 5.9% high without a warning. Nine such notches with radii of 0.4 to 1 mm read 0.7 to 4.9% above our finer meshes; before, −9.8 to +6.3%. The elements there are few, one for about 36° of the round. The sixteen bores now agree within 1%, and a test holds six of them to that.
 
 Where points still stay beside a round face, a warning says so and what to do. That happened at two of 69 very small element sizes on the U notch (r·π/38.6 and /44.29), which read 208 and 89% too high, and with linear elements there at 13 of 75. The repair can add a fifth to the meshing time and 6% to the size of the solve on a part with many small holes. All cases, times and limits are in [round-faces.md](fx-fea-limits/round-faces.md).
+
+#### Automatic sizing and real CAD exports
+
+The worker tests in `curved_cases/default_size.rs` check the 4 mm fillet, the plate with a 10 mm hole and the half-round notch at the automatic size. Principal stress differed from the converged numerical solutions by +0.42%, −1.34% and +0.60% respectively. The limit is 3%. The 0.5 mm U notch read 2.39% high in a separate test with the same 3% limit. At a 1 mm shoulder fillet in a stepped bar, the numerical reference is 3.734 times nominal and the handbook fit is 3.46. The 5% test uses the numerical reference. With two initial facets the computed peak was 3.827 times nominal, 2.49% above the numerical reference and **10.6% above the handbook fit**. With four facets the differences were +0.43% and +8.4%. The test does not establish 5% handbook accuracy.
+
+The following checks create the CAD model in SolidCraft and solve it through the worker. The curved-volume calculation includes the quadratic edge nodes. Volume errors over 5% warn per solid. More than 10% against a known CAD volume stops the solve. If that reference is unavailable the separate check allows 20% between the flat boundary and the input facets.
+
+| Case | Check | Result |
+|---|---|---|
+| 12 mm diameter × 100 mm steel cantilever, 100 N transverse force | Automatic volume within 0.1%, tip and outer-fibre midspan stress within 3% of beam theory | Volume −0.0069%, tip 0.16369 vs 0.16502 mm, largest stress error 2.23% across 61 points |
+| 60 × 60 mm bracket, 8 mm legs, 20 mm depth, 2 mm fillet, ±400 N | Automatic vs 0.30 mm local size on the named blend, peak stresses within 5%, life within a factor of three | 826 vs 2410 blend nodes, von Mises 186.304 vs 186.311 MPa, shortest life 430,361 vs 430,206 cycles |
+| Quarter cylinder, 20 and 40 mm radii, 20 mm long, 10 MPa internal pressure | Named bore, outer face, force, displacement and energy against Lamé in plane strain | 4000 N on each loaded axis, maximum displacement vector error 0.054%, inner hoop RMS error 0.0345 MPa against 16.667 MPa |
+
+The bracket comparison checks sensitivity to the mesh. It does not measure fatigue life on a real bracket. In the two-facet worker bracket, a 40% stress jump at the boundary between the floor and the fillet still triggers a separate warning. The global jump statistic includes all peaks. Warning selection considers the largest unexplained jump on each body after checking each candidate against its own face, mesh and loads. A harmless gradient inside one bore cannot clear a different jump.
+
+A curved face with **no analytic surface** needs separate care. At the automatic size the bracket blend represented by a single flat facet read 23.15% low. An elliptical hole read 9.34% low on eight facets, then 47.39% high after element refinement on those same facets. The sharp edges in the polygon act as notches. Finer CAD facets reduced this error below 5%. The single-solve CAD test of a sharp L-bracket also requires the two planes of its inner edge to be named before the three-level convergence check starts.
 
 ### Mode shapes and reporting
 
@@ -296,10 +326,14 @@ Worker tests put a constant stress beside a changing one on a bar of A36 steel (
 | +80 MPa | 0 to 240 MPa, 0 | 1.00 | 0.38 |
 | +60 MPa | ±200 MPa, −1 | 1.00 | 0.40 |
 
-With the constant load named, the limit is 1%, for the life, the life from single elements and every point of the exported map. The result must say in a note which load stays and which changes, and give no warning. If the study does not say, the result must warn, name both loads and give the direction of the error; these ratios are asserted within 2%. The way round it for nonlinear studies, one cycle with R = smaller / larger stress, must give the true life within 0.2%. A single load on several faces, gravity alone and a temperature change alone must give no such warning. In a nonlinear study a bolt preload beside another load must be named as one that stays on.
+With the constant load named, the limits are 1% for the life and the life from single elements, and 0.005 in log₁₀ cycles (about 1.16%) at every point of the exported map. A note identifies which load stays and which changes. The check excludes the warning that all loads might be cycling together. If the study does not say, the result must warn, name both loads and give the direction of the error; these ratios are asserted within 2%. The way round it for nonlinear studies, one cycle with R = smaller / larger stress, must give the true life within 0.2%. A single load on several faces, gravity alone and a temperature change alone must give no such warning. In a nonlinear study a bolt preload beside another load must be named as one that stays on.
 
-- **One cycle, two ways.** A notched plate with the allowance for small notches, two tied blocks and a shell are each solved with a constant and a changing load, and with one load that makes the same cycle. Every number of the summary and every exported fatigue field must agree within 10⁻⁵.
+- **One cycle, two ways.** A notched plate, two tied blocks and a shell are each solved with a constant and a changing load and with a single load that gives the same stress cycle. The comparison includes life, stress extrema, the governing point, safety factors and the notch allowance where applicable. It checks every exported surface value for log life, damage and fatigue safety factor, plus the corresponding volume values for the solids. Allowed difference is 10⁻⁵ times the reference magnitude, with an absolute floor of 10⁻⁸.
+- **Opposite endpoint.** On A36 steel, a constant +230 MPa and a reversing −30 MPa give 200 MPa in the static result and 260 MPa at the other endpoint. The worker reports both, flags yield at 250 MPa and withholds a design-life pass. A shell plate with 20,001 Pa constant and −19,999 Pa reversing must warn about bending under the opposite 40 kPa load even though the displayed load is 2 Pa.
 - **A turning shaft.** Steady torque of 200 N·m and reversed bending of 100 N·m on a 20 mm shaft: 1/SF = σ_a/S_e + τ_m/S_ut, solved at 0.998 of it (limit 2%). With both cycled together it would be 0.674. The steady torque counts as its principal tension. Tests of smooth bars found no effect of it at all (Sines, NACA TN 3495, p. 13). Shigley's DE-Goodman formula counts √3 times as much, and the result must warn with the life by it, within 5%. By hand, for polished A36, it is 8,900 cycles in place of 420,000. Bending tests of smooth shafts under a steady torque followed (σ_a/S_e)² + (τ_m/τ_y)² = 1 (NASA RP-1123, Eq. 16). The bending allowed for ever must be below that up to a steady shear of 0.63 of yield. At 0.88 it is 1.44 times too high, and the life in the warning is still safe.
+- **Steady compression and torque.** The A36 tensor check combines −60 MPa axial and 100 MPa shear at the mean with ±76 MPa axial. The peak equivalent stress is 220.2 MPa. A comparison using the full mean von Mises stress in the distortion-energy Goodman equation gives a corrected amplitude of 140.29 MPa and about 685,414 cycles. The solver warns when this crosses the design requirement. A second mean stress of −110 MPa axial and 50 MPa shear with ±95 MPa axial gives 516,045 cycles using the full mean equivalent stress of 140 MPa. The principal-tension correction alone gives unlimited life. The warning gives the shorter estimate even after rotation into the principal axes. These are independent calculations using the same S–N data, without a measured shaft life. Another hot-rolled A36 case combines −120 MPa axial and 45 MPa shear with ±95 MPa axial. The selected method gives a design factor of 1.329. The full DE-Goodman check gives 0.932 and 475,006 cycles. The worker keeps the selected values visible and requires review. The check includes rotations in three dimensions.
+- **Reversed bending of a solid plate.** A clamped 300 × 300 × 1 mm plate carries 2501 Pa steady and −2499 Pa reversing. The displayed 2 Pa load has a small linear deflection. At the opposite end the combined pressure reaches 5000 Pa and the small-deflection assumption breaks down. The test checks both endpoints and requires review of fatigue while preserving the valid 2 Pa static assessment. The same endpoint check runs in Thermal Stress. A separate cantilever checks that an imposed temperature gradient bends the plate while free uniform expansion leaves it straight. This check does not predict thermal buckling.
+- **Reassigning a CAD material.** At ±17 kN on a 100 mm² guided bar, the titanium curve still reaches its last data point at ten million cycles after the CAD part changes to aluminium. That stale curve cannot qualify the new alloy. The test checks the diagnostic flag on a fresh solve and a cache hit, then requires convergence and HTML reporting to withhold the fatigue verdict while retaining the independent static margin. It repeats after editing the titanium endurance strength from 283 to 280 MPa by hand. The original titanium curve still passes a million-cycle target. Replacing it with the aluminium data gives damage over one. A design-life edit cannot confirm the earlier curve for the new alloy. Switching from aluminium to titanium, typing a 280 MPa endurance strength without confirming it and switching back must leave the replacement curve unconfirmed on both a fresh solve and a cache hit.
 - **Heat and a moved wall.** A bar between walls is heated (−120 MPa) and pulled by one of them (300 MPa). With the heat constant the cycle must be 150 MPa about 30 MPa, with the wall constant 60 about 240 MPa, both within 0.1%.
 - **What is refused:** a name that the study does not have or has twice, a support that does not move, every load constant, and a constant load in a nonlinear study. A shell that bends so far that the two stresses do not add up must say so.
 
@@ -411,9 +445,11 @@ A 0.2 × 0.1 m sheet, 1 mm thick, has a hole of 5 mm. Its stress goes from 0 to 
 
 The size in this warning is the one that the shell study gives. With at most 2,000 elements the peak reads 0.90 of Heywood's and the shell study says 13% low. The fatigue warning must say 13% too, and its 484,000 cycles must be within a factor of 1.3 of the hand value. Only where the shell study says "at a hole by half" does the warning take twice the stress. For a bend with an inside radius of 0.2, 0.15, 0.1 and 0.05 times the thickness the size comes from curved-bar theory. The peak raised by it must be within 10% of the theory (4 to 7% above). At a sharp inside corner, or at a hole that kept the flat sides of the CAD data, there is no size. The result must say that the life is not the part's. An end-to-end test does the same for a sheet that the application meshes: 15% in both warnings, and the raised peak at 0.97 of Heywood's.
 
+The CAD check uses a 200 × 100 × 2 mm sheet with a 10 mm hole and a limit of 2,000 elements. It tests two cycles on the same mesh. At ±16 kN the compression half can buckle the sheet. The result and HTML report must flag that end of the cycle and withhold the verdict. A mesh correction cannot recover the life in this case. With tension from 0 to 18 kN the nominal stress on the net section reaches 100 MPa. The warning must show that raising the computed peak by the shell estimate changes the predicted life from infinite to finite. Both runs reported a 15% stress adjustment. The adjusted elastic peak in each case was 97% of the net stress times Heywood’s factor of 2.729, within the 10% limit. This checks the mesh estimate in tension, without qualifying the buckled shape or the actual fatigue life.
+
 #### Sensitivity to the assumed fatigue curve
 
-This illustration and the three sections above are outside the forty tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
+This illustration and the three sections above are outside the 41 tests. [NACA TN 2324](https://ntrs.nasa.gov/citations/19930083007) reports an average ultimate tensile strength of 117 ksi along the grain for SAE 4130 sheet (Table 1, p. 18). Under fully reversed axial loading (R = −1), specimen C47M1 survived more than 13,657,000 cycles at 45 ksi (Table 4, p. 26). This right-censored observation gives a lower bound on life. It cannot establish an endurance limit.
 
 Assume a Basquin curve through 0.9 × 117 = 105.3 ksi at 10³ cycles and a proxy knee of 45 ksi at 10⁷ cycles. For amplitude S in ksi between these anchors, log₁₀ N = 3 + 4 ln(S/105.3) / ln(45/105.3). At 75 ksi this predicts 39,495 cycles. C13M2 failed at 8,400. Moving only the assumed knee to 10⁶ cycles replaces 4 with 3 and gives 15,755 cycles.
 
@@ -581,6 +617,12 @@ The limits as written, with the settings of each run, are in [fx-fea-limits/buck
 
 ## Thin shells
 
+The automatic shell mesh of a 150 × 150 × 2 mm clamped square steel plate gives a first frequency of 780.32 Hz. Leissa's clamped-square coefficient 35.99 gives 777.71 Hz (+0.34% measured difference, 3% limit). The test requests six modes, checks that they are finite, elastic and ordered, and checks the repeated pair. The 3% frequency limit is on the fundamental.
+
+A 100 × 20 × 1 mm cantilever with a 0.05 N transverse load shows why a small displacement alone cannot rule out geometric effects. Adding 40 N axial compression changes the beam-column prediction from 0.0500 to 0.09669 mm. The displayed linear solution stays at 0.04999 mm. The nonlinear check behind the warning estimated 0.09614 mm. The test includes a pure-bending control. Tests on an axial strip and an oblique strip require no stability warning at 75% of the Euler load, a warning at 90% and a warning at 200 N. A reversed cycle also brackets the warning with 75% and 90% compression on its far end while the displayed tension stays clear.
+
+Two fins share a base in a separate check. The 40 mm fin bends 60 µm under 0.9375 N. The 100 mm fin bends only 50 µm in a linear solve, but with 40 N compression its beam-column prediction is 96.69 µm. In two orientations the nonlinear check estimated 96.73 and 96.59 µm. A limit between the linear and amplified maxima cannot qualify the design for Apply Optimal based on displacement.
+
 Shell studies were compared with plate and shell theory at the automatic mesh, with the limits 10% for the peak stress and 5% for the deflection set beforehand. The references, first runs and misses are in [shells.md](fx-fea-limits/shells.md). The worker's own tests assert 29 cases of single, curved and folded walls, and twelve of walls that meet in a T or are picked in pieces:
 
 | Case | Peak stress against theory | Deflection |
@@ -668,9 +710,13 @@ The strip under 200 N and the same tube with both ends clamped under 1 MPa are w
 
 **Time.** On the automatic mesh the check made studies of 1,500 to 24,000 elements up to 1.9 times as long, by about a second at most. With a finer element size set by hand it runs on the automatic mesh where that has less than a third of the elements, and added up to 14% on 130,000 to 390,000 elements. The solve time that is shown includes it.
 
+**Thickness and frequency checks.** With a fixed 1 mm shell, wall thicknesses of 0.96 and 1.04 mm imply bending errors of −11.5% and +12.5% respectively. Both require static review. The 0.97 and 1.03 mm controls remain clear. The modal check uses the separate thickness tolerance, and flags missing geometry even when the total mass nearly matches. A boss adding 3% of the mass triggers that check. A sweep retains the frequency, but a frequency objective or limit keeps **Apply Optimal** disabled until the worker clears the frequency. The same rule applies independently to displacement. Regression tests include older reports with no review flag.
+
 Other warnings that the tests assert: a shell thickness that is not the wall's (also beside a joint, up to 50 times too large), an uneven wall, a thick tube under pressure (its inside reads low), a bend with an inside radius under a quarter of the thickness (reads low), and pressure on a face with no shell behind it.
 
-Not checked: the corners of a clamped box section (10 to 18% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss (beside a ring rib the stress read up to about 12% low against the solid model). The corner of a clamped plate that is pushed in its own plane has no finite peak in theory: the stress rises with every finer mesh, and no warning says so. Also not checked: free-form surfaces, a round wall on a round one, and measurements.
+Not checked: the corners of a clamped box section (10 to 18% above beam theory), the peak stress at the end of a rib or gusset, in a fillet or at the foot of a boss (beside a ring rib the stress read up to about 12% low against the solid model). Other gaps include free-form surfaces, a round wall on a round one and measurements.
+
+**A clamped plate loaded in its plane.** A 600 N load on a 300 × 100 × 3 mm plate gives 36 MPa nominal bending stress. The fixed end restrains lateral contraction. The computed corner peak grew from 36.78 MPa on the automatic mesh to 46.74 and 53.43 MPa at 4 and 2 mm. All three runs require a stress warning without a displacement warning. A rotated copy and a fatigue run also identify the corner. Two controls, transverse bending and uniform tension with zero Poisson ratio, do not trigger that warning. This check covers a straight clamp meeting a free rim on a flat plate.
 
 ## Nonlinear analytical benchmarks
 
@@ -878,6 +924,29 @@ Not verified: finite-depth and finite-width half-space effects beyond what H2–
 
 ### Bodies held by contact under a force
 
+#### A flat pad on two materials
+
+A 10 × 10 × 5 mm steel pad sits centrally on a 30 × 30 × 5 mm plate fixed underneath. A uniform 10 MPa pressure on the pad applies 1000 N. Friction is 0.2 and large deformation is enabled. The new automatic mesh balances the sizes on the two sides of an eligible, fully covered flat interface. The rule is limited to elastic parts with opposite planar ends, a single contained footprint and a large disparity in their target sizes. For this footprint the common target is at most half either thickness and one sixth of the pad width. These are size targets for an unstructured mesh. Explicit sizes, plastic material laws and partially covered pads follow other rules.
+
+| Plate | Previous / new time | Previous / new normal force | Previous / new maximum displacement |
+|---|---:|---:|---:|
+| Steel, E = 200 GPa, ν = 0.30 | 162 / 33 s | 999.954 / 999.953 N | 0.402 / 0.405 µm |
+| Compliant, E = 3 GPa, ν = 0.35 | 1060 / 176 s | 999.920 / 999.917 N | 8.566 / 9.498 µm |
+
+These are individual CAD-to-worker runs on a busy Apple Silicon Mac with two solver threads. They measure elapsed time on these cases only. The softer plate's maximum displacement changed 10.9% at the edge, while the mean pad travel changed 8.7%. Switching from 2 mm elements on both sides to the new automatic 1.667 mm changed mean pad travel by about 1%. The new result explicitly identifies eight open and six highly uneven points among 60 interior candidates. The pressure map needs further refinement before estimating local stress. Equilibrium alone does not validate individual pressures.
+
+A separate replay reads every triangle in all four load steps on both plates. Before the surface-field change, sharing a vertex with the loaded face painted pressure onto 103 triangles on the four free sides of the pad. All 103 now stay at zero. The 344 loaded triangles retained their original values. At full load, integrating the piecewise linear display field on the undeformed footprint gave 991.58 N and 1006.20 N respectively. Use the solver's contact force above for equilibrium. A nodal maximum exported on the volume mesh cannot distinguish adjoining faces.
+
+A path between two nodes on the pad used to sample the opposing plate as well. Running the previous Rust node search on the saved fields, 16 of 32 samples came from the opposing plate. At full load the corrected mean along the path changed from 4.22 to 8.43 MPa on steel and from 3.52 to 7.01 MPa on the compliant plate. All 32 readings now stay on the pad at each step, with and without the computed deformation. The pressure path tests place another mesh at the contact plane and check that all samples stay on the named pad face, even if the plate has closer nodes. A shared edge, contradictory face tags or a legacy field without triangle corners gives no curve.
+
+On the saved steel and compliant plates, selecting the maximum stress marker used to show one of several corner pressures. At full load on the compliant plate, node 4107 showed 0 MPa on the stress plot while the pressure maximum at the same node was 75.312 MPa. The check now visits the stress and pressure markers at all four load steps on both plates, then reorders the triangles and repeats. All 16 ambiguous stress selections withheld pressure. All pressure selections kept the value of the marked corner. The UI regression also checks refreshes after the plot or load step changes.
+
+The averaged stress marker on node 4107 used to report 92.107 or 64.121 MPa as the unaveraged value depending on triangle order. Both orderings now report the 92.107 MPa maximum over the incident elements. On each plate, the first three increments omit the element and two principal stress fields. The viewport painted a dash for all 18 missing readings in each ordering. At zero deformation a section keeping y ≤ 9 mm removed the pad, its maximum, the probe and both path labels. Removing the cut restored the labels.
+
+The viewport replay also sends pointer events. A press two pixels below a clipped 75.312 MPa maximum used to select it at node 4107. With either the viewport or a tighter parent clip, a click at (520, 101) now selects visible plate node 3605 at 0 MPa. Two clicks place A and B on visible nodes 3605 and 3658. A click outside is ignored. Opening the clip restores the maximum. Both triangle orders gave the same readings.
+
+The two-block bridge tests separately require a warning for each contact when the pressure contour extends beyond the physical support. On the CAD box press, the surface test also checks every saved pressure frame at shared edges. A free side must read zero at a vertex where the pressed face carries a positive pressure. Normal forces, friction and deflection keep their original tolerances.
+
 These benchmarks press or pull bodies that only contact holds in at least one direction. The worker steadies such a body with weak grounded springs while the contact closes, then releases them. Each held case therefore also checks that the springs carry less than 1 % of the load and that no "contact alone" warning appears. All use quadratic tetrahedra. Every case runs with large deformation off and on; on is the default for new studies.
 
 **Hertz line contact, force control.** A steel cylinder (R = 40 mm, E = 200 GPa) is pressed onto a 40 × 20 mm polymer block (E = 3 GPa), ν = 0.3, plane strain, frictionless. Theory: b² = 4F′R/(πE\*), p₀ = 2F′/(πb) (Johnson, *Contact Mechanics*, 1985, §4.2). The load, 255.10 N on 1 mm thickness, is chosen for b = 2 mm.
@@ -1036,7 +1105,7 @@ The pushed plate missed the first reference written down for it. That was the sa
 
 Five cases were run blind, with limits written before. A post on an aluminium plate (forces, centre of the pressure 0.04 mm off, 74 s) and a block pushed with 98 % of what friction holds (forces, 131 s) met them. A block pressed down at one end met those on forces, centre of the pressure (0.1 mm off) and time (105 s); how much of it lifts off and how far it moves were not compared with a finer mesh, as planned, because the finer solves took too long. A bracket 30 mm wide had the right forces but took 750 s against a limit of 180 s; that is mended (90 s), and a narrower one is in the table. Three plates on each other with friction had the right forces and took 182 s against 180 s, a miss.
 
-What is left: a hard part pressed on a much softer one, such as steel on plastic, is still slow and its pressure plot is rough. The steel pad above on a plate of a 3 GPa plastic took 5 minutes on three threads. With the plate given as the second face of the contact it took 22 minutes on two threads of a busy computer, and with a friction of 0.2 it had not finished after 25. Its contact force was right within 0.01 %. Up to 4 mm from the middle the pressure at single points was 6.2 to 7.9 MPa, 7.0 MPa on average (no independent reference). Farther out single points lay between 3 and 15 MPa, a third of the points read as open although the pad presses all over, and the largest pressure, 68 MPa, is that at the edge of a stiff part, which has no bound. Read the pressure there as an average over an area. A plate with friction that is drawn 0.02 mm above the face it rests on had the right forces on the automatic mesh too, but took 27 minutes on two threads; draw such parts touching. A part held by friction close to its limit takes longer: 123 s at 90 % and 131 s at 98 % of it, against 86 s at half.
+**Earlier tests and remaining limitations.** A stiff pad on a softer plate can still take a long time and give uneven pressure. The following times precede the [balanced flat-pad checks](#a-flat-pad-on-two-materials) and cover a different pad size and both orientations of the contact pair. The steel pad above on a plate of a 3 GPa plastic took 5 minutes on three threads. With the plate given as the second face of the contact it took 22 minutes on two threads of a busy computer, and with a friction of 0.2 it had not finished after 25. Its contact force was right within 0.01 %. Up to 4 mm from the middle the pressure at single points was 6.2 to 7.9 MPa, 7.0 MPa on average (no independent reference). Farther out single points lay between 3 and 15 MPa, a third of the points read as open although the pad presses all over, and the largest pressure, 68 MPa, is that at the edge of a stiff part, which has no bound. Read the pressure there as an average over an area. A plate with friction that is drawn 0.02 mm above the face it rests on had the right forces on the automatic mesh too, but took 27 minutes on two threads; draw such parts touching. A part held by friction close to its limit takes longer: 123 s at 90 % and 131 s at 98 % of it, against 86 s at half.
 
 **An overlap is not a press fit.** A 10.02 mm shaft in a 10 mm bore, both steel, hub radius 20 mm, plane strain, needs 164.8 MPa by Lamé's theory. The solver takes the overlap out and shows none of it. The result now says so and gives the largest pressure that may be missing, 200 MPa. Parts drawn just touching get no such warning. Under a light load, however, their pressure reads too high on a 1.5 mm mesh, because the two meshes follow the common circle slightly differently: up to 1.9 times at 1 MPa and 19 % at 10 MPa. That has its own warning. It says more than twice and 35 %, so the size is on the high side. At 100 MPa the pressure is right within 5 %, without a warning.
 
@@ -1184,7 +1253,84 @@ Two rectangular bores at Re 100 are tested against Nu far down the duct (Shah an
 
 **Not modelled:** radiation and the heat the outside of the part loses, so a real part stands cooler. Neither are warm air rising by itself and air whose properties change as it warms. A note says so when the rising air would matter, and gives how much more pressure the warmed air loses when that is over 10%.
 
+### External flow in water
+
+`submerged_sphere_drag_uses_water_properties_and_keeps_the_direction` creates a 20 mm sphere, uses 998.2 kg/m³ and 0.001002 Pa·s, and directs water along −X at 0.005019 m/s. At Re 100 it requires a settled run and a drag coefficient within 5% of 1.087 on the same standard curve as the air case below. The result was 1.10017 with −4.34548 µN along X. The test checks positive scalar drag, the sign of X and the magnitude of the transverse force. This is a single-fluid, fully submerged check. It provides no validation of waterline effects, full-size hull resistance or water cooling.
+
+### Axial flow past a submerged cylinder
+
+The optional `submerged-cylinder-100` and `submerged-cylinder-200` replays
+use a 20 mm diameter, 60 mm long cylinder with flat ends. Both operate on
+the automatic grid in water at 20 °C. Use the circular end area, the
+diameter for Re and the [D6 limit](fx-fea-limits/drag.md) of 8%. The
+reference comes from [Kharrouba, Pierson and Magnaudet, equations 6–9](https://arxiv.org/pdf/2103.07385#page=8),
+a fit to independent simulations of aligned cylinders.
+
+| Re | Flow | Force along Z (µN) | Drag coefficient | Reference | Difference |
+|---:|---|---:|---:|---:|---:|
+| 100 | +Z | +7.111 | 1.80038 | 1.76769 | +1.85% |
+| 200 | −Z | −19.573 | 1.23888 | 1.21437 | +2.02% |
+
+Both cases compared force over 681 steps per interval and velocity
+over 227. The cached report must show both. These cases check an axial
+load on a body immersed in one fluid. They do not test a ship's wake
+at a free surface or control forces on a moving vehicle.
+
+### Submerged capsule on two grids
+
+The [external-flow replay](../scripts/fx-fea-replay/README.md) runs a 70 mm long, 20 mm diameter capsule in water along +X. The slow run at Re 100 checks symmetry. The additional runs at 1 m/s (Re 19,924 on diameter) test sensitivity to the grid. Both enable the Smagorinsky model and meet the averaging criterion.
+
+| Reporting grid | Steps | Drag (mN) | Y (mN) | Z (mN) | Transverse magnitude / drag |
+|---|---:|---:|---:|---:|---:|
+| Auto, 1.883 mm | 6223 | 54.269 | +4.565 | −0.451 | 8.45% |
+| Manual, 1.500 mm | 5247 | 53.154 | +6.631 | +3.394 | 14.01% |
+
+Drag moved by −2.05%. The Z component reversed sign. The time-averaging check on each grid cannot establish lateral loads on this symmetric body. The tests do not establish the physical accuracy of either drag value. In particular they provide no check of surface waves or a floating ship.
+
+### Thin plates on the flow grid
+
+Air flows in +X at 0.01 m/s along a 20 × 0.35 × 10 mm plate. The reporting grid sees the plate at 1 mm spacing. The flow cells are 0.375 mm wide. When their two nearest rows lie on opposite sides of the solid, no momentum reaches the plate. An earlier solve reported exactly zero drag and convergence after 1,012 steps. The solver now refuses the study. At 0.4 mm reporting spacing the flow grid reaches the plate. This checks for a missing wall, without establishing the accuracy of drag on a thin sheet.
+
+The [CAD replay](../scripts/fx-fea-replay/README.md#air-and-water-examples) adds a 3 mm thick root over the first 1 mm of span, then a second over the last 1 mm. Both models retain wall links at the supports. Even when these reach both ends of the span, the solver must detect the missing middle. At 0.4 mm reporting spacing both reach time stepping and produce nonzero drag. Those 50-step runs check contact with the flow only.
+
+| Support | Reporting spacing | Samples with no matching wall link | Outcome |
+|---|---:|---:|---|
+| One root | 1.0 mm | 2,872 of 4,096 | Refused |
+| Both roots | 1.0 mm | 2,070 of 4,096 | Refused |
+| Both roots | 4.5 mm | 2,051 of 4,096 | Refused |
+| Both roots | 5.0 mm | 2,054 of 4,096 | Refused |
+
+The solver reuses the samples taken to measure each connected solid's thickness. It excludes contact points inside the assembly. A fluid cell near a support can extend well past the end of the solid. Both ends of a wall link must fall in the sample cell or its 26 neighbors. The solver compares the bodies that share the wall at the sample and at the link crossing. When the set changes, the two sets must have a body in common. The solver checks the crossed triangle against the sampled plane and its outward normal. This keeps a perpendicular face at an inside corner from taking the place of a missing step. For a section thinner than one cell, the solid center must also fit within the measured depth along the inward normal.
+
+The solver warns above 1% missed samples and refuses the solve at 10%. The solver checks each connected skin. Where several bodies share a surface it checks each set of owners separately. For example, a fin shared by two bodies is checked separately from its base shared by three. These thresholds catch gross omissions. They do not bound the error in force. The total budget of 262,144 samples allows up to 1,024 connected regions at the minimum of 256 samples each. The solver refuses larger counts before building the sampling tree.
+
+### Shared exterior walls
+
+Two 8 mm cubes offset by 2 mm present the same exterior as a 10 × 8 × 8 mm block. Adding a third cube midway between them leaves the exterior unchanged. The worker test `overlapping_bodies_put_the_wall_on_the_outer_surface` checks the wall crossings in both orders of two cubes and all six orders of three. A separate test offsets parallel walls by 10 nm or leaves a 10 nm gap. Neither qualifies as a shared face.
+
+The same eight arrangements in CAD, in air at 0.05 m/s with 1 mm reporting cells, all reproduced the single block's total force to roundoff. The largest absolute difference in any component was 3.31 × 10⁻²⁴ N after 50 steps. These short runs check that the solver counts each shared wall once. They do not establish the steady drag. Both the result and the HTML report warn that individual body forces can change with body order.
+
+The worker also tests two coincident 8 mm cubes. One carries a 4 mm pin with an 8/11 mm square cross-section. On a 1 mm grid the entire pin can fall between rows of cell centers. In one order the solver previously warned about just 126 of 4,096 missing samples and continued. The pin is the only exterior that the two cubes do not share. Checking it separately stops the solve in both orders. Moving the grid by 0.4 mm in both transverse directions brings the pin into the flow in both orders.
+
+A shallow step on a 4 mm cube tests the same rule when the pin is replaced by a 0.01 mm high ridge. With two copies of the stepped cube and one plain cube the step is shared by two bodies and the base by three. The coarse grid misses 66 of 66 samples on the step. Translating the grid by 0.2 mm puts links across it. The worker checks every order of these bodies. Two 8 mm cubes that overlap by 0.8 or 0.1 mm have a continuous flat exterior even when no cell center belongs to both. Both orders keep the wall on 1 mm cells.
+
+### Wing at three angles
+
+Air flowed in +X over a symmetric wing with a 20 mm chord and 40 mm span. A positive angle tips the leading edge up. The signed Y component distinguishes upward and downward force. The reported transverse magnitude has no sign. The solver uses the span for its Reynolds number, twice the value based on the chord.
+
+At chord Re 100 (0.075789 m/s), the automatic grid gave signed Y forces of +0.47162, −0.000012 and −0.47165 µN at +6°, 0° and −6°. For +6°, reducing the reporting spacing from 1.109 to 0.750 mm gave +0.44854 µN along Y, a 4.89% decrease. Drag decreased 0.50%, from 1.27884 to 1.27242 µN. Both time averages settled.
+
+At chord Re 10,000 (7.579 m/s), the automatic grid gave signed Y forces of +2.0524 and −2.0556 mN at +6° and −6°. Their magnitudes differed by 0.16% of their mean. Drag differed by 0.03%. Reducing the reporting spacing to 0.750 mm at +6° changed drag by −17.62% and Y force by +9.90%. The change in drag missed the 10% grid target.
+
+**The level wing missed the symmetry target on Auto.** At 0° this check requires the magnitude of Y force to stay below 1% of drag. The previous automatic grid gave +74.62% of drag. Centering the transverse grid on thin single parts brought the signed ratio to −1.05% on Auto and −0.61% at 0.750 mm. The solver reports the computed force without forcing it to zero. The thin trailing edge remains under-resolved even when the averages settle.
+
+A 70 mm long, 20 mm diameter capsule in water at Re 100 gave 6.61 µN in +X after 3,108 steps, with an explicit warning about shape. Neither the wing nor the capsule establishes quantitative lift, stall or hull resistance.
+
+The [example replay](../scripts/fx-fea-replay/README.md#air-and-water-examples) checks the signs and symmetry above. It compares the model used and the convergence method with a report pinned to each saved result, including the finer wing. It also scales the +6° wing to a one-metre chord at 30 m/s in air and the capsule to seven metres at 2 m/s in water. At these speeds the automatic near-wall spacings of 20.8 and 70.6 mm exceed the stability limits of about 0.606 and 0.602 mm. Both runs must stop without producing forces. Manual grids fine enough for those limits exceed the four-million-cell reporting budget.
+
 ### Drag in the wind tunnel
+
+A 20 mm sphere generated by SolidCraft at Re 20,000 had a drag coefficient of 0.41176. The solver enabled Smagorinsky automatically. Its time averages converged after 8437 steps on the automatic grid while its wake still fluctuated. The Clift, Grace and Weber correlation for 12,000 to 44,000 gives 0.44170 (−6.78%). Its [published coefficient table](https://doi.org/10.1061/(ASCE)AS.1943-5525.0001059) uses log₁₀ Cd = −1.9181 + 0.6370 x − 0.0636 x² with x = log₁₀ Re in that interval. Extrapolating the lower range would give a misleading reference. This single check does not establish a bound for fast flows in general.
 
 The sphere's reference is the curve Cd = (24/Re)(1 + 0.1935 Re^0.6305) of Clift, Grace and Weber.
 
@@ -1215,7 +1361,7 @@ The wind tunnel now has its own solver on nested grids. On the default grid it p
 
 - **Cells:** in prototype runs, the sphere at Re 200 read 0.797, 0.788 and 0.782 with 16, 24 and 32 cells across. The cube at Re 300 read 0.885 and 0.875 with 24 and 32.
 - **Tunnel:** one 1.75 times larger changed the drag by 0.3% or less.
-- **Averaging:** when the wake sheds eddies, the forces, the flow and any temperatures are time means, all over the same stretch, and a warning gives the time. The run stops as soon as two such means in a row agree, over 50 to 75 body lengths of flow. If they do not agree, means over 100 to 125 or 150 to 175 lengths are accepted as well, on grids of up to 3 million cells. For the cube at Re 1000, averaging over 55 lengths instead of 30 moved the drag by 0.7% (before the finer cells at the walls).
+- **Averaging:** when the wake sheds eddies, the forces, the flow and any temperatures are time means, all over the same stretch, and a warning gives the time. Successive blocks must agree within 1% for drag and within 5% of the preceding total force for the change in the transverse vector. With heat, the monitored temperature rise must also settle. This check compares block means of the power-weighted solid temperature rise sampled at window ends. The denominator is the later block's rise. A residual measures change between intervals. It cannot bound the physical error of a lift or drag prediction. The shortest check covers 50 to 75 body lengths of flow. If they do not agree, means over 100 to 125 or 150 to 175 lengths are accepted as well, on grids of up to 3 million cells. For the cube at Re 1000, averaging over 55 lengths instead of 30 moved the drag by 0.7% (before the finer cells at the walls).
 
 A step is one step of the coarsest grid, so 10,000 steps carry the air 100 lengths past a cube instead of 33, and 175 lengths where there are finer cells at the walls (below). Raise the limit if a run reports "Not converged".
 
@@ -1255,7 +1401,7 @@ Rows not marked, but for the cube with an edge in front at Re 200, were run agai
 
 **Long runs.** Until this version, the speeds in the coarse cells between the outlet and the finer ones could begin to go up and down from cell to cell, and the pattern grew until the run failed. A 12.7 mm sphere at Re 885 was lost in this way after 5500 steps, with the advice to use a smaller cell size. The outlet and the coarsest cells now damp such a pattern, and a test holds that.
 
-**One case did not settle.** The 20 mm sphere at the default 1 m/s (Re 1319), on the larger grid, reached 10,000 steps with its mean drag still changing by 1.4%, where 1% counts as settled. Its drag and its heat loss were both within 1.5% of the published values. Since then the rule has been made easier in one way: where the shorter means keep swaying, longer ones are accepted too (see "Averaging" above). The limit of 1% did not change. A run that still hits the step limit is called "Not converged, but close" only if such long means were nearly steady. The warning then says how far they still moved. All the other cases settled.
+**One case did not settle.** The 20 mm sphere at the default 1 m/s (Re 1319), on the larger grid, reached 10,000 steps with its mean drag still changing by 1.4%, where 1% counts as settled. Its drag and its heat loss were both within 1.5% of the published values. Since then the rule has been made easier in one way: where the shorter means keep swaying, longer ones are accepted too (see "Averaging" above). The limit of 1% did not change. A run that still hits the step limit is called "Not converged, but close" only if such long means were nearly steady. The warning gives the measured change. Where transverse force controls the stop, the message identifies the total-force scale and warns that the direction can still change. All the other cases settled.
 
 **Two cell sizes.** The study's cell size (`cell_size_m`) sets the uniform grid that slices, streamlines and exports use, and the grid of duct studies, which covers only the passage and the walls beside it. The wind tunnel's own cells at the body are 8/3 times finer: 32 across a compact body where the study's grid has 12. The heat in external flow is solved on those cells. On the automatic size, thin sections can get finer cells still. The "Drag accuracy" warning counts the wind tunnel's cells. If a cell size you ask for needs more than 12 million cells (about 4.5 GB), or 3.5 million with heat (up to about 5 GB), a coarser one is used, and a warning gives both sizes. The automatic size with heat stays under 2 million.
 
@@ -1273,7 +1419,7 @@ These checks cover bodies far apart, where each has a known drag. No published v
 
 **When the accuracy is unproven.** The "Drag accuracy" warning quotes the checks above only for one compact body at Re 20 to 7100, on as many cells as they had (28 or more, or 24 with the finer cells at the walls). In every other case (several bodies, a thin, long or open shape, fewer cells, a faster flow, no room for the finer cells at the walls) it says "Unproven", with the direction and size of the error where a check gives one, and the cells the thinnest section really gets. A sink with 1.2 mm fins, for example, gets 1.2 cells across a fin on the automatic size.
 
-**Narrow gaps.** A gap between bodies less than 3 cells wide gives a warning with its width and the cell size to ask for. A gap under about one cell can close altogether. If no allowed size resolves it, the warning says that too. Gaps within one body, such as between fins, are measured too: a plate with 1 mm fins 1 mm apart is reported.
+**Narrow gaps.** In a flow-only study, a gap between bodies less than 3 cells wide gives a warning with its width and the cell size to ask for. A gap under about one cell can close altogether. If no allowed size resolves it, the warning says that too. Gaps within one body, such as between fins, are measured too: a plate with 1 mm fins 1 mm apart is reported.
 
 **Time.** On two threads the default grid takes 75 to 90 seconds for the spheres at Re 20 to 100, 225 for the cube at Re 300. With the finer cells at the walls, the disc takes 3 minutes, the short cylinder 8 and the cube at Re 20,000 12; with heat a compact body takes 5 to 32 minutes, most under 12 (see "Cooling in the wind tunnel"). Two spheres far apart take 2.3 to 2.5 times as long as one. The rod takes about 390 seconds. A 200 × 20 × 20 mm bar across the stream took 570 seconds on a busy machine: it has 13 cells across its thin side, in a tunnel 796 times its frontal area.
 
@@ -1290,6 +1436,17 @@ Three tests of the worker repeat the faster flows, where the finer cells at the 
 | Cube, face-on | 5000 | 1.05 | 1.084 | +3.3% | 10% |
 
 The other faster runs above are not repeated automatically.
+
+### Stopping during an averaging interval
+
+The [flow replay](../scripts/fx-fea-replay/README.md#air-and-water-examples) option `--step-limits` deliberately stops seven CAD solves. Each saved HTML report must mark the averages as unconverged and retain the solver warnings. These are regression checks on sampling and reporting. The physical comparisons use settled runs.
+
+- The submerged sphere uses 250-step intervals. At 250, 251 and 499 steps only one interval is complete. There is no residual. At 500 and 501 steps the same two full intervals determine both residuals. The reported forces include all available steps. A single trailing step previously produced a velocity change of 39.4% at step 251.
+- A 50 × 50 × 2 mm plate in 2 m/s air with 6 W of heat uses 117-step intervals. At 468 and 469 steps it gave 66.5227 and 66.5229 °C. Previously step 469 produced 594.85 °C by averaging a period without any solid temperature samples. The solver now uses the mean flow for a steady heat calculation when there is too little time to start thermal sampling. The [longer run](fx-fea-limits/cooling.md) gave about 69.75 °C.
+
+Acoustic oscillations can make the force comparison use three windows per interval while velocity still uses one. The result records the common length in `convergence.window_steps` and a longer interval in `residuals[].window_steps` only for the quantities that need it. The warning uses the actual interval of the largest residual. A regression with six 250-step windows gives a 0.2% change over the two 750-step force intervals, compared with 11.78% over the last two short intervals.
+
+At the 50,000-step ceiling the panel, report and solver direct attention to the setup. A power imbalance is reported relative to the power supplied. That ratio cannot estimate the error in a temperature.
 
 ### Cooling in the wind tunnel
 
@@ -1314,7 +1471,8 @@ Nu = P D/(k A ΔT), with ΔT the hottest solid temperature over the inlet's, k =
 | 20 mm cube face-on, simulated | 100 on the equal-volume sphere | 5.98 | 5.99 | same | +0.1% | 10% |
 | 20 mm cube face-on, simulated | 200 on the equal-volume sphere | 7.58 | 7.68 | same | +1.3% | 10% |
 | 20 mm cube face-on, simulated, blind | 408 | 9.29 | not run | 8.00 | −13.9% | 15% |
-| Square bar 17 × 17 × 155 mm across the stream, measured | 2650 on its width | 19.4 | not run | 16.43 | **−15.3%** | 15% |
+| Square bar 17 × 17 × 155 mm across the stream, measured | 2650 on its width | 19.4 | 16.43 on the previous Auto grid (**−15.3%**) | 17.32 | −10.7% | 15% |
+| Same bar on Auto | 3869 on its width | 24.2 | 19.72 on a 28-cell trial grid (**−18.5%**) | 21.57 | −10.9% | 15% |
 | The same bar on a cell size of 2.2 mm | 2650 | 19.4 | not run | 17.42 | −10.2% | 15% |
 | The same bar on a cell size of 2.2 mm, blind | 3869 | 24.2 | not run | 21.30, cut short, not run again | −12.0% | 15% |
 | Square ring 68 mm outside, 34 mm inside, 17 mm thick, measured, blind | 23,000 on the root of its area | 165.2 | not run | 114.5 | **−31%** | 15% |
@@ -1335,16 +1493,18 @@ Cubes in faster air have no measured value to be judged by (see below):
 
 "Same" marks slow cases, which get no finer cells at the walls and were not run again. The limit for the faster cases is 15%, set as the standard for heat loss in air before these runs; the spheres also keep to the earlier 10%. Before the finer wall cells came in, a sphere on the app's own triangles at Re 2500 read 9.0% low; it was not run again.
 
-**Spheres are now right; the four earlier misses are gone.** The shell of finer cells at the walls closed the gap to Short's measurements at Re 885 to 7050.
+**Heated spheres.** The shell of finer cells at the walls closed the gap to Short's measurements at Re 885 to 7050.
 
 **Cubes: a formula that is no measurement.** Cubes from Re 1000 to 5000 missed a formula by 16 to 24%, and earlier versions of this page called that three misses. Culham et al., who made the formula, assumed that a cube loses the same heat as a sphere of its area, and checked that against simulations of their own. A search found no measurement of a cube standing free in smooth air at these speeds. Two measured sources for bodies with edges were found:
 
-- A square bar and a square ring in a wind tunnel with 1 to 5% turbulence (Refai Ahmed and Yovanovich, below). The bar lost 13 to 15% less heat than measured on the default grid, in two runs that differ only by the fault described under "Long runs", and 10 to 12% less with 41 cells at its walls, where its speed asks for 39. The last value on the default grid is just over the 15% limit written down for it, so it counts as a miss. A compact part always gets as many as its speed asks for, up to Re 7100.
+- A square bar and a square ring in a wind tunnel with 1 to 5% turbulence (Refai Ahmed and Yovanovich, below). Auto now puts 40 cells across the bar at the walls, up from about 28. The settled averages at Re 2650 and 3869 came within 10.7% and 10.9% of the measurements. They took about 59 and 81 minutes on two threads. The [cooling log](fx-fea-limits/cooling.md) retains the earlier misses and the grid warnings. The ring previously missed by 31%. The worker now declines to return a temperature on the unresolved grid.
 - Cubes in rough air, with 9 to 10% turbulence (Pasternak and Gauvin, in *Perry's Chemical Engineers' Handbook*): Nu about 20, within 15%, at Re 1319. The study blows smooth air and gives 13.1. So in a fan's rough stream, expect a rise about a third lower than shown.
 
-So a part with sharp edges reads too hot even in smooth air, by some 10 to 15% going by the bar and by 20 to 23% going by the formula. The warning gives both and says to count on up to a quarter. The aim for heat loss in air, 15%, is therefore not shown to be met for cubes. A shell twice as thick, runs without the turbulence model, and 48 or 64 cells at the walls all gave the cube's heat loss within 5%, so none of them explains the rest. The bar's tunnel was not free of turbulence, which the study has none of. That may be part of it; it was not tested.
+These comparisons suggest temperatures for sharp-edged bodies can be high. The percentages in the tables describe heat transfer coefficients. With fixed power and area, a coefficient 20 to 23% too low implies a temperature rise roughly 25 to 30% too high. The aim for heat loss in air, 15%, is therefore not shown to be met for cubes. A shell twice as thick, runs without the turbulence model, and 48 or 64 cells at the walls all gave the cube's heat loss within 5%, so none of them explains the rest. The bar's tunnel was not free of turbulence, which the study has none of. That may be part of it; it was not tested.
 
-**A miss: the ring.** It lost 31% less heat than measured. It has 24 cells across its thickness at the walls, where its speed asks for 46, and by estimate as many take more cells than a heated study may have. How much of the miss comes from that was not tested. For the bar it was little. The "Cooling accuracy" warning counts these cells for every long, thin or open part, says that such a part probably reads too hot, and gives the two results above.
+**Square-section ring.** An earlier solve underpredicted heat transfer by 31%. The current replay revolves a square about the flow axis. On Auto only 23.9 cells span the 17 mm wall where the speed calls for 46.4. The worker refuses the estimate. The 2.05 mm manual setting needed even with wall refinement would require 5,898,816 reporting cells, above the four million limit. The [ring replay](fx-fea-limits/cooling.md#rechecking-the-ring-geometry) checks both refusals. Cooling accuracy on this geometry remains unverified.
+
+**Round bar.** Across a 20 × 180 mm cylinder the average heat transfer coefficient came out 12.36% below the uniform-stream fit, within the original 15% tolerance. The separate tunnel fit at 2.2% turbulence is 0.13% above the result. The [calculation](fx-fea-limits/cooling.md#additional-check-on-a-circular-cylinder) records both comparisons and the unresolved thermal layer.
 
 **An earlier version came closer, for a wrong reason.** It read −7.3% at Re 885, −10.3% at 1760 (blind), +2.0% at 3540 and −2.3% at 7050 (blind). Its rule for curved and slanted walls grew noise in thin air, which carries heat off the wall as real turbulence would. The same noise made the sphere at Re 885 blow up on the app's own triangles, as it also did in the worker before this work. The rule now has a cap on the weight that made the noise, set on 21 slanted bars and not on any heat loss. The spheres at Re 1760 and 7050 and the cubes were blind for that earlier version, the one at Re 1200 for a version between the two; the spheres at Re 300 and 2500 are blind for the final one.
 
@@ -1378,9 +1538,15 @@ A small change like this did not make the fast cases right: 43 cells at Re 1760 
 - the warmed layer has fewer than 1.5 cells across it even on the added cells. In exact creeping flow the heat loss was within 1.4% of theory with two cells across the layer and 7.6% off with one;
 - the heat leaving with the air differs from the power by more than 2%. None of the runs above did;
 - warm air would climb by itself at more than about half the stream's speed. This was so for the spheres at Re 20 and 100 and for the two slow cubes;
-- a gap is under 3 cells wide, or a part is too thin for the cells or too small beside its neighbour.
+- a part is too thin for the cells or too small beside its neighbour.
 
-**Not modelled:** radiation, warm air rising by itself, and air properties that change with temperature. **Not verified:** several heated bodies, fins (a plate with 1 mm fins 3 mm apart gets 2.0 cells across a fin, rises 37.0 K and carries the "unproven" warning), and contact resistance between parts. Turbulent ducts are refused.
+**Heated passages.** A gap narrower than three flow cells before wall refinement can be partly or fully blocked. A finer temperature grid cannot restore that flow. With positive heat generation the wind tunnel rejects this case before marching. For a passage within one connected solid it also measures the thickness behind the surfaces that face each other. A thin external tab does not set the wall requirement for a separate slot. These are conservative checks on the available grid. A heat sink that passes still needs an independent temperature check.
+
+The [flow replay](../scripts/fx-fea-replay/README.md) builds three aluminium heat sinks with 1 mm fins, a 2 mm base, a 40 mm length along the stream and 1 m/s air. The 0.6 and 3 mm passages spanned 0.6 and 2.8 parent flow cells on Auto. The 0.04 mm clearance was smaller than the tolerance used to group bodies and previously disappeared. All three returned temperatures in deliberately short 50-step runs. The regression now requires an input error describing the gap and a remedy in each case. For the 3 mm gap the test also tries a 1 mm manual grid that opens the gap but cannot retain the finer wall cells, then a 0.89 mm grid that exceeds the reporting budget. The cap keeps an accidental solve short and plays no role in the resolution check.
+
+The app test uses a 30 × 15 × 14 mm sink with 1 mm fins and 1 mm gaps in 2 m/s air. The grid fits 1.57 of the three required cells across the gap and 3.14 of the required 8.7 across a fin. The app must refuse the 5 W study and give the user a grid size to try. Switching off heat allows a short flow run with gap, drag and convergence warnings and no solid temperature. Turning the heat back on must still give the original refusal, even with the flow result cached.
+
+Radiation, natural convection and temperature-dependent air properties are outside the model. The checks have yet to establish accuracy for several heated bodies, fins or contact resistance between parts. The earlier 37 K rise on a finned plate came from a grid with only two cells across a fin. Treat it as a historical observation. The solver refuses turbulent ducts.
 
 **Time and memory,** heated bodies on the default grid, on a shared machine. The times for two threads were measured where marked, and are otherwise half of the processor time used on three.
 

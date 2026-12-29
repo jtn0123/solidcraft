@@ -1,13 +1,13 @@
 //! Fatigue strengths this program can name a source for, and what a result says about where its strengths
 //! came from.
 //!
-//! Nothing here is stored in a study: a configuration whose three numbers equal a table entry came from
-//! it, and typing over any of them ends that. A material without an entry gets no strengths at all.
+//! Recognise handbook data by value. The study also remembers which materials the curve was
+//! entered for. Editing a single strength must not hide a subsequent change of alloy.
 
 use std::fmt::Write as _;
 
 use cad_geom::det;
-use fx_fea_types::{FatigueSurface, WireFatigueConfig, WireFatigueSummary, WireMaterial, WireMeanStressCorrection};
+use fx_fea_types::{FatigueSurface, FeaStudy, WireFatigueConfig, WireFatigueSummary, WireMaterial, WireMeanStressCorrection};
 
 /// The fatigue strengths of one alloy, with their source.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +134,22 @@ fn on_record(config: &WireFatigueConfig) -> Option<&'static HandbookStrengths> {
     HANDBOOK.iter().find(|h| {
         same(config.ultimate_pa, h.ultimate_pa) && same(config.endurance_pa, h.endurance_pa) && same(config.endurance_cycles, h.endurance_cycles)
     })
+}
+
+/// A previously stored curve can be used without a recorded material only if the
+/// complete handbook line is identifiable on every body. A measured curve still
+/// needs confirmation even if its two headline strengths happen to match.
+#[must_use]
+pub fn needs_material_confirmation<'a>(study: &FeaStudy, materials: impl Iterator<Item = &'a WireMaterial>) -> bool {
+    let Some(config) = &study.fatigue else { return false };
+    match &study.fatigue_materials {
+        Some(bound) => *bound != FeaStudy::fatigue_material_key(materials),
+        None => !matching_handbook(config, materials),
+    }
+}
+
+pub(crate) fn matching_handbook<'a>(config: &WireFatigueConfig, materials: impl Iterator<Item = &'a WireMaterial>) -> bool {
+    config.sn_curve.is_empty() && on_record(config).is_some_and(|source| shared_handbook_strengths(materials) == Some(source))
 }
 
 /// The [`StrengthOrigin`] of `config`. `None`: they were typed in. `materials`: what the bodies are solved

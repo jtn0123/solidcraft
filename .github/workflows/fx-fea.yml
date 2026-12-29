@@ -450,6 +450,12 @@ jobs:
             --solver "$FX_FEA_WORKER_BIN" \
             --json-out "$RUNNER_TEMP/verify_fea_fixes.json"
 
+      - name: Reopen flow designs and check resolution limits
+        run: |
+          python3 scripts/fx-fea-replay/flow_examples.py --cli target/debug/solidcraft-cli --inspect
+          python3 scripts/fx-fea-replay/flow_examples.py --cli target/debug/solidcraft-cli \
+            --worker "$FX_FEA_WORKER_BIN" --threads 1 --limits
+
       - name: Upload replay failure report
         if: failure() && steps.replay.outcome == 'failure'
         uses: actions/upload-artifact@v4

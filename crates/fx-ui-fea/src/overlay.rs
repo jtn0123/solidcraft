@@ -726,6 +726,9 @@ pub struct OverlayMesh {
     pub tri_indices: Vec<[u32; 3]>,
     /// Display-unit value at each corner of each triangle (works for Node and TriangleCorner fields).
     pub tri_values: Vec<[f32; 3]>,
+    /// Named CAD face of each triangle for face-specific pressure paths. Empty when the field
+    /// is nodal, another quantity is plotted or the face tags cannot identify owners.
+    pub(crate) pressure_tri_face: Vec<u32>,
     /// Tet10 element boundary edges for the wireframe.
     pub element_edges: Vec<[u32; 2]>,
     /// CAD face boundary and open edges of the surface, for the ghost's outline.
@@ -961,6 +964,34 @@ fn smooth_normals(points_mm: &[[f32; 3]], tris: &[[u32; 3]], fallback: Option<&[
     }
 }
 
+/// Preserve the solver's triangle-to-face mapping only when each tag means a distinct named
+/// face. A legacy nodal pressure may be a maximum over several pairs and has no face owner.
+fn pressure_tri_face(field: &WireSurfaceField, bodies: &[String], frame: FrameSel, quantity: ResultQuantity) -> Vec<u32> {
+    if quantity != ResultQuantity::ContactPressure
+        || field.field(frame.idx, FIELD_CONTACT_PRESSURE).is_none_or(|p| {
+            p.location != fx_fea_types::FieldLocation::TriangleCorner || field.tri_indices.len().checked_mul(3) != Some(p.values.len())
+        })
+        || field.tri_face.len() != field.tri_indices.len()
+        || field.tri_face.iter().any(|&id| id as usize >= field.face_names.len())
+    {
+        return Vec::new();
+    }
+    let mut names = std::collections::HashSet::new();
+    for name in &field.face_names {
+        if name.trim().is_empty() || !names.insert(name) {
+            return Vec::new();
+        }
+        if bodies.len() > 1
+            && !bodies.iter().any(|body| {
+                !body.is_empty() && name.strip_prefix(body.as_str()).and_then(|s| s.strip_prefix("::")).is_some_and(|face| !face.trim().is_empty())
+            })
+        {
+            return Vec::new();
+        }
+    }
+    field.tri_face.clone()
+}
+
 /// The overlay of `request` with every option: the safety factor reads `request.yields`, and
 /// `reuse` (the previous overlay of the same field) lends its undeformed normals and outline so an
 /// animation frame does not recompute them.
@@ -1041,6 +1072,7 @@ pub fn build_overlay_with(
     };
 
     OverlayMesh {
+        pressure_tri_face: pressure_tri_face(field, &bodies, frame, quantity),
         bodies,
         positions_mm,
         normals,
@@ -1602,6 +1634,11 @@ pub fn wireframe_edges(overlay: &OverlayMesh) -> Vec<[u32; 2]> {
 
 /// Each vertex's plotted value (from its triangles' corners; `NaN` where none).
 fn vertex_field(overlay: &OverlayMesh) -> Vec<f32> {
+    if overlay.quantity == ResultQuantity::ContactPressure {
+        // An edge can border both a loaded and a free face. Withhold conflicting corner
+        // values so iso-clipping keeps that edge regardless of triangle order.
+        return crate::pins::vertex_values(overlay);
+    }
     let mut v = vec![f32::NAN; overlay.positions_mm.len()];
     for (t, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
         for k in 0..3 {
@@ -2300,6 +2337,25 @@ mod tests {
         // Element edges win when the result carries them.
         big.element_edges = vec![[0, 1]];
         assert_eq!(wireframe_edges(&big), vec![[0, 1]]);
+    }
+
+    #[test]
+    fn contact_pressure_iso_clip_keeps_shared_edges_in_either_triangle_order() {
+        let mut sf = corner_field();
+        let p = &mut sf.frames[0].fields[0];
+        p.name = FIELD_CONTACT_PRESSURE.into();
+        p.min_val = 0.0;
+        p.values = vec![9e6, 9e6, 9e6, 0.0, 0.0, 0.0];
+        sf.element_edges = vec![[1, 2]];
+        let mut ov = build_overlay(vec!["B".into()], &sf, ResultQuantity::ContactPressure, 0.0, None);
+        assert_eq!(ov.tri_values, [[9.0; 3], [0.0; 3]]);
+        for _ in 0..2 {
+            let mut scene = GpuScene::default();
+            draw_overlay(&ov, &mut scene, DrawOptions { show_edges: true, iso_clip: Some(IsoClip::Below(5.0)), ..DrawOptions::default() });
+            assert_eq!(scene.lines.len(), solidcraft_viewport_gpu::view::LINE_SIZE);
+            ov.tri_indices.reverse();
+            ov.tri_values.reverse();
+        }
     }
 
     #[test]

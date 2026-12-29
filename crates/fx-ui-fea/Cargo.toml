@@ -30,7 +30,6 @@ solidcraft-theme = { workspace = true }
 solidcraft-ui-kit = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-ui-text = { workspace = true }
-solidcraft-ui-text-macros = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 

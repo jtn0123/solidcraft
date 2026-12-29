@@ -31,12 +31,18 @@ const NO_UNIT: [&str; 2] = ["", "none"];
 const MODAL_RETRY_STEP: u32 = 6;
 /// Hard cap on modal all-rigid retry iterations (covers stepping from 1 up to [`crate::MAX_MODAL_MODES`]).
 const MAX_MODAL_RETRIES: usize = (crate::MAX_MODAL_MODES as usize).div_ceil(MODAL_RETRY_STEP as usize);
-/// Relative difference above which a shell study's CAD solid mass and modeled shell mass emit a
-/// mismatch warning.
-const SHELL_MASS_MISMATCH_REL: f64 = 0.05;
+/// Shell thickness error relative to the CAD wall and the corresponding static
+/// bending deflection error. The mass ratio estimates thickness for a uniform wall.
+const SHELL_THICKNESS_REL: f64 = 0.05;
+const SHELL_DEFLECTION_REL: f64 = 0.10;
 /// Prefix identifying per-point shell-vs-CAD mass mismatch warnings (used to avoid duplicating
 /// per-point numbers across a multi-point report summary).
 pub(crate) const SHELL_MASS_WARNING_PREFIX: &str = "CAD solid mass (";
+/// Keep the measured displacement visible, with a separate qualification from peak stress.
+pub(crate) const DISPLACEMENT_REVIEW_WARNING: &str =
+    "Displacement is provisional. Check the model and solver warnings before using it to choose a design.";
+pub(crate) const FREQUENCY_REVIEW_WARNING: &str =
+    "The first natural frequency is provisional. Check the model and solver warnings before using it to choose a design.";
 
 /// One user parameter a sweep may drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,8 +233,8 @@ pub(crate) fn is_provisional_solve(
     fallback_material || inferred_faces || unsettled_cfd || decoupled_shell
 }
 
-/// Relative mismatch between CAD solid mass and modeled shell mass when a shell idealization is
-/// active and the two masses differ by more than [`SHELL_MASS_MISMATCH_REL`].
+/// Return the difference as a fraction of the larger mass for display. The decision
+/// uses the CAD wall as reference. Static bending deflection scales as 1/thickness³.
 pub(crate) fn shell_mass_mismatch_rel(study: &FeaStudy, cad_mass: Option<f64>, modeled_mass: Option<f64>) -> Option<f64> {
     if !has_shell_idealization(study) {
         return None;
@@ -239,8 +245,10 @@ pub(crate) fn shell_mass_mismatch_rel(study: &FeaStudy, cad_mass: Option<f64>, m
     if !cad.is_finite() || !modeled.is_finite() || cad <= 0.0 || modeled <= 0.0 {
         return None;
     }
-    let rel = (cad - modeled).abs() / cad.max(modeled);
-    (rel.is_finite() && rel > SHELL_MASS_MISMATCH_REL).then_some(rel)
+    let thickness_off = !(1.0 - SHELL_THICKNESS_REL..=1.0 + SHELL_THICKNESS_REL).contains(&(modeled / cad));
+    let ratio = cad / modeled;
+    let bending_off = study.analysis.is_static() && (ratio * ratio * ratio - 1.0).abs() > SHELL_DEFLECTION_REL;
+    (thickness_off || bending_off).then_some((cad - modeled).abs() / cad.max(modeled))
 }
 
 /// Collect body-specific fallback-material, inferred-face, solver, unsettled-airflow, and
@@ -262,20 +270,21 @@ pub(crate) fn collect_point_warnings(
     for w in &completed.summary.warnings {
         push_unique_warning(&mut warnings, w.clone());
     }
-    if completed.summary.cfd.as_ref().is_some_and(|c| !c.steady_converged) {
+    if let Some(c) = completed.summary.cfd.as_ref().filter(|c| !c.steady_converged) {
         let already_noted = warnings.iter().any(|w| {
             let lower = w.to_ascii_lowercase();
-            lower.contains("not converged") || lower.contains("steady") || lower.contains("unsettled")
+            lower.contains("not converged") || lower.contains("did not converge") || lower.contains("unsettled flow")
         });
         if !already_noted {
-            push_unique_warning(&mut warnings, "CFD airflow did not reach a steady state (unsettled flow)".to_owned());
+            let subject = if c.time_averaged() == Some(true) { "CFD time averages" } else { "CFD results" };
+            push_unique_warning(&mut warnings, format!("{subject} did not converge (unsettled flow)"));
         }
     }
     if let (Some(cad), Some(modeled), Some(rel)) = (cad_mass, modeled_mass, shell_mass_mismatch_rel(study, cad_mass, modeled_mass)) {
         push_unique_warning(
             &mut warnings,
             format!(
-                "{SHELL_MASS_WARNING_PREFIX}{cad:.4} kg) differs from fixed-thickness shell modeled mass ({modeled:.4} kg) by {:.1}%: `mass_kg` tracks CAD solid volume while the solver uses the shell section's fixed thickness (sweeping or optimizing a thickness parameter changes CAD solid mass without changing shell thickness)",
+                "{SHELL_MASS_WARNING_PREFIX}{cad:.4} kg) differs from fixed-thickness shell modeled mass ({modeled:.4} kg) by {:.1}% of the larger mass. Varying the CAD wall thickness can change `mass_kg` while the shell section keeps its original thickness.",
                 rel * 100.0
             ),
         );
@@ -311,7 +320,7 @@ pub(crate) fn aggregate_sweep_warnings(study: &FeaStudy, points: &[SweepPoint]) 
         push_unique_warning(
             &mut warnings,
             format!(
-                "Shell study: CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% across swept points; sweeping a wall-thickness parameter changes CAD solid mass without changing the shell section's fixed thickness",
+                "CAD solid mass (`mass_kg`) differs from fixed-thickness shell modeled mass (`modeled_mass_kg`) by up to {:.1}% of the larger mass across swept points. Varying the CAD wall thickness can leave the shell thickness unchanged.",
                 max_shell_rel * 100.0
             ),
         );
@@ -442,6 +451,9 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
     match study.analysis {
         WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::NonlinearStatic { .. } => {
             point.max_displacement_m = non_negative(summary.max_displacement_m);
+            // Missing legacy stress flags default to false. Only a displacement check
+            // can clear displacement, irrespective of yield strength or local stress.
+            point.displacement_requires_review = summary.displacement_requires_review;
             point.max_von_mises_pa = non_negative(summary.max_von_mises_pa);
             // Keep complete static estimates available for screening. The assessment records
             // that this point has no independent refinement evidence.
@@ -479,6 +491,7 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         | WireAnalysisType::CfdFlow { .. } => {}
     }
     point.first_freq_hz = unfiltered_first_freq_hz(study, summary);
+    point.frequency_requires_review = summary.modal.as_ref().and_then(|m| m.frequency_requires_review);
     point.critical_blf = summary.buckling.as_ref().and_then(|b| {
         if b.modes.iter().any(|m| !m.load_factor.is_finite()) {
             return None;
@@ -509,6 +522,7 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
         // The load-dependent results are at another load than the other points': never rank
         // them as the full load. The mass does not depend on the load, so it stays.
         point.max_displacement_m = None;
+        point.displacement_requires_review = None;
         point.max_von_mises_pa = None;
         point.min_safety_factor = None;
         if let Some(assessment) = &mut point.safety_assessment {
@@ -525,8 +539,20 @@ pub(crate) fn record_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared:
 /// selected by its objective and constraints.
 fn record_sweep_metrics(point: &mut SweepPoint, study: &FeaStudy, prepared: &PreparedStudy, completed: &CompletedSolve) {
     record_metrics(point, study, prepared, completed);
-    if point.error.is_none()
-        && let Some(assessment) = &point.safety_assessment
+    if point.error.is_some() {
+        return;
+    }
+    if matches!(study.analysis, WireAnalysisType::Static | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::NonlinearStatic { .. })
+        && point.displacement_requires_review != Some(false)
+    {
+        point.provisional_feasibility = true;
+        push_unique_warning(&mut point.warnings, DISPLACEMENT_REVIEW_WARNING.into());
+    }
+    if study.analysis.is_modal() && point.frequency_requires_review != Some(false) {
+        point.provisional_feasibility = true;
+        push_unique_warning(&mut point.warnings, FREQUENCY_REVIEW_WARNING.into());
+    }
+    if let Some(assessment) = &point.safety_assessment
         && assessment.status != SafetyStatus::Converged
     {
         point.provisional_feasibility = true;
@@ -953,6 +979,9 @@ mod tests {
         record_sweep_metrics(&mut point, &study, &prepared, &solved);
         assert_eq!(point.safety_assessment.as_ref().unwrap().status, SafetyStatus::Diagnostic);
         assert!(point.provisional_feasibility);
+        // This legacy summary omits both the stress and the displacement review field.
+        assert_eq!(point.displacement_requires_review, None);
+        assert!(point.warnings.iter().any(|w| w == DISPLACEMENT_REVIEW_WARNING));
         assert!((point.mass_kg.unwrap() - 0.0785).abs() < 1e-9, "{point:?}");
         assert_eq!((point.max_displacement_m, point.max_von_mises_pa, point.min_safety_factor), (Some(2e-5), Some(3e7), Some(8.3)));
         assert_eq!((point.first_freq_hz, point.critical_blf, point.max_temperature_c), (None, None, None));
@@ -1194,6 +1223,32 @@ mod tests {
             sum.warnings = warning.map(str::to_owned).into_iter().collect();
             sum
         };
+        // A movement warning must survive missing yield data, a cache hit and a
+        // nonlinear result at full load. A stress-only warning remains independent.
+        for analysis in [WireAnalysisType::Static, WireAnalysisType::ThermalStress { reference_temp_c: 20.0 }, WireAnalysisType::nonlinear_default()]
+        {
+            let mut design = study.clone();
+            design.analysis = analysis;
+            for (stress, movement, expected) in
+                [(true, None, true), (true, Some(false), false), (false, Some(true), true), (false, None, true), (false, Some(false), false)]
+            {
+                let mut sum = if matches!(design.analysis, WireAnalysisType::NonlinearStatic { .. }) { nonlinear_at(1.0, None) } else { summary() };
+                sum.stress_requires_review = stress;
+                sum.displacement_requires_review = movement;
+                sum.min_safety_factor = None;
+                sum.max_displacement_m = 50e-6;
+                let mut solve = completed(sum, &design);
+                for cached in [false, true] {
+                    solve.cached = cached;
+                    let mut point = SweepPoint::new(100., "100 mm");
+                    record_sweep_metrics(&mut point, &design, &prepared, &solve);
+                    assert!(point.error.is_none() && point.provisional_feasibility);
+                    assert_eq!(point.max_displacement_m, Some(50e-6));
+                    assert_eq!(point.displacement_requires_review, movement);
+                    assert_eq!(point.warnings.iter().any(|w| w == DISPLACEMENT_REVIEW_WARNING), expected);
+                }
+            }
+        }
         let mut full = SweepPoint::new(100.0, "100 mm");
         record_metrics(&mut full, &study, &prepared, &completed(nonlinear_at(1.0 - 1e-9, None), &study));
         assert_eq!(full.error, None, "{full:?}");
@@ -1291,6 +1346,7 @@ mod tests {
             let mut sum = summary();
             let rigid_body_mode_count = modes.iter().filter(|m| m.is_rigid_body).count();
             sum.modal = Some(fx_fea_types::WireModalSummary {
+                frequency_requires_review: Some(false),
                 total_mass_kg: 0.0785,
                 total_mass_axis_kg: [0.0785; 3],
                 center_of_mass_m: [0.05, 0.005, 0.005],
@@ -1499,9 +1555,56 @@ mod tests {
         }))
         .unwrap();
         let mut cfd_pt = SweepPoint::new(100.0, "100 mm");
-        record_metrics(&mut cfd_pt, &cfd_study, &verified_prepared, &make_completed(cfd_sum, Vec::new()));
+        record_metrics(&mut cfd_pt, &cfd_study, &verified_prepared, &make_completed(cfd_sum.clone(), Vec::new()));
         assert!(cfd_pt.provisional_feasibility);
-        assert!(cfd_pt.warnings.iter().any(|w| w.to_ascii_lowercase().contains("steady")), "{:?}", cfd_pt.warnings);
+        assert_eq!(cfd_pt.warnings, ["CFD results did not converge (unsettled flow)"]);
+
+        // A description of an unsteady wake is independent of whether its *averages* settled.
+        cfd_sum.cfd.as_mut().unwrap().convergence = Some(fx_fea_types::WireCfdConvergence {
+            stop_reason: fx_fea_types::WireCfdStopReason::StepLimit,
+            tolerance: 0.01,
+            window_steps: 100,
+            averaged: true,
+            residuals: Vec::new(),
+        });
+        cfd_sum.warnings = vec!["The wake is unsteady".to_owned()];
+        let mut means = SweepPoint::new(100.0, "100 mm");
+        record_metrics(&mut means, &cfd_study, &verified_prepared, &make_completed(cfd_sum, Vec::new()));
+        assert!(means.provisional_feasibility);
+        assert_eq!(means.warnings, ["The wake is unsteady", "CFD time averages did not converge (unsettled flow)"]);
+    }
+
+    #[test]
+    fn shell_mass_checks_static_bending_and_thickness_relative_to_the_cad_wall() {
+        let mut study: FeaStudy = serde_json::from_value(json!({
+            "id": "wall", "name": "Wall", "body": "Plate",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3},
+            "shell": {"face_names": ["TOP"], "thickness_m": 1e-3}
+        }))
+        .unwrap();
+        // Fixed area and density. A 1 mm shell on a 0.96 mm wall reads bending
+        // deflection (0.96/1)³ = 0.884736 times the actual displacement.
+        let mismatch = |s: &FeaStudy, cad, model| shell_mass_mismatch_rel(s, Some(cad), Some(model));
+        assert!((mismatch(&study, 0.96, 1.0).unwrap() - 0.04).abs() < 1e-12);
+        assert!(mismatch(&study, 1.04, 1.0).is_some());
+        for cad in [0.97, 1.0, 1.03] {
+            assert_eq!(mismatch(&study, cad, 1.0), None);
+        }
+        for missing in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(shell_mass_mismatch_rel(&study, missing, Some(1.0)), None);
+            assert_eq!(shell_mass_mismatch_rel(&study, Some(1.0), missing), None);
+        }
+        study.analysis = WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None };
+        assert_eq!(mismatch(&study, 0.96, 1.0), None);
+        for model in [0.95, 1.05] {
+            assert_eq!(mismatch(&study, 1.0, model), None);
+        }
+        // 5.1% relative to CAD is only 4.85% of the larger modeled mass.
+        for model in [0.949, 1.051] {
+            assert!(mismatch(&study, 1.0, model).is_some());
+        }
+        study.shell = None;
+        assert_eq!(mismatch(&study, 1.0, 2.0), None);
     }
 
     #[test]
@@ -1556,6 +1659,7 @@ mod tests {
         modal_study.analysis = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
         let mut modal_sum = summary();
         modal_sum.modal = serde_json::from_value(json!({
+            "frequency_requires_review": false,
             "total_mass_kg": 0.0157, "total_mass_axis_kg": [0.0157, 0.0157, 0.0157],
             "center_of_mass_m": [0.05, 0.005, 0.01], "cumulative_mass_ratio": [0.9, 0.9, 0.9],
             "rigid_body_mode_count": 0, "modes": [{
@@ -1583,11 +1687,22 @@ mod tests {
         // 4. Consistent-thickness shell control (2 mm CAD = 15.7 g matching 2 mm fixed shell = 15.7 g): NOT provisional.
         prepared.primary.adapted.geometry.cad_volume_m3 = Some(2.0e-6);
         let mut consistent_pt = SweepPoint::new(2.0, "2 mm");
-        record_metrics(&mut consistent_pt, &modal_study, &prepared, &make_completed(&prepared, &modal_study, modal_sum.clone()));
+        record_sweep_metrics(&mut consistent_pt, &modal_study, &prepared, &make_completed(&prepared, &modal_study, modal_sum.clone()));
         assert!((consistent_pt.mass_kg.unwrap() - 0.0157).abs() < 1e-6);
         assert!((consistent_pt.modeled_mass_kg.unwrap() - 0.0157).abs() < 1e-6);
         assert!(!consistent_pt.provisional_feasibility, "consistent CAD/shell thickness control must not be provisional");
         assert!(consistent_pt.warnings.is_empty(), "{:?}", consistent_pt.warnings);
+        assert_eq!(consistent_pt.frequency_requires_review, Some(false));
+        for review in [Some(true), None] {
+            let mut completed = make_completed(&prepared, &modal_study, modal_sum.clone());
+            completed.summary.modal.as_mut().unwrap().frequency_requires_review = review;
+            completed.cached = true;
+            let mut point = SweepPoint::new(2.0, "2 mm");
+            record_sweep_metrics(&mut point, &modal_study, &prepared, &completed);
+            assert_eq!(point.first_freq_hz, Some(164.17));
+            assert_eq!(point.frequency_requires_review, review);
+            assert!(point.provisional_feasibility && point.warnings.iter().any(|w| w == FREQUENCY_REVIEW_WARNING));
+        }
 
         // 5. Solid modal control (no shell idealization): NOT provisional even if modal mass is reported.
         let mut solid_modal = modal_study.clone();

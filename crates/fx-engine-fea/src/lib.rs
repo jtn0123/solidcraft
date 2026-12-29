@@ -33,7 +33,8 @@ use fx_fea_types::{
     FEA_METADATA_KEY, FeaDocumentData, FeaStudy, FeaStudyBody, MAX_BC_OR_LOADS, MAX_FACES_PER_ITEM, MAX_METADATA_BYTES, MAX_STUDIES,
     PROTOCOL_VERSION, SafetyAssessment, SafetyStatus, StalenessKeys, WireAnalysisType, WireArcLength, WireBody, WireConstraint, WireContact,
     WireDropVelocityMode, WireError, WireErrorCode, WireFaceRef, WireFatigueConfig, WireFatigueScatter, WireJob, WireLimits, WireLoad, WireMaterial,
-    WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo, compute_multibody_staleness_keys,
+    WireMeshSettings, WireShellSection, WireSuggestTiesRequest, WireTie, WireTieSuggestion, WireWorkerInfo,
+    compute_multibody_staleness_keys_with_volumes,
 };
 use serde_json::Value;
 use solidcraft_doc::metadata::Owner;
@@ -309,13 +310,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<SimStudyCreateResult>)
-        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches), surface? (polished | ground | machined | hot_rolled | forged: lowers endurance_pa by Marin's factor; polished where it allows for the surface already; omitted: the usual one of the metal, reported; null: not lowered, with a warning), constant? ({loads?, supports? (ones that move their face), temperature?}: what keeps its value while the rest rises and falls, by name; {}: nothing does)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
+        .params("id?, name, body, material? (omitted: follow the body's CAD material), use_cad_material?, mesh?, constraints?, loads?, limits?, analysis? ({kind: static} | {kind: modal, modes?, min_hz?, max_hz?} | {kind: buckle, modes?, shift?} | {kind: thermal} | {kind: thermal_stress, reference_temp_c?} | {kind: nonlinear_static, nonlinear_geometry?, initial_increment?, max_increments?, line_search?} | {kind: transient_thermal, end_time_s, dt_s, initial_temp_c?, theta?} | {kind: harmonic, start_hz, stop_hz, points?, damping_ratio?, log_spacing?} | {kind: topology_opt, volume_fraction?, penalty?, filter_radius_m?, max_iterations?, preserve_bc_regions?, symmetry_plane?, crisp_edges?, min_member_thickness_m?}), bodies?, ties?, contacts?, fatigue? ({ultimate_pa, endurance_pa, load_ratio?, endurance_cycles?, design_cycles?, mean_stress? (none | goodman | gerber | soderberg | smith_watson_topper, defaults to smith_watson_topper for library 6061-T6 and goodman otherwise), sn_curve? ([{cycles, amplitude_pa}], measured at R = -1), scatter? ({log_life_sd, survival_percent, tests? (failed specimens behind the curve; least safe without)}: design curve below the median one, needs a measured sn_curve for the share to hold), notch_material? (steel | aluminium_heat_treated | aluminium_strain_hardened: adds a life estimate for small notches), surface? (polished | ground | machined | hot_rolled | forged: lowers endurance_pa by Marin's factor; polished where it allows for the surface already; omitted: the usual one of the metal, reported; null: not lowered, with a warning), constant? ({loads?, supports? (ones that move their face), temperature?}: what keeps its value while the rest rises and falls, by name; {}: nothing does)}), shell? ({thickness_m, offset?, face_names?}) -> study, study_count, metadata_bytes"),
     CommandSpec::new(UPDATE_CMD, "Update Simulation Study", solidcraft_engine::checked!("sim.study.update", run_study_update))
         .icon("edit")
         .doc_only()
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SimStudyUpdateResult>)
-        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts?, fatigue? (as for sim.study.create, in full; without surface it keeps the one it has), clear_fatigue?, shell?, clear_shell? -> study, metadata_bytes"),
+        .params("id, name?, body?, material?, use_cad_material?, mesh?, constraints?, loads?, limits?, analysis?, bodies?, ties?, contacts?, fatigue? (as for sim.study.create, in full; omitted surface and mean_stress keep their previous values), clear_fatigue?, shell?, clear_shell? -> study, metadata_bytes"),
     CommandSpec::new(DELETE_CMD, "Delete Simulation Study", solidcraft_engine::checked!("sim.study.delete", run_study_delete))
         .icon("delete")
         .doc_only()
@@ -1669,6 +1670,7 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut study = FeaStudy {
         fatigue: params.fatigue,
+        fatigue_materials: None,
         shell: params.shell,
         id,
         name: params.name.trim().to_owned(),
@@ -1686,7 +1688,11 @@ fn run_study_create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The stored study says how its drop velocity runs (none given: the older rule, reported).
     let mut param_warnings: Vec<String> = study.analysis.resolve_drop_velocity_mode(&study.id).into_iter().collect();
-    param_warnings.extend(settle_surface(s, p, None, &mut study));
+    if study.fatigue.is_some() {
+        let materials = solve_materials(s, &study);
+        param_warnings.extend(settle_fatigue(p, None, &mut study, &materials));
+        bind_fatigue_materials(&materials, None, &mut study, false)?;
+    }
     validate_study(CREATE_CMD, &study)?;
 
     data.studies.push(study.clone());
@@ -1872,14 +1878,33 @@ fn run_study_update(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(contacts) = params.contacts {
         updated.contacts = contacts;
     }
+    let confirm = params.confirm_fatigue_materials.unwrap_or(false);
+    // The placement metadata still describes the previous selection. A different live
+    // copy can have inherited its world name. Resolve an explicit change exactly as
+    // sync_single_body_bindings will, for both the initial defaults and the approval.
+    let materials = if params.fatigue.is_none() && !confirm {
+        Vec::new()
+    } else if rebind && !updated.is_multibody() {
+        let world = match collapse_key.as_ref() {
+            Some(key) => assembly::resolve_in(&live_bodies, key),
+            None => Some(updated.body.clone()),
+        };
+        let cad = world.filter(|_| updated.use_cad_material).and_then(|name| cad_material::cad_material_for_body(s, &name));
+        vec![(updated.body.clone(), solved_material(&updated, cad).0)]
+    } else {
+        solve_materials(s, &updated)
+    };
     if let Some(fatigue) = params.fatigue {
         updated.fatigue = Some(fatigue);
-        param_warnings.extend(settle_surface(s, p, data.studies.get(idx), &mut updated));
+        param_warnings.extend(settle_fatigue(p, data.studies.get(idx), &mut updated, &materials));
     } else if params.clear_fatigue.unwrap_or(false) {
         updated.fatigue = None;
     } else if let Some(before) = data.studies.get(idx) {
-        param_warnings.extend(fatigue_cycle::follow_constant(before, &mut updated));
+        let old_key = pre_single_body_key.as_ref();
+        let new_key = if rebind { collapse_key.as_ref() } else { old_key };
+        param_warnings.extend(fatigue_cycle::follow_constant(before, &mut updated, [old_key, new_key], &live_bodies));
     }
+    bind_fatigue_materials(&materials, data.studies.get(idx), &mut updated, confirm)?;
     if let Some(shell) = params.shell {
         updated.shell = Some(shell);
     } else if params.clear_shell.unwrap_or(false) {
@@ -2225,11 +2250,16 @@ fn load_study_bodies(doc_json: &str, study: &FeaStudy, tolerance: Tolerance) -> 
     Ok(bodies)
 }
 
-/// The staleness keys of `study` over its loaded bodies.
-fn bodies_staleness(bodies: &[PreparedBody], study: &FeaStudy, solver_fingerprint: &str) -> StalenessKeys {
-    let hashes: Vec<String> = bodies.iter().map(|b| b.adapted.geometry_hash.clone()).collect();
-    let materials: Vec<WireMaterial> = bodies.iter().map(|b| b.material.clone()).collect();
-    compute_multibody_staleness_keys(&hashes, &materials, study, solver_fingerprint)
+/// One path for sidecar lookups and solves, including refinement levels and pinned exports. Read the volume
+/// from the same geometry the worker receives, keeping each reference beside its body even if totals agree.
+fn bodies_staleness<'a>(bodies: impl IntoIterator<Item = &'a PreparedBody>, study: &FeaStudy, solver_fingerprint: &str) -> StalenessKeys {
+    let (mut hashes, mut materials, mut volumes) = (Vec::new(), Vec::new(), Vec::new());
+    for body in bodies {
+        hashes.push(body.adapted.geometry_hash.clone());
+        materials.push(body.material.clone());
+        volumes.push(body.adapted.geometry.cad_volume_m3);
+    }
+    compute_multibody_staleness_keys_with_volumes(&hashes, &materials, &volumes, study, solver_fingerprint)
 }
 
 /// Presentation shared by the panel and reports. A probe is a convergence target,
@@ -2313,11 +2343,20 @@ pub fn safety_assessment(summary: &fx_fea_types::WireResultSummary, convergence:
         }
         return assess(SafetyStatus::Diagnostic, "Impact stress depends on mesh and time step. A single drop provides a diagnostic estimate only.");
     }
+    if summary.stress_requires_review {
+        return assess(
+            SafetyStatus::Unresolved,
+            "Check the geometry, contact or large movement warnings before relying on the peak stress. Mesh refinement alone cannot verify these assumptions.",
+        );
+    }
     let Some(report) = convergence else {
         return assess(SafetyStatus::Diagnostic, "Single-solve estimate. Mesh convergence has not been verified.");
     };
     if report.safety_factor_withheld || report.verdict != ConvergenceVerdict::Converged {
         return assess(SafetyStatus::Unresolved, &report.explanation);
+    }
+    if converge::comparison_requires_review(&report.levels) {
+        return assess(SafetyStatus::Unresolved, "Check the Medium and Fine mesh warnings before using the whole-model safety factor.");
     }
     if report.impact.is_some()
         || !(0.0..=converge::CONVERGED_DISP_REL).contains(&report.disp_change_rel)
@@ -2380,12 +2419,32 @@ fn push_missing_strength_warning(warnings: &mut Vec<String>, body_id: &str) {
     }
 }
 
-/// Older protocol-compatible workers and stale cached results can report a partial or
-/// inconsistent aggregate minimum. Normalize safety factors before they reach optimizations,
-/// reports or cache restoration.
+/// Qualify a newly decoded worker summary against the current study. The sidecar stores the worker's
+/// original evidence so that two studies sharing a solve do not inherit each other's material warnings.
 fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
-    let body_specs: Vec<(&str, &str, Option<f64>)> = bodies.map(|b| (b.adapted.body_name.as_str(), b.label.as_str(), b.material.yield_pa)).collect();
+    let bodies: Vec<_> = bodies.collect();
+    let body_specs: Vec<_> = bodies.iter().map(|b| (b.adapted.body_name.as_str(), b.label.as_str(), b.material.yield_pa)).collect();
     normalize_safety_summary(summary, &study.analysis, &body_specs);
+    if study.analysis.is_static() && sweep::has_shell_idealization(study) && summary.displacement_requires_review.is_none() {
+        // Older workers did not check every shell wall for thickness, missing loads
+        // and geometric amplification. Mesh agreement cannot establish those checks.
+        summary.stress_requires_review = true;
+        summary.displacement_requires_review = Some(true);
+        add_warnings(
+            &mut summary.warnings,
+            vec!["Shell stress and displacement need review. Solve again with the current worker to check the wall geometry and deformation.".into()],
+        );
+    }
+    if study.analysis.is_modal() && summary.modal.as_ref().is_some_and(|m| m.frequency_requires_review.is_none()) {
+        add_warnings(
+            &mut summary.warnings,
+            vec!["Frequency reliability is unknown. Solve again with the current worker before using frequencies to select a design.".into()],
+        );
+    }
+    add_material_remarks(summary, study, &bodies);
+    if let Some(notice) = fatigue_review_warning(summary, study.fatigue.as_ref()) {
+        add_warnings(&mut summary.warnings, vec![notice.to_owned()]);
+    }
     qualify_fatigue_warning(summary.fatigue.as_ref(), &mut summary.warnings);
     if let Some(reason) = sweep::load_factor_mismatch(study, summary) {
         summary.min_safety_factor = None;
@@ -2393,6 +2452,47 @@ fn require_complete_strength<'a>(summary: &mut fx_fea_types::WireResultSummary, 
             body.min_safety_factor = None;
         }
         add_warnings(&mut summary.warnings, vec![reason]);
+    }
+}
+
+// Older workers have no cycle block in which to retain this qualification. Carry the same notice through
+// command replies and reports without claiming to know a peak stress at the unmeasured endpoint.
+const LEGACY_FATIGUE_MATERIAL_REVIEW: &str =
+    "Fatigue verdict withheld. Check the material and fatigue strengths, then solve again to verify both ends of the cycle.";
+
+/// Why the fatigue life needs review even when stress converges. A material warning does not invalidate
+/// the independent static margin.
+#[must_use]
+pub fn fatigue_review_warning(summary: &fx_fea_types::WireResultSummary, config: Option<&WireFatigueConfig>) -> Option<&'static str> {
+    let result = summary.fatigue.as_ref()?;
+    if result.cycle.is_none() && summary.warnings.iter().any(|text| text == LEGACY_FATIGUE_MATERIAL_REVIEW) {
+        return Some(LEGACY_FATIGUE_MATERIAL_REVIEW);
+    }
+    fatigue_cycle_warning(result, config).or(summary
+        .stress_requires_review
+        .then_some("Fatigue verdict withheld. Check the geometry, contact or large movement warnings before relying on the stress used for fatigue."))
+}
+
+/// A converged static endpoint cannot establish the margin at the other end of the cycle. Older workers checked
+/// only that first endpoint. The other can be higher with a steady load or a larger reversed load.
+fn fatigue_cycle_warning(f: &fx_fea_types::WireFatigueSummary, config: Option<&WireFatigueConfig>) -> Option<&'static str> {
+    match f.cycle {
+        Some(c) if c.reaches_ultimate => {
+            Some("Fatigue verdict withheld. Stress reaches ultimate strength during the cycle. The life estimate is diagnostic only.")
+        }
+        Some(c) if c.exceeds_yield => {
+            Some("Fatigue verdict withheld. Stress exceeds yield during the cycle. The elastic life estimate is diagnostic only.")
+        }
+        Some(c) if c.diagnostic() => {
+            Some("Fatigue verdict withheld. Review the load cycle and the fatigue warnings before relying on the estimated life.")
+        }
+        None if config.and_then(|cfg| cfg.constant.as_ref()).is_some_and(|c| c.temperature || !c.loads.is_empty() || !c.supports.is_empty()) => Some(
+            "Fatigue verdict withheld. This result lacks the stress check at both ends of the cycle with constant loads. Solve again with an updated worker.",
+        ),
+        None if !(-1.0..=1.0).contains(&f.load_ratio) => Some(
+            "Fatigue verdict withheld. The other end of the cycle can carry more stress than the solved load. Solve again with an updated worker.",
+        ),
+        _ => None,
     }
 }
 
@@ -2406,9 +2506,11 @@ pub(crate) fn fatigue_at_endurance_limit(f: &fx_fea_types::WireFatigueSummary) -
 }
 
 /// A marginal failure at the knee must also agree with the reported design
-/// factor and life. Keep substantive or inconsistent failure warnings intact.
+/// factor and life. Keep substantive or inconsistent failure warnings intact. The small margin at the knee
+/// itself triggers a worker review, which still applies when the rounded damage does not establish failure.
 pub(crate) fn fatigue_failure_is_roundoff(f: &fx_fea_types::WireFatigueSummary) -> bool {
-    fatigue_at_endurance_limit(f)
+    !f.cycle.is_some_and(|c| c.exceeds_yield || c.reaches_ultimate || !c.max_von_mises_pa.is_finite())
+        && fatigue_at_endurance_limit(f)
         && !f.infinite_life
         && f.max_damage > 1.0
         && f.max_damage <= 1.0 + FATIGUE_ROUNDOFF
@@ -2549,8 +2651,6 @@ pub fn check_study_status(doc_json: &str, study: &FeaStudy, tolerance: Tolerance
         let body_ids: &[String] = if study.is_multibody() { &names } else { &[] };
         worker::relabel_cached_result(&mut summary, surface_field.as_mut(), &study.id, body_ids);
         require_complete_strength(&mut summary, study, bodies.iter());
-        add_warnings(&mut summary.warnings, fallback_material_warnings(bodies.iter()));
-        add_material_remarks(&mut summary, study, bodies.iter());
         add_drop_warnings(&mut summary, study);
         let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
         return CheckOutcome::CacheHit(Box::new(CompletedSolve {
@@ -2653,9 +2753,7 @@ impl PreparedStudy {
 
     /// The staleness keys `study` (perhaps a convergence level of it) solves under.
     pub(crate) fn staleness(&self, study: &FeaStudy) -> StalenessKeys {
-        let hashes: Vec<String> = self.bodies().map(|b| b.adapted.geometry_hash.clone()).collect();
-        let materials: Vec<WireMaterial> = self.bodies().map(|b| b.material.clone()).collect();
-        compute_multibody_staleness_keys(&hashes, &materials, study, &self.solver_fingerprint)
+        bodies_staleness(self.bodies(), study, &self.solver_fingerprint)
     }
 
     /// The world names of the bodies, in order.
@@ -2715,8 +2813,8 @@ pub fn fallback_material_warning(body: &str, assigned: Option<&str>, material: &
 
 /// What the result says about its materials: a body solved as another than the design's, strengths of
 /// an alloy the material's name does not give away, and where fatigue strengths nobody typed came from.
-fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: impl Iterator<Item = &'a PreparedBody>) {
-    let bodies: Vec<&PreparedBody> = bodies.collect();
+fn add_material_remarks(summary: &mut fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: &[&PreparedBody]) {
+    let mut warnings = fallback_material_warnings(bodies.iter().copied());
     let mut notes: Vec<String> = bodies.iter().filter_map(|b| b.other_material.clone()).collect();
     if summary.min_safety_factor.is_some() {
         notes.extend(bodies.iter().filter_map(|b| {
@@ -2728,11 +2826,18 @@ fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study
             ))
         }));
     }
-    if let (Some(config), Some(result)) = (&study.fatigue, &summary.fatigue) {
+    if let (Some(config), Some(result)) = (&study.fatigue, &mut summary.fatigue) {
         let materials: Vec<(&str, &WireMaterial)> = bodies.iter().map(|b| (b.label.as_str(), &b.material)).collect();
         let (note, warning) = fatigue_data::strength_remarks(config, &study.material, &materials);
         notes.extend(note);
-        let mut warnings: Vec<String> = warning.into_iter().collect();
+        if warning.is_none() && fatigue_data::needs_material_confirmation(study, materials.iter().map(|(_, m)| *m)) {
+            warnings.push(
+                "Fatigue curve not confirmed for the current materials. Check the strengths, S–N data and surface finish. \
+                 Replace the curve or confirm it in the Fatigue panel or with sim.study.update (confirm_fatigue_materials)."
+                    .to_owned(),
+            );
+        }
+        warnings.extend(warning);
         match fatigue_data::surface_remark(config, &study.material, &materials, result) {
             Some((text, true)) => warnings.push(text),
             Some((text, false)) => notes.push(text),
@@ -2740,8 +2845,15 @@ fn add_material_remarks<'a>(summary: &mut fx_fea_types::WireResultSummary, study
         }
         notes.extend(fatigue_data::scope_notes(config, &study.material, &materials));
         warnings.extend(fatigue_data::mean_stress_remark(config, &materials, result));
-        add_warnings(&mut summary.warnings, warnings);
+        // Only actual warnings affect qualification. A handbook source, a surface correction or a note
+        // about a deliberately overridden CAD material is informational. Keep the worker's review flags.
+        if let Some(cycle) = result.cycle.as_mut() {
+            cycle.requires_review |= !warnings.is_empty() || summary.stress_requires_review;
+        } else if !warnings.is_empty() {
+            warnings.push(LEGACY_FATIGUE_MATERIAL_REVIEW.to_owned());
+        }
     }
+    add_warnings(&mut summary.warnings, warnings);
     add_warnings(&mut summary.notes, notes);
 }
 
@@ -2800,22 +2912,70 @@ pub fn solve_materials(session: &Session, study: &FeaStudy) -> Vec<(String, Wire
     study.bodies.iter().enumerate().map(of).collect()
 }
 
-/// Gives the fatigue settings of a command `p` the surface that they do not name, and returns what to tell of it: the one
-/// the study had (`before`), else the usual one of its metal. A surface of `null` leaves it unsaid.
-fn settle_surface(session: &Session, p: &Value, before: Option<&FeaStudy>, study: &mut FeaStudy) -> Option<String> {
-    if p.get("fatigue")?.get("surface").is_some() {
+/// A load, ratio, surface or design-life edit must never silently approve the curve
+/// for another alloy. An explicit switch to that alloy's handbook strengths is an
+/// intentional replacement. Typed curves need a separate confirmation after a swap.
+fn bind_fatigue_materials(materials: &[(String, WireMaterial)], before: Option<&FeaStudy>, study: &mut FeaStudy, confirm: bool) -> Result<()> {
+    let Some(config) = &study.fatigue else {
+        if confirm {
+            return Err(bad(UPDATE_CMD, "enable fatigue before confirming its materials"));
+        }
+        study.fatigue_materials = None;
+        return Ok(());
+    };
+    let old = before.and_then(|st| st.fatigue.as_ref());
+    let replaced = old.is_some_and(|previous| {
+        previous.ultimate_pa != config.ultimate_pa
+            || previous.endurance_pa != config.endurance_pa
+            || previous.endurance_cycles != config.endurance_cycles
+            || previous.sn_curve != config.sn_curve
+    });
+    if old.is_some() && !replaced && !confirm {
+        return Ok(());
+    }
+    let solved = || materials.iter().map(|(_, m)| m);
+    if confirm {
+        let named: Vec<_> = materials.iter().map(|(name, m)| (name.as_str(), m)).collect();
+        if let (_, Some(warning)) = fatigue_data::strength_remarks(config, &study.material, &named) {
+            return Err(bad(UPDATE_CMD, format!("{warning}. Replace these strengths before confirming the fatigue curve.")));
+        }
+    }
+    let key = FeaStudy::fatigue_material_key(solved());
+    if old.is_none() || confirm || fatigue_data::matching_handbook(config, solved()) || study.fatigue_materials.as_ref() == Some(&key) {
+        study.fatigue_materials = Some(key);
+    } else {
+        // Replacing an unconfirmed curve invalidates the old material's approval too.
+        // Returning to that alloy cannot silently approve data entered for another.
+        study.fatigue_materials = None;
+    }
+    Ok(())
+}
+
+/// On first enabling fatigue use the panel's material defaults. On edits keep the study's own choices, including
+/// the Goodman correction of older studies. An explicit surface of `null` leaves it unsaid.
+fn settle_fatigue(p: &Value, before: Option<&FeaStudy>, study: &mut FeaStudy, materials: &[(String, WireMaterial)]) -> Option<String> {
+    let given = p.get("fatigue")?;
+    let choose_surface = given.get("surface").is_none();
+    let choose_mean = given.get("mean_stress").is_none();
+    if !choose_surface && !choose_mean {
         return None;
     }
     let had = before.and_then(|b| b.fatigue.as_ref());
-    let surface = match had {
-        Some(config) => config.surface,
-        None => {
-            let materials = solve_materials(session, study);
-            fatigue_data::usual_surface(study.fatigue.as_ref()?, &materials.iter().map(|(_, m)| m).collect::<Vec<_>>())
-        }
-    }?;
     let config = study.fatigue.as_mut()?;
-    config.surface = Some(surface);
+    if choose_mean {
+        config.mean_stress = had
+            .map(|c| c.mean_stress)
+            .or_else(|| fatigue_data::shared_handbook_strengths(materials.iter().map(|(_, m)| m)).map(|h| h.mean_stress))
+            .unwrap_or_default();
+    }
+    if !choose_surface {
+        return None;
+    }
+    config.surface = match had {
+        Some(previous) => previous.surface,
+        None => fatigue_data::usual_surface(config, &materials.iter().map(|(_, m)| m).collect::<Vec<_>>()),
+    };
+    let surface = config.surface?;
     Some(fatigue_data::unsaid_surface_text(config, surface, had.is_some()))
 }
 
@@ -3090,8 +3250,6 @@ fn solve_prepared_inner(
         return Err(SolveFailure::plain("The drop result is missing the floor contact and impact summary."));
     }
     require_complete_strength(&mut summary, study, prepared.bodies());
-    add_warnings(&mut summary.warnings, fallback_material_warnings(prepared.bodies()));
-    add_material_remarks(&mut summary, study, prepared.bodies());
     add_drop_warnings(&mut summary, study);
 
     let volume_field = summary.volume_field_file.as_ref().and_then(|_| worker::load_cached_volume_field(&staleness.solve_hash, cache_dir));
@@ -3320,7 +3478,8 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .map_err(|fail| fail.to_string())?;
             record_convergence_tolerances(cache_dir, &study.id, &report, &fine, effective_tolerance);
-            let reply = serde_json::to_value(converge_result(report, &fine, effective_tolerance, probe)).map_err(|e| e.to_string())?;
+            let reply = serde_json::to_value(converge_result(report, &fine, effective_tolerance, probe, study.fatigue.as_ref()))
+                .map_err(|e| e.to_string())?;
             Ok(jobs::JobDone { reply, completed: Some(std::sync::Arc::new(fine)) })
         });
     }
@@ -3339,7 +3498,7 @@ fn run_study_converge(s: &mut Session, p: &Value) -> Result<Value> {
     )
     .map_err(|fail| solve_error(CONVERGE_CMD, &fail))?;
     record_convergence_tolerances(cache_dir, &study.id, &report, &fine, effective_tolerance);
-    let result = reply(CONVERGE_CMD, converge_result(report, &fine, effective_tolerance, probe))?;
+    let result = reply(CONVERGE_CMD, converge_result(report, &fine, effective_tolerance, probe, study.fatigue.as_ref()))?;
     remember_command_cache_dir(s.uid, &study.id, &fine.staleness.solve_hash, cache_dir);
     Ok(result)
 }
@@ -3369,13 +3528,13 @@ fn record_convergence_tolerances(
 }
 
 /// The reply of `sim.converge`: the report, its Fine level, effective geometry tolerance, probe
-/// snap diagnostics, and explicit withholding of derived safety/fatigue claims when peak stress
-/// is suspect.
+/// snap diagnostics, and any withheld safety or fatigue verdict. A cycle warning affects only fatigue.
 fn converge_result(
     mut report: fx_fea_types::ConvergenceReport,
     fine: &CompletedSolve,
     effective_tolerance: Tolerance,
     probe: Option<converge::ProbeSnapInfo>,
+    fatigue: Option<&WireFatigueConfig>,
 ) -> SimConvergeResult {
     let safety_assessment = safety_assessment(&fine.summary, Some(&report));
     let safety_factor_withheld = safety_assessment.status != SafetyStatus::Converged;
@@ -3393,6 +3552,10 @@ fn converge_result(
         add_warnings(&mut fine_summary.warnings, vec![notice.clone()]);
         param_warnings.push(notice);
         (has_fatigue, raw_fatigue, safety_assessment.diagnostic_safety_factor)
+    } else if let Some(notice) = fatigue_review_warning(&fine_summary, fatigue) {
+        add_warnings(&mut fine_summary.warnings, vec![notice.to_owned()]);
+        param_warnings.push(notice.to_owned());
+        (true, fine_summary.fatigue.take(), None)
     } else {
         (false, None, None)
     };
@@ -5716,7 +5879,13 @@ mod tests {
         assert_eq!(kept["study"]["fatigue"]["sn_curve"], curve);
         assert_eq!(kept["study"]["fatigue"]["scatter"], scatter);
         assert_eq!(kept["study"]["fatigue"]["notch_material"], "aluminium_heat_treated");
-        s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap();
+        // Replacing the curve keeps an explicit correction, even on a steel whose first choice is Goodman.
+        let edited = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": fatigue})).unwrap();
+        assert_eq!(edited["study"]["fatigue"]["mean_stress"], "smith_watson_topper");
+        assert!(edited["study"]["fatigue"].get("sn_curve").is_none());
+        let mut original = fatigue.clone();
+        original["mean_stress"] = json!("goodman");
+        s.execute("sim.study.update", &json!({"id": "fat", "fatigue": original})).unwrap();
         assert_eq!(studies(&s)[0], study);
 
         // Fatigue needs a stress result: a modal study refuses it until it is cleared.
@@ -5845,6 +6014,50 @@ mod tests {
         let clamp = json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "constant": {"supports": [now(&s).constraints[0].name()]}});
         let refused = s.execute("sim.study.update", &json!({"id": "fat", "fatigue": clamp})).unwrap_err().to_string();
         assert!(refused.contains("does not move, so it adds no stress"), "{refused}");
+    }
+
+    #[test]
+    fn commands_choose_the_alloys_mean_stress_correction_only_when_enabling_fatigue() {
+        let mut s = bar_session();
+        let aluminium = cad_material::builtin_elastic_material("Aluminum", None).unwrap();
+        let strengths = json!({"ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8});
+        let create = |s: &mut Session, id: &str, fatigue: &Value| {
+            let p = json!({"id": id, "name": id, "body": "Bar", "material": aluminium, "fatigue": fatigue});
+            s.execute("sim.study.create", &p).unwrap()["study"]["fatigue"].clone()
+        };
+        let update = |s: &mut Session, fatigue: &Value| {
+            let p = json!({"id": "bar", "fatigue": fatigue});
+            s.execute("sim.study.update", &p).unwrap()["study"]["fatigue"]["mean_stress"].clone()
+        };
+        let first = create(&mut s, "bar", &strengths);
+        assert_eq!(first["mean_stress"], "smith_watson_topper");
+        assert_eq!(first["surface"], "machined");
+        let stored = studies(&s).remove(0);
+        let config = fatigue_data::solver_config(stored.fatigue.as_ref().unwrap(), [&aluminium]);
+        assert_eq!(config.mean_stress, fx_fea_types::WireMeanStressCorrection::SmithWatsonTopper);
+
+        // Simulate a design saved before the mean-stress field existed. Listing and editing must keep its Goodman life.
+        let mut raw = s.doc.metadata.get(FEA_METADATA_KEY).cloned().unwrap();
+        raw["studies"][0]["fatigue"].as_object_mut().unwrap().remove("mean_stress");
+        s.doc_mut().metadata.set(Owner::Design, FEA_METADATA_KEY, raw).unwrap();
+        assert_eq!(s.execute("sim.study.list", &json!({})).unwrap()["studies"][0]["fatigue"]["mean_stress"], "goodman");
+        assert_eq!(update(&mut s, &strengths), "goodman");
+
+        let mut explicit = strengths.clone();
+        explicit["mean_stress"] = json!("goodman");
+        assert_eq!(create(&mut s, "manual", &explicit)["mean_stress"], "goodman");
+        explicit["mean_stress"] = json!("gerber");
+        assert_eq!(update(&mut s, &explicit), "gerber");
+        assert_eq!(update(&mut s, &strengths), "gerber");
+        s.execute("sim.study.update", &json!({"id": "bar", "clear_fatigue": true})).unwrap();
+        let mut named_surface = strengths.clone();
+        named_surface["surface"] = Value::Null;
+        assert_eq!(update(&mut s, &named_surface), "smith_watson_topper");
+        named_surface["surface"] = json!("ground");
+        assert_eq!(create(&mut s, "ground", &named_surface)["mean_stress"], "smith_watson_topper");
+        // Strength values alone do not identify the material the bodies actually use.
+        let steel = json!({"id": "steel", "name": "Steel", "body": "Bar", "fatigue": strengths});
+        assert_eq!(s.execute("sim.study.create", &steel).unwrap()["study"]["fatigue"]["mean_stress"], "goodman");
     }
 
     /// A study made by a command that names no surface gets the usual one of its metal, as in the panel, and is told; a
@@ -6772,6 +6985,7 @@ mod tests {
     fn fatigue_at_the_endurance_limit_qualifies_only_the_marginal_verdict() {
         // A guided bar at exactly 45 ksi nominal tension solved 2.5e-13 above the limit.
         let mut f = fx_fea_types::WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
             min_life_cycles: 9_999_999.999_973_133,
@@ -6797,12 +7011,36 @@ mod tests {
         assert!(warnings[2].contains("Roundoff"));
         assert!(warnings[2].contains("section-cut fatigue fields"));
 
+        // The worker flags a small stress margin for review even when the cycle remains elastic.
+        let review = fx_fea_types::WireFatigueSummary {
+            cycle: Some(fx_fea_types::WireFatigueCycle {
+                max_von_mises_pa: 10e6,
+                requires_review: true,
+                exceeds_yield: false,
+                reaches_ultimate: false,
+            }),
+            ..f.clone()
+        };
+        let mut warnings = vec![failure.to_owned(), fatigue_cycle_warning(&review, None).unwrap().to_owned()];
+        qualify_fatigue_warning(Some(&review), &mut warnings);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("Fatigue verdict withheld") && warnings[1].contains("Roundoff"));
+
         // Even where rounded warning text matches, preserve a real failure or inconsistent data.
         for suspect in [
             fx_fea_types::WireFatigueSummary { max_damage: 1.0001, min_life_cycles: 1e7 / 1.0001, ..f.clone() },
             fx_fea_types::WireFatigueSummary { min_fatigue_sf: 0.9, ..f.clone() },
             fx_fea_types::WireFatigueSummary { min_life_cycles: 0.0, ..f.clone() },
             fx_fea_types::WireFatigueSummary { design_cycles: f64::INFINITY, ..f.clone() },
+            fx_fea_types::WireFatigueSummary {
+                cycle: Some(fx_fea_types::WireFatigueCycle {
+                    max_von_mises_pa: 260e6,
+                    exceeds_yield: true,
+                    reaches_ultimate: false,
+                    requires_review: false,
+                }),
+                ..f.clone()
+            },
         ] {
             let mut warnings = vec![failure.to_owned()];
             qualify_fatigue_warning(Some(&suspect), &mut warnings);
@@ -6843,6 +7081,7 @@ mod tests {
         assert!(f64::from(peak_pa as f32) < endurance_pa && peak_pa > endurance_pa);
         let sf = endurance_pa / peak_pa;
         let mut f = fx_fea_types::WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
             min_life_cycles: 9_999_998.0,
@@ -6883,38 +7122,185 @@ mod tests {
         check(&f);
     }
 
+    fn base_summary() -> fx_fea_types::WireResultSummary {
+        serde_json::from_value(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "job_id": "job-b3",
+            "study_id": "asm",
+            "node_count": 100,
+            "element_count": 40,
+            "dof_count": 300,
+            "equation_count": 270,
+            "factor_entries": 1000,
+            "mesh_volume_m3": 1e-4,
+            "cad_volume_error_rel": 0.0,
+            "min_scaled_jacobian": 0.6,
+            "straightened_edges": 0,
+            "unsnapped_vertices": 0,
+            "max_displacement_m": 1e-5,
+            "max_von_mises_pa": 143.5e6,
+            "min_safety_factor": 1.7423,
+            "applied_force_n": [10000.0, 0.0, 0.0],
+            "reaction_force_n": [-10000.0, 0.0, 0.0],
+            "equilibrium_error_rel": 1e-9,
+            "strain_energy_j": 0.1,
+            "mesh_elapsed_ms": 10,
+            "solve_elapsed_ms": 20,
+            "warnings": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_shell_workers_cannot_qualify_stress_displacement_or_frequency() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id":"bar","name":"Bar","body":"Bar"})).unwrap();
+        let mut st = studies(&s).remove(0);
+        st.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.001, offset: 0.0 });
+        let qualify = |summary: &mut fx_fea_types::WireResultSummary, st: &FeaStudy| {
+            require_complete_strength(summary, st, std::iter::empty());
+        };
+        let mut old = base_summary();
+        old.max_displacement_m = 50e-6;
+        assert_eq!(old.displacement_requires_review, None);
+        qualify(&mut old, &st);
+        assert_eq!(old.displacement_requires_review, Some(true));
+        assert!(old.stress_requires_review);
+        assert_eq!(safety_assessment(&old, None).status, SafetyStatus::Unresolved);
+        assert!(old.warnings.iter().any(|w| w.starts_with("Shell stress and displacement")));
+        let mut checked = base_summary();
+        checked.displacement_requires_review = Some(false);
+        qualify(&mut checked, &st);
+        assert!(!checked.stress_requires_review && checked.warnings.is_empty(), "{checked:?}");
+
+        st.analysis = WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None };
+        for status in [None, Some(false), Some(true)] {
+            let mut modal = base_summary();
+            modal.modal = Some(fx_fea_types::WireModalSummary {
+                total_mass_kg: 1.0,
+                total_mass_axis_kg: [1.0; 3],
+                center_of_mass_m: [0.0; 3],
+                modes: vec![],
+                cumulative_mass_ratio: [0.0; 3],
+                rigid_body_mode_count: 0,
+                frequency_requires_review: status,
+            });
+            qualify(&mut modal, &st);
+            assert_eq!(modal.modal.as_ref().unwrap().frequency_requires_review, status);
+            assert_eq!(modal.warnings.iter().any(|w| w.starts_with("Frequency reliability is unknown")), status.is_none());
+        }
+    }
+
+    #[test]
+    fn fatigue_material_review_follows_the_cad_alloy_and_current_study_on_cache_hits() {
+        let mut s = bar_session();
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Titanium"})).unwrap();
+        let slides: Vec<_> =
+            ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
+        s.execute(
+            "sim.study.create",
+            &json!({
+                "id": "bar", "name": "Guided bar", "body": "Bar", "use_cad_material": true, "constraints": slides,
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [17000.0, 0.0, 0.0]}],
+                "fatigue": {"load_ratio": -1.0, "ultimate_pa": 945e6, "endurance_pa": 283e6, "endurance_cycles": 1e7, "surface": "machined"}
+            }),
+        )
+        .unwrap();
+        let study = studies(&s).remove(0);
+        let config = study.fatigue.as_ref().unwrap();
+        assert!((fatigue_data::used_endurance_pa(config) * 1e-6 - 207.7).abs() < 0.1);
+        let load = |s: &Session| {
+            let Ok(bodies) = load_study_bodies(&s.doc.to_json(), &study, default_exchange_tolerance()) else { panic!("the bar loads") };
+            bodies
+        };
+        let titanium = load(&s);
+        assert!(titanium[0].material_from_cad);
+        let mut raw = base_summary();
+        raw.max_von_mises_pa = 170e6;
+        raw.min_safety_factor = Some(880.0 / 170.0);
+        raw.fatigue = Some(
+            serde_json::from_value(json!({
+                "cycle": {"max_von_mises_pa": 170e6, "exceeds_yield": false, "reaches_ultimate": false, "requires_review": false},
+                "load_ratio": -1.0, "mean_stress": "goodman", "min_life_cycles": 1e7, "max_damage": 0.1, "min_fatigue_sf": 1.22,
+                "design_cycles": 1e6, "infinite_life": false, "life_beyond_cycles": 1e7, "endurance_safety_factor": 1.22
+            }))
+            .unwrap(),
+        );
+        let qualify = |mut summary: fx_fea_types::WireResultSummary, study: &FeaStudy, bodies: &[PreparedBody]| {
+            require_complete_strength(&mut summary, study, bodies.iter());
+            summary
+        };
+        let original = qualify(raw.clone(), &study, &titanium);
+        assert!(!original.notes.is_empty());
+        assert_eq!(original.fatigue, raw.fatigue, "{:?}", original.warnings);
+        assert_eq!(fatigue_review_warning(&original, Some(config)), None);
+
+        // The stored S-N values still belong to titanium. The same 170 MPa now acts on aluminium.
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Aluminum"})).unwrap();
+        let aluminum = load(&s);
+        assert_eq!(aluminum[0].material.name, "Aluminum");
+        assert_ne!(bodies_staleness(&titanium, &study, "fp").solve_hash, bodies_staleness(&aluminum, &study, "fp").solve_hash);
+        raw.min_safety_factor = Some(276.0 / 170.0);
+        let swapped = qualify(raw.clone(), &study, &aluminum);
+        assert!(swapped.warnings.iter().any(|w| w.contains("strengths are those of") && w.contains("Aluminum")));
+        assert_eq!(swapped.min_safety_factor, raw.min_safety_factor);
+        let mut expected = raw.fatigue.clone().unwrap();
+        expected.cycle.as_mut().unwrap().requires_review = true;
+        assert_eq!(swapped.fatigue.as_ref(), Some(&expected));
+        assert!(fatigue_review_warning(&swapped, Some(config)).is_some());
+
+        // A legacy worker cannot provide the second endpoint. Keep the warning without inventing it.
+        let mut legacy = raw.clone();
+        legacy.fatigue.as_mut().unwrap().cycle = None;
+        let legacy = qualify(legacy, &study, &aluminum);
+        assert!(legacy.fatigue.as_ref().unwrap().cycle.is_none());
+        assert!(fatigue_review_warning(&legacy, Some(config)).is_some());
+
+        s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Titanium"})).unwrap();
+        let restored = load(&s);
+        assert_eq!(bodies_staleness(&titanium, &study, "fp"), bodies_staleness(&restored, &study, "fp"));
+        assert_eq!(qualify(raw.clone(), &study, &restored).fatigue, original.fatigue);
+
+        // The older automatic guess used the fallback's yield. An unneeded fallback change keeps the
+        // same solver input. Each read must consider the current provenance, preserving worker flags.
+        let mut guessed = study.clone();
+        guessed.material = cad_material::fallback_material();
+        // Isolate guess recognition from reassignment. Both entries have been
+        // associated with aluminium, so the fallback is their only distinction.
+        guessed.fatigue_materials = Some(FeaStudy::fatigue_material_key(aluminum.iter().map(|b| &b.material)));
+        guessed.fatigue = Some(
+            serde_json::from_value(json!({
+                "ultimate_pa": 350e6, "endurance_pa": 175e6, "endurance_cycles": 1e6, "surface": "polished"
+            }))
+            .unwrap(),
+        );
+        let mut custom = guessed.clone();
+        custom.material = titanium[0].material.clone();
+        assert_eq!(bodies_staleness(&aluminum, &guessed, "fp"), bodies_staleness(&aluminum, &custom, "fp"));
+        let cached = serde_json::to_vec(&raw).unwrap();
+        let read = |study: &FeaStudy| qualify(serde_json::from_slice(&cached).unwrap(), study, &aluminum);
+        let suspect = read(&guessed);
+        assert!(suspect.warnings.iter().any(|w| w.contains("a guess")));
+        assert!(suspect.fatigue.as_ref().unwrap().cycle.unwrap().requires_review);
+        let clear = read(&custom);
+        assert!(!clear.notes.is_empty() && clear.warnings.is_empty(), "{:?}", clear.warnings);
+        assert_eq!(clear.fatigue, raw.fatigue);
+        let mut unconfirmed = custom.clone();
+        unconfirmed.fatigue_materials = None;
+        let old = read(&unconfirmed);
+        assert!(old.warnings.iter().any(|w| w.contains("curve not confirmed")));
+        assert!(old.fatigue.as_ref().unwrap().cycle.unwrap().requires_review);
+        assert_ne!(bodies_staleness(&aluminum, &custom, "fp").solve_hash, bodies_staleness(&aluminum, &unconfirmed, "fp").solve_hash);
+        assert!(!fatigue_data::needs_material_confirmation(&custom, aluminum.iter().map(|b| &b.material)));
+        assert!(fatigue_data::needs_material_confirmation(&custom, titanium.iter().map(|b| &b.material)));
+        raw.fatigue = Some(expected.clone());
+        assert_eq!(qualify(raw, &custom, &aluminum).fatigue, Some(expected));
+    }
+
     /// Older protocol-compatible workers and stale cached results must never expose a partial or
     /// inflated overall safety factor when a stressed body lacks yield strength (A1/B1/B3).
     #[test]
     fn safety_summary_normalization_covers_missing_strength_zero_stress_and_stale_caches() {
-        let base_summary = || -> fx_fea_types::WireResultSummary {
-            serde_json::from_value(json!({
-                "protocol_version": PROTOCOL_VERSION,
-                "job_id": "job-b3",
-                "study_id": "asm",
-                "node_count": 100,
-                "element_count": 40,
-                "dof_count": 300,
-                "equation_count": 270,
-                "factor_entries": 1000,
-                "mesh_volume_m3": 1e-4,
-                "cad_volume_error_rel": 0.0,
-                "min_scaled_jacobian": 0.6,
-                "straightened_edges": 0,
-                "unsnapped_vertices": 0,
-                "max_displacement_m": 1e-5,
-                "max_von_mises_pa": 143.5e6,
-                "min_safety_factor": 1.7423,
-                "applied_force_n": [10000.0, 0.0, 0.0],
-                "reaction_force_n": [-10000.0, 0.0, 0.0],
-                "equilibrium_error_rel": 1e-9,
-                "strain_energy_j": 0.1,
-                "mesh_elapsed_ms": 10,
-                "solve_elapsed_ms": 20,
-                "warnings": []
-            }))
-            .unwrap()
-        };
         let body = |id: &str, stress: f64, sf: Option<f64>| fx_fea_types::WireBodySummary {
             id: id.into(),
             node_count: 50,
@@ -7773,7 +8159,7 @@ mod tests {
         let Ok(mut bodies) = load_study_bodies(&s.doc.to_json(), &study, Tolerance::Relative(0.01)) else { panic!("bar loads") };
         let primary = bodies.remove(0);
         let body_size_m = primary.size_m;
-        let prepared = PreparedStudy {
+        let mut prepared = PreparedStudy {
             primary,
             rest: Vec::new(),
             inferred_face_warnings: Vec::new(),
@@ -7806,6 +8192,15 @@ mod tests {
             }
         }
         assert_eq!(pins.len(), 9);
+
+        // The same faces and tessellation with a replaced CAD mass cannot recover an export or convergence pin.
+        let volume = prepared.primary.adapted.geometry.cad_volume_m3.unwrap();
+        for replacement in [Some(2.0 * volume), None] {
+            prepared.primary.adapted.geometry.cad_volume_m3 = replacement;
+            assert!(resolve_pinned_study(&study, &prepared, &base_hash).is_none());
+            assert!(resolve_pinned_study(&study, &prepared, &fine_hash).is_none());
+            assert!(pins.iter().all(|hash| resolve_pinned_study(&drop, &prepared, hash).is_none()));
+        }
 
         // H5: effective geometry tolerance captures exact kind (relative vs absolute) and value.
         assert_eq!(effective_geometry_tolerance(Tolerance::Relative(0.01)), Some(EffectiveGeometryTolerance::Relative { value: 0.01 }));
@@ -8081,6 +8476,7 @@ mod tests {
     #[test]
     fn h1_converge_result_withholds_fatigue_and_labels_diagnostics_when_peak_suspect() {
         let raw_fatigue = fx_fea_types::WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: fx_fea_types::WireMeanStressCorrection::Goodman,
             min_life_cycles: 1e9,
@@ -8155,6 +8551,9 @@ mod tests {
                     min_scaled_jacobian: 0.35,
                     solve_hash: (*label).into(),
                     elapsed_ms: 10,
+                    warnings: Vec::new(),
+                    stress_requires_review: false,
+                    displacement_requires_review: None,
                 })
                 .collect(),
             disp_change_rel: 0.007,
@@ -8174,7 +8573,7 @@ mod tests {
             max_level_snap_distance_m: 0.006,
         });
         let singular =
-            converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::ProbablySingular), &fine, Tolerance::Relative(0.01), probe);
+            converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::ProbablySingular), &fine, Tolerance::Relative(0.01), probe, None);
         assert_eq!(singular.safety_assessment.status, SafetyStatus::Singular);
         assert!(singular.safety_factor_withheld);
         assert!(singular.fatigue_withheld);
@@ -8187,14 +8586,17 @@ mod tests {
         assert!(singular.param_warnings.iter().any(|w| w.contains("snapped 5.000 mm")), "{:?}", singular.param_warnings);
         assert!(singular.fine_summary.warnings.iter().any(|w| w.contains("fatigue") && w.contains("withheld")));
 
-        let refining = converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Refining), &fine, Tolerance::Relative(0.002), None);
+        let refining = converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Refining), &fine, Tolerance::Relative(0.002), None, None);
         assert_eq!(refining.safety_assessment.status, SafetyStatus::Unresolved);
         assert!(refining.safety_factor_withheld && refining.report.safety_factor.is_none());
         assert!(refining.param_warnings.iter().all(|w| !w.contains("singularity")));
         assert_eq!(refining.diagnostic_fine_safety_factor, Some(3.091));
 
         // Smooth converged peak: fatigue stays intact and no withholding flags are emitted.
-        let smooth = converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Converged), &fine, Tolerance::Relative(0.002), None);
+        let settled = |fine: &CompletedSolve, config| {
+            converge_result(report_with(false, fx_fea_types::ConvergenceVerdict::Converged), fine, Tolerance::Relative(0.002), None, config)
+        };
+        let smooth = settled(&fine, None);
         assert_eq!(smooth.safety_assessment.status, SafetyStatus::Converged);
         assert!(!smooth.safety_factor_withheld);
         assert!(!smooth.fatigue_withheld);
@@ -8207,11 +8609,64 @@ mod tests {
         assert!(smooth_json.get("diagnostic_fatigue").is_none());
         assert!(smooth_json.get("bodies").is_none());
         assert_eq!(smooth_json["cached"], false);
+
+        let mut larger_reverse = fine.clone();
+        larger_reverse.summary.fatigue.as_mut().unwrap().load_ratio = -2.0;
+        let unchecked = settled(&larger_reverse, None);
+        assert!(unchecked.fatigue_withheld && !unchecked.safety_factor_withheld);
+        assert_eq!(unchecked.diagnostic_fatigue, larger_reverse.summary.fatigue);
+
+        // Reusing a converged report cannot qualify a newly flagged geometric or kinematic assumption.
+        let mut doubtful = fine.clone();
+        doubtful.summary.stress_requires_review = true;
+        let review = settled(&doubtful, None);
+        assert_eq!(review.safety_assessment.status, SafetyStatus::Unresolved);
+        assert!(review.safety_assessment.reason.contains("geometry") && review.safety_assessment.reason.contains("movement"));
+        assert!(review.safety_factor_withheld && review.report.safety_factor.is_none() && review.fatigue_withheld);
+        assert_eq!(review.diagnostic_fine_safety_factor, Some(3.091));
+        assert_eq!(review.diagnostic_fatigue, fine.summary.fatigue);
+        assert_eq!(headline_safety_factor(&doubtful.summary, Some(&smooth.report)), HeadlineSafetyFactor::Withheld);
+        assert_eq!(headline_safety_factor(&doubtful.summary, None), HeadlineSafetyFactor::Withheld);
+        assert_eq!(safety_assessment(&doubtful.summary, Some(&singular.report)).status, SafetyStatus::Singular);
+        doubtful.summary.min_safety_factor = None;
+        assert_eq!(safety_assessment(&doubtful.summary, Some(&smooth.report)).status, SafetyStatus::Unavailable);
+
+        // A sound static result can still have a higher peak at the reverse endpoint. Retain its static factor
+        // and expose the complete fatigue estimate only as a diagnostic, including on a cache hit.
+        let constant: WireFatigueConfig = serde_json::from_value(json!({
+            "ultimate_pa": 400e6, "endurance_pa": 170e6, "constant": {"loads": ["Weight"]}
+        }))
+        .unwrap();
+        let checked =
+            fx_fea_types::WireFatigueCycle { max_von_mises_pa: 150e6, exceeds_yield: false, reaches_ultimate: false, requires_review: false };
+        let mut reverse = fine.clone();
+        reverse.cached = true;
+        for (cycle, reason) in [
+            (Some(fx_fea_types::WireFatigueCycle { max_von_mises_pa: 260e6, exceeds_yield: true, ..checked }), "exceeds yield"),
+            (Some(fx_fea_types::WireFatigueCycle { max_von_mises_pa: 420e6, reaches_ultimate: true, ..checked }), "ultimate strength"),
+            (Some(fx_fea_types::WireFatigueCycle { requires_review: true, ..checked }), "Review the load cycle"),
+            (None, "both ends"),
+        ] {
+            reverse.summary.fatigue.as_mut().unwrap().cycle = cycle;
+            let reply = settled(&reverse, Some(&constant));
+            assert!(reply.fatigue_withheld && reply.fine_summary.fatigue.is_none());
+            assert_eq!(reply.diagnostic_fatigue, reverse.summary.fatigue);
+            assert_eq!(reply.safety_assessment.status, SafetyStatus::Converged);
+            assert!(!reply.safety_factor_withheld && reply.diagnostic_fine_safety_factor.is_none());
+            assert_eq!(reply.report.safety_factor, smooth.report.safety_factor);
+            assert_eq!(reply.fine_summary.min_safety_factor, fine.summary.min_safety_factor);
+            assert!(reply.param_warnings.iter().any(|w| w.contains(reason)), "{:?}", reply.param_warnings);
+            assert!(reply.fine_summary.warnings.iter().any(|w| w.contains(reason)));
+        }
+        reverse.summary.fatigue.as_mut().unwrap().cycle = Some(checked);
+        let qualified = settled(&reverse, Some(&constant));
+        assert!(!qualified.fatigue_withheld && qualified.diagnostic_fatigue.is_none());
+        assert_eq!(qualified.fine_summary.fatigue, reverse.summary.fatigue);
         let mut cached = fine;
         cached.cached = true;
         cached.bodies.push("Plate".into());
         cached.inferred_face_warnings.push("Confirm the plate face".into());
-        let reply = converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::Refining), &cached, Tolerance::Relative(0.002), None);
+        let reply = converge_result(report_with(true, fx_fea_types::ConvergenceVerdict::Refining), &cached, Tolerance::Relative(0.002), None, None);
         assert!(reply.cached);
         assert_eq!(reply.bodies, cached.bodies);
         assert_eq!(reply.inferred_face_warnings, cached.inferred_face_warnings);
@@ -8331,6 +8786,28 @@ exit 1\n",
         let hit = run_study_solve(&mut s, &json!({"study_id": "bar", "wait": true, "worker_bin": wb, "cache_dir": cache})).unwrap();
         assert_eq!(hit["cached"], true);
         assert_eq!(hit["staleness"]["solve_hash"], solve_hash);
+        assert_eq!(run_count(), 1);
+
+        // An entry matching every geometric field must still miss if the volume used to qualify that
+        // mesh changes. At saturation an actual miss is refused, whereas a mistaken hit returns the old result.
+        let study = studies(&s).remove(0);
+        let doc = s.doc.to_json();
+        let tol = default_exchange_tolerance();
+        let checked = check_study_status(&doc, &study, tol, Some(&wb), Some(&cache));
+        let CheckOutcome::CacheHit(done) = checked else { panic!("the stale check should find the verified entry") };
+        let mut prepared = prepare_study(&doc, &study, tol, Some(&wb), None).unwrap();
+        assert_eq!(prepared.staleness(&study), done.staleness);
+        assert_eq!(done.staleness.solve_hash, solve_hash);
+        let volume = prepared.primary.adapted.geometry.cad_volume_m3.unwrap();
+        for replacement in [Some(2.0 * volume), None] {
+            prepared.primary.adapted.geometry.cad_volume_m3 = replacement;
+            let keys = prepared.staleness(&study);
+            assert_eq!(keys.geometry_hash, done.staleness.geometry_hash);
+            assert_ne!(keys.solve_hash, solve_hash);
+            assert!(worker::load_cached_result(&keys.solve_hash, Some(&cache)).is_none());
+            let miss = solve_prepared(&prepared, &study, Some(&wb), Some(&cache), false, false, None, None).unwrap_err();
+            assert!(miss.message.contains("already running"), "{miss}");
+        }
         assert_eq!(run_count(), 1);
 
         // wait: true with bypass_cache: true is refused under 4-async saturation.
@@ -8676,10 +9153,26 @@ exit 1\n",
         assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&st), Some(&k2));
         assert!(matches!(study_world_names(&s.doc.to_json(), &st), Ok(n) if n == ["Block"]));
         // Explicit `body: "Block (Part:2)"` now rebinds unambiguously to the new live body.
-        s.execute("sim.study.update", &json!({"id": "s2", "body": "Block (Part:2)"})).unwrap();
+        // Fatigue defaults and their material key must refer to the new aluminium part,
+        // even though the previously saved placement key still points to titanium.
+        s.execute("material.assign", &json!({"bodies": ["Block"], "material": "Titanium"})).unwrap();
+        s.execute("material.assign", &json!({"bodies": ["Block (Part:2)"], "material": "Aluminum"})).unwrap();
+        s.execute(
+            "sim.study.update",
+            &json!({
+                "id": "s2", "body": "Block (Part:2)", "use_cad_material": true,
+                "fatigue": {"ultimate_pa": 310e6, "endurance_pa": 82e6, "endurance_cycles": 5e8}
+            }),
+        )
+        .unwrap();
         let st = studies(&s).into_iter().find(|st| st.id == "s2").unwrap();
         assert_eq!(assembly::SingleBodyBindings::from_metadata(&s.doc.metadata).key_for(&st), Some(&k_new));
         assert!(matches!(study_world_names(&s.doc.to_json(), &st), Ok(n) if n == ["Block (Part:2)"]));
+        let alloy = single_body_cad_material(&s, &st).unwrap();
+        let reference = fatigue_data::handbook_strengths(&alloy).unwrap();
+        assert_eq!(reference.ultimate_pa, 310e6);
+        assert_eq!(st.fatigue.as_ref().unwrap().mean_stress, reference.mean_stress);
+        assert_eq!(st.fatigue_materials, Some(FeaStudy::fatigue_material_key([&alloy].into_iter())));
 
         // p3: Component rename refreshes fallback material warnings to the live world name.
         let (mut s_ren, orig, copy) = two_instance_session();

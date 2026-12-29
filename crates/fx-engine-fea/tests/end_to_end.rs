@@ -589,6 +589,141 @@ fn analytical_solid_cantilever_signed_bending_and_energy() {
     let _ = std::fs::remove_dir_all(cache_dir);
 }
 
+/// A circular cantilever built and meshed with the same defaults as a new study. The straight
+/// chords of the Tet10 elements can miss several percent of the volume of this cylinder.
+#[test]
+fn cad_to_worker_round_cantilever_with_automatic_mesh() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("round-cantilever");
+    let mut s = strict_session();
+    let (r, length, force, young, nu) = (0.006_f64, 0.1_f64, 100.0, 200e9, 0.3);
+    run(&mut s, "solid.cylinder", json!({"radius": r * 1e3, "height": length * 1e3, "body_name": "Rod"}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "rod", "name": "Rod", "body": "Rod",
+            "material": {"name": "Steel", "young_pa": young, "poisson": nu, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F1:bottom"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F1:top"], "force_n": [force, 0, 0]}]
+        }),
+    );
+    let result = run(&mut s, "sim.solve", json!({"study_id": "rod", "worker_bin": worker, "cache_dir": cache}));
+    let sum = &result["summary"];
+    let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+    let sf = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+    let area = std::f64::consts::PI * r * r;
+    let inertia = area * r * r / 4.0;
+    let volume = sum["mesh_volume_m3"].as_f64().unwrap();
+    assert!((volume / (area * length) - 1.0).abs() < 0.001 && sum["cad_volume_error_rel"].as_f64().unwrap().abs() < 0.001, "{sum}");
+    // A real stress jump at the edge of the fixed end can coexist with an accurate circular shape.
+    for warning in texts(&sum["warnings"]) {
+        assert!(warning.starts_with("Large element-to-element stress jump") && warning.contains("'F1:bottom'"), "{warning}");
+    }
+    for (axis, expected) in [force, 0.0, 0.0].into_iter().enumerate() {
+        let applied = sum["applied_force_n"][axis].as_f64().unwrap();
+        let reaction = sum["reaction_force_n"][axis].as_f64().unwrap();
+        assert!((applied - expected).abs() < 1e-6 * force && (reaction + expected).abs() < 1e-6 * force, "{axis}: {applied}, {reaction} N");
+    }
+    // Timoshenko deflection includes transverse shear, with a shear factor of 0.9 for the circle.
+    let shear = young / (2.0 * (1.0 + nu));
+    let tip = force * length * length * length / (3.0 * young * inertia) + force * length / (0.9 * shear * area);
+    let end = surface_face_nodes(&sf, "F1:top");
+    let dx = end.iter().map(|&i| f64::from(sf.frames[0].displacements_m[i as usize][0])).sum::<f64>() / end.len() as f64;
+    assert!((dx / tip - 1.0).abs() < 0.03, "tip displacement {dx} m, expected {tip} m");
+    // Compare both outer fibres near midspan at each node's actual moment arm and distance
+    // from the neutral axis. The sign of the bending moment selects the principal stress.
+    let tension = sf.field(0, "principal_max").unwrap();
+    let compression = sf.field(0, "principal_min").unwrap();
+    let mut samples = [0, 0];
+    let mut worst = 0.0_f64;
+    for i in surface_face_nodes(&sf, "F1:side").into_iter().map(|i| i as usize) {
+        let [x, _, z] = sf.positions_m[i].map(f64::from);
+        if (z - 0.5 * length).abs() < 0.5 * r && x.abs() > 0.9 * r {
+            let stress = f64::from(if x < 0.0 { tension.values[i] } else { compression.values[i] });
+            let expected = -force * (length - z) * x / inertia;
+            let error = (stress / expected - 1.0).abs();
+            assert!(error < 0.03, "at {:?} stress {stress} Pa, expected {expected} Pa", sf.positions_m[i]);
+            samples[usize::from(x > 0.0)] += 1;
+            worst = worst.max(error);
+        }
+    }
+    assert!(samples.iter().all(|&n| n > 0), "missing midspan fibres: {samples:?}");
+    eprintln!("Ø12 × 100 mm, volume {volume:e} m³, tip {dx:e}/{tip:e} m, stress error up to {worst:e} at {samples:?} nodes");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// Check the automatic mesh against a finer mesh on the named CAD blend. Fully reversed loading
+/// puts the fillet above the endurance limit but below yield so both lives are finite.
+#[test]
+fn cad_to_worker_fillet_peak_and_life_match_local_refinement() {
+    const BLEND: &str = "F3:blend(F2:side:e2|F2:side:e3)";
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("fillet-life");
+    let mut s = strict_session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Angle"}));
+    let corners = [[0, 0], [60, 0], [60, 8], [8, 8], [8, 60], [0, 60]];
+    for i in 0..corners.len() {
+        let start = if i == 0 { json!(corners[0]) } else { json!(format!("e{}.end", i - 1)) };
+        let end = if i + 1 == corners.len() { json!("e0.start") } else { json!(corners[i + 1]) };
+        run(&mut s, "sketch.line", json!({"points": [start, end], "ids": [format!("e{i}")]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Bracket"}));
+    run(&mut s, "solid.fillet", json!({"body": "Bracket", "edges": [[8, 8, 10]], "radius": 2}));
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id": "bracket", "name": "Bracket", "body": "Bracket",
+            "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.0, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+            "constraints": [{"kind": "fixed", "name": "Clamp", "face_names": ["F2:side:e4"]}],
+            "loads": [{"kind": "force_on_faces", "name": "Tip", "face_names": ["F2:side:e1"], "force_n": [0, 400, 0]}],
+            "fatigue": {"load_ratio": -1.0, "mean_stress": "goodman", "surface": "polished", "ultimate_pa": 400e6,
+                        "endurance_pa": 170e6, "endurance_cycles": 1e6, "design_cycles": 1e5}
+        }),
+    );
+    let [automatic, refined] = [false, true].map(|refine| {
+        if refine {
+            run(
+                &mut s,
+                "sim.study.update",
+                json!({"id": "bracket", "mesh": {"local_sizes": [{"name": "Fillet", "face_names": [BLEND], "target_size_m": 0.0003}]}}),
+            );
+        }
+        let result = run(&mut s, "sim.solve", json!({"study_id": "bracket", "worker_bin": worker, "cache_dir": cache}));
+        assert_eq!(result["cached"], false);
+        let sum = &result["summary"];
+        let hash = result["staleness"]["solve_hash"].as_str().unwrap();
+        let sf = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cache.to_string_lossy())).unwrap();
+        let nodes = surface_face_nodes(&sf, BLEND);
+        let vm = sf.field(0, "von_mises_avg").unwrap();
+        let compression = sf.field(0, "principal_min").unwrap();
+        let peak = nodes.iter().map(|&i| f64::from(vm.values[i as usize])).fold(0.0, f64::max);
+        let minimum = nodes.iter().map(|&i| f64::from(compression.values[i as usize])).fold(0.0, f64::min);
+        assert!(rel_diff(peak, sum["max_von_mises_pa"].as_f64().unwrap()) < 1e-6, "peak away from {BLEND}: {sum}");
+        let fatigue = &sum["fatigue"];
+        let governing = &fatigue["governing"];
+        let at = [0, 1, 2].map(|k| governing["position_m"][k].as_f64().unwrap());
+        let on_blend = nodes.iter().any(|&i| sf.positions_m[i as usize].iter().zip(at).all(|(&x, y)| (f64::from(x) - y).abs() < 1e-8));
+        assert!(on_blend && rel_diff(peak, governing["amplitude_pa"].as_f64().unwrap()) < 1e-6, "life governed away from {BLEND}: {governing}");
+        assert_eq!(fatigue["mean_stress"], "goodman");
+        assert_eq!(fatigue["infinite_life"], false);
+        let life = fatigue["min_life_cycles"].as_f64().unwrap();
+        assert!((170e6..250e6).contains(&peak) && (1e3..1e6).contains(&life), "{fatigue}");
+        eprintln!("R2 fillet, {} nodes, peak at {at:?}, von Mises {peak:e} Pa, least principal {minimum:e} Pa, {life:e} cycles", nodes.len());
+        (nodes.len(), peak, minimum, life)
+    });
+    let (nodes, peak, minimum, life) = automatic;
+    let (more, fine_peak, fine_minimum, fine_life) = refined;
+    assert!(more > nodes, "the local size must refine the blend: {nodes} to {more} nodes");
+    assert!((peak / fine_peak - 1.0).abs() < 0.05 && (minimum / fine_minimum - 1.0).abs() < 0.05, "{automatic:?} vs {refined:?}");
+    assert!((1.0 / 3.0..=3.0).contains(&(life / fine_life)), "automatic {life}, locally refined {fine_life} cycles");
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 // Average the four longitudinal edges to estimate displacement of the elastic axis.
 // The experimental sign convention is positive downwards. Stations need not be nodes.
 fn princeton_stations_in(surface: &fx_fea_types::WireSurfaceField, component: &str) -> [f64; 4] {
@@ -917,7 +1052,6 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
             "name": "Lame Quarter Cylinder",
             "body": "QuarterCyl",
             "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
-            "mesh": {"target_size_m": 0.006, "quadratic": true, "max_tets": 100000},
             "constraints": [
                 {"kind": "displacement", "name": "SymX", "face_names": [face_x0], "values_m": [0.0, null, null]},
                 {"kind": "displacement", "name": "SymY", "face_names": [face_y0], "values_m": [null, 0.0, null]},
@@ -1005,12 +1139,10 @@ fn cad_to_worker_curved_quarter_cylinder_lame_gate() {
     }
     eprintln!("Lamé max relative vector error {max_error:e} over {} surface nodes", sf.positions_m.len());
 
-    // Recovered nodal stresses are extrapolated and averaged. Check RMS over unique nodes
-    // of each curved face independently. Scale both principal errors by p since σr(ro) = 0.
+    // With automatic sizing, check the hoop (major principal) and radial (minor principal)
+    // stresses over each named curved face. Scale both errors by p since σr(ro) = 0.
     for (face, r) in [(&inner_face, ri), (&outer_face, ro)] {
-        let nodes: std::collections::BTreeSet<_> =
-            sf.tri_indices.iter().zip(&sf.tri_face).filter(|(_, id)| &sf.face_names[**id as usize] == face).flat_map(|(tri, _)| *tri).collect();
-        assert!(!nodes.is_empty(), "missing Lamé surface {face}");
+        let nodes = surface_face_nodes(&sf, face);
         let t = b / (r * r);
         let q = (1.0 - 2.0 * nu) * a;
         let vm = (3.0 * t * t + q * q).sqrt();
@@ -1764,18 +1896,35 @@ fn phase2d_plate_hole_converges_and_sharp_l_bracket_flags_singularity_with_sf_wi
                 "name": "Sharp L-Bracket Singularity",
                 "body": "LBracket",
                 "material": {"name": "Steel", "young_pa": 200e9, "poisson": 0.3, "density_kg_m3": 7850.0, "yield_pa": 250e6},
+                "constraints": [{"kind": "fixed", "name": "TopClamp", "face_names": ["F2:side:top"]}],
+                "loads": [{"kind": "force_on_faces", "name": "TipPull", "face_names": ["F2:side:tip"], "force_n": [0.0, -500.0, 0.0]}]
+            }),
+        );
+
+        // Before any convergence history exists, the automatic mesh must identify
+        // the actual sharp root. Keep the original explicit refinement gate below.
+        let one = run(&mut s, "sim.solve", json!({"study_id": "sharp-l-bracket", "worker_bin": wb, "cache_dir": cd}));
+        let warnings = &one["summary"]["warnings"];
+        assert!(
+            texts(warnings).iter().any(|w| w.contains("sharp inside edge") && w.contains("F2:side:inner_h") && w.contains("F2:side:inner_v")),
+            "{warnings}"
+        );
+        assert_eq!(one["summary"]["stress_requires_review"], true);
+        assert_eq!(one["safety_assessment"]["status"], "unresolved");
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "sharp-l-bracket",
                 "mesh": {
                     "target_size_m": 0.008,
                     "quadratic": true,
                     "max_tets": 180000,
                     "layers_through_thickness": 2.0,
                     "local_sizes": [{"name": "CornerRefine", "face_names": ["F2:side:inner_h", "F2:side:inner_v"], "target_size_m": 0.004}]
-                },
-                "constraints": [{"kind": "fixed", "name": "TopClamp", "face_names": ["F2:side:top"]}],
-                "loads": [{"kind": "force_on_faces", "name": "TipPull", "face_names": ["F2:side:tip"], "force_n": [0.0, -500.0, 0.0]}]
+                }
             }),
         );
-
         let conv = run(&mut s, "sim.converge", json!({"study_id": "sharp-l-bracket", "worker_bin": wb, "cache_dir": cd}));
         let report = &conv["report"];
         let lvls = report["levels"].as_array().unwrap();
@@ -2500,6 +2649,7 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let res = run(&mut s, "sim.solve", json!({"study_id": "modal-cantilever", "worker_bin": wb, "cache_dir": cd}));
     let modal = &res["summary"]["modal"];
     assert_eq!(modal["rigid_body_mode_count"], 0);
+    assert_eq!(modal["frequency_requires_review"], false, "{}", res["summary"]["warnings"]);
     let modes = modal["modes"].as_array().expect("modal.modes array");
     assert_eq!(modes.len(), 6);
     let f1 = modes[0]["frequency_hz"].as_f64().unwrap();
@@ -2559,6 +2709,7 @@ fn phase3a_solidcraft_modal_cantilever_and_free_free_oracles() {
     let free_res = run(&mut s, "sim.solve", json!({"study_id": "modal-free-free", "worker_bin": wb, "cache_dir": cd}));
     let free_modal = &free_res["summary"]["modal"];
     assert_eq!(free_modal["rigid_body_mode_count"], 6, "free-free body must report 6 rigid-body modes: {free_modal}");
+    assert_eq!(free_modal["frequency_requires_review"], true);
     let free_modes = free_modal["modes"].as_array().expect("free-free modes");
     assert_eq!(free_modes.len(), 10);
     for (i, m) in free_modes.iter().take(6).enumerate() {
@@ -4195,6 +4346,36 @@ fn phase4a_solidcraft_nonlinear_plasticity_and_unilateral_contact_gates() {
         assert!(((fn_n - 1000.0) / 1000.0).abs() < 0.03, "expected ~1000 N contact force, got {fn_n}");
         assert!(pen < 1e-5, "excessive penetration: {pen}");
 
+        // Inspect the full FXSF, including earlier increments. A secondary node
+        // also belongs to a free side at every edge of the pressed square.
+        let hash = pres["staleness"]["solve_hash"].as_str().unwrap();
+        let surface = fx_engine_fea::worker::load_cached_surface_field(hash, Some(&cd)).unwrap();
+        let secondary = &s0["secondary"];
+        let label = bodies[secondary["body"].as_u64().unwrap() as usize]["label"].as_str().unwrap();
+        let pressed = format!("{label}::{}", secondary["face"].as_str().unwrap());
+        let mut frames = 0;
+        for i in 0..surface.frames.len() {
+            let Some(pressure) = surface.field(i, fx_fea_types::FIELD_CONTACT_PRESSURE) else { continue };
+            assert_eq!(pressure.location, fx_fea_types::FieldLocation::TriangleCorner);
+            let mut loaded = std::collections::BTreeSet::new();
+            let mut free = std::collections::BTreeSet::new();
+            for (index, (&tri, &face)) in surface.tri_indices.iter().zip(&surface.tri_face).enumerate() {
+                let name = &surface.face_names[face as usize];
+                for (vertex, p) in tri.into_iter().zip(pressure.corner_values(index, tri).unwrap()) {
+                    if name == &pressed {
+                        if p > 0.0 {
+                            loaded.insert(vertex);
+                        }
+                    } else {
+                        assert_eq!(p, 0.0, "frame {i}, {name} must be unloaded on triangle {index}");
+                        free.insert(vertex);
+                    }
+                }
+            }
+            assert!(!loaded.is_disjoint(&free), "frame {i} must exercise a loaded edge on {pressed}");
+            frames += 1;
+        }
+        assert!(frames >= 2, "check earlier and final contact pressure");
         // Separation: pull TopBlock +1 mm away in +X -> 0 closed nodes, 0 normal force!
         run(
             &mut s,
@@ -4934,17 +5115,8 @@ fn hertz_line_contact(force_per_m: f64) -> (f64, f64) {
 
 /// Contact pressure along the block top `Block::F1:+y`, sorted by x, from the final frame.
 fn hertz_block_top_profile(surface: &fx_fea_types::WireSurfaceField, last: usize) -> Vec<(f64, f64)> {
-    use fx_fea_types::{FIELD_CONTACT_PRESSURE, FieldLocation};
-    let pressure = surface.field(last, FIELD_CONTACT_PRESSURE).expect("final frame contact_pressure");
-    assert_eq!(pressure.location, FieldLocation::Node);
-    assert_eq!(pressure.values.len(), surface.positions_m.len());
-    let mut profile: Vec<(f64, f64)> = surface_face_nodes(surface, "Block::F1:+y")
-        .into_iter()
-        .map(|index| {
-            let i = index as usize;
-            (f64::from(surface.positions_m[i][0]), f64::from(pressure.values[i]))
-        })
-        .collect();
+    assert_eq!(last + 1, surface.frames.len());
+    let mut profile: Vec<_> = face_pressures(surface, "Block::F1:+y").into_iter().map(|(point, p)| (point[0], p)).collect();
     profile.sort_by(|a, b| a.0.total_cmp(&b.0));
     profile
 }
@@ -5102,8 +5274,22 @@ fn largest_pressure(summary: &Value) -> f64 {
 fn face_pressures(surface: &fx_fea_types::WireSurfaceField, face: &str) -> Vec<([f64; 3], f64)> {
     let last = surface.frames.len() - 1;
     let pressure = surface.field(last, fx_fea_types::FIELD_CONTACT_PRESSURE).expect("final contact pressure");
-    let point = |i: usize| (surface.positions_m[i].map(f64::from), f64::from(pressure.values[i]));
-    surface_face_nodes(surface, face).into_iter().map(|i| point(i as usize)).collect()
+    // Different faces can carry different values at the same node. Within one
+    // secondary face a single contact supplies a unique pressure per vertex.
+    assert_eq!(pressure.location, fx_fea_types::FieldLocation::TriangleCorner);
+    assert_eq!(pressure.values.len(), 3 * surface.tri_indices.len());
+    let mut points = std::collections::BTreeMap::new();
+    for (i, (&tri, &id)) in surface.tri_indices.iter().zip(&surface.tri_face).enumerate() {
+        if surface.face_names[id as usize] == face {
+            for (v, p) in tri.into_iter().zip(pressure.corner_values(i, tri).unwrap()) {
+                if let Some(other) = points.insert(v, p) {
+                    assert_eq!(other, p, "inconsistent pressure on {face} at node {v}");
+                }
+            }
+        }
+    }
+    assert_eq!(points.len(), surface_face_nodes(surface, face).len());
+    points.into_iter().map(|(i, p)| (surface.positions_m[i as usize].map(f64::from), f64::from(p))).collect()
 }
 
 /// [`face_pressures`] at the deformed positions if `moved`.
@@ -6312,10 +6498,8 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
                 "load_ratio": -1.0, "ultimate_pa": known.ultimate_pa, "endurance_pa": known.endurance_pa,
                 "endurance_cycles": known.endurance_cycles, "design_cycles": 1e6
             });
-            // A command that says no surface gets the metal's usual one, as the panel gives it; `null` leaves it unsaid.
-            if is_default {
-                fatigue["mean_stress"] = json!(known.mean_stress);
-            } else {
+            // Omit the correction so the material chooses it. A null surface leaves the finish unspecified.
+            if !is_default {
                 fatigue["surface"] = Value::Null;
             }
             let slides: Vec<Value> =
@@ -6335,6 +6519,7 @@ fn published_fatigue_lives_of_the_library_metals_with_their_own_strengths() {
             let report = run(&mut s, "sim.report.html", json!({"study_id": "bar", "out_path": html, "worker_bin": worker, "cache_dir": cache}));
             let result = run(&mut s, "sim.solve", json!({"study_id": "bar", "worker_bin": worker, "cache_dir": cache}));
             assert_eq!((report["fresh_solve"].clone(), result["cached"].clone()), (json!(true), json!(true)));
+            assert_eq!(result["summary"]["fatigue"]["mean_stress"], json!(known.mean_stress), "{name}");
             assert_eq!(texts(&report["warnings"]), texts(&result["summary"]["warnings"]), "{name}");
             (result["summary"].clone(), std::fs::read_to_string(html).unwrap())
         };
@@ -6409,6 +6594,10 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     );
     let mut solve = |material: &str, stress: f64, fatigue: Value| {
         run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": material}));
+        // Edits preserve the previous correction. Enable fatigue afresh to exercise the material default.
+        if fatigue.get("mean_stress").is_none() {
+            run(&mut s, "sim.study.update", json!({"id": "bar", "clear_fatigue": true}));
+        }
         let pull = json!([{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [stress * 1e-4, 0.0, 0.0]}]);
         run(&mut s, "sim.study.update", json!({"id": "bar", "loads": pull, "fatigue": fatigue}));
         let mut result = run(&mut s, "sim.solve", json!({"study_id": "bar", "worker_bin": worker, "cache_dir": cache}));
@@ -6444,10 +6633,11 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     for (r, range) in [(-1.0, 1.3..2.6), (-0.5, 0.9..1.8), (-0.2, 0.6..1.3), (0.0, 0.5..1.0), (0.5, 0.25..0.4)] {
         let stress = KSI * det::powf(10.0, (20.68 - 8.0) / 9.84) / det::powf(1.0 - r, 0.63);
         let new = json!({
-            "load_ratio": r, "mean_stress": "smith_watson_topper", "surface": "machined", "ultimate_pa": 310e6, "endurance_pa": 82e6,
+            "load_ratio": r, "surface": "machined", "ultimate_pa": 310e6, "endurance_pa": 82e6,
             "endurance_cycles": 5e8, "design_cycles": 1e6
         });
         let (life, summary) = solve("Aluminum", stress, new);
+        assert_eq!(summary["fatigue"]["mean_stress"], "smith_watson_topper", "6061-T6 at R = {r}");
         eprintln!("6061-T6 as a new study, R = {r}, {:.0} MPa: {life:.3e} cycles, handbook 1e8", stress * 1e-6);
         assert!(range.contains(&(life / 1e8)), "R = {r}: {life}");
         assert!(!texts(&summary["warnings"]).iter().any(|w| w.contains("too long")), "{}", summary["warnings"]);
@@ -6494,6 +6684,171 @@ fn a_mean_stress_and_a_real_surface_shorten_library_lives_as_published() {
     assert_eq!(surface(&summary, "notes", "falls on to 113 MPa at 3 million cycles, and life is infinite only below that"), 1, "{summary}");
     assert_eq!(solve("Steel", 112e6, rolled).1["fatigue"]["infinite_life"], true);
     let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A36 sees 200 MPa at the entered loads but 260 MPa when the 30 MPa push reverses.
+/// A long elastic fatigue life cannot qualify the part when the opposite endpoint yields.
+#[test]
+fn fatigue_reversing_load_checks_the_higher_endpoint_on_a36() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    let cache = temp_cache_dir("fatigue-reversal");
+    let mut s = axial_bar_session();
+    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Steel"}));
+    // Leave the transverse contraction free so the stress equals force / (10 mm × 10 mm).
+    let slides: Vec<Value> =
+        ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
+    run(
+        &mut s,
+        "sim.study.update",
+        json!({
+            "id": "trust-bar", "use_cad_material": true, "constraints": slides,
+            "loads": [
+                {"kind": "force_on_faces", "name": "Preload", "face_names": ["F1:+x"], "force_n": [23000, 0, 0]},
+                {"kind": "force_on_faces", "name": "Push", "face_names": ["F1:+x"], "force_n": [-3000, 0, 0]}
+            ],
+            "fatigue": {"load_ratio": -1.0, "constant": {"loads": ["Preload"]}, "ultimate_pa": 400e6,
+                        "endurance_pa": 170e6, "endurance_cycles": 1e6, "design_cycles": 1e6}
+        }),
+    );
+    let result = run(&mut s, "sim.solve", json!({"study_id": "trust-bar", "worker_bin": worker, "cache_dir": cache}));
+    let sum = &result["summary"];
+    let fatigue = &sum["fatigue"];
+    let cycle: fx_fea_types::WireFatigueCycle = serde_json::from_value(fatigue["cycle"].clone()).unwrap();
+    assert!(rel_diff(sum["max_von_mises_pa"].as_f64().unwrap(), 200e6) < 1e-6, "{sum}");
+    assert!(rel_diff(cycle.max_von_mises_pa, 260e6) < 1e-6, "{cycle:?}");
+    assert!(cycle.diagnostic() && cycle.exceeds_yield && !cycle.reaches_ultimate, "{cycle:?}");
+    assert_eq!(result["safety_assessment"]["status"], "diagnostic");
+    assert!(texts(&sum["notes"]).iter().any(|n| n.contains("ASTM A36")), "{}", sum["notes"]);
+    assert!(texts(&sum["warnings"]).iter().any(|w| w.contains("exceeds its static yield strength")), "{}", sum["warnings"]);
+    let path = cache.join("reversal.html");
+    let report = run(&mut s, "sim.report.html", json!({"study_id": "trust-bar", "out_path": path, "worker_bin": worker, "cache_dir": cache}));
+    assert_ne!(report["fresh_solve"], true);
+    assert_eq!(report["solve_hash"], result["staleness"]["solve_hash"]);
+    let html = std::fs::read_to_string(path).unwrap();
+    assert!(html.contains("static yield exceeded") && html.contains("260 MPa"));
+    assert!(!html.contains("The part reaches the design life") && !html.contains("banner ok\" id=\"fatigue-summary\""));
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+/// A fatigue curve follows the study. A later material assignment can invalidate it,
+/// even on a uniform bar where the three solved static stresses agree perfectly.
+#[test]
+fn an_alloy_change_prevents_a_green_fatigue_verdict_on_fresh_and_cached_results() {
+    let _worker_lane = acquire_worker_test_lane();
+    let worker = locate_fea_worker();
+    for edit in [false, true] {
+        let cache = temp_cache_dir(if edit { "fatigue-alloy-edited" } else { "fatigue-alloy" });
+        let mut s = axial_bar_session();
+        run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Titanium"}));
+        let titanium = fx_engine_fea::cad_material::cad_material_info(&s.doc, "Bar").material.expect("titanium");
+        let curve = fx_engine_fea::fatigue_data::handbook_strengths(&titanium).expect("handbook");
+        let slides: Vec<Value> =
+            ["-x", "-y", "-z"].iter().map(|side| json!({"kind": "symmetry", "name": side, "face_names": [format!("F1:{side}")]})).collect();
+        run(
+            &mut s,
+            "sim.study.update",
+            json!({
+                "id": "trust-bar", "use_cad_material": true, "constraints": slides,
+                "loads": [{"kind": "force_on_faces", "name": "Pull", "face_names": ["F1:+x"], "force_n": [17000, 0, 0]}],
+                "fatigue": {"load_ratio": -1.0, "surface": "machined", "ultimate_pa": curve.ultimate_pa,
+                            "endurance_pa": curve.endurance_pa, "endurance_cycles": curve.endurance_cycles, "design_cycles": 1e6}
+            }),
+        );
+        if edit {
+            run(
+                &mut s,
+                "sim.study.update",
+                json!({
+                    "id": "trust-bar", "fatigue": {"load_ratio": -1.0, "surface": "machined", "ultimate_pa": curve.ultimate_pa,
+                                "endurance_pa": 280e6, "endurance_cycles": curve.endurance_cycles, "design_cycles": 1e6}
+                }),
+            );
+        }
+        let request = json!({"study_id":"trust-bar", "worker_bin": worker, "cache_dir": cache});
+        let baseline = run(&mut s, "sim.solve", request.clone());
+        assert_eq!(baseline["summary"]["fatigue"]["cycle"]["requires_review"], false, "{}", baseline["summary"]["warnings"]);
+        run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Aluminum"}));
+        for hit in [false, true] {
+            let reply = run(&mut s, "sim.solve", request.clone());
+            let sum = &reply["summary"];
+            assert_eq!(reply["cached"], hit);
+            assert!(rel_diff(sum["max_von_mises_pa"].as_f64().unwrap(), 170e6) < 1e-6);
+            assert_eq!(sum["fatigue"]["cycle"]["requires_review"], true, "{}", sum["warnings"]);
+            // This curve ends at 10 million cycles. Reaching its last measured
+            // strength is not a claim of infinite life.
+            assert_eq!(sum["fatigue"]["min_life_cycles"], 1.0e7, "the raw titanium estimate remains available for inspection");
+            assert_eq!(sum["fatigue"]["infinite_life"], false);
+            assert_eq!(sum["fatigue"]["max_damage"], 0.0);
+        }
+        let checked = run(&mut s, "sim.converge", request.clone());
+        assert_eq!(checked["safety_assessment"]["status"], "converged", "{}", checked["report"]);
+        assert_eq!(checked["fatigue_withheld"], true, "{}", checked["fine_summary"]["warnings"]);
+        assert!(checked["fine_summary"]["fatigue"].is_null());
+        assert_eq!(checked["diagnostic_fatigue"]["cycle"]["requires_review"], true);
+        let html_path = cache.join("changed-alloy.html");
+        let reply = run(
+            &mut s,
+            "sim.report.html",
+            json!({"study_id":"trust-bar", "worker_bin": worker, "cache_dir": cache, "out_path": html_path, "include_convergence": true}),
+        );
+        assert_eq!(reply["safety_assessment"]["status"], "converged");
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Diagnostic fatigue estimate"));
+        assert!(!html.contains("The part reaches the design life") && !html.contains("banner ok\" id=\"fatigue-summary\""));
+        if edit {
+            assert!(html.contains("Fatigue curve not confirmed"));
+            // Editing only the design life does not adopt the old curve for a different alloy.
+            let old = run(&mut s, "sim.study.list", json!({}))["studies"][0].clone();
+            let mut adjusted = old["fatigue"].clone();
+            adjusted["design_cycles"] = json!(2e6);
+            let edit = run(&mut s, "sim.study.update", json!({"id":"trust-bar", "fatigue": adjusted}));
+            assert_eq!(edit["study"]["fatigue_materials"], old["fatigue_materials"]);
+            let pending = run(&mut s, "sim.solve", request.clone());
+            assert_eq!(pending["summary"]["fatigue"]["cycle"]["requires_review"], true);
+            // Replace the typed titanium data with the actual aluminium curve.
+            run(
+                &mut s,
+                "sim.study.update",
+                json!({"id":"trust-bar","fatigue":{
+                  "ultimate_pa":310e6,"endurance_pa":82e6,"endurance_cycles":5e8,
+                  "surface":"machined","mean_stress":"smith_watson_topper","load_ratio":-1.0,"design_cycles":1e6
+                }}),
+            );
+            let corrected = run(&mut s, "sim.solve", request);
+            let f = &corrected["summary"]["fatigue"];
+            assert!(f["min_life_cycles"].as_f64().unwrap() < 1e6 && f["max_damage"].as_f64().unwrap() > 1.0, "{f}");
+            assert!(!corrected["summary"]["warnings"].to_string().contains("Fatigue curve not confirmed"));
+
+            // The aluminium curve is now bound. Type a different curve while the
+            // alloy is titanium, then go back. The old approval covered only the
+            // previous aluminium data, never the new 280 MPa endurance strength.
+            run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Titanium"}));
+            let replaced = run(
+                &mut s,
+                "sim.study.update",
+                json!({"id":"trust-bar","fatigue":{
+                    "ultimate_pa":945e6,"endurance_pa":280e6,"endurance_cycles":1e7,
+                    "surface":"machined","mean_stress":"goodman","load_ratio":-1.0,"design_cycles":1e6
+                }}),
+            );
+            assert!(replaced["study"]["fatigue_materials"].is_null());
+            run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Aluminum"}));
+            for cached in [false, true] {
+                let response = run(&mut s, "sim.solve", json!({"study_id":"trust-bar","worker_bin":worker,"cache_dir":cache}));
+                assert_eq!(response["cached"], cached);
+                let summary = &response["summary"];
+                let f = &summary["fatigue"];
+                assert_eq!(f["max_damage"], 0.0);
+                assert_eq!(f["cycle"]["requires_review"], true, "{summary}");
+                assert!(summary["warnings"].to_string().contains("Fatigue curve not confirmed"));
+            }
+        } else {
+            let r = s.execute("sim.study.update", &json!({"id":"trust-bar", "confirm_fatigue_materials":true}));
+            assert!(r.is_err(), "known incorrect strengths cannot be confirmed");
+        }
+        let _ = std::fs::remove_dir_all(cache);
+    }
 }
 
 /// What the worker says about a life reaches the command's result and the report. A constant push of 100 MPa beside a pull
@@ -6568,18 +6923,38 @@ fn a_fatigue_life_that_its_loads_or_mesh_make_doubtful_is_reported() {
         assert_eq!(html.contains("<th>Loads that stay constant</th><td>Weight</td>"), is_constant, "{id}: the report");
     }
 
-    // Fully reversed, so the amplitude is the peak. Heywood for the hole, on the net section: 2 + 0.9^3.
-    let (fatigue, warnings, _, html) = solve("sheet", &sheet, vec![force("Pull", "F2:+x", 16e3)], -1.0, None);
-    let share = |start: &str, before: &str| {
-        let said = warnings.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("no `{start}`: {warnings:?}"));
-        (said, said.split_once(before).unwrap().1.split('%').next().unwrap().trim().parse::<f64>().unwrap())
-    };
-    let (_, own) = share("The peak stress probably reads too low", "by about ");
-    let (said, named) = share("Fatigue: the shortest life rests on a peak stress", "is really ");
-    let (peak, heywood) = (fatigue["governing"]["amplitude_pa"].as_f64().unwrap() * (1.0 + 0.01 * named), 2.729 * 16e3 / (0.09 * 0.002));
-    eprintln!("sheet: {named}% higher is {:.2} of the stress by hand", peak / heywood);
-    assert!(named == own && (peak / heywood - 1.0).abs() < 0.1, "{own} {named}: {peak} Pa, by hand {heywood}");
-    assert!(html.contains(&fx_engine_fea::report_html::html_escape(said)), "the report");
+    // Reversing the load can buckle this sheet. A mesh correction alone cannot qualify its life.
+    // Isolate the mesh warning under pulsating tension with 100 MPa on the net section.
+    for (id, newton, r) in [("sheet", 16e3, -1.0), ("sheet-tension", 18e3, 0.0)] {
+        let (fatigue, warnings, _, html) = solve(id, &sheet, vec![force("Pull", "F2:+x", newton)], r, None);
+        let reported = |start: &str| {
+            let text = warnings.iter().find(|w| w.starts_with(start)).unwrap_or_else(|| panic!("{id}: no `{start}`: {warnings:?}"));
+            assert!(html.contains(&fx_engine_fea::report_html::html_escape(text)), "{id} report: {text}");
+            text
+        };
+        let share = |text: &str, before: &str| text.split_once(before).unwrap().1.split('%').next().unwrap().trim().parse::<f64>().unwrap();
+        let own = share(reported("The peak stress probably reads too low"), "by about ");
+        // Heywood at the hole: 2 + (1 - d / w)^3. The alternating stress is (1 - R) / 2 times the peak.
+        let amplitude = fatigue["governing"]["amplitude_pa"].as_f64().unwrap();
+        let peak = amplitude * 2.0 / (1.0 - r) * (1.0 + 0.01 * own);
+        let heywood = 2.729 * newton / (0.09 * 0.002);
+        eprintln!("{id}: {own}% higher is {:.2} of the stress by hand", peak / heywood);
+        assert!((peak / heywood - 1.0).abs() < 0.1, "{id}: {peak} Pa, by hand {heywood}");
+        assert_eq!(fatigue["infinite_life"], r == 0.0, "{id}");
+        assert_eq!(fatigue["cycle"]["requires_review"], true, "{id}");
+        reported("Fatigue verdict withheld");
+        let mesh_only = "Fatigue: the shortest life rests on a peak stress";
+        if r < 0.0 {
+            assert!(reported("Check the other end of the fatigue cycle (R = -1)").contains("buckles"));
+            reported("Fatigue: the shortest life is not the part's");
+            assert!(!warnings.iter().any(|s| s.starts_with(mesh_only)));
+        } else {
+            assert!(!warnings.iter().any(|s| s.contains("buckles")));
+            let said = reported(mesh_only);
+            assert_eq!(share(said, "is really "), own, "{said}");
+            assert!(said.contains("cycles in place of infinite life"), "{said}");
+        }
+    }
     let _ = std::fs::remove_dir_all(cache);
 }
 
@@ -7299,6 +7674,7 @@ fn phase5d_solidcraft_design_optimizer_gate() {
     assert_eq!(unfilt_evals.len(), 3);
     for pt in unfilt_evals {
         let f1 = pt["first_freq_hz"].as_f64().expect("unfiltered first_freq_hz");
+        assert_eq!(pt["frequency_requires_review"], false, "{pt}");
         assert!(f1 > 500.0 && f1 < 1000.0, "expected fundamental ~800 Hz, got {f1} Hz");
         assert_eq!(pt["feasible"], false, "beam below 1200 Hz limit must be infeasible: {pt}");
     }
@@ -7306,6 +7682,9 @@ fn phase5d_solidcraft_design_optimizer_gate() {
         run(&mut s, "sim.sweep", json!({"study_id": "modal-opt", "parameter": "beam_h", "values": [9.0, 10.0], "worker_bin": wb, "cache_dir": cd}));
     let unfilt_sweep_pts = unfilt_sweep["report"]["points"].as_array().expect("unfiltered modal sweep points");
     assert_eq!(unfilt_sweep_pts.len(), 2);
+    for point in unfilt_sweep_pts {
+        assert_eq!(point["frequency_requires_review"], false, "{point}");
+    }
 
     for (label, analysis_json, expected_analysis) in [
         (
@@ -7412,6 +7791,17 @@ fn phase5d_solidcraft_design_optimizer_gate() {
         assert!(f1 > 3000.0 && f1 < 8000.0, "expected free-free elastic fundamental ~5 kHz, got {f1} Hz");
         assert_eq!(pt["feasible"], false, "free-free beam below 10 kHz limit must be infeasible: {pt}");
     }
+    // A lower limit passes numerically. Six rigid modes still deserve review before
+    // applying the design. All evaluations re-use the preceding modal solves.
+    let mut loose = free_opt_params.clone();
+    loose["constraints"]["min_first_freq_hz"] = json!(3000.);
+    let possible = run(&mut s, "sim.optimize", loose);
+    for point in possible["report"]["evaluations"].as_array().unwrap() {
+        assert_eq!(point["feasible"], true, "{point}");
+        assert_eq!(point["frequency_requires_review"], true, "{point}");
+        assert_eq!(point["provisional_feasibility"], true, "{point}");
+    }
+    assert_eq!(possible["report"]["provisional_feasibility"], true, "{possible}");
     let free_unfilt_sweep = run(
         &mut s,
         "sim.sweep",
@@ -7421,6 +7811,8 @@ fn phase5d_solidcraft_design_optimizer_gate() {
     assert_eq!(free_unfilt_sweep_pts.len(), 2);
     for pt in free_unfilt_sweep_pts {
         let f1 = pt["first_freq_hz"].as_f64().expect("free-free sweep elastic fundamental");
+        assert_eq!(pt["frequency_requires_review"], true, "{pt}");
+        assert_eq!(pt["provisional_feasibility"], true, "{pt}");
         assert!(f1 > 3000.0 && f1 < 8000.0, "expected free-free sweep fundamental ~5 kHz, got {f1} Hz");
     }
 
@@ -8790,6 +9182,47 @@ fn experimental_sphere_drag_curve_default_wind_tunnel() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// Same low-Reynolds-number reference as the air case. Reversing the stream reverses
+/// the force on a submerged sphere while its scalar drag remains positive.
+#[test]
+fn submerged_sphere_drag_uses_water_properties_and_keeps_the_direction() {
+    let _worker_lane = acquire_worker_test_lane();
+    let cache = temp_cache_dir("submerged-sphere");
+    let mut s = solidcraft_engine_app::session();
+    s.param_check = ParamCheck::Strict;
+    run(&mut s, "solid.sphere", json!({"radius":10,"center":[0,0,0],"body_name":"Ball"}));
+    let (rho, mu, diameter) = (998.2, 1.002e-3, 0.02);
+    let speed = 100.0 * mu / (rho * diameter);
+    run(
+        &mut s,
+        "sim.study.create",
+        json!({
+            "id":"water", "name":"Submerged sphere", "body":"Ball",
+            "analysis":{"kind":"cfd_flow","mode":"external","flow_axis":"minus_x","inlet_velocity_m_s":speed,
+                "fluid_density_kg_m3":rho,"fluid_viscosity_pa_s":mu,"fluid_conductivity_w_m_k":0.598,
+                "fluid_specific_heat_j_kg_k":4182.0,"thermal_coupling":false},
+            "material":{"name":"Aluminium","young_pa":70e9,"poisson":0.33,"density_kg_m3":2700.0},
+            "constraints":[],"loads":[]
+        }),
+    );
+    let response = run(&mut s, "sim.solve", json!({"study_id":"water","worker_bin":locate_fea_worker(),"cache_dir":cache,"bypass_cache":true}));
+    let summary = &response["summary"];
+    let flow = &summary["cfd"];
+    let drag = flow["drag_force_n"].as_f64().unwrap();
+    let cd = drag / (0.5 * rho * speed * speed * std::f64::consts::PI * diameter * diameter / 4.0);
+    let [x, y, z]: [f64; 3] = serde_json::from_value(flow["total_force_n"].clone()).unwrap();
+    let lift = flow["lift_force_n"].as_f64().unwrap();
+    eprintln!("submerged sphere at Re 100, Cd {cd:.5}, X force {x:.6e} N");
+    assert_eq!(flow["steady_converged"], true, "{}", summary["warnings"]);
+    assert_eq!(flow["convergence"]["averaged"], true);
+    assert_eq!(flow["smagorinsky_enabled"], false);
+    assert!((flow["reynolds_number"].as_f64().unwrap() - 100.0).abs() < 1e-5);
+    assert!((cd / 1.087 - 1.0).abs() < 0.05 && (x / drag + 1.0).abs() < 1e-8, "Cd {cd}, X {x}");
+    assert!((lift - cad_geom::det::hypot(y, z)).abs() < drag * 1e-8 && lift < drag * 0.01, "cross-flow force {lift}");
+    assert!(texts(&summary["warnings"]).iter().any(|w| w.contains("surface waves") && w.contains("cavitation")));
+    let _ = std::fs::remove_dir_all(cache);
+}
+
 /// The drag of body `body` of `s` in air at a Reynolds number of `reynolds` on 20 mm, on the
 /// automatic grid, whose cells at the walls are finer in air this fast: settled, and within 10 % of
 /// `published` on the frontal area `front` (m²). The note on accuracy says `note`. Returns what it found.
@@ -8800,6 +9233,10 @@ fn assert_fast_drag(s: &mut Session, name: &str, body: &str, reynolds: f64, fron
     let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.02;
     let res = solve_airflow(s, name, body, "external", velocity, 0.0, [&wb, &cd]);
     let cfd = &res["summary"]["cfd"];
+    assert_eq!(cfd["convergence"]["averaged"], true);
+    if name == "fast-cube" {
+        assert_eq!(cfd["smagorinsky_enabled"], true);
+    }
     let drag = cfd["drag_force_n"].as_f64().unwrap() / (0.5 * AIRFLOW_DENSITY * velocity * velocity * front);
     assert!((drag / published - 1.0).abs() <= 0.10, "{name}: drag coefficient {drag} against {published}");
     assert_eq!(cfd["steady_converged"], true, "{name}: {}", res["summary"]["warnings"]);
@@ -8839,7 +9276,16 @@ const AIRFLOW_SPECIFIC_HEAT: f64 = 1007.0;
 
 /// Solve body `body` of `s`, aluminium that makes `power` W, as an airflow study with heat along +X.
 #[allow(clippy::too_many_arguments)]
-fn solve_cooling(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f64, power: f64, steps: u32, [wb, cd]: [&str; 2]) -> Value {
+fn solve_cooling(
+    s: &mut Session,
+    id: &str,
+    body: &str,
+    mode: &str,
+    velocity: f64,
+    power: f64,
+    steps: u32,
+    [wb, cd]: [&str; 2],
+) -> Result<Value, String> {
     run(
         s,
         "sim.study.create",
@@ -8871,7 +9317,7 @@ fn solve_cooling(s: &mut Session, id: &str, body: &str, mode: &str, velocity: f6
             "loads": []
         }),
     );
-    run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))
+    try_run(s, "sim.solve", json!({"study_id": id, "worker_bin": wb, "cache_dir": cd}))
 }
 
 /// The drag of a 20 mm cube with an edge into the wind, neither round nor face-on, on the automatic
@@ -8922,7 +9368,7 @@ fn assert_sphere_cooling(name: &str, diameter_mm: f64, reynolds: f64, power: f64
     run(&mut s, "solid.sphere", json!({"radius": 0.5 * diameter_mm, "center": [0, 0, 0], "body_name": "Ball"}));
     let diameter = 1e-3 * diameter_mm;
     let velocity = reynolds * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
-    let res = solve_cooling(&mut s, name, "Ball", "external", velocity, power, 10_000, [&wb, &cd]);
+    let res = solve_cooling(&mut s, name, "Ball", "external", velocity, power, 10_000, [&wb, &cd]).unwrap();
     let cfd = &res["summary"]["cfd"];
     let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
     let nusselt = power * diameter / (AIRFLOW_CONDUCTIVITY * std::f64::consts::PI * diameter * diameter * rise);
@@ -8982,7 +9428,7 @@ fn published_cube_cooling_default_wind_tunnel() {
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
     let diameter = 0.02 * cad_geom::det::cbrt(6.0 / std::f64::consts::PI);
     let velocity = 200.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / diameter;
-    let res = solve_cooling(&mut s, "cooled-cube", "Cube", "external", velocity, 0.2, 10_000, [&wb, &cd]);
+    let res = solve_cooling(&mut s, "cooled-cube", "Cube", "external", velocity, 0.2, 10_000, [&wb, &cd]).unwrap();
     let cfd = &res["summary"]["cfd"];
     let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
     let nusselt = 0.2 * diameter / (AIRFLOW_CONDUCTIVITY * 6.0 * 0.02 * 0.02 * rise);
@@ -9008,7 +9454,7 @@ fn analytical_round_bore_cooling() {
     run(&mut s, "solid.box", json!({"length": 30, "width": 16, "height": 16, "corner": [0, 0, 0], "body_name": "Pipe"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 8, 8], "axis": "X", "radius": 5, "height": 30, "operation": "cut", "targets": ["Pipe"]}));
     let velocity = 100.0 * AIRFLOW_VISCOSITY / AIRFLOW_DENSITY / 0.01;
-    let res = solve_cooling(&mut s, "cooled-bore", "Pipe", "internal", velocity, 1.0, 10_000, [&wb, &cd]);
+    let res = solve_cooling(&mut s, "cooled-bore", "Pipe", "internal", velocity, 1.0, 10_000, [&wb, &cd]).unwrap();
     let cfd = &res["summary"]["cfd"];
     let rise = cfd["max_solid_temperature_c"].as_f64().unwrap() - 20.0;
     let carried = AIRFLOW_DENSITY * AIRFLOW_SPECIFIC_HEAT * velocity * std::f64::consts::PI * 0.005 * 0.005;
@@ -9021,8 +9467,8 @@ fn analytical_round_bore_cooling() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-/// What the cells cannot resolve is named: a plate with 1 mm fins 1 mm apart. A few steps are
-/// enough for the warnings, and the run says that it did not settle.
+/// A plate with 1 mm fins 1 mm apart. Refuse unresolved cooling and check the suggested flow-only
+/// alternative on the very same study. A few steps are enough to check the grid warnings.
 #[test]
 fn cooling_on_too_few_cells_is_reported() {
     let _worker_lane = acquire_worker_test_lane();
@@ -9039,28 +9485,118 @@ fn cooling_on_too_few_cells_is_reported() {
             json!({"length": 30, "width": 1, "height": 12, "corner": [0, 1 + 2 * slot, 2], "operation": "cut", "targets": ["Sink"]}),
         );
     }
-    let res = solve_cooling(&mut s, "cooled-fins", "Sink", "external", 2.0, 5.0, 60, [&wb, &cd]);
+    let refused = solve_cooling(&mut s, "cooled-fins", "Sink", "external", 2.0, 5.0, 60, [&wb, &cd]).unwrap_err();
+    for detail in [
+        "cannot estimate cooling on this flow grid",
+        "gap of 1 mm has room for 1.57 of the 3 flow cells",
+        "3.14 cells across a 1 mm section",
+        "This speed calls for 8.7",
+        "Refine the flow grid",
+        "manual setting of 0.643 mm or smaller",
+        "run without heat",
+    ] {
+        assert!(refused.contains(detail), "missing {detail}: {refused}");
+    }
+    let heated = run(&mut s, "sim.study.list", json!({}))["studies"][0]["analysis"].take();
+    let mut flow = heated.clone();
+    flow["thermal_coupling"] = json!(false);
+    flow["solid_heat_power_w"] = json!(0);
+    run(&mut s, "sim.study.update", json!({"id": "cooled-fins", "analysis": flow}));
+    let request = json!({"study_id": "cooled-fins", "worker_bin": wb, "cache_dir": cd});
+    let res = run(&mut s, "sim.solve", request.clone());
+    let cfd = &res["summary"]["cfd"];
+    assert!(cfd["max_solid_temperature_c"].is_null());
+    assert!(cfd["drag_force_n"].as_f64().unwrap() > 0.0);
+    assert_eq!(cfd["steady_converged"], false);
     let warnings: Vec<&str> = res["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let has = |start: &str, says: &str| warnings.iter().any(|w| w.starts_with(start) && w.contains(says));
     assert!(has("Drag accuracy: ", "across the thinnest section exposed to the air (1 mm)"), "{warnings:?}");
-    assert!(has("Cooling accuracy: unproven", "has 3 cells across its thinnest section (1 mm), where this speed asks for 9"), "{warnings:?}");
-    assert!(has("Cooling accuracy: unproven", "it can be much further off. Use a cell size of"), "{warnings:?}");
+    assert!(!has("Cooling accuracy:", ""), "{warnings:?}");
     assert!(has("The narrowest gap ", "too few for the air in it and the heat it carries off. Use a cell size of"), "{warnings:?}");
     assert!(has("Not converged", ""), "{warnings:?}");
+    // Restoring heat must refuse again, even with the flow-only result in the cache.
+    run(&mut s, "sim.study.update", json!({"id": "cooled-fins", "analysis": heated}));
+    assert_eq!(try_run(&mut s, "sim.solve", request).unwrap_err(), refused);
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-/// Poll `sim.status` for `job_id` until the job leaves `running`, returning every reply seen.
-fn follow_job(s: &mut Session, job_id: &str) -> Vec<Value> {
+/// Hold a slot until the app closes stdin. Optionally run the actual worker first, forwarding its
+/// progress while keeping the result unpublished even if it finishes before our first status poll.
+fn blocking_worker(cache: &std::path::Path, solve: bool) -> PathBuf {
+    let worker = locate_fea_worker();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(worker.canonicalize().unwrap(), cache.join("real-worker")).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(worker, cache.join("real-worker.exe")).unwrap();
+    let path = if cfg!(windows) { cache.join("blocking-fea-worker.cmd") } else { cache.join("blocking-fea-worker") };
+    let script = if cfg!(windows) {
+        format!(
+            r#"@echo off
+if "%~1"=="version" (
+  "%~dp0real-worker.exe" version --json || exit /b 1
+  exit /b 0
+)
+if not "%~1"=="run" exit /b 1
+if "{solve}"=="true" (
+  "%~dp0real-worker.exe" run "%~2" --watch-stdin || exit /b 1
+) else (
+  echo {{"stage":"solving","message":"Holding slot"}}
+)
+set /p "hold="
+exit /b 130
+"#
+        )
+    } else {
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = version ]; then
+  exec "${{0%/*}}/real-worker" version --json
+fi
+[ "$1" = run ] || exit 1
+if {solve}; then
+  "${{0%/*}}/real-worker" "$@" || exit 1
+else
+  echo '{{"stage":"solving","message":"Holding slot"}}'
+fi
+read -r hold
+exit 130
+"#
+        )
+    };
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // A concurrently spawned process can briefly inherit the open script on Linux (ETXTBSY).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match std::process::Command::new(&path).arg("version").output() {
+            Err(e) if e.raw_os_error() == Some(26) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            result => {
+                let output = result.unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let version: fx_fea_types::WireWorkerInfo = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(version.protocol_version, fx_fea_types::PROTOCOL_VERSION);
+                return path;
+            }
+        }
+    }
+}
+
+/// Poll until the requested progress or a terminal status. A fast job can already be done at
+/// the first poll, in which case its progress slot is intentionally no longer visible.
+fn follow_job(s: &mut Session, job_id: &str, stage: Option<&str>) -> Value {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    let mut seen = Vec::new();
     loop {
         let status = run(s, "sim.status", json!({"job_id": job_id}));
-        let running = status["status"] == "running";
-        seen.push(status);
-        if !running || std::time::Instant::now() > until {
-            return seen;
+        if status["status"] != "running" || stage.is_some_and(|wanted| status["progress"]["stage"] == wanted) {
+            return status;
         }
+        assert!(std::time::Instant::now() < until, "stuck waiting for {stage:?}: {status}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
@@ -9092,20 +9628,15 @@ fn background_command_solve_reports_progress_completes_and_cancels() {
         }),
     );
 
-    let t0 = std::time::Instant::now();
     let started = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": false, "worker_bin": wb, "cache_dir": cd, "bypass_cache": true}));
-    let start_ms = t0.elapsed().as_millis();
     assert_eq!(started["status"], "running", "{started}");
     let job_id = started["job_id"].as_str().unwrap().to_owned();
 
-    let seen = follow_job(&mut s, &job_id);
-    let last = seen.last().unwrap();
+    let last = follow_job(&mut s, &job_id, None);
     assert_eq!(last["status"], "done", "{last}");
-    let elapsed_ms = last["elapsed_ms"].as_u64().unwrap();
-    assert!((start_ms as u64) < elapsed_ms, "starting ({start_ms} ms) returned before the solve ended ({elapsed_ms} ms)");
-    assert!(seen.iter().any(|v| v["status"] == "running"), "the job was seen running");
-    assert!(seen.iter().any(|v| v.get("progress").is_some_and(|p| p["stage"].is_string())), "a running job reports its stage");
+    assert!(last["elapsed_ms"].is_u64() && last.get("progress").is_none(), "{last}");
     let result = &last["result"];
+    assert_eq!(result["cached"], false);
     assert_eq!(result["study_id"], "bg-bar");
     assert!(result["summary"]["max_von_mises_pa"].as_f64().unwrap() > 0.0);
     let warnings: Vec<&str> = result["summary"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -9116,17 +9647,44 @@ fn background_command_solve_reports_progress_completes_and_cancels() {
 
     // The waiting solve gives the same reply (from the cache now), fallback warning included.
     let waited = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": true, "worker_bin": wb, "cache_dir": cd}));
+    assert_eq!(waited["cached"], true);
     assert_eq!(waited["staleness"]["solve_hash"], result["staleness"]["solve_hash"]);
     assert_eq!(waited["summary"]["warnings"], result["summary"]["warnings"]);
 
-    // Cancel stops a running solve.
-    let started = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": false, "worker_bin": wb, "cache_dir": cd, "bypass_cache": true}));
-    let job_id = started["job_id"].as_str().unwrap().to_owned();
+    // The worker cannot exit before cancellation, so seeing this reply proves the start
+    // command returned while work was outstanding. Always release it on an assertion failure.
+    struct CancelOnDrop<'a>(&'a str);
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fx_engine_fea::jobs::cancel(Some(self.0));
+        }
+    }
+    let held = blocking_worker(&cache_dir, true);
+    let started = run(&mut s, "sim.solve", json!({"study_id": "bg-bar", "wait": false, "worker_bin": held, "cache_dir": cd, "bypass_cache": true}));
+    let job_id = started["job_id"].as_str().unwrap();
+    let _cancel = CancelOnDrop(job_id);
+    assert_eq!(started["status"], "running", "{started}");
+    let running = follow_job(&mut s, job_id, Some("writing_results"));
+    assert_eq!(running["status"], "running", "{running}");
+    assert!(running.get("result").is_none(), "{running}");
+    assert!(running["progress"]["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "{running}");
+    let job_dir = std::fs::read_dir(cache_dir.join("jobs")).unwrap().next().unwrap().unwrap().path();
+    let request: Value = serde_json::from_slice(&std::fs::read(job_dir.join("request.json")).unwrap()).unwrap();
+    let cancelled_cache = cache_dir.join("results").join(request["job_id"].as_str().unwrap());
+    assert!(!cancelled_cache.try_exists().unwrap(), "the wrapped worker has its own cache key");
     let cancelled = run(&mut s, "sim.cancel", json!({"job_id": job_id}));
     assert_eq!((cancelled["status"].as_str(), cancelled["cancelled"].as_bool()), (Some("cancelled"), Some(true)), "{cancelled}");
-    let after = follow_job(&mut s, &job_id);
-    assert_eq!(after.last().unwrap()["status"], "cancelled");
-    assert!(after.last().unwrap().get("result").is_none());
+    // The registry marks a job cancelled immediately. Its directory goes away only once the
+    // worker has actually exited. Other tests may own slots, so wait for this job alone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while job_dir.try_exists().unwrap() {
+        assert!(std::time::Instant::now() < deadline, "worker did not exit after cancellation");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let after = run(&mut s, "sim.status", json!({"job_id": job_id}));
+    assert_eq!(after["status"], "cancelled");
+    assert!(after.get("result").is_none() && after.get("progress").is_none());
+    assert!(!cancelled_cache.try_exists().unwrap(), "a cancelled job must never publish its result");
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
@@ -9995,8 +10553,6 @@ fn e3_modal_and_buckling_vtu_exports_use_dimensionless_mode_names_while_static_k
 #[cfg(unix)]
 #[test]
 fn g1_four_async_solves_refuse_fifth_sync_worker_run_while_serving_cache_hits() {
-    use std::os::unix::fs::PermissionsExt;
-
     struct CancelJobsOnDrop(Vec<String>);
 
     impl Drop for CancelJobsOnDrop {
@@ -10017,37 +10573,7 @@ fn g1_four_async_solves_refuse_fifth_sync_worker_run_while_serving_cache_hits() 
     let cache = temp_cache_dir("g1-e2e-slots");
     let cd = cache.to_string_lossy().into_owned();
 
-    let version_json = json!({
-        "protocol_version": fx_fea_types::PROTOCOL_VERSION,
-        "worker_version": "0.1.0",
-        "worker_git_rev": "47ed7b89",
-        "fieldcraft_rev": "cd61ee70",
-        "capabilities": fx_fea_types::WORKER_CAPABILITIES,
-    })
-    .to_string();
-    let blocking_path = cache.join("blocking-fea-worker");
-    let blocking_script = format!(
-        "#!/bin/sh\n\
-if [ \"$1\" = \"version\" ]; then\n\
-  echo '{version_json}'\n\
-  exit 0\n\
-fi\n\
-if [ \"$1\" = \"run\" ]; then\n\
-  echo '{{\"stage\":\"solving\",\"message\":\"Holding slot\"}}'\n\
-  cat > /dev/null\n\
-  exit 130\n\
-fi\n\
-exit 1\n"
-    );
-    std::fs::write(&blocking_path, blocking_script).unwrap();
-    std::fs::set_permissions(&blocking_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for _ in 0..200 {
-        match std::process::Command::new(&blocking_path).arg("version").status() {
-            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            _ => break,
-        }
-    }
-    let blocking_wb = blocking_path.to_string_lossy().into_owned();
+    let blocking_wb = blocking_worker(&cache, false);
 
     let mut s = strict_session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));

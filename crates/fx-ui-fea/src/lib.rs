@@ -57,10 +57,7 @@ use crate::overlay::{
     ScaleSettings, SectionCut, auto_deform_scale, auto_deform_scale_for_frame, build_overlay_with, draw_overlay, resolve_scale, scalar_field_mode,
     section_plane,
 };
-use crate::pins::{
-    PathSample, ProbeHit, ProjectFn, draw_viewport_legend, paint_extreme_pins, paint_path, paint_probe, probe_at_screen_pos, probe_vertex,
-    sample_path,
-};
+use crate::pins::{PathSample, ProbeHit, ProjectFn, paint_extreme_pins, paint_path, paint_probe, probe_at_screen_pos, refresh_probe, sample_path};
 
 /// A SolidCraft face picked via the shared selection model, resolved to its persistent `FaceName`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +114,7 @@ pub enum StudyKind {
     DropTest,
     /// Random vibration: the 1σ (RMS) and 3σ response to a base acceleration PSD.
     RandomPsd,
-    /// Steady airflow through or around the part, with optional conjugate heat transfer.
+    /// Fluid flow through or around the part, with optional conjugate heat transfer.
     Cfd,
 }
 
@@ -1722,7 +1719,11 @@ impl State {
     fn diagnostic_legend(&self, quantity: ResultQuantity) -> bool {
         (quantity == ResultQuantity::SafetyFactor || quantity.is_fatigue() || quantity.is_stress())
             && self.last_result.as_ref().is_some_and(|r| {
+                // A mesh can establish the static margin while the other end of the
+                // cycle is suspect. Cached fields can also outlive a withheld verdict.
+                let unchecked_cycle = quantity.is_fatigue() && r.summary.fatigue.as_ref().and_then(|f| f.cycle).is_none_or(|c| c.diagnostic());
                 r.summary.drop_test.is_some()
+                    || unchecked_cycle
                     || fx_engine_fea::safety_assessment(&r.summary, self.current_convergence()).status != fx_fea_types::SafetyStatus::Converged
             })
     }
@@ -2083,8 +2084,12 @@ impl State {
         if !same_study {
             self.reset_custom_scales();
         }
-        if self.last_result.as_ref().is_none_or(|prior| !same_study || prior.staleness.mesh_hash != completed.staleness.mesh_hash) {
-            // Node numbers have no meaning across studies or remeshing.
+        let indexed = self.cached_overlay.is_some()
+            || self.probe.is_some()
+            || self.path_start.is_some()
+            || self.path_end.is_some()
+            || !self.path_samples.is_empty();
+        if indexed && self.last_result.as_ref().is_none_or(|prior| !same_study || !same_indexed_surface(prior, completed)) {
             self.probe = None;
             self.clear_path();
             self.cached_overlay = None;
@@ -2452,8 +2457,7 @@ impl State {
         };
         let overlay = build_overlay_with(result_bodies(res), sf, request, prev.map(|o| o.normals.as_slice()), prev);
         self.cached_overlay = Some(Arc::new(overlay));
-        let prev = self.probe.take();
-        self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
+        refresh_probe(self);
         self.resample_path();
         self.bump_revision();
     }
@@ -2588,13 +2592,11 @@ impl State {
             if self.quantity == ResultQuantity::SafetyFactor {
                 self.rebuild_overlay();
             } else {
-                let prev = self.probe.take();
-                self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
+                refresh_probe(self);
                 self.bump_revision();
             }
         } else if was_unsynced && self.probe.is_some() {
-            let prev = self.probe.take();
-            self.probe = prev.and_then(|p| probe_vertex(self, p.vertex, p.corner));
+            refresh_probe(self);
         }
     }
 
@@ -2661,6 +2663,21 @@ pub fn body_yields_for(session: &Session, study: &FeaStudy, res: &CompletedSolve
     let cad = single_body_cad_material(session, study);
     let material = fx_engine_fea::cad_material::effective_material(study, cad.as_ref());
     BodyYields { by_body: Vec::new(), fallback_mpa: yield_mpa(material.yield_pa) }
+}
+
+/// Automatic contact sizing can change the delivered surface even for the same requested mesh.
+/// Before reusing a probe, path or overlay, compare the actual node and corner numbering and
+/// face ownership once per result. Frames may change freely and are re-read on the new overlay.
+fn same_indexed_surface(prior: &CompletedSolve, next: &CompletedSolve) -> bool {
+    if prior.staleness.mesh_hash != next.staleness.mesh_hash || prior.body != next.body || prior.bodies != next.bodies {
+        return false;
+    }
+    let (Some(a), Some(b)) = (&prior.surface_field, &next.surface_field) else { return false };
+    a.positions_m == b.positions_m
+        && a.tri_indices == b.tri_indices
+        && a.tri_face == b.tri_face
+        && a.face_names == b.face_names
+        && a.element_edges == b.element_edges
 }
 
 /// Every body a result covers (its world names; the single body for an older result).
@@ -2793,7 +2810,7 @@ pub fn load_command_result(st: &mut State, session: &Session, reply: &Value) {
 /// before building contours so a withheld field never reaches the viewport.
 fn load_completed_command(st: &mut State, session: &Session, reply: &Value, report: Option<ConvergenceReport>) {
     let key = if report.is_some() { "fine_summary" } else { "summary" };
-    let Ok(summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get(key).cloned().unwrap_or(Value::Null)) else {
+    let Ok(mut summary) = serde_json::from_value::<fx_fea_types::WireResultSummary>(reply.get(key).cloned().unwrap_or(Value::Null)) else {
         return;
     };
     let Ok(staleness) = serde_json::from_value::<fx_fea_types::StalenessKeys>(reply.get("staleness").cloned().unwrap_or(Value::Null)) else {
@@ -2807,6 +2824,17 @@ fn load_completed_command(st: &mut State, session: &Session, reply: &Value, repo
     };
     if report.as_ref().is_some_and(|r| r.study_id != study_id || r.levels.last().is_some_and(|l| l.solve_hash != staleness.solve_hash)) {
         return;
+    }
+    // The convergence command separates a doubtful cycle from a converged static result.
+    // Only restore it as a visibly flagged estimate. A withheld mesh still hides the fields.
+    if summary.fatigue.is_none()
+        && report.as_ref().is_some_and(|r| !r.safety_factor_withheld)
+        && reply.get("fatigue_withheld").and_then(Value::as_bool) == Some(true)
+        && let Some(raw) = reply.get("diagnostic_fatigue")
+        && let Ok(f) = serde_json::from_value::<fx_fea_types::WireFatigueSummary>(raw.clone())
+        && f.cycle.is_some_and(|c| c.diagnostic())
+    {
+        summary.fatigue = Some(f);
     }
     let cached = reply.get("cached").and_then(Value::as_bool).unwrap_or(false);
     let inferred_face_warnings = reply
@@ -4161,7 +4189,8 @@ fn active_yield_pa(st: &State, session: &Session) -> Option<f64> {
 
 /// Show the viewport pins/probe and the floating Simulation panel; return command actions to
 /// run via `app.run`. `project` maps display millimetres to the screen through the host's one
-/// camera; `pointer_covered` is whether another card or panel is in front of the pointer.
+/// camera and excludes centers covered by host windows. `pointer_covered` also shields
+/// pointer input captured by the host.
 pub fn show(
     st: &mut State,
     session: &Session,
@@ -4170,71 +4199,74 @@ pub fn show(
     project: &ProjectFn<'_>,
     pointer_covered: bool,
 ) -> Vec<(String, Value)> {
-    if st.is_overlay_valid() {
-        if st.probe_mode {
-            let click = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
-            if let Some(at) = click
-                && rect.contains(at)
-                && !pointer_covered
-                && !st.panel_rect.is_some_and(|r| r.contains(at))
-                && !st.legend_rect.is_some_and(|r| r.contains(at))
-            {
-                st.refresh_yields(session);
-                st.yield_pa = active_yield_pa(st, session);
-                if let Some(hit) = probe_at_screen_pos(st, at, project) {
-                    st.probe = Some(hit);
-                    ui.ctx().request_repaint();
-                }
-            }
-        } else if st.path_mode {
-            let click = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
-            if let Some(at) = click
-                && rect.contains(at)
-                && !pointer_covered
-                && !st.panel_rect.is_some_and(|r| r.contains(at))
-                && !st.legend_rect.is_some_and(|r| r.contains(at))
-                && let Some(hit) = probe_at_screen_pos(st, at, project)
-            {
-                st.pick_path_point(hit.vertex);
-                ui.ctx().request_repaint();
-            }
-        }
-        if let Some(overlay) = &st.cached_overlay {
-            let painter = ui.painter_at(rect);
-            if st.show_minmax_pins && overlay.field_available {
-                paint_extreme_pins(&painter, overlay, st.palette(), project);
-            }
-            if st.path_start.is_some() {
-                paint_path(&painter, overlay, st.path_start, st.path_end, project);
-            }
-            if let Some(hit) = &st.probe {
-                paint_probe(&painter, overlay, hit, project);
-            }
-        }
-    }
+    // The card has its own layer and shrinks to fit its contents. Measure that layer
+    // first so even the opening frame and a resize use its actual bounds.
+    st.panel_rect = None;
     st.legend_rect = None;
-    if st.is_overlay_valid()
-        && let (Some(overlay), Some(scale)) = (st.cached_overlay.as_ref(), st.resolved_scale())
-        && overlay.field_available
-    {
-        let panel_left = st.open.then(|| st.panel_rect.map_or_else(|| panel::card_left(rect), |r| r.left()));
-        let legend = pins::LegendSpec {
-            overlay,
-            scale: &scale,
-            palette: st.palette(),
-            bands: st.style.bands(),
-            diagnostic: st.diagnostic_legend(overlay.quantity),
-        };
-        st.legend_rect = draw_viewport_legend(&ui.painter_at(rect), rect, panel_left, &legend);
-    }
-    if !st.open {
-        st.panel_rect = None;
+    let actions = if st.open {
+        panel::show_card(st, session, ui, rect)
+    } else {
         st.hovered_bc_idx = None;
         st.hovered_load_idx = None;
         st.hovered_tie_idx = None;
-        return Vec::new();
+        Vec::new()
+    };
+    if !st.is_overlay_valid() {
+        return actions;
     }
-    panel::show_card(st, session, ui, rect)
+
+    let painter = ui.painter_at(rect);
+    let clip = painter.clip_rect();
+    let card = st.panel_rect;
+    let click = if (st.probe_mode || st.path_mode) && !pointer_covered && clip.is_positive() {
+        ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None })
+    } else {
+        None
+    };
+    // An open card already refreshed material yields while laying out its controls.
+    if card.is_none() && st.probe_mode && click.is_some_and(|at| clip.contains(at)) {
+        st.refresh_yields(session);
+        st.yield_pa = active_yield_pa(st, session);
+    }
+    let legend = pins::legend_rect(rect, card.map(|r| r.left())).filter(|_| st.cached_overlay.as_ref().is_some_and(|o| o.field_available));
+    // Both snap radii can reach under cards. Test the pointer and each projected
+    // center before resolving nearest nodes, marker ownership or a projected tie.
+    let visible = |at| clip.is_positive() && clip.contains(at) && !card.is_some_and(|r| r.contains(at)) && !legend.is_some_and(|r| r.contains(at));
+    let exposed = |p| project(p).filter(|q| visible(*q));
+    if let Some(at) = click.filter(|at| visible(*at))
+        && let Some(hit) = probe_at_screen_pos(st, at, &exposed)
+    {
+        if st.probe_mode {
+            st.probe = Some(hit);
+        } else {
+            st.pick_path_point(hit.vertex);
+        }
+        ui.ctx().request_repaint();
+    }
+    if let Some(overlay) = &st.cached_overlay {
+        let callout_project = pins::section_projection(overlay, st.section, &exposed);
+        if st.show_minmax_pins && overlay.field_available {
+            paint_extreme_pins(&painter, overlay, st.palette(), &callout_project);
+        }
+        if st.path_start.is_some() {
+            paint_path(&painter, overlay, st.path_start, st.path_end, &callout_project);
+        }
+        if let Some(hit) = &st.probe {
+            paint_probe(&painter, overlay, hit, &callout_project);
+        }
+        if let (Some(bounds), Some(scale)) = (legend, st.resolved_scale()) {
+            let spec = pins::LegendSpec {
+                overlay,
+                scale: &scale,
+                palette: st.palette(),
+                bands: st.style.bands(),
+                diagnostic: st.diagnostic_legend(overlay.quantity),
+            };
+            pins::paint_legend_at(&painter, bounds, &spec);
+            st.legend_rect = Some(bounds);
+        }
+    }
+    actions
 }
 
 /// Draw the active 3D result contour overlay and the setup glyphs into `GpuScene`.
@@ -4411,6 +4443,8 @@ pub(crate) mod tests_support {
                 stress_is_nodal_averaged: true,
                 worker_fingerprint: "p2:0.2.0:test:test".into(),
                 mesh_quality: None,
+                displacement_requires_review: None,
+                stress_requires_review: false,
                 stress_jump: None,
                 volume_vtu_file: None,
                 modal: None,
@@ -4465,6 +4499,7 @@ pub(crate) mod tests_support {
             modes: vec![mode(1, 512.0, [0.6, 0.0, 0.0]), mode(2, 1430.0, [0.0, 0.7, 0.0])],
             cumulative_mass_ratio: [0.6, 0.7, 0.0],
             rigid_body_mode_count: 0,
+            frequency_requires_review: Some(false),
         });
         done.surface_field = Some(sample_modal_field());
         done
@@ -4609,7 +4644,10 @@ pub(crate) mod tests_support {
         let frame = |lf: f32, last: bool| {
             let mut fields = vec![
                 node(fx_fea_types::FIELD_VON_MISES_AVG, "Pa", vec![80e6 * lf, 240e6 * lf, 90e6 * lf, 200e6 * lf]),
-                node(fx_fea_types::FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, 30e6 * lf, 20e6 * lf]),
+                NamedScalarField {
+                    location: FieldLocation::TriangleCorner,
+                    ..node(fx_fea_types::FIELD_CONTACT_PRESSURE, "Pa", vec![0.0, 0.0, 0.0, 0.0, 20e6 * lf, 30e6 * lf])
+                },
             ];
             if last {
                 fields.push(node(fx_fea_types::FIELD_PLASTIC_STRAIN, "", vec![0.0, 0.012, 0.0, 0.004]));
@@ -5006,16 +5044,17 @@ pub(crate) mod tests_support {
             fluid_cells: 33_900,
             steps_run: 940,
             steady_converged: true,
+            smagorinsky_enabled: None,
             max_velocity_m_s: 1.42,
             mean_inlet_pressure_pa: 0.71,
             mean_outlet_pressure_pa: 0.0,
             pressure_drop_pa: 0.71,
             drag_force_n: 0.0123,
-            lift_force_n: -0.0004,
+            lift_force_n: 0.0004,
             total_force_n: [0.0123, -0.0004, 0.0],
             reynolds_number: 660.0,
             min_temperature_c: thermal.then_some(20.0),
-            max_temperature_c: thermal.then_some(27.5),
+            max_temperature_c: thermal.then_some(46.0),
             max_solid_temperature_c: thermal.then_some(46.0),
             streamlines: vec![
                 fx_fea_types::WireStreamline {
@@ -5061,6 +5100,7 @@ pub(crate) mod tests_support {
 mod tests {
     use super::*;
     use crate::overlay::{BAND_COUNT, ISOLINE_COUNT, build_overlay, build_overlay_for_frame};
+    use crate::pins::probe_vertex;
     use crate::tests_support::{armed_buckling_state, armed_modal_state, armed_state, sample_modal_field, sample_surface_field};
     use solidcraft_viewport::ScalarPalette;
 
@@ -5295,6 +5335,7 @@ mod tests {
     fn buckling_readiness_needs_supports_loads_and_density_only_for_body_loads() {
         let mut study = fx_fea_types::FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -5353,6 +5394,7 @@ mod tests {
     fn modal_readiness_needs_density_but_no_supports_or_loads() {
         let mut study = fx_fea_types::FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -5531,6 +5573,7 @@ mod tests {
         };
         let make_study = |bodies: Vec<FeaStudyBody>| FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies,
@@ -5665,6 +5708,70 @@ mod tests {
         st.set_section(SectionCut::default());
         draw(&st, &mut whole);
         assert_eq!(whole.tris.len() / tri, 6);
+    }
+
+    fn measured_bar(session: &Session) -> State {
+        let mut st = armed_state(session, "study-1", "Bar");
+        st.probe = probe_vertex(&st, 1, Some((0, 1)));
+        st.pick_path_point(0);
+        st.pick_path_point(1);
+        assert_eq!(st.probe.as_ref().unwrap().value, 12.0);
+        assert_eq!(st.path_samples.len(), pins::PATH_SAMPLE_COUNT);
+        st
+    }
+
+    #[test]
+    fn indexed_measurements_drop_when_the_surface_changes_despite_equal_counts_and_mesh_key() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let check = |edit: fn(&mut CompletedSolve)| {
+            let mut st = measured_bar(&session);
+            let mut next = tests_support::sample_completed_solve("study-1", "Bar");
+            next.staleness.solve_hash = "changed-contact".into();
+            edit(&mut next);
+            st.adopt_display_defaults(&next, false);
+            assert!(st.cached_overlay.is_none(), "no outline or normals from the previous surface");
+            st.last_result = Some(Arc::new(next));
+            st.rebuild_overlay();
+            assert!(st.probe.is_none());
+            assert_eq!((st.path_start, st.path_end), (None, None));
+            assert!(st.path_samples.is_empty());
+        };
+        check(|r| r.surface_field.as_mut().unwrap().positions_m[1][0] = 0.1_f32.next_up());
+        check(|r| r.surface_field.as_mut().unwrap().tri_indices[0].rotate_left(1));
+        check(|r| r.surface_field.as_mut().unwrap().tri_face.swap(0, 1));
+        check(|r| r.surface_field.as_mut().unwrap().face_names.swap(0, 1));
+        check(|r| r.surface_field.as_mut().unwrap().element_edges[0] = [1, 2]);
+        check(|r| r.bodies.push("Plate".into()));
+    }
+
+    #[test]
+    fn indexed_measurements_drop_an_unfinished_path_even_after_the_overlay_was_hidden() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = armed_state(&session, "study-1", "Bar");
+        st.pick_path_point(1);
+        st.cached_overlay = None;
+        let mut next = tests_support::sample_completed_solve("study-1", "Bar");
+        next.surface_field.as_mut().unwrap().positions_m.swap(1, 2);
+        st.adopt_display_defaults(&next, true);
+        assert!(st.path_start.is_none());
+    }
+
+    #[test]
+    fn indexed_measurements_refresh_on_an_identical_surface_with_new_values() {
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let mut st = measured_bar(&session);
+        let mut next = tests_support::sample_completed_solve("study-1", "Bar");
+        next.staleness.solve_hash = "changed-load".into();
+        let frame = &mut next.surface_field.as_mut().unwrap().frames[0];
+        let stress = frame.fields.iter_mut().find(|f| f.name == fx_fea_types::FIELD_VON_MISES_AVG).unwrap();
+        stress.values.swap(0, 1);
+        st.adopt_display_defaults(&next, true);
+        st.last_result = Some(Arc::new(next));
+        st.rebuild_overlay();
+        let probe = st.probe.as_ref().unwrap();
+        assert_eq!((probe.vertex, probe.corner, probe.value), (1, Some((0, 1)), 8.0));
+        assert_eq!((st.path_start, st.path_end), (Some(0), Some(1)));
+        assert_eq!((st.path_samples.first().unwrap().value, st.path_samples.last().unwrap().value), (12.0, 8.0));
     }
 
     #[test]
@@ -5837,6 +5944,7 @@ mod tests {
         // Attach a minimal study into s1's metadata so doc_revision change starts a check job.
         let study = fx_fea_types::FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -5910,6 +6018,7 @@ mod tests {
         let mut s = Session::new(solidcraft_engine::doc::Document::new("PartAB"));
         let make_study = |id: &str, name: &str| fx_fea_types::FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -6096,6 +6205,9 @@ mod tests {
                     min_scaled_jacobian: 0.8,
                     solve_hash: if label == "Fine" { String::new() } else { label.into() },
                     elapsed_ms: 1,
+                    warnings: Vec::new(),
+                    stress_requires_review: false,
+                    displacement_requires_review: None,
                 })
                 .collect(),
             disp_change_rel: 0.001,
@@ -6296,6 +6408,85 @@ mod tests {
         assert_eq!(st.result_study_id.as_deref(), Some("study-1"));
         assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Withheld);
         assert!(st.probe_point_m().is_none(), "no probe placed");
+        let mut flagged = reply;
+        flagged["fatigue_withheld"] = serde_json::json!(true);
+        flagged["diagnostic_fatigue"] = serde_json::json!({
+            "load_ratio": -1.0, "mean_stress": "goodman", "min_life_cycles": 1e9, "max_damage": 0.0,
+            "min_fatigue_sf": 2.0, "design_cycles": 1e6, "infinite_life": true,
+            "cycle": {"max_von_mises_pa":260e6, "exceeds_yield":true, "reaches_ultimate":false, "requires_review":true}
+        });
+        load_converge_result(&mut st, &session, &flagged);
+        assert!(st.last_result.as_ref().unwrap().summary.fatigue.is_none());
+        flagged["report"] = serde_json::json!(report("study-1", fx_fea_types::ConvergenceVerdict::Converged, false));
+        load_converge_result(&mut st, &session, &flagged);
+        let f = st.last_result.as_ref().unwrap().summary.fatigue.as_ref().unwrap();
+        assert!(panel::fatigue_result_lines(f).iter().all(|(_, warn)| *warn));
+        flagged["diagnostic_fatigue"]["cycle"] = serde_json::Value::Null;
+        load_converge_result(&mut st, &session, &flagged);
+        assert!(st.last_result.as_ref().unwrap().summary.fatigue.is_none());
+    }
+
+    #[test]
+    fn a_flagged_cycle_marks_only_the_fatigue_maps_on_a_converged_static_mesh() {
+        use fx_fea_types::{FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF, FieldLocation, NamedScalarField};
+        let session = Session::new(solidcraft_engine::doc::Document::new("Part"));
+        let done = fatigue_solve("s", "Bar");
+        let mut fields = done.surface_field.unwrap();
+        for name in [FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF] {
+            fields.frames[0].fields.push(NamedScalarField {
+                name: name.into(),
+                unit: "".into(),
+                location: FieldLocation::Node,
+                min_val: 0.5,
+                max_val: 2.0,
+                values: vec![0.5, 1.0, 1.5, 2.0],
+            });
+        }
+        let reply = serde_json::json!({
+            "study_id":"s", "body":"Bar", "cached":true, "fine_summary":done.summary, "staleness":done.staleness,
+            "report":report("s", fx_fea_types::ConvergenceVerdict::Converged, false),
+            "fatigue_withheld":true,
+            "diagnostic_fatigue":{
+                "load_ratio":-1.0, "mean_stress":"goodman", "min_life_cycles":1e9, "max_damage":0.0,
+                "min_fatigue_sf":2.0, "design_cycles":1e6, "infinite_life":true,
+                "cycle":{"max_von_mises_pa":150e6, "exceeds_yield":false, "reaches_ultimate":false, "requires_review":true}
+            }
+        });
+        let mut st = State::default();
+        load_converge_result(&mut st, &session, &reply);
+        let result = Arc::make_mut(st.last_result.as_mut().unwrap());
+        assert!(result.cached && result.summary.fatigue.is_some());
+        // Supply the same nodal fields a cache hit restores, without a filesystem cache.
+        result.surface_field = Some(fields);
+        st.body_yields.fallback_mpa = Some(250.0);
+        st.rebuild_overlay();
+        assert_eq!(headline_safety_factor(&st), HeadlineSafetyFactor::Value(20.8));
+        for q in [
+            ResultQuantity::FatigueLogLife,
+            ResultQuantity::FatigueDamage,
+            ResultQuantity::FatigueSf,
+            ResultQuantity::SafetyFactor,
+            ResultQuantity::VonMisesAvgMpa,
+        ] {
+            st.set_quantity(q);
+            let overlay = st.cached_overlay.as_ref().unwrap();
+            assert!(overlay.field_available && overlay.quantity == q);
+            assert_eq!(st.diagnostic_legend(overlay.quantity), q.is_fatigue());
+        }
+
+        // The same map is qualified with a checked cycle. A missing cycle or summary
+        // gives the cached map no basis for claiming that qualification.
+        st.set_quantity(ResultQuantity::FatigueLogLife);
+        fn fatigue(st: &mut State) -> &mut Option<fx_fea_types::WireFatigueSummary> {
+            &mut Arc::make_mut(st.last_result.as_mut().unwrap()).summary.fatigue
+        }
+        fatigue(&mut st).as_mut().unwrap().cycle.as_mut().unwrap().requires_review = false;
+        assert!(!st.diagnostic_legend(st.drawn_quantity()));
+        fatigue(&mut st).as_mut().unwrap().cycle = None;
+        assert!(st.diagnostic_legend(st.drawn_quantity()));
+        *fatigue(&mut st) = None;
+        assert!(st.diagnostic_legend(st.drawn_quantity()));
+        assert!(!st.diagnostic_legend(ResultQuantity::SafetyFactor));
     }
 
     #[test]
@@ -6362,6 +6553,7 @@ mod tests {
     fn thermal_studies_are_ready_with_a_heat_sink_and_thermal_stress_needs_a_support() {
         let mut study = FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -6438,6 +6630,7 @@ mod tests {
         assert!(!StudyKind::Nonlinear.uses_thermal());
         let mut study = FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),
@@ -6618,6 +6811,7 @@ mod tests {
     fn study_of(analysis: WireAnalysisType) -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),

@@ -19,6 +19,26 @@ struct GoldenBundle {
 
 const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/protocol_v3_golden.json");
 
+/// Older results have no independent displacement check. An explicit false must survive
+/// serialization even when a local stress issue requires review.
+#[test]
+fn displacement_review_distinguishes_legacy_results_from_checked_displacements() {
+    let text = std::fs::read_to_string(GOLDEN_PATH).expect("golden");
+    let mut summary = serde_json::from_str::<GoldenBundle>(&text).expect("bundle").summary;
+    assert_eq!(summary.displacement_requires_review, None);
+    for stress in [false, true] {
+        summary.stress_requires_review = stress;
+        for movement in [None, Some(false), Some(true)] {
+            summary.displacement_requires_review = movement;
+            let json = serde_json::to_value(&summary).expect("summary");
+            assert_eq!(json.get("displacement_requires_review").is_some(), movement.is_some());
+            assert_eq!(json.get("displacement_requires_review").and_then(serde_json::Value::as_bool), movement);
+            let restored: WireResultSummary = serde_json::from_value(json).expect("summary parses");
+            assert_eq!(restored, summary);
+        }
+    }
+}
+
 fn golden_text(bundle: &GoldenBundle) -> String {
     let mut text = serde_json::to_string_pretty(bundle).expect("bundle serializes");
     text.push('\n');
@@ -196,6 +216,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
 
     // B3 & B5: Fatigue design-life SF, endurance SF, and per-body fatigue results.
     let fatigue = WireFatigueSummary {
+        cycle: None,
         load_ratio: 0.0,
         mean_stress: WireMeanStressCorrection::Soderberg,
         min_life_cycles: 149_448.0,
@@ -223,6 +244,11 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
     let text = serde_json::to_string(&fatigue).expect("fatigue");
     assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);
     assert!(!text.contains("life_beyond_cycles"), "absent for steels, as from an older worker");
+    assert!(!text.contains("\"cycle\""), "previous workers only supplied the static peak");
+    let cycle = fx_fea_types::WireFatigueCycle { max_von_mises_pa: 260e6, exceeds_yield: true, reaches_ultimate: false, requires_review: true };
+    let checked = WireFatigueSummary { cycle: Some(cycle), ..fatigue.clone() };
+    let text = serde_json::to_string(&checked).expect("checked fatigue");
+    assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("cycle parses"), checked);
     let past = WireFatigueSummary { min_life_cycles: 5e8, life_beyond_cycles: Some(5e8), ..fatigue };
     let back: WireFatigueSummary = serde_json::from_str(&serde_json::to_string(&past).expect("fatigue")).expect("fatigue parses");
     assert!(back == past && past.longer_than(5e8) && !past.longer_than(4e8));

@@ -55,6 +55,23 @@ class Clean(unittest.TestCase):
         self.unit("dep", 5, NEW, [4])
         self.assertEqual(self.old(), set())
 
+    def test_unchanged_tool_keeps_its_own_dependency_variants(self):
+        # The app rebuilt with different features. The next xtask still needs
+        # both the zip build it used before and that build's dependencies.
+        self.unit("codec", 1, OLD)
+        self.unit("zip", 2, OLD, [1])
+        self.unit("xtask", 3, OLD, [2], target="bin-xtask")
+        self.unit("codec", 4, NEW)
+        self.unit("zip", 5, NEW, [4])
+        self.unit("app", 6, NEW, [5])
+        self.assertEqual(self.old(), set())
+
+        # Once the tool also moves on, the old dependency chain can go.
+        self.unit("xtask", 7, NEW, [5], target="bin-xtask")
+        self.assertEqual(self.old(), {f"{d}/{pkg}-{n:016x}"
+                                      for d in ("deps", ".fingerprint")
+                                      for pkg, n in (("codec", 1), ("zip", 2), ("xtask", 3))})
+
     def test_old_build_without_a_replacement_stays(self):
         self.unit("tool", 1, OLD)
         self.unit("app", 2, OLD, target="lib")

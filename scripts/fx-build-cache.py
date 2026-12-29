@@ -11,7 +11,7 @@ or combination of build settings, so each update leaves a full copy behind. An o
 old only if all of these hold:
   - it was built before the current setup began: the last change to Cargo.lock or
     rust-toolchain.toml, or 14 days ago if that is later, and always at least a day ago;
-  - nothing built since then depends on it, directly or through other crates;
+  - no build we keep depends on it, directly or through other crates;
   - the current setup has built the same crate and target again.
 So nothing goes until the new setup has been built. Everything else stays. A wrong guess costs a rebuild of that crate, never source or results.
 A folder that Cargo is using, that has no lock file, or whose records cannot be read is left alone.
@@ -124,21 +124,23 @@ def read_units(profile):
 
 
 def old_units(units, owner, start):
-    """Hashes that only builds from before `start` use and that were built again since."""
-    live = {h for h, u in units.items() if u["time"] >= start}
-    stack = list(live)
-    while stack:
-        for dep in units[stack.pop()]["deps"]:
-            h = owner.get(dep)
-            if h in units and h not in live:
-                live.add(h)
-                stack.append(h)
+    """Replaced builds outside the dependency tree of every retained build."""
     newest = collections.defaultdict(float)
     for u in units.values():
         for t in u["targets"]:
             newest[u["pkg"], t] = max(newest[u["pkg"], t], u["time"])
-    return {h for h, u in units.items()
-            if h not in live and all(newest[u["pkg"], t] >= start for t in u["targets"])}
+    old = {h for h, u in units.items()
+           if u["time"] < start and all(newest[u["pkg"], t] >= start for t in u["targets"])}
+    # An unchanged tool can still use an older build of a dependency even
+    # after another target builds that dependency with different features.
+    stack = list(units.keys() - old)
+    while stack:
+        for dep in units[stack.pop()]["deps"]:
+            h = owner.get(dep)
+            if h in old:
+                old.remove(h)
+                stack.append(h)
+    return old
 
 
 def old_paths(profile, start):

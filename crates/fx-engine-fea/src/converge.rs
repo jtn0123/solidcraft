@@ -266,6 +266,16 @@ pub(crate) fn growing_meshes(levels: &[ConvergenceLevel]) -> bool {
     matches!(levels, [a, b, c] if a.element_count > 0 && a.element_count < b.element_count && b.element_count < c.element_count)
 }
 
+fn level_requires_review(level: &ConvergenceLevel) -> bool {
+    level.stress_requires_review || level.displacement_requires_review == Some(true)
+}
+
+/// The reported changes compare Medium and Fine. A limitation on either reading invalidates
+/// that comparison. Retain a Coarse-only warning as history when both later readings are clean.
+pub(crate) fn comparison_requires_review(levels: &[ConvergenceLevel]) -> bool {
+    levels.iter().rev().take(2).any(level_requires_review)
+}
+
 pub(crate) fn global_stress_change(levels: &[ConvergenceLevel]) -> f64 {
     let [_, med, fine] = levels else { return 1.0 };
     let peak = fine.global_max_von_mises_pa;
@@ -485,7 +495,8 @@ pub fn classify_convergence_with_context(
     let verdict = if converged { ConvergenceVerdict::Converged } else { ConvergenceVerdict::Refining };
 
     let global_change = global_stress_change(levels);
-    let safety_factor = global_sf.filter(|_| converged && !global_singular && global_change <= CONVERGED_STRESS_REL);
+    let needs_review = comparison_requires_review(levels);
+    let safety_factor = global_sf.filter(|_| converged && !global_singular && global_change <= CONVERGED_STRESS_REL && !needs_review);
     let safety_factor_withheld = safety_factor.is_none();
 
     let mut explanation = match (scope, converged, global_singular) {
@@ -559,6 +570,20 @@ pub fn classify_convergence_with_context(
             " Global peak stress still changed by {:.1}% from Medium to Fine. The whole-model safety factor is withheld.",
             pct(global_change)
         ));
+    }
+    if needs_review {
+        let affected = match (level_requires_review(med), level_requires_review(fine)) {
+            (true, true) => "Medium and Fine",
+            (true, false) => "Medium",
+            _ => "Fine",
+        };
+        explanation.push_str(&format!(
+            " The safety factor is withheld. Review the {affected} mesh warnings and correct the model before comparing stress and displacement."
+        ));
+    } else if levels.first().is_some_and(level_requires_review) {
+        explanation.push_str(
+            " The Coarse mesh raised a concern about stress or displacement. Neither Medium nor Fine raised it. Review the Coarse warnings when interpreting the trend.",
+        );
     }
     (disp_change_rel, stress_change_rel, verdict, safety_factor_withheld, safety_factor, explanation)
 }
@@ -1028,6 +1053,8 @@ pub fn max_unaveraged_von_mises_pa(summary: &WireResultSummary, field: Option<&W
 
 fn level_from(label: &str, target_size_m: f64, done: &CompletedSolve, tracked: f64) -> ConvergenceLevel {
     let sum = &done.summary;
+    let mut warnings = sum.warnings.clone();
+    crate::add_warnings(&mut warnings, done.inferred_face_warnings.clone());
     ConvergenceLevel {
         label: label.to_owned(),
         target_size_m,
@@ -1042,6 +1069,9 @@ fn level_from(label: &str, target_size_m: f64, done: &CompletedSolve, tracked: f
         min_scaled_jacobian: sum.min_scaled_jacobian,
         solve_hash: done.staleness.solve_hash.clone(),
         elapsed_ms: sum.mesh_elapsed_ms.saturating_add(sum.solve_elapsed_ms),
+        warnings,
+        stress_requires_review: sum.stress_requires_review,
+        displacement_requires_review: sum.displacement_requires_review,
     }
 }
 
@@ -1336,6 +1366,9 @@ mod tests {
             min_scaled_jacobian: 0.5,
             solve_hash: label.into(),
             elapsed_ms: 1,
+            warnings: Vec::new(),
+            stress_requires_review: false,
+            displacement_requires_review: None,
         }
     }
 
@@ -1348,6 +1381,53 @@ mod tests {
         assert!(!withheld);
         assert!((sf.unwrap() - 2.5).abs() < 1e-12);
         assert!(why.contains("mesh-converged"));
+    }
+
+    #[test]
+    fn only_a_clean_medium_to_fine_comparison_can_qualify_a_margin() {
+        let mut levels = [level("Coarse", 1e-4, 95e6, 0.05), level("Medium", 1e-4, 99e6, 0.03), level("Fine", 1e-4, 100e6, 0.02)];
+        levels[0].stress_requires_review = true;
+        levels[0].warnings.push("Coarse faceting at the fillet".into());
+        levels[1].warnings.push("Only the exported field was downsampled".into());
+        let (_, _, verdict, withheld, sf, why) = classify_convergence(&levels, Some(250e6));
+        assert_eq!(verdict, ConvergenceVerdict::Converged);
+        assert!(!withheld && sf == Some(2.5) && why.contains("Coarse warnings"), "{why}");
+
+        for i in [1, 2] {
+            for displacement in [false, true] {
+                let mut suspect = levels.clone();
+                suspect[i].warnings.clear();
+                suspect[i].stress_requires_review = !displacement;
+                suspect[i].displacement_requires_review = Some(displacement);
+                for scope in [TrackingScope::Global, TrackingScope::Local] {
+                    let (_, _, verdict, withheld, sf, why) = classify_convergence_with_context(&suspect, Some(2.5), scope, MeshRefinement::Refined);
+                    assert_eq!(verdict, ConvergenceVerdict::Converged, "the readings still agree numerically");
+                    assert!(withheld && sf.is_none(), "{why}");
+                    assert!(why.contains(&format!("Review the {} mesh warnings", suspect[i].label)), "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_diagnostics_survive_the_level_snapshot_and_older_reports_still_load() {
+        let mut done = completed_solve("med", 99e6, 1e-4);
+        done.summary.warnings = vec!["Wall bends too far".into(), "Inferred support".into()];
+        done.inferred_face_warnings = vec!["Inferred support".into(), "Inferred load".into()];
+        done.summary.stress_requires_review = true;
+        done.summary.displacement_requires_review = Some(true);
+        let level = level_from("Medium", 0.002, &done, 99e6);
+        assert_eq!(level.warnings, ["Wall bends too far", "Inferred support", "Inferred load"]);
+        assert!(level.stress_requires_review);
+        assert_eq!(level.displacement_requires_review, Some(true));
+        let mut json = serde_json::to_value(&level).unwrap();
+        assert_eq!(serde_json::from_value::<ConvergenceLevel>(json.clone()).unwrap(), level);
+        for key in ["warnings", "stress_requires_review", "displacement_requires_review"] {
+            assert!(json.as_object_mut().unwrap().remove(key).is_some());
+        }
+        let legacy: ConvergenceLevel = serde_json::from_value(json).unwrap();
+        assert!(legacy.warnings.is_empty());
+        assert!(!legacy.stress_requires_review && legacy.displacement_requires_review.is_none());
     }
 
     #[test]
@@ -1429,6 +1509,7 @@ mod tests {
     fn study() -> FeaStudy {
         FeaStudy {
             fatigue: None,
+            fatigue_materials: None,
             shell: None,
             contacts: Vec::new(),
             bodies: Vec::new(),

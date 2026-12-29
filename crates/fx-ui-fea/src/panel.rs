@@ -29,14 +29,13 @@ use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::{BackingTooltipExt, Container, Slider, Surface};
-use solidcraft_ui_text_macros::tr;
 
 use crate::export_job::ExportKind;
 use crate::overlay::{
     ContourStyle, OverlayMesh, PaletteChoice, ResultQuantity, SOLID_THRESHOLD_RANGE, ScaleMode, SectionAxis, SectionCut, auto_deform_scale_for_frame,
     banded_rgb, quantity_available, quantity_available_with, section_plane, tidy_solid_threshold,
 };
-use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, probe_vertex};
+use crate::pins::{PathSample, ProbeHit, fmt_heat_flux, fmt_quantity, fmt_temperature, fmt_value, refresh_probe};
 use crate::units::{self, FeaUnit};
 use crate::{
     DraftOwner, HeadlineSafetyFactor, PickedFace, ResultStatus, SetupEdit, SetupEditItem, SetupNotice, State, StudyCategory, StudyKind,
@@ -44,6 +43,9 @@ use crate::{
 };
 
 const PANEL_WIDTH: f32 = 312.0;
+const CFD_STUDY_TIP: &str = "Model air or water flowing around a fixed part or through a passage. Heat transfer is optional.";
+const FATIGUE_CONSTANT_TIP: &str = "Constant loads such as weight or bolt preload contribute only to the mean stress.";
+const PROVISIONAL_TIP: &str = "Verify the assumptions and convergence before applying this design.";
 
 struct MaterialPreset {
     short: &'static str,
@@ -162,6 +164,9 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
         return actions;
     }
 
+    // Keep shared controls in English within the FEA card. Dropping the scope
+    // restores the host language, including on an early return.
+    let _language = (solidcraft_ui_text::language() != "en").then(|| solidcraft_ui_text::scope("en"));
     let t = Tokens::get();
     let top = rect.top() + t.space_8;
     let bottom = (rect.bottom() - t.space_8).max(top + 160.0);
@@ -208,8 +213,7 @@ pub fn show_card(st: &mut State, session: &Session, ui: &mut egui::Ui, rect: Rec
         st.selected_study_id.as_deref().and_then(|id| studies.iter().find(|s| s.id == id)).and_then(|s| crate::study_single_yield_pa(session, s));
     if st.yield_pa != active_yield {
         st.yield_pa = active_yield;
-        let prev = st.probe.take();
-        st.probe = prev.and_then(|p| probe_vertex(st, p.vertex, p.corner));
+        refresh_probe(st);
     }
 
     let picked = picked_faces(session);
@@ -519,7 +523,7 @@ fn show_study_selector(
             StudyKind::Topology => "Create a topology optimization study (where material carries the load) on the body, using its CAD material",
             StudyKind::DropTest => "Create a drop test study (the part falls onto a rigid floor) on the body, using its CAD material",
             StudyKind::RandomPsd => "Create a random vibration study (RMS response to a base PSD) on the body, using its CAD material",
-            StudyKind::Cfd => "Create a CFD airflow study (flow around or through the body, optionally heating the air)",
+            StudyKind::Cfd => CFD_STUDY_TIP,
         };
         if ui.add_enabled(can_create, egui::Button::new("Create")).backing_on_hover_text(tip).clicked() {
             st.creating_study = false;
@@ -743,7 +747,7 @@ pub fn template_update(session: &Session, study: &FeaStudy, template: StudyTempl
 /// The setup notice of a template that set `materials` ([`TemplateUpdate::materials`]), if it set any.
 fn template_notice(materials: &[(String, String)]) -> Option<String> {
     let set: Vec<String> = materials.iter().map(|(body, material)| format!("{body}: {material}")).collect();
-    (!set.is_empty()).then(|| tr!("ui.fx_fea.template_material", materials = &set.join("; ")))
+    (!set.is_empty()).then(|| format!("The template set the material, because data this study needs was missing: {}", set.join("; ")))
 }
 
 /// The Templates dropdown's entries: a prompt, then [`StudyTemplate::ALL`]'s labels.
@@ -799,7 +803,7 @@ fn study_type_picker(ui: &mut egui::Ui, label: &str, idx: &mut usize) -> bool {
                 StudyCategory::Structural => "Static, nonlinear, buckling and topology studies",
                 StudyCategory::Dynamics => "Modal, harmonic, random vibration and drop test studies",
                 StudyCategory::Thermal => "Steady thermal, thermal stress and transient thermal studies",
-                StudyCategory::Fluids => "CFD airflow studies",
+                StudyCategory::Fluids => CFD_STUDY_TIP,
             };
             if ui.selectable_label(group == cat, RichText::new(cat.label()).size(t.font_small).strong()).backing_on_hover_text(tip).clicked() {
                 next = cat.pick(current);
@@ -1154,6 +1158,14 @@ fn deferred_u32_edit(
     (n != saved).then_some(n)
 }
 
+/// egui parses the displayed number on focus loss. Use the shortest decimal
+/// that preserves the saved value, even for air viscosity (0.00001825 Pa·s).
+fn unit_number(value: &mut f64, speed: f64) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .speed(speed)
+        .custom_formatter(|v, _| if v != 0.0 && (v.abs() < 1e-9 || v.abs() >= 1e10) { format!("{v:e}") } else { v.to_string() })
+}
+
 /// Adds a `DragValue` for a quantity shown in `unit`. Typed text goes through the unit parser, so `2 in`
 /// reads as 50.8 in a millimetre field. A physical quantity says what it accepts on hover; a dimensionless
 /// one (`Scalar`) parses but needs no hint, and `None` keeps egui's plain number parser.
@@ -1164,7 +1176,17 @@ fn unit_drag_value<'a>(
     doc: Option<&'a solidcraft_engine::doc::Document>,
 ) -> egui::Response {
     let Some(unit) = unit else { return ui.add(dv) };
-    let resp = ui.add(dv.custom_parser(units::parser(unit, doc)));
+    // A numeric prefix can be valid on its own but have a different scale or
+    // dimension once the user finishes typing the unit. Commit only the full input.
+    let dv = dv.update_while_editing(false);
+    // egui can signal focus loss again on the next pass. Ignore the text it
+    // retained on Escape so a cancelled edit cannot be applied a frame later.
+    let cancelled = ui.next_auto_id().with("fx_cancelled_number");
+    let discard = ui.data_mut(|data| data.remove_temp::<()>(cancelled).is_some());
+    let resp = ui.add(if discard { dv.custom_parser(|_| None) } else { dv.custom_parser(units::parser(unit, doc)) });
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.data_mut(|data| data.insert_temp(cancelled, ()));
+    }
     if unit == FeaUnit::Scalar { resp } else { resp.backing_on_hover_text(units::INPUT_HINT) }
 }
 
@@ -1172,11 +1194,11 @@ fn unit_drag_value<'a>(
 fn vec3_editor(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut [f64; 3], factor: f64, speed: f64) -> bool {
     let t = Tokens::get();
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{label} ({unit}):")).size(t.font_small).color(t.text_dim));
         for (k, axis) in ["X:", "Y:", "Z:"].iter().enumerate() {
             let mut shown = v[k] * factor;
-            let field = egui::DragValue::new(&mut shown).speed(speed).prefix(*axis);
+            let field = unit_number(&mut shown, speed).prefix(*axis);
             if unit_drag_value(ui, field, FeaUnit::from_display(unit), None).changed() && shown.is_finite() {
                 v[k] = shown / factor;
                 changed = true;
@@ -1193,7 +1215,7 @@ fn scalar_editor(ui: &mut egui::Ui, label: &str, v: &mut f64, factor: f64, speed
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(t.font_small).color(t.text_dim));
-        let field = egui::DragValue::new(&mut shown).speed(speed);
+        let field = unit_number(&mut shown, speed);
         if unit_drag_value(ui, field, Some(unit), None).changed() && shown.is_finite() {
             *v = shown / factor;
             changed = true;
@@ -1245,7 +1267,7 @@ fn constraint_params(ui: &mut egui::Ui, c: &mut WireConstraint) {
                     }
                     if let Some(m) = slot {
                         let mut mm = *m * 1e3;
-                        let field = egui::DragValue::new(&mut mm).speed(0.01);
+                        let field = unit_number(&mut mm, 0.01);
                         if unit_drag_value(ui, field, Some(FeaUnit::Mm), None).changed() && mm.is_finite() {
                             *m = mm * 1e-3;
                         }
@@ -1563,7 +1585,7 @@ fn edit_plasticity(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egui::Ui,
                 let top = if m.young_pa.is_finite() && m.young_pa > 0.0 { m.young_pa * 0.999e-9 } else { 1e3 };
                 let saved_gpa = if h.is_finite() { h * 1e-9 } else { 0.0 };
                 if let Some(gpa) = deferred_number_edit(drafts, &study.id, "plasticity:H", saved_gpa, ui, |ui, v| {
-                    let field = egui::DragValue::new(v).speed(0.01).range(0.0..=top).max_decimals(3).suffix(" GPa");
+                    let field = unit_number(v, 0.01).range(0.0..=top).max_decimals(3).suffix(" GPa");
                     unit_drag_value(ui, field, Some(FeaUnit::ModulusGPa), None)
                 }) && gpa * 1e9 != h
                 {
@@ -1643,7 +1665,7 @@ fn edit_thermal_material(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egu
                 ui.label(RichText::new("k:").size(t.font_small).color(t.text_dim));
                 let saved_k = m.conductivity_w_m_k.filter(|v| v.is_finite()).unwrap_or(0.0);
                 if let Some(k) = deferred_number_edit(drafts, &study.id, "mat:k", saved_k, ui, |ui, v| {
-                    let field = egui::DragValue::new(v).speed(0.5).range(0.0..=1e6).suffix(" W/(m·K)");
+                    let field = unit_number(v, 0.5).range(0.0..=1e6).suffix(" W/(m·K)");
                     unit_drag_value(ui, field, Some(FeaUnit::ConductivityWmK), None)
                 }) && Some(k) != m.conductivity_w_m_k
                 {
@@ -1668,7 +1690,7 @@ fn edit_thermal_material(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egu
                         .backing_on_hover_text("Mass density: the mass per cubic metre");
                     let saved_rho = m.density_kg_m3.filter(|v| v.is_finite()).unwrap_or(0.0);
                     if let Some(rho) = deferred_number_edit(drafts, &study.id, "mat:rho", saved_rho, ui, |ui, v| {
-                        let field = egui::DragValue::new(v).speed(10.0).range(0.0..=MAX_PANEL_DENSITY_KG_M3).suffix(" kg/m³");
+                        let field = unit_number(v, 10.0).range(0.0..=MAX_PANEL_DENSITY_KG_M3).suffix(" kg/m³");
                         unit_drag_value(ui, field, Some(FeaUnit::DensityKgM3), None)
                     }) && Some(rho) != m.density_kg_m3
                     {
@@ -1682,7 +1704,7 @@ fn edit_thermal_material(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut egu
                     let saved_c = m.specific_heat_j_kg_k.filter(|v| v.is_finite()).unwrap_or(0.0);
                     let top = fx_engine_fea::MAX_SPECIFIC_HEAT_J_KG_K;
                     if let Some(c) = deferred_number_edit(drafts, &study.id, "mat:cp", saved_c, ui, |ui, v| {
-                        let field = egui::DragValue::new(v).speed(5.0).range(0.0..=top).suffix(" J/(kg·K)");
+                        let field = unit_number(v, 5.0).range(0.0..=top).suffix(" J/(kg·K)");
                         unit_drag_value(ui, field, Some(FeaUnit::SpecificHeat), None)
                     }) && Some(c) != m.specific_heat_j_kg_k
                     {
@@ -1792,7 +1814,7 @@ fn show_mesh_section(st: &mut State, owner: DraftOwner, study: &FeaStudy, picks:
     }
     ui.horizontal(|ui| {
         ui.label(RichText::new("Local size (mm):").size(t.font_small).color(t.text_dim));
-        let field = egui::DragValue::new(&mut st.draft_local_size_mm).speed(0.05).range(0.01..=1000.0);
+        let field = unit_number(&mut st.draft_local_size_mm, 0.05).range(0.01..=1000.0);
         unit_drag_value(ui, field, Some(FeaUnit::Mm), None);
         if ui
             .add_enabled(!picks.is_empty(), egui::Button::new("+ Refine Face"))
@@ -2141,12 +2163,12 @@ pub fn add_thermal_item(study: &FeaStudy, picks: &Picks, item: ThermalItem, kind
 
 fn safety_label(status: SafetyStatus) -> &'static str {
     match status {
-        SafetyStatus::Diagnostic => tr!("ui.fx_fea.diagnostic"),
-        SafetyStatus::NoContact => tr!("ui.fx_fea.no_contact"),
-        SafetyStatus::Unavailable => tr!("ui.fx_fea.unavailable"),
-        SafetyStatus::Converged => tr!("ui.fx_fea.numerical_convergence"),
-        SafetyStatus::Unresolved => tr!("ui.fx_fea.unresolved"),
-        SafetyStatus::Singular => tr!("ui.fx_fea.singular"),
+        SafetyStatus::Diagnostic => "Diagnostic",
+        SafetyStatus::NoContact => "No floor contact",
+        SafetyStatus::Unavailable => "Safety factor unavailable",
+        SafetyStatus::Converged => "Numerically converged",
+        SafetyStatus::Unresolved => "Unresolved",
+        SafetyStatus::Singular => "Probable singularity",
     }
 }
 
@@ -2160,7 +2182,7 @@ fn show_safety_assessment(ui: &mut egui::Ui, assessment: &SafetyAssessment, impa
         && matches!(assessment.status, SafetyStatus::Diagnostic | SafetyStatus::Unresolved | SafetyStatus::Converged)
         && let Some(sf) = assessment.diagnostic_safety_factor.filter(|v| v.is_finite() && *v > 0.0)
     {
-        let text = tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.3}"));
+        let text = format!("Diagnostic SF {sf:.3}");
         ui.label(RichText::new(text).size(t.font_small).color(t.warning));
     }
 }
@@ -2420,7 +2442,7 @@ fn show_contacts_section(st: &mut State, session: &Session, study: &FeaStudy, pi
                     let saved_mu = if c.friction.is_finite() { c.friction } else { 0.0 };
                     let ctrl = format!("contact:friction:{i}");
                     if let Some(mu) = deferred_number_edit(&mut st.drag_drafts, &study.id, &ctrl, saved_mu, ui, |ui, v| {
-                        let field = egui::DragValue::new(v).speed(0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ ");
+                        let field = unit_number(v, 0.01).range(0.0..=MAX_PANEL_FRICTION).max_decimals(2).prefix("μ ");
                         unit_drag_value(ui, field, Some(FeaUnit::Scalar), Some(session.doc.as_ref()))
                             .backing_on_hover_text("Coulomb friction coefficient (0 = frictionless)")
                     }) && mu != c.friction
@@ -2689,7 +2711,7 @@ fn show_analysis_section(
                 let lo = if label == "Max Hz" { 0.001 } else { 0.0 };
                 let ctrl = format!("modal:{label}");
                 if let Some(next_v) = deferred_number_edit(drafts, &study.id, &ctrl, *v, ui, |ui, val| {
-                    let field = egui::DragValue::new(val).speed(1.0).range(lo..=1e9).suffix(" Hz");
+                    let field = unit_number(val, 1.0).range(lo..=1e9).suffix(" Hz");
                     unit_drag_value(ui, field, Some(FeaUnit::FreqHz), Some(session.doc.as_ref()))
                 }) {
                     *v = next_v;
@@ -2773,7 +2795,7 @@ fn show_shell_section(drafts: &mut DragDrafts, study: &FeaStudy, picks: &Picks, 
             let saved_mm = if shell.thickness_m.is_finite() { shell.thickness_m * 1e3 } else { DEFAULT_SHELL_THICKNESS_M * 1e3 };
             let max_mm = fx_engine_fea::MAX_SHELL_THICKNESS_M * 1e3;
             if let Some(mm) = deferred_number_edit(drafts, &study.id, "shell:thickness_mm", saved_mm, ui, |ui, v| {
-                let field = egui::DragValue::new(v).speed(0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm");
+                let field = unit_number(v, 0.05).range(0.01..=max_mm).max_decimals(3).suffix(" mm");
                 unit_drag_value(ui, field, Some(FeaUnit::Mm), None)
             }) {
                 let next = WireShellSection { thickness_m: mm * 1e-3, ..shell.clone() };
@@ -2910,15 +2932,16 @@ fn show_sn_curve(drafts: &mut DragDrafts, study_id: &str, next: &WireFatigueConf
     let before = points.clone();
     ui.horizontal_wrapped(|ui| {
         let title = if points.is_empty() {
-            tr!("ui.fx_fea.sn_curve_assumed").to_owned()
+            "S–N curve: assumed from S_ut and S_e".to_owned()
         } else {
-            tr!("ui.fx_fea.sn_curve", count = &points.len().to_string())
+            format!("S–N curve: {} measured points", points.len())
         };
-        ui.label(small(&title)).backing_on_hover_text(tr!("ui.fx_fea.sn_curve_tip"));
-        if points.len() < fx_engine_fea::MAX_SN_POINTS && ui.small_button(tr!("ui.fx_fea.sn_curve_add")).clicked() {
+        ui.label(small(&title))
+            .backing_on_hover_text("For smooth specimens tested at R = −1, enter each stress amplitude and the cycles to failure.");
+        if points.len() < fx_engine_fea::MAX_SN_POINTS && ui.small_button("Add Point").clicked() {
             points.push(WireSnPoint { cycles: 0.0, amplitude_pa: 0.0 });
         }
-        if !points.is_empty() && ui.small_button(tr!("ui.fx_fea.sn_curve_remove")).clicked() {
+        if !points.is_empty() && ui.small_button("Remove").clicked() {
             points.clear();
         }
     });
@@ -2937,8 +2960,8 @@ fn show_sn_curve(drafts: &mut DragDrafts, study_id: &str, next: &WireFatigueConf
                         let control = format!("fatigue:sn_cycles:{i}");
                         let cycles = deferred_number_edit(drafts, study_id, &control, point.cycles, ui, |ui, v| {
                             let speed = (v.abs() * 0.01).max(1.0);
-                            let field = egui::DragValue::new(v).speed(speed).range(0.0..=1e12).update_while_editing(false);
-                            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(format!(" {}", tr!("ui.fx_fea.sn_curve_cycles")));
+                            let field = egui::DragValue::new(v).speed(speed).range(0.0..=1e12);
+                            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(" cycles");
                             unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
                         });
                         if let Some(n) = typed_value(cycles, point.cycles, fmt_cycles_exact) {
@@ -2947,13 +2970,13 @@ fn show_sn_curve(drafts: &mut DragDrafts, study_id: &str, next: &WireFatigueConf
                         let control = format!("fatigue:sn_mpa:{i}");
                         let saved_mpa = point.amplitude_pa * 1e-6;
                         let mpa = deferred_number_edit(drafts, study_id, &control, saved_mpa, ui, |ui, v| {
-                            let field = egui::DragValue::new(v).speed(1.0).range(0.0..=1e5).max_decimals(3).update_while_editing(false);
+                            let field = egui::DragValue::new(v).speed(1.0).range(0.0..=1e5).max_decimals(3);
                             unit_drag_value(ui, field.suffix(" MPa"), Some(FeaUnit::PressureMPa), None)
                         });
                         if let Some(mpa) = typed_value(mpa, saved_mpa, |v| format!("{v:.3}")) {
                             point.amplitude_pa = mpa * 1e6;
                         }
-                        if ui.small_button("×").backing_on_hover_text(tr!("ui.fx_fea.sn_curve_point_remove")).clicked() {
+                        if ui.small_button("×").backing_on_hover_text("Remove this point").clicked() {
                             removed = Some(i);
                         }
                     });
@@ -2967,7 +2990,12 @@ fn show_sn_curve(drafts: &mut DragDrafts, study_id: &str, next: &WireFatigueConf
     let edited = points != before;
     if edited || draft.is_some() {
         if usable_sn_curve(next, &points).is_none() {
-            let text = if points.is_empty() { tr!("ui.fx_fea.sn_curve_kept") } else { tr!("ui.fx_fea.sn_curve_pending") };
+            let text = if points.is_empty() {
+                "The current curve stays active. To remove it, lower S_e below 90% of S_ut or turn off the design curve."
+            } else {
+                "The last complete curve stays active. Enter at least two points between S_e and S_ut with more cycles at \
+                    each lower stress amplitude."
+            };
             warning_text(ui, text);
         }
         *draft = Some(points);
@@ -3006,34 +3034,47 @@ fn show_fatigue_options(
             *draft = None;
         }
         let mut on = next.scatter.is_some() || draft.is_some();
-        let toggle = ui.add_enabled(allowed, egui::Checkbox::new(&mut on, small(tr!("ui.fx_fea.scatter"))));
-        if toggle.backing_on_hover_text(tr!("ui.fx_fea.scatter_tip")).changed() {
+        let toggle = ui.add_enabled(allowed, egui::Checkbox::new(&mut on, small("Design curve")));
+        if toggle
+            .backing_on_hover_text(
+                "The design curve accounts for scatter around the median life. All results then use this lower curve. The \
+                    correction to S_e assumes at least 8% standard deviation, typical of steel.",
+            )
+            .changed()
+        {
             *draft = on.then_some(DEFAULT_SCATTER);
             next.scatter = None;
         }
         let Some(shown) = draft.or(next.scatter) else { return };
         let mut scatter = shown;
-        ui.label(small(tr!("ui.fx_fea.scatter_sd"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_sd_tip"));
+        ui.label(small("Scatter:")).backing_on_hover_text(
+            "Standard deviation of log10(life) around the curve. NACA TN 2324 reported 0.04 to 0.36 for three aluminum \
+                and steel sheets.",
+        );
         let sd = deferred_number_edit(drafts, study_id, "fatigue:scatter_sd", shown.log_life_sd, ui, |ui, v| {
             let field = egui::DragValue::new(v).speed(0.005).range(0.01..=fx_engine_fea::MAX_LOG_LIFE_SD).max_decimals(3);
-            unit_drag_value(ui, field.update_while_editing(false), Some(FeaUnit::Scalar), None)
+            unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
         });
         if let Some(sd) = typed_value(sd, shown.log_life_sd, |v| format!("{v:.3}")) {
             scatter.log_life_sd = sd;
         }
-        ui.label(small(tr!("ui.fx_fea.scatter_survival"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_survival_tip"));
+        ui.label(small("Survival:"))
+            .backing_on_hover_text("Share of parts that must reach the design life. 97.7% is two standard deviations below the median.");
         let (lo, hi) = fx_engine_fea::SURVIVAL_PERCENT_RANGE;
         let percent = deferred_number_edit(drafts, study_id, "fatigue:survival", shown.survival_percent, ui, |ui, v| {
             let field = egui::DragValue::new(v).speed(0.1).range(lo..=hi).max_decimals(2).suffix(" %");
-            unit_drag_value(ui, field.update_while_editing(false), Some(FeaUnit::Percent), None)
+            unit_drag_value(ui, field, Some(FeaUnit::Percent), None)
         });
         if let Some(percent) = typed_value(percent, shown.survival_percent, |v| format!("{v:.2}")) {
             scatter.survival_percent = percent;
         }
-        ui.label(small(tr!("ui.fx_fea.scatter_tests"))).backing_on_hover_text(tr!("ui.fx_fea.scatter_tests_tip"));
+        ui.label(small("Tests:")).backing_on_hover_text(
+            "Enter the number of specimens that failed, at least 5. The design curve accounts for sample size. Its 95% \
+                confidence level applies only within the tested stress range.",
+        );
         let saved_tests = f64::from(shown.tests.unwrap_or_default());
         if let Some(n) = deferred_number_edit(drafts, study_id, "fatigue:scatter_tests", saved_tests, ui, |ui, v| {
-            let field = egui::DragValue::new(v).speed(0.2).range(0.0..=1e5).max_decimals(0).update_while_editing(false);
+            let field = egui::DragValue::new(v).speed(0.2).range(0.0..=1e5).max_decimals(0);
             let field = field.custom_formatter(|x, _| if x < 0.5 { "—".to_owned() } else { format!("{x:.0}") });
             unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
         }) {
@@ -3051,19 +3092,30 @@ fn show_fatigue_options(
         }
     });
     if draft.is_some() {
-        warning_text(ui, tr!("ui.fx_fea.scatter_pending"));
+        warning_text(
+            ui,
+            "The previous settings stay active. Enter the number of failed specimens used to obtain the curve and \
+                scatter, at least 5.",
+        );
     } else if next.scatter.is_some() && next.sn_curve.is_empty() {
-        warning_text(ui, tr!("ui.fx_fea.scatter_assumed"));
+        warning_text(ui, "The S–N curve is assumed, so this share of surviving parts does not hold. Enter a measured curve.");
     } else if next.scatter.is_some_and(|s| s.tests.is_none()) {
-        warning_text(ui, tr!("ui.fx_fea.scatter_untested"));
+        warning_text(
+            ui,
+            "Enter the number of specimens that failed. Without a count the design curve ignores uncertainty from \
+                sample size.",
+        );
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label(small(tr!("ui.fx_fea.notch"))).backing_on_hover_text(tr!("ui.fx_fea.notch_tip"));
+        ui.label(small("Small notches:")).backing_on_hover_text(
+            "Estimate life at small, sharp notches with Neuber’s correction. Select steel, heat-treated aluminum (T) or \
+                annealed or strain-hardened aluminum (O or H). This estimate does not affect the pass or fail result.",
+        );
         for (label, material) in [
-            (tr!("ui.fx_fea.notch_off"), None),
-            (tr!("ui.fx_fea.notch_steel"), Some(WireNotchMaterial::Steel)),
-            (tr!("ui.fx_fea.notch_aluminium_t"), Some(WireNotchMaterial::AluminiumHeatTreated)),
-            (tr!("ui.fx_fea.notch_aluminium_h"), Some(WireNotchMaterial::AluminiumStrainHardened)),
+            ("Off", None),
+            ("Steel", Some(WireNotchMaterial::Steel)),
+            ("Al (T)", Some(WireNotchMaterial::AluminiumHeatTreated)),
+            ("Al (O, H)", Some(WireNotchMaterial::AluminiumStrainHardened)),
         ] {
             if ui.selectable_label(next.notch_material == material, RichText::new(label).size(t.font_small)).clicked() {
                 next.notch_material = material;
@@ -3097,7 +3149,7 @@ fn show_strengths(drafts: &mut DragDrafts, study_id: &str, next: &mut WireFatigu
         let typed = deferred_number_edit(drafts, study_id, control, saved_mpa, ui, |ui, v| {
             let field = egui::DragValue::new(v).speed(1.0).range(lo..=hi).max_decimals(1).suffix(" MPa");
             let empty = |x: f64| if x > 0.0 { format!("{}", (x * 10.0).round() / 10.0) } else { "—".to_owned() };
-            let field = if new { field.update_while_editing(false).custom_formatter(move |x, _| empty(x)) } else { field };
+            let field = if new { field.custom_formatter(move |x, _| empty(x)) } else { field };
             unit_drag_value(ui, field, Some(FeaUnit::PressureMPa), None)
         });
         typed_within(typed, saved_mpa, (lo, hi), |v| format!("{v:.1}"))
@@ -3109,18 +3161,22 @@ fn show_strengths(drafts: &mut DragDrafts, study_id: &str, next: &mut WireFatigu
             next.ultimate_pa = (ult * 1e6).max(curve_high);
             next.endurance_pa = next.endurance_pa.min(highest_se(next.ultimate_pa));
         }
-        ui.label(small("S_e:")).backing_on_hover_text(tr!("ui.fx_fea.fatigue_se_tip"));
+        ui.label(small("S_e:"))
+            .backing_on_hover_text("At R = −1, half of the smooth specimens survive the specified number of cycles at this stress amplitude.");
         let least = if new { 0.0 } else { 0.1 };
         let highest = highest_se(next.ultimate_pa).min(curve_low) * 1e-6;
         if let Some(se) = stress(drafts, "fatigue:se_mpa", next.endurance_pa * 1e-6, (least, highest), ui) {
             next.endurance_pa = (se * 1e6).min(curve_low);
         }
-        ui.label(small(tr!("ui.fx_fea.fatigue_se_at"))).backing_on_hover_text(tr!("ui.fx_fea.fatigue_se_at_tip"));
+        ui.label(small("at")).backing_on_hover_text(
+            "Enter the number of cycles for S_e. The steel model assumes an endurance limit. For other materials, the \
+                model gives a lower bound on life below S_e. The Aluminum 6061-T6 preset uses 500 million cycles.",
+        );
         let least = fx_engine_fea::MIN_ENDURANCE_CYCLES * 1.001;
         let cycles = deferred_number_edit(drafts, study_id, "fatigue:se_cycles", next.endurance_cycles, ui, |ui, v| {
             let speed = (v.abs() * 0.01).max(1.0);
-            let field = egui::DragValue::new(v).speed(speed).range(least..=1e12).update_while_editing(false);
-            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(format!(" {}", tr!("ui.fx_fea.sn_curve_cycles")));
+            let field = egui::DragValue::new(v).speed(speed).range(least..=1e12);
+            let field = field.custom_formatter(|x, _| fmt_cycles_exact(x)).suffix(" cycles");
             unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
         });
         if let Some(n) = typed_value(cycles, next.endurance_cycles, fmt_cycles_exact) {
@@ -3132,24 +3188,30 @@ fn show_strengths(drafts: &mut DragDrafts, study_id: &str, next: &mut WireFatigu
 /// Where the strengths of `cfg` came from when nobody typed them, and whether they fit `materials`. The
 /// button puts in the ones on record for the material where those are not in use and the study would
 /// take them. `own`: the study's material.
-fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) {
+/// Return whether these strengths could be confirmed without first replacing an incompatible or guessed curve.
+fn show_strength_origin(next: &mut WireFatigueConfig, own: &WireMaterial, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) -> bool {
     let t = Tokens::get();
     let origin = strength_origin(next, materials.iter().map(|(_, m)| m).chain([own]));
     let warning = match origin {
-        None => return,
-        Some(StrengthOrigin::OldGuess) => tr!("ui.fx_fea.fatigue_old_guess").to_owned(),
+        None => return true,
+        Some(StrengthOrigin::OldGuess) => "S_ut and S_e are a guess from an older version, not data. Enter handbook or measured values.".to_owned(),
         Some(StrengthOrigin::Handbook(of)) => {
-            let text = tr!("ui.fx_fea.fatigue_source", alloy = of.alloy, source = of.source);
+            let text = format!("Filled in for {}: {}.", of.alloy, of.source);
             let line = egui::Label::new(RichText::new(text).size(t.font_small).color(t.text_dim)).wrap();
             ui.add(line);
-            let Some((_, other)) = materials.iter().find(|(_, m)| handbook_strengths(m) != Some(of)) else { return };
-            tr!("ui.fx_fea.fatigue_other_alloy", material = &other.name)
+            let Some((_, other)) = materials.iter().find(|(_, m)| handbook_strengths(m) != Some(of)) else { return true };
+            format!("The study is solved with {}. Enter its own strengths.", other.name)
         }
     };
     warning_text(ui, &warning);
+    offer_handbook(next, materials, ui);
+    false
+}
+
+fn offer_handbook(next: &mut WireFatigueConfig, materials: &[(String, WireMaterial)], ui: &mut egui::Ui) {
     let known = shared_handbook_strengths(materials.iter().map(|(_, m)| m)).map(|h| (h, with_strengths(next, h)));
     if let Some((known, cfg)) = known.filter(|(_, cfg)| fx_engine_fea::fatigue_problem(cfg).is_none())
-        && ui.small_button(tr!("ui.fx_fea.fatigue_use_known", alloy = known.alloy)).clicked()
+        && ui.small_button(format!("Use Values for {}", known.alloy)).clicked()
     {
         *next = cfg;
     }
@@ -3160,13 +3222,16 @@ fn show_surface(cfg: &mut WireFatigueConfig, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let small = |text: &str| RichText::new(text).size(t.font_small);
     ui.horizontal_wrapped(|ui| {
-        ui.label(small(tr!("ui.fx_fea.fatigue_surface")).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.fatigue_surface_tip"));
+        ui.label(small("Surface:").color(t.text_dim)).backing_on_hover_text(
+            "Select the surface finish to reduce S_e by the Marin factor for steel. For other metals this is an \
+                estimate. Choose the first option if the entered S_e already includes the finish.",
+        );
         for (label, surface) in [
-            (tr!("ui.fx_fea.fatigue_surface_polished"), FatigueSurface::Polished),
-            (tr!("ui.fx_fea.fatigue_surface_ground"), FatigueSurface::Ground),
-            (tr!("ui.fx_fea.fatigue_surface_machined"), FatigueSurface::Machined),
-            (tr!("ui.fx_fea.fatigue_surface_rolled"), FatigueSurface::HotRolled),
-            (tr!("ui.fx_fea.fatigue_surface_forged"), FatigueSurface::Forged),
+            ("Polished, or already in S_e", FatigueSurface::Polished),
+            ("Ground", FatigueSurface::Ground),
+            ("Machined or cold-drawn", FatigueSurface::Machined),
+            ("Hot-rolled", FatigueSurface::HotRolled),
+            ("Forged", FatigueSurface::Forged),
         ] {
             if ui.selectable_label(cfg.surface == Some(surface), small(label)).clicked() {
                 cfg.surface = Some(surface);
@@ -3180,16 +3245,16 @@ fn show_surface(cfg: &mut WireFatigueConfig, ui: &mut egui::Ui) {
     let Some(surface) = cfg.surface else {
         let of = |surface| mpa(cfg.endurance_pa * surface_share(surface, cfg.ultimate_pa));
         let [machined, rolled] = [FatigueSurface::Machined, FatigueSurface::HotRolled].map(of);
-        warning_text(ui, &tr!("ui.fx_fea.fatigue_surface_unsaid", machined = &machined, rolled = &rolled));
+        warning_text(ui, &format!("The surface is not chosen, so S_e is used as entered. Machined would give {machined}, hot-rolled {rolled}."));
         return;
     };
     let text = if surface == FatigueSurface::Polished {
         return;
     } else if cfg.sn_curve.is_empty() {
         let share = format!("{:.2}", surface_share(surface, cfg.ultimate_pa));
-        tr!("ui.fx_fea.fatigue_surface_used", used = &mpa(used_endurance_pa(cfg)), entered = &mpa(cfg.endurance_pa), share = &share)
+        format!("S_e used: {} ({share} of {}).", mpa(used_endurance_pa(cfg)), mpa(cfg.endurance_pa))
     } else {
-        tr!("ui.fx_fea.fatigue_surface_curve").to_owned()
+        "The measured curve already includes the specimen finish. No extra surface correction applies.".to_owned()
     };
     ui.add(egui::Label::new(small(&text).color(t.text_dim)).wrap());
 }
@@ -3204,25 +3269,23 @@ fn show_constant_loads(cfg: &mut WireFatigueConfig, study: &FeaStudy, ui: &mut e
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label(small(tr!("ui.fx_fea.fatigue_constant")).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.fatigue_constant_tip"));
+        ui.label(small("Stays constant:").color(t.text_dim)).backing_on_hover_text(FATIGUE_CONSTANT_TIP);
         let given = cfg.constant.clone();
         let constant = given.clone().unwrap_or_default();
         let is_none = given.as_ref() == Some(&WireFatigueConstant::default());
-        if ui.selectable_label(is_none, small(tr!("ui.fx_fea.fatigue_constant_none"))).clicked() {
+        if ui.selectable_label(is_none, small("Cycle all")).clicked() {
             cfg.constant = Some(WireFatigueConstant::default());
         }
         let changing = sources.iter().filter(|s| !s.stays(&constant)).count();
         for (i, source) in sources.iter().enumerate() {
             let (label, is_unique) = match *source {
                 StressSource::Load(name) => (name.to_owned(), study.loads.iter().filter(|l| l.name() == name).count() == 1),
-                StressSource::Temperature => (tr!("ui.fx_fea.fatigue_constant_temperature").to_owned(), true),
-                StressSource::Support(name) => {
-                    (tr!("ui.fx_fea.fatigue_constant_support", name = name), study.constraints.iter().filter(|c| c.name() == name).count() == 1)
-                }
+                StressSource::Temperature => ("Temperature change".to_owned(), true),
+                StressSource::Support(name) => (format!("{name} (movement)"), study.constraints.iter().filter(|c| c.name() == name).count() == 1),
             };
             let stays = source.stays(&constant);
             let enabled = stays || (is_unique && changing > 1);
-            let tip = if is_unique { tr!("ui.fx_fea.fatigue_constant_tip") } else { tr!("ui.fx_fea.fatigue_constant_rename") };
+            let tip = if is_unique { FATIGUE_CONSTANT_TIP } else { "Two have this name. Rename one first." };
             let chip = ui.push_id(("fx_fea_constant_chip", i), |ui| {
                 ui.add_enabled(enabled, egui::Button::selectable(stays, small(&label))).backing_on_hover_text(tip).clicked()
             });
@@ -3234,7 +3297,7 @@ fn show_constant_loads(cfg: &mut WireFatigueConfig, study: &FeaStudy, ui: &mut e
         }
     });
     if cfg.constant.is_none() {
-        warning_text(ui, tr!("ui.fx_fea.fatigue_constant_unsaid"));
+        warning_text(ui, "Select the loads that stay constant or choose Cycle all. Cycling all loads can overestimate life.");
     }
 }
 
@@ -3249,9 +3312,15 @@ fn show_new_fatigue(
     let names: BTreeSet<&str> = materials.iter().map(|(_, m)| m.name.as_str()).collect();
     let names = names.into_iter().collect::<Vec<_>>().join(", ");
     let text = if materials.iter().all(|(_, m)| handbook_strengths(m).is_none()) {
-        tr!("ui.fx_fea.fatigue_no_strengths", material = &names)
+        format!(
+            "Not evaluated yet. No fatigue strengths are on record for {names}. Enter S_ut and the smaller S_e of your \
+                material."
+        )
     } else {
-        tr!("ui.fx_fea.fatigue_mixed_strengths", materials = &names)
+        format!(
+            "Not evaluated yet. The bodies are of different materials ({names}), and one pair of strengths serves them \
+                all. Enter S_ut and the smaller S_e."
+        )
     };
     warning_text(ui, &text);
     show_strengths(drafts, study_id, &mut new, StrengthLimits::New, ui);
@@ -3350,7 +3419,12 @@ fn show_fatigue_section(
             // A design curve below an assumed one needs it to fall.
             let falling = next.sn_curve.is_empty() && (next.scatter.is_some() || scatter.is_some());
             show_strengths(drafts, &study.id, &mut next, StrengthLimits::Study { falling }, ui);
-            show_strength_origin(&mut next, &study.material, materials, ui);
+            let can_confirm = show_strength_origin(&mut next, &study.material, materials, ui);
+            let mismatch = can_confirm && fx_engine_fea::fatigue_data::needs_material_confirmation(study, materials.iter().map(|(_, m)| m));
+            if mismatch {
+                warning_text(ui, "Check the S–N curve and surface finish for the current materials before using this life estimate.");
+                offer_handbook(&mut next, materials, ui);
+            }
             show_surface(&mut next, ui);
             let points_edited = show_sn_curve(drafts, &study.id, &next, &mut points, ui);
             show_fatigue_options(drafts, &study.id, &mut next, &mut scatter, ui);
@@ -3373,6 +3447,16 @@ fn show_fatigue_section(
                 points = None;
             }
             let update = fatigue_update(study, &next);
+            // Do not approve a curve while edits shown on screen are still pending.
+            if mismatch
+                && on
+                && next == *current
+                && points.is_none()
+                && scatter.is_none()
+                && ui.small_button("Confirm curve for current materials").clicked()
+            {
+                actions.push(("sim.study.update".to_owned(), json!({"id": study.id, "confirm_fatigue_materials": true})));
+            }
             if points.is_some() || scatter.is_some() {
                 let base = Some(if update.is_some() { next } else { current.clone() });
                 fatigue_drafts.insert(study.id.clone(), FatigueDraft { base, new: None, points, scatter });
@@ -3415,7 +3499,7 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     } else {
         format!("Min Design-Life SF: {}", fmt_value(f.min_fatigue_sf as f32))
     };
-    let shortest = if f.median_life_cycles.is_some() { tr!("ui.fx_fea.fatigue_design_life", life = &life) } else { format!("Min Life: {life}") };
+    let shortest = if f.median_life_cycles.is_some() { format!("Shortest life on the design curve: {life}") } else { format!("Min Life: {life}") };
     let mut lines =
         vec![(shortest, damage_warn || unknown), (format!("Max Damage: {}", fmt_value(f.max_damage as f32)), damage_warn), (design_label, sf_warn)];
     if let Some(end_sf) = f.endurance_safety_factor.filter(|v| v.is_finite()) {
@@ -3426,13 +3510,24 @@ pub fn fatigue_result_lines(f: &WireFatigueSummary) -> Vec<(String, bool)> {
     // A life that is only known to be longer than some cycles says nothing about the margin.
     let finite = |n: f64| !f.infinite_life && n.is_finite() && !f.longer_than(n);
     if let Some(g) = f.governing.as_ref().filter(|g| finite(g.life_at_110_percent_cycles)) {
-        lines.push((tr!("ui.fx_fea.fatigue_110", cycles = &format!("{:.2e}", g.life_at_110_percent_cycles)), false));
+        lines.push((format!("With 10% more stress: {:.2e} cycles", g.life_at_110_percent_cycles), false));
     }
     if let Some(n) = f.median_life_cycles {
-        lines.insert(1, (tr!("ui.fx_fea.fatigue_median_life", life = &cycles(n, n == CAP)), false));
+        lines.insert(1, (format!("Shortest life on the median curve: {}", cycles(n, n == CAP)), false));
     }
     if let Some(n) = f.notch_estimate.as_ref().map(|e| e.life_cycles) {
-        lines.push((tr!("ui.fx_fea.fatigue_notch_life", life = &cycles(n, n == CAP)), false));
+        lines.push((format!("With an allowance for small notches: {}. An estimate, not a safe life.", cycles(n, n == CAP)), false));
+    }
+    if let Some(cycle) = f.cycle {
+        let peak = fmt_num(cycle.max_von_mises_pa * 1e-6);
+        if cycle.diagnostic() {
+            for (_, warn) in &mut lines {
+                *warn = true;
+            }
+            lines.insert(0, (format!("Cycle peak {peak} MPa. Check warnings before using the life estimate."), true));
+        } else {
+            lines.push((format!("Cycle peak {peak} MPa"), false));
+        }
     }
     lines
 }
@@ -3448,7 +3543,11 @@ fn show_fatigue_results(ui: &mut egui::Ui, f: &WireFatigueSummary, notes: &[Stri
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
     }
     if passes && notes.iter().any(|n| n == WELD_NOTE) {
-        hint(ui, tr!("ui.fx_fea.fatigue_plain_metal"));
+        hint(
+            ui,
+            "This is the life of the plain metal. A welded joint needs the curve of its weld class (BS 7608 or IIW) and \
+                usually lasts far less.",
+        );
     }
 }
 
@@ -3478,7 +3577,7 @@ fn show_nonlinear_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut e
                 .backing_on_hover_text("First load increment, as a share of the full load (smaller steps after a cut-back)");
             let saved_pct = if initial_increment.is_finite() { initial_increment * 100.0 } else { 25.0 };
             if let Some(pct) = deferred_number_edit(drafts, &study.id, "nonlinear:step_pct", saved_pct, ui, |ui, v| {
-                let field = egui::DragValue::new(v).speed(0.5).range(1.0..=100.0).max_decimals(1).suffix(" %");
+                let field = unit_number(v, 0.5).range(1.0..=100.0).max_decimals(1).suffix(" %");
                 unit_drag_value(ui, field, Some(FeaUnit::Percent), None)
             }) {
                 next.1 = (pct / 100.0).clamp(0.01, 1.0);
@@ -3647,7 +3746,7 @@ fn show_thermal_settings(drafts: &mut DragDrafts, session: &Session, study: &Fea
                 );
                 let saved = if reference_temp_c.is_finite() { reference_temp_c } else { default_reference_temp_c() };
                 if let Some(v) = deferred_number_edit(drafts, &study.id, "thermal:t_ref", saved, ui, |ui, val| {
-                    let field = egui::DragValue::new(val).speed(0.5).range(-273.15..=10_000.0).suffix(" °C");
+                    let field = unit_number(val, 0.5).range(-273.15..=10_000.0).suffix(" °C");
                     unit_drag_value(ui, field, Some(FeaUnit::TempC), None)
                 }) && v != reference_temp_c
                 {
@@ -3758,7 +3857,7 @@ fn settings_value(
     let saved = if value.is_finite() { value } else { *range.start() };
     let unit = FeaUnit::from_display(suffix);
     deferred_number_edit(drafts, study_id, control_id, saved, ui, |ui, v| {
-        let field = egui::DragValue::new(v).speed(speed).range(range).max_decimals(4).suffix(suffix);
+        let field = unit_number(v, speed).range(range).suffix(suffix);
         unit_drag_value(ui, field, unit, None)
     })
     .filter(|v| *v != value)
@@ -4428,10 +4527,10 @@ pub fn fluid_preset(fluid: [f64; 4], thermal: bool) -> Option<&'static str> {
 
 /// The flow mode's chip label and tip.
 #[must_use]
-pub const fn flow_mode_text(mode: WireFlowMode) -> (&'static str, &'static str) {
+pub fn flow_mode_text(mode: WireFlowMode) -> (&'static str, &'static str) {
     match mode {
-        WireFlowMode::External => ("External Wind Tunnel", "Air flows around the part inside a box several times its size: drag and lift"),
-        WireFlowMode::Internal => ("Internal Duct", "Air flows through the part's passages from one end to the other: pressure drop"),
+        WireFlowMode::External => ("External Wind Tunnel", "Calculate the forces as fluid flows around a stationary part."),
+        WireFlowMode::Internal => ("Internal Duct", "Calculate the pressure drop as fluid flows through the part."),
     }
 }
 
@@ -4503,8 +4602,7 @@ fn show_cfd_settings(
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Direction:").size(t.font_small).color(t.text_dim))
-                .backing_on_hover_text("The direction the air flows in (model axes)");
+            ui.label(RichText::new("Direction:").size(t.font_small).color(t.text_dim)).backing_on_hover_text("Flow direction in model coordinates");
             for axis in WireFlowAxis::ALL {
                 if ui.selectable_label(now.flow_axis == axis, RichText::new(axis.label()).size(t.font_small)).clicked() {
                     next.flow_axis = axis;
@@ -4522,6 +4620,9 @@ fn show_cfd_settings(
             let tip = "Type the fluid's own properties below";
             let _ = ui.selectable_label(preset.is_none(), RichText::new("Custom").size(t.font_small)).backing_on_hover_text(tip);
         });
+        if now.mode == WireFlowMode::External && fluid_preset(now.fluid, now.thermal_coupling) == Some(FLUID_PRESETS[1].0) {
+            hint(ui, "Water covers the whole part. This study excludes waves, buoyancy and cavitation.");
+        }
         ui.horizontal_wrapped(|ui| {
             let [rho, mu, k, cp] = now.fluid;
             if let Some(v) =
@@ -4574,9 +4675,10 @@ fn show_cfd_settings(
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
+        // Keep each boundary value with its label, even at full input precision.
+        ui.horizontal(|ui| {
             let top = fx_engine_fea::MAX_CFD_INLET_VELOCITY_M_S;
-            let tip = "Uniform speed of the air entering the domain";
+            let tip = "Uniform speed of the incoming fluid";
             if let Some(v) = settings_value(
                 drafts,
                 &study.id,
@@ -4591,6 +4693,8 @@ fn show_cfd_settings(
             ) {
                 next.inlet_velocity_m_s = v;
             }
+        });
+        ui.horizontal(|ui| {
             let p = fx_engine_fea::MAX_CFD_OUTLET_PRESSURE_PA;
             let tip = "Gauge pressure held at the outlet (0 is ambient)";
             if let Some(v) = settings_value(drafts, &study.id, "cfd:outlet_p", ui, "Outlet:", tip, now.outlet_pressure_pa, 1.0, -p..=p, " Pa") {
@@ -4621,19 +4725,21 @@ fn show_cfd_settings(
                 next.cell_size_m = v * 1e-3;
             }
             ui.label(RichText::new("Max Steps:").size(t.font_small).color(t.text_dim))
-                .backing_on_hover_text("Most pseudo-time steps toward the steady flow");
+                .backing_on_hover_text("Maximum steps allowed for the flow or its time averages to converge.");
             let (lo, hi) = fx_engine_fea::CFD_STEPS_RANGE;
             if let Some(n) = deferred_u32_edit(drafts, &study.id, "cfd:max_steps", now.max_steps, lo..=hi, 10.0, ui) {
                 next.max_steps = n;
             }
         });
-        ui.checkbox(&mut next.turbulence, "Turbulence (Smagorinsky)")
-            .backing_on_hover_text("Model the small eddies of fast flow around parts (off: laminar flow). Flow through a part is always laminar");
+        ui.checkbox(&mut next.turbulence, "Turbulence (Smagorinsky)").backing_on_hover_text(
+            "Request the Smagorinsky model. The wind tunnel can also enable it automatically for fast flow. Internal \
+                ducts use laminar flow only.",
+        );
         ui.checkbox(&mut next.thermal_coupling, "Conjugate Heat Transfer")
-            .backing_on_hover_text("Also solve the heat carried by the air and conducted through the part");
+            .backing_on_hover_text("Calculate heat carried by the fluid and conducted through the part.");
         if now.thermal_coupling {
             ui.horizontal_wrapped(|ui| {
-                let tip = "Temperature of the air entering the domain";
+                let tip = "Temperature of the incoming fluid";
                 let top = fx_engine_fea::MAX_CFD_INLET_TEMP_C;
                 if let Some(v) = settings_value(
                     drafts,
@@ -4851,7 +4957,7 @@ fn show_psd_table(drafts: &mut DragDrafts, study_id: &str, ui: &mut egui::Ui, ta
             let saved_f = if f.is_finite() { *f } else { 0.0 };
             let hz_ctrl = format!("psd:hz:{i}");
             if let Some(fv) = deferred_number_edit(drafts, study_id, &hz_ctrl, saved_f, ui, |ui, v| {
-                let field = egui::DragValue::new(v).speed(1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2);
+                let field = unit_number(v, 1.0).range(0.0..=MAX_PANEL_PSD_HZ).max_decimals(2);
                 unit_drag_value(ui, field, Some(FeaUnit::FreqHz), None)
             }) && fv != *f
                 && let Some(row) = next.get_mut(i)
@@ -4995,7 +5101,8 @@ fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut eg
             if let Some(v) = settings_value(drafts, &study.id, "topo:penalty", ui, "Penalty p:", tip, penalty, 0.05, TOPOLOGY_PANEL_PENALTY, "") {
                 next.1 = v;
             }
-            ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim)).backing_on_hover_text(tr!("ui.fx_fea.topo_iterations_tip"));
+            ui.label(RichText::new("Iterations:").size(t.font_small).color(t.text_dim))
+                .backing_on_hover_text("Most optimization iterations. Studies usually settle at 75 to 100.");
             if let Some(n) = deferred_u32_edit(drafts, &study.id, "topo:iterations", max_iterations, TOPOLOGY_PANEL_ITERATIONS, 0.2, ui) {
                 next.3 = n;
             }
@@ -5044,14 +5151,15 @@ fn show_topology_settings(drafts: &mut DragDrafts, study: &FeaStudy, ui: &mut eg
             if ui.checkbox(&mut crisp, RichText::new("Crisp edges").size(t.font_small)).backing_on_hover_text(tip).changed() {
                 next.6 = crisp;
             }
-            let tip = tr!("ui.fx_fea.topo_thickness_tip");
+            let tip = "Member thickness to aim for (0 = none). It smooths the layout over a wider distance. Thinner spots can \
+                still remain, so measure the final shape.";
             let top = fx_engine_fea::MAX_TOPOLOGY_FILTER_RADIUS_M * 1e3;
             if let Some(v) = settings_value(
                 drafts,
                 &study.id,
                 "topo:min_thickness_mm",
                 ui,
-                tr!("ui.fx_fea.topo_thickness"),
+                "Thickness to aim for:",
                 tip,
                 positive_or_zero(min_member_thickness_m) * 1e3,
                 0.05,
@@ -5122,7 +5230,7 @@ fn show_buckle_settings(
         }
         if let Some(v) = slot.as_mut()
             && let Some(next_v) = deferred_number_edit(drafts, &study.id, "buckle:shift", *v, ui, |ui, val| {
-                let field = egui::DragValue::new(val).speed(0.05).range(-1e6..=1e6).prefix("λ ≈ ");
+                let field = unit_number(val, 0.05).range(-1e6..=1e6).prefix("λ ≈ ");
                 unit_drag_value(ui, field, Some(FeaUnit::Scalar), None)
             })
         {
@@ -5442,7 +5550,7 @@ fn show_solve_bar(
                 StudyKind::Topology => "Mesh and iterate SIMP topology optimization (material density per element) in fea-worker",
                 StudyKind::DropTest => "Mesh and simulate the impact on the floor in small explicit time steps in fea-worker",
                 StudyKind::RandomPsd => "Mesh, extract the modes and combine their response to the input PSD (1σ and 3σ) in fea-worker",
-                StudyKind::Cfd => "Grid the air around the body and solve steady airflow (and, with coupling, heat transfer) in fea-worker",
+                StudyKind::Cfd => CFD_STUDY_TIP,
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Solve Study")).backing_on_hover_text(tip).clicked() {
@@ -5708,7 +5816,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
             });
     }
     if !res.summary.notes.is_empty() {
-        let heading = tr!("ui.fx_fea.notes_heading", count = &res.summary.notes.len().to_string());
+        let heading = format!("Notes ({})", res.summary.notes.len());
         egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.text_dim)).id_salt("fx_fea_notes_list").show(ui, |ui| {
             for note in &res.summary.notes {
                 ui.add(egui::Label::new(RichText::new(format!("• {note}")).size(t.font_small).color(t.text_dim)).wrap());
@@ -5840,7 +5948,7 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     let sf_text = match headline_safety_factor(st) {
         HeadlineSafetyFactor::Value(sf) if assessment.status == SafetyStatus::Converged => format!("  (SF {sf:.2})"),
         HeadlineSafetyFactor::Value(sf) if assessment.status == SafetyStatus::Diagnostic => {
-            let text = tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.2}"));
+            let text = format!("Diagnostic SF {sf:.2}");
             format!("  ({text})")
         }
         _ => String::new(),
@@ -5864,13 +5972,14 @@ fn show_results_section(st: &mut State, study: Option<&FeaStudy>, ui: &mut egui:
     ui.label(RichText::new(mesh_line(sum, element)).size(t.font_small).color(t.text_dim));
     ui.label(RichText::new(format!("Equilibrium err: {:.2e}", sum.equilibrium_error_rel)).size(t.font_small).color(t.text_dim));
     if let Some(f) = &sum.fatigue {
-        if allow_strength {
+        let unchecked = f.cycle.is_none() && fx_engine_fea::fatigue_review_warning(sum, study.and_then(|s| s.fatigue.as_ref())).is_some();
+        if allow_strength && !unchecked {
             if assessment.status == SafetyStatus::Diagnostic {
-                ui.label(RichText::new(tr!("ui.fx_fea.fatigue_diagnostic")).size(t.font_small).color(t.warning));
+                ui.label(RichText::new("Fatigue estimates are diagnostic only.").size(t.font_small).color(t.warning));
             }
             show_fatigue_results(ui, f, &sum.notes, value_color);
         } else {
-            ui.label(RichText::new(tr!("ui.fx_fea.fatigue_withheld")).size(t.font_small).color(t.warning));
+            ui.label(RichText::new("Fatigue estimates withheld.").size(t.font_small).color(t.warning));
         }
     }
     show_body_results(ui, sum, value_color, allow_strength);
@@ -6248,7 +6357,7 @@ fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBuckl
         .corner_radius(t.radius_sm)
         .inner_margin(t.space_6)
         .show(ui, |ui| {
-            ui.label(RichText::new(tr!("ui.fx_fea.buckling_upper_bound")).strong().size(t.font_small).color(t.warning));
+            ui.label(RichText::new("Upper bound, not a safe load").strong().size(t.font_small).color(t.warning));
             ui.add(egui::Label::new(RichText::new(warning).size(t.font_small).color(t.text)).wrap());
         });
     ui.add_space(t.space_2);
@@ -6258,14 +6367,14 @@ fn show_buckling_results(st: &mut State, ui: &mut egui::Ui, buckling: &WireBuckl
             let color = load_factor_color(limited);
             ui.label(RichText::new(format!("Critical BLF₁ = {}", fmt_value(first.load_factor as f32))).strong().color(color));
             if limited < first.load_factor {
-                let text = tr!("ui.fx_fea.buckling_with_yielding", factor = &fmt_value(limited as f32));
+                let text = format!("With yielding: about {}", fmt_value(limited as f32));
                 ui.add(egui::Label::new(RichText::new(text).size(t.font_small).strong().color(color)).wrap());
             }
             if let Some(stress) = buckling.critical_stress_pa {
                 let mpa = fmt_value((stress * 1e-6) as f32);
                 let text = match buckling.critical_stress_to_yield {
-                    Some(ratio) => tr!("ui.fx_fea.buckling_stress_of_yield", stress = &mpa, percent = &format!("{:.0}", 100.0 * ratio)),
-                    None => tr!("ui.fx_fea.buckling_stress", stress = &mpa),
+                    Some(ratio) => format!("Stress where it buckles: {mpa} MPa ({:.0}% of yield)", 100.0 * ratio),
+                    None => format!("Stress where it buckles: {mpa} MPa"),
                 };
                 ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(value_color)).wrap());
             }
@@ -6436,14 +6545,14 @@ fn nonlinear_result_lines_at(nl: &WireNonlinearSummary, target: f64) -> Vec<(Str
     let summary = if matched {
         format!("Converged: {} increments ({} iters, {} cutbacks)", nl.converged_increments, nl.total_iterations, nl.cutbacks)
     } else {
-        tr!("ui.fx_fea.partial_load", count = &nl.converged_increments.to_string())
+        format!("Load target missed after {} converged increments.", nl.converged_increments)
     };
     let mut lines = vec![(summary, !matched)];
     if !matched && reached.is_finite() {
         let line = if target == 1.0 && reached < target {
             format!("Stopped at {:.0}% of the full load (λ = {:.3})", reached * 100.0, reached)
         } else {
-            tr!("ui.fx_fea.load_target", reached = &fmt_num(reached), target = &fmt_num(target))
+            format!("Reached λ = {} of the requested λ = {}.", fmt_num(reached), fmt_num(target))
         };
         lines.push((line, true));
     }
@@ -6690,7 +6799,7 @@ pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> 
     } else if topo.iterations < fx_engine_fea::MAX_TOPOLOGY_ITERATIONS {
         lines.push((format!("Stopped at {} iterations before converging: allow more iterations", topo.iterations), true));
     } else {
-        lines.push((tr!("ui.fx_fea.topo_unsettled", iterations = &topo.iterations.to_string()), true));
+        lines.push((format!("Stopped at {} iterations before settling: judge it by the final shape", topo.iterations), true));
     }
     let filter = if topo.filter_radius_m.is_finite() && topo.filter_radius_m > 0.0 {
         format!("{} mm", fmt_num(topo.filter_radius_m * 1e3))
@@ -6709,12 +6818,12 @@ pub fn topology_result_lines(topo: &WireTopologySummary) -> Vec<(String, bool)> 
     }
     if let Some(shape) = &topo.final_shape {
         let moves = if shape.max_displacement_m.is_finite() { fmt_num(shape.max_displacement_m * 1e3) } else { "—".to_owned() };
-        lines.push((tr!("ui.fx_fea.topo_shape", volume = &pct(shape.volume_fraction), displacement = &moves), false));
+        lines.push((format!("Final shape alone: {} of the volume, moves up to {moves} mm", pct(shape.volume_fraction)), false));
         if let Some(ratio) = topo.shape_stiffness_ratio() {
-            lines.push((tr!("ui.fx_fea.topo_shape_stiffness", percent = &pct(ratio)), false));
+            lines.push((format!("Final shape: {} of the stiffness of the whole part", pct(ratio)), false));
         }
     } else if topo.compliance_solid_j.is_some() {
-        lines.push((tr!("ui.fx_fea.topo_shape_missing").to_owned(), true));
+        lines.push(("The final shape could not be checked: see the warnings".to_owned(), true));
     }
     lines
 }
@@ -6760,7 +6869,10 @@ fn draw_compliance_sparkline(ui: &mut egui::Ui, history: &[f64], shown_iteration
     if let Some(p) = shown_iteration.filter(|k| history.get(*k).is_some_and(|v| v.is_finite())).and_then(|k| points.get(finite_before(k))) {
         painter.circle_filled(*p, 2.8, t.text);
     }
-    resp.backing_on_hover_text(tr!("ui.fx_fea.topo_history_tip"));
+    resp.backing_on_hover_text(
+        "Compliance (lower is stiffer) at each iteration. Early iterations can read low, because partly dense \
+            material counts as stiffer until the edges are sharpened. The dot marks the layout shown.",
+    );
 }
 
 /// The topology results card: its lines, the compliance sparkline and the iteration scrubber.
@@ -6855,7 +6967,7 @@ pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool
     let mut lines = vec![
         (format!("Peak Stress: {} MPa{at}", num(d.peak_von_mises_pa * 1e-6)), false),
         (format!("Peak Decel: {} g", num(d.peak_deceleration_g)), false),
-        (tr!("ui.fx_fea.impact_force", force = &num(d.peak_contact_force_n)), false),
+        (format!("Peak window-averaged contact force {} N", num(d.peak_contact_force_n)), false),
         (format!("Peak Displacement: {} mm", num(d.peak_displacement_m * 1e3)), false),
         (format!("Energy Balance: {pct}"), off),
     ];
@@ -6869,7 +6981,7 @@ pub fn drop_result_lines(d: &fx_fea_types::WireDropSummary) -> Vec<(String, bool
     } else if let Some(obs) = d.observed_impact_speed_m_s.filter(|v| v.is_finite()) {
         (format!("Observed impact speed: {} m/s", num(obs)), false)
     } else {
-        (tr!("ui.fx_fea.no_speed").to_owned(), true)
+        ("Observed impact speed unavailable".to_owned(), true)
     };
     lines.push(contact_line);
     lines.push((format!("Simulated: {} ms in {} steps", num(d.duration_s * 1e3), d.increments), false));
@@ -6972,52 +7084,80 @@ pub fn psd_result_lines(p: &fx_fea_types::WirePsdSummary, safety_factor: Option<
     lines
 }
 
-/// The CFD results card's badge and whether it warns: a quiet `Steady` once every monitored
-/// quantity settled, `Not converged` when the step limit came first (the results are a snapshot
-/// of a flow still changing).
+/// Report the criterion the solver actually checked. A settled time average can
+/// coexist with a changing wake, and an older record might omit the criterion.
 #[must_use]
-pub const fn cfd_steady_badge(c: &WireCfdSummary) -> (&'static str, bool) {
-    if c.steady_converged { ("Steady", false) } else { ("Not converged", true) }
+pub fn cfd_steady_badge(c: &WireCfdSummary) -> (&'static str, bool) {
+    match (c.steady_converged, c.time_averaged()) {
+        (false, _) => ("Not converged", true),
+        (true, Some(true)) => ("Mean converged", false),
+        (true, Some(false)) => ("Steady", false),
+        (true, None) => ("Converged", false),
+    }
 }
 
-/// The CFD results card's lines, each with whether it warns: the steady status, the largest
-/// residual (when the worker reports one), drag F_D, lift F_L, pressure drop ΔP, peak speed,
-/// Reynolds number, the grid, and with conjugate heat transfer the fluid's temperature range and
-/// the solid's peak temperature. New solves couple the heat transfer with the air's real
+/// The CFD results card's lines, each with whether it warns: the convergence status, the largest
+/// residual (when the worker reports one), drag, transverse force magnitude, signed forces, pressure drop ΔP, peak speed,
+/// Reynolds number, the grid, and with conjugate heat transfer the overall temperature range and
+/// the solid's peak temperature. New solves couple the heat transfer with the fluid's real
 /// conductivity (no [`WireCfdSummary::fluid_conductivity_factor`]), so the solid temperature is a
-/// plain line; only an older cached result whose air conductivity was raised (factor above 1,
+/// plain line. Only an older cached result whose fluid conductivity was raised (factor above 1,
 /// [`WireCfdSummary::solid_temperature_indicative`]) still marks it indicative only, as a warning.
 #[must_use]
 pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     let num = |v: f64| if v.is_finite() { fmt_num(v) } else { "—".to_owned() };
     let sci = |v: f64| if v.is_finite() { format!("{v:.1e}") } else { "—".to_owned() };
-    let mut lines = vec![if c.steady_converged {
-        (format!("Converged after {} steps", c.steps_run), false)
-    } else {
-        (format!("Stopped at the step limit ({} steps): raise Max Steps or use a coarser cell", c.steps_run), true)
-    }];
+    let steps = c.steps_run.to_string();
+    let status = match (c.steady_converged, c.time_averaged()) {
+        (true, Some(true)) => format!("Time averages converged after {steps} steps"),
+        (false, Some(true)) => format!("Time averages did not converge in {steps} steps"),
+        (true, _) => format!("Converged after {steps} steps"),
+        (false, _) => format!("Stopped after {steps} steps without converging"),
+    };
+    let mut lines = vec![(status, !c.steady_converged)];
     if let Some((record, worst)) = c.convergence.as_ref().and_then(|r| r.largest_residual().map(|x| (r, x))) {
         let mean = if record.averaged { "time-averaged " } else { "" };
         let tolerance = if record.tolerance.is_finite() { format!("{:.0e}", record.tolerance) } else { "—".to_owned() };
         lines.push((format!("Largest Residual: {} in the {mean}{} (tolerance {tolerance})", sci(worst.value), worst.quantity), !c.steady_converged));
+        if let Some(steps) = record.force_interval_override() {
+            lines.push((format!("Each comparison interval spans {steps} steps for force and {} for velocity.", record.window_steps), false));
+        }
     }
     let [nx, ny, nz] = c.grid_dims;
+    // Hundredths of a newton can mask large relative changes in small forces.
+    let force = |n: f64| {
+        if (1e-3..1.0).contains(&n.abs()) {
+            format!("{n:.6}").trim_end_matches('0').to_owned()
+        } else if n.abs() < 1e-3 && n != 0.0 {
+            format!("{n:.3e}")
+        } else {
+            num(n)
+        }
+    };
+    let [x, y, z] = c.total_force_n.map(force);
     lines.extend([
-        (format!("Drag F_D: {} N", num(c.drag_force_n)), false),
-        (format!("Lift F_L: {} N", num(c.lift_force_n)), false),
+        (format!("Drag F_D: {} N", force(c.drag_force_n)), false),
+        (format!("Transverse force magnitude {} N", force(c.lift_force_n)), false),
+        (format!("Force (X, Y, Z) ({x}, {y}, {z}) N"), false),
         (format!("Pressure Drop ΔP: {} Pa", num(c.pressure_drop_pa)), false),
         (format!("Max Speed: {} m/s", num(c.max_velocity_m_s)), false),
         (format!("Reynolds Re: {}", num(c.reynolds_number)), false),
         (format!("Grid: {nx} × {ny} × {nz} cells ({} mm, {} in the fluid)", num(c.cell_size_m * 1e3), c.fluid_cells), false),
     ]);
+    let model = match c.smagorinsky_enabled {
+        Some(true) => "Subgrid model used — Smagorinsky (LES)",
+        Some(false) => "No subgrid model used",
+        None => "Subgrid model use unrecorded",
+    };
+    lines.push((model.to_owned(), false));
     if let (Some(lo), Some(hi)) = (c.min_temperature_c, c.max_temperature_c) {
-        lines.push((format!("Fluid T: {} – {} °C", num(lo), num(hi)), false));
+        lines.push((format!("Fluid and solid {} – {} °C", num(lo), num(hi)), false));
     }
     if let Some(t) = c.max_solid_temperature_c {
         match c.fluid_conductivity_factor.filter(|_| c.solid_temperature_indicative()) {
             Some(f) => lines.push((
                 format!(
-                    "Max Solid T: {} °C (indicative only: the grid needed the air's conductivity raised {}×, so the part runs cooler than it would)",
+                    "Max Solid T: {} °C (indicative only: the grid needed the fluid's conductivity raised {}×, so the part runs cooler than it would)",
                     num(t),
                     num(f)
                 ),
@@ -7029,6 +7169,18 @@ pub fn cfd_result_lines(c: &WireCfdSummary) -> Vec<(String, bool)> {
     lines
 }
 
+fn cfd_convergence_tip(c: &WireCfdSummary) -> &'static str {
+    match (c.steady_converged, c.time_averaged()) {
+        (false, _) if c.steps_run >= u64::from(fx_engine_fea::CFD_STEPS_RANGE.1) => {
+            "The run reached the maximum step count. Check the inlet and outlet boundary conditions and compare forces \
+                and pressure drop on a finer grid."
+        }
+        (false, _) => "Increase Max Steps and check the results on a finer grid before using these forces.",
+        (true, Some(true)) => "Time averages met the tolerance. The wake may still fluctuate.",
+        (true, _) => "The monitored quantities met the convergence tolerance.",
+    }
+}
+
 /// The CFD results summary card: the flow mode and [`cfd_steady_badge`], then
 /// [`cfd_result_lines`].
 fn show_cfd_results(ui: &mut egui::Ui, c: &WireCfdSummary, value_color: Color32) {
@@ -7038,16 +7190,8 @@ fn show_cfd_results(ui: &mut egui::Ui, c: &WireCfdSummary, value_color: Color32)
     let (badge, warn) = cfd_steady_badge(c);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("CFD Airflow · {mode}")).strong().size(t.font_small).color(t.text));
-        let (fg, bg, tip) = if warn {
-            (
-                t.warning,
-                t.warning.gamma_multiply(0.18),
-                "The step limit came before the flow settled: the results are a snapshot of a flow still changing",
-            )
-        } else {
-            (t.text_dim, t.panel_header, "Every monitored quantity changed less than the tolerance over two windows running")
-        };
-        draw_pill(ui, badge, fg, bg).backing_on_hover_text(tip);
+        let (fg, bg) = if warn { (t.warning, t.warning.gamma_multiply(0.18)) } else { (t.text_dim, t.panel_header) };
+        draw_pill(ui, badge, fg, bg).backing_on_hover_text(cfd_convergence_tip(c));
     });
     for (text, warn) in cfd_result_lines(c) {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if warn { t.warning } else { value_color })).wrap());
@@ -7489,27 +7633,25 @@ fn show_mesh_quality(ui: &mut egui::Ui, quality: Option<&WireMeshQuality>, min_s
 /// compare bodies over the full duration, independent of the viewport's sampled frame.
 fn show_impact_convergence(ui: &mut egui::Ui, impact: &ImpactConvergence) {
     let t = Tokens::get();
-    let heading = tr!("ui.fx_fea.impact_heading", count = &impact.runs.len().to_string());
+    let heading = format!("Impact refinement · {} runs", impact.runs.len());
     ui.label(RichText::new(heading).strong().size(t.font_small).color(t.text));
-    let verdict = |ok| if ok { tr!("ui.fx_fea.refined") } else { tr!("ui.fx_fea.unresolved") };
-    let time =
-        tr!("ui.fx_fea.impact_time", verdict = verdict(impact.time_converged), change = &format!("{:.2}", 100.0 * impact.time_peak_change_rel),);
-    let mesh =
-        tr!("ui.fx_fea.impact_mesh", verdict = verdict(impact.mesh_converged), change = &format!("{:.2}", 100.0 * impact.mesh_peak_change_rel),);
+    let verdict = |ok| if ok { "Converged" } else { "Unresolved" };
+    let time = format!("Time refinement · {} · max change {:.2}%", verdict(impact.time_converged), 100.0 * impact.time_peak_change_rel);
+    let mesh = format!("Mesh refinement · {} · max change {:.2}%", verdict(impact.mesh_converged), 100.0 * impact.mesh_peak_change_rel);
     for (text, resolved) in [(time, impact.time_converged), (mesh, impact.mesh_converged)] {
         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if resolved { t.text } else { t.warning })).wrap());
     }
     if !impact.runs.is_empty() && impact.runs.iter().all(|run| run.floor_contact_detected) {
         if let Some([low, high]) = impact.safety_factor_range {
-            let range = tr!("ui.fx_fea.impact_range", low = &format!("{low:.3}"), high = &format!("{high:.3}"));
+            let range = format!("Observed diagnostic SF {low:.3}–{high:.3} across sampled runs only.");
             ui.add(egui::Label::new(RichText::new(range).size(t.font_small).color(t.text_dim)).wrap());
         }
         let notice = if impact.safety_factor_range.is_none() {
-            Some(tr!("ui.fx_fea.unavailable"))
+            Some("Safety factor unavailable")
         } else if impact.threshold_ambiguous {
-            Some(tr!("ui.fx_fea.impact_threshold"))
+            Some("Uncertainty reaches the yield threshold.")
         } else if !impact.time_converged || !impact.mesh_converged {
-            Some(tr!("ui.fx_fea.impact_undetermined"))
+            Some("Yield threshold undetermined while refinement remains unresolved.")
         } else {
             None
         };
@@ -7518,32 +7660,27 @@ fn show_impact_convergence(ui: &mut egui::Ui, impact: &ImpactConvergence) {
         }
     }
     for (i, run) in impact.runs.iter().enumerate() {
-        let heading = tr!(
-            "ui.fx_fea.impact_run",
-            mesh = &run.mesh_label,
-            size = &fmt_num(run.target_size_m * 1e3),
-            scale = &fmt_num(run.dt_scale),
-            peak = &fmt_num(run.peak_von_mises_pa * 1e-6),
+        let heading = format!(
+            "{} {} mm · Δt ×{} · {} MPa",
+            run.mesh_label,
+            fmt_num(run.target_size_m * 1e3),
+            fmt_num(run.dt_scale),
+            fmt_num(run.peak_von_mises_pa * 1e-6)
         );
         egui::CollapsingHeader::new(RichText::new(heading).size(t.font_small).color(t.text)).id_salt(("fx_fea_impact_run", i, &run.solve_hash)).show(
             ui,
             |ui| {
-                let details = tr!(
-                    "ui.fx_fea.impact_details",
-                    count = &run.element_count.to_string(),
-                    duration = &fmt_num(run.duration_s * 1e3),
-                    error = &fmt_num(run.energy_balance_rel * 100.0),
+                let details = format!(
+                    "{} elements · {} ms · energy error {}%",
+                    run.element_count,
+                    fmt_num(run.duration_s * 1e3),
+                    fmt_num(run.energy_balance_rel * 100.0)
                 );
                 ui.add(egui::Label::new(RichText::new(details).size(t.font_small).color(t.text_dim)).wrap());
-                let force = tr!("ui.fx_fea.impact_force", force = &fmt_num(run.peak_contact_force_n));
+                let force = format!("Peak window-averaged contact force {} N", fmt_num(run.peak_contact_force_n));
                 ui.add(egui::Label::new(RichText::new(force).size(t.font_small).color(t.text_dim)).wrap());
                 for body in &run.bodies {
-                    let line = tr!(
-                        "ui.fx_fea.impact_body",
-                        body = &body.id,
-                        peak = &fmt_num(body.max_von_mises_pa * 1e-6),
-                        displacement = &fmt_num(body.max_displacement_m * 1e3),
-                    );
+                    let line = format!("{} · {} MPa · {} mm", body.id, fmt_num(body.max_von_mises_pa * 1e-6), fmt_num(body.max_displacement_m * 1e3));
                     ui.add(egui::Label::new(RichText::new(line).size(t.font_small).color(t.text)).wrap());
                 }
                 for warning in &run.warnings {
@@ -7551,10 +7688,10 @@ fn show_impact_convergence(ui: &mut egui::Ui, impact: &ImpactConvergence) {
                 }
             },
         );
-        let steps = tr!("ui.fx_fea.impact_steps", count = &run.increments.to_string(), step = &format!("{:.3e}", run.min_dt_s));
+        let steps = format!("{} steps · min Δt {:.3e} s", run.increments, run.min_dt_s);
         ui.label(RichText::new(steps).size(t.font_small).color(t.text_dim));
         if !run.floor_contact_detected {
-            ui.label(RichText::new(tr!("ui.fx_fea.no_contact")).size(t.font_small).color(t.warning));
+            ui.label(RichText::new("No floor contact").size(t.font_small).color(t.warning));
         }
     }
 }
@@ -7595,6 +7732,11 @@ fn show_convergence(ui: &mut egui::Ui, report: &ConvergenceReport) {
             .color(t.text_dim),
     );
     ui.add(egui::Label::new(RichText::new(&report.explanation).size(t.font_small).color(fg)).wrap());
+    for level in &report.levels {
+        for warning in &level.warnings {
+            warning_text(ui, &format!("{} · {warning}", level.label));
+        }
+    }
 }
 
 /// What the Parametric Design Sweep section asked for this frame.
@@ -7846,7 +7988,7 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_sh
             };
             if let Some(a) = point.safety_assessment.as_ref().filter(|a| a.status != SafetyStatus::Converged) {
                 let text = match (a.status, a.diagnostic_safety_factor.filter(|sf| sf.is_finite() && *sf > 0.0)) {
-                    (SafetyStatus::Diagnostic, Some(sf)) => tr!("ui.fx_fea.diagnostic_sf", factor = &format!("{sf:.3}")),
+                    (SafetyStatus::Diagnostic, Some(sf)) => format!("Diagnostic SF {sf:.3}"),
                     _ => safety_label(a.status).to_owned(),
                 };
                 ui.label(cell(text).color(t.warning)).backing_on_hover_text(&a.reason);
@@ -7871,7 +8013,7 @@ fn show_sweep_report(ui: &mut egui::Ui, report: &SweepReport, stale: bool, is_sh
             let tip = if stale {
                 "Study or model changed since this sweep ran — run Sweep again before applying".to_owned()
             } else if provisional {
-                tr!("ui.fx_fea.explore_tip", parameter = &report.parameter, value = &point.expression)
+                format!("Set {} to {} for exploration. The result is provisional.", report.parameter, point.expression)
             } else {
                 format!("Set `{}` to {}", report.parameter, point.expression)
             };
@@ -7933,7 +8075,7 @@ fn sweep_body(st: &mut State, session: &Session, study: &FeaStudy, ui: &mut egui
             for (label, value) in [("Min", &mut st.sweep_min), ("Max", &mut st.sweep_max)] {
                 ui.label(RichText::new(label).size(t.font_small));
                 let mut shown = *value;
-                let field = egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str());
+                let field = unit_number(&mut shown, 0.1).suffix(suffix.as_str());
                 if unit_drag_value(ui, field, FeaUnit::from_display(&suffix), Some(session.doc.as_ref())).changed() && shown.is_finite() {
                     *value = shown;
                 }
@@ -8177,8 +8319,7 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
                     .backing_on_hover_text("Study inputs or non-varied model geometry changed after this optimization started");
             }
             if provisional {
-                draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18))
-                    .backing_on_hover_text(tr!("ui.fx_fea.provisional"));
+                draw_pill(ui, "Provisional Feasibility", t.warning, t.warning.gamma_multiply(0.18)).backing_on_hover_text(PROVISIONAL_TIP);
             }
         });
     }
@@ -8217,9 +8358,7 @@ fn show_optimize_report(ui: &mut egui::Ui, report: &OptimizeReport, stale: bool,
         let tip = match state {
             OptimizeApplyState::Qualified => "Set the parameters to the best design (one undoable change each)",
             OptimizeApplyState::Stale => "Study or model changed since this optimization ran — run Optimize again before applying",
-            OptimizeApplyState::Provisional => {
-                tr!("ui.fx_fea.provisional")
-            }
+            OptimizeApplyState::Provisional => PROVISIONAL_TIP,
             OptimizeApplyState::Infeasible => "No design met every limit — Apply Optimal requires a feasible winner with a valid objective",
             OptimizeApplyState::Invalid => "Best design has no valid objective value — run Optimize again before applying",
         };
@@ -8320,7 +8459,7 @@ fn limit_row(ui: &mut egui::Ui, label: &str, tip: &str, value: &mut Option<f64>,
     }
     if let Some(v) = value.as_mut() {
         let mut shown = *v;
-        let field = egui::DragValue::new(&mut shown).speed(0.05).range(1e-6..=1e9).max_decimals(4).suffix(suffix);
+        let field = unit_number(&mut shown, 0.05).range(1e-6..=1e9).suffix(suffix);
         if unit_drag_value(ui, field, FeaUnit::from_display(suffix), None).changed() && shown.is_finite() {
             *v = shown;
         }
@@ -8371,7 +8510,7 @@ fn optimizer_body(
                     for (label, value) in [("Min", &mut var.min), ("Max", &mut var.max)] {
                         ui.label(RichText::new(label).size(t.font_small));
                         let mut shown = *value;
-                        let field = egui::DragValue::new(&mut shown).speed(0.1).suffix(suffix.as_str());
+                        let field = unit_number(&mut shown, 0.1).suffix(suffix.as_str());
                         if unit_drag_value(ui, field, FeaUnit::from_display(&suffix), Some(session.doc.as_ref())).changed() && shown.is_finite() {
                             *value = shown;
                         }
@@ -8486,9 +8625,9 @@ fn show_trust_section(st: &State, study: &FeaStudy, study_ready: bool, ui: &mut 
     if convergible {
         let ready = study_ready && !st.is_running();
         let drop = study.analysis.is_drop_test();
-        let label = if drop { tr!("ui.fx_fea.impact_study") } else { "Mesh Study (3-level)" };
+        let label = if drop { "Mesh and time study (9 runs)" } else { "Mesh Study (3-level)" };
         let tip = if drop {
-            tr!("ui.fx_fea.impact_tip")
+            "Check every body's peaks at three time steps on each of three meshes over the same duration."
         } else if st.probe.is_some() && st.is_overlay_valid() {
             "Solve on Coarse, Medium and Fine meshes and track the stress at the probe"
         } else {
@@ -8643,7 +8782,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
     let title = if unit.is_empty() { overlay.quantity_label().to_owned() } else { format!("{} ({unit})", overlay.quantity_label()) };
     ui.label(RichText::new(title).size(t.font_small).color(t.text));
     if st.diagnostic_legend(overlay.quantity) {
-        ui.label(RichText::new(tr!("ui.fx_fea.diagnostic")).size(t.font_small).color(t.warning));
+        ui.label(RichText::new("Diagnostic").size(t.font_small).color(t.warning));
     }
     if !overlay.field_available {
         ui.label(RichText::new("This field is not in these results.").size(t.font_small).color(t.warning));
@@ -8699,7 +8838,7 @@ fn show_legend(st: &mut State, ui: &mut egui::Ui, overlay: &OverlayMesh) {
         let tip = if overlay.quantity == ResultQuantity::Density {
             "Dim the material lighter than the solid threshold so only the solid layout stays coloured"
         } else {
-            tr!("ui.fx_fea.isolate")
+            "Dim values outside the selected range."
         };
         changed |= ui.toggle_value(&mut st.iso_clip, RichText::new("Isolate").size(t.font_small)).backing_on_hover_text(tip).changed();
     });
@@ -9055,6 +9194,7 @@ fn show_probe_readout(st: &mut State, ui: &mut egui::Ui, hit: &ProbeHit) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pins::probe_vertex;
     use solidcraft_engine::schema::ParamCheck;
 
     /// One frame of the mesh's `Size (mm):` field (a real `scalar_editor`), with the given input events.
@@ -9074,7 +9214,11 @@ mod tests {
         let type_and_commit = |size_m: &mut f64, text: &str| {
             run_size_field(&ctx, size_m, Vec::new());
             run_size_field(&ctx, size_m, vec![key(egui::Key::Tab)]);
-            run_size_field(&ctx, size_m, vec![egui::Event::Text(text.to_owned())]);
+            let before = *size_m;
+            for c in text.chars() {
+                run_size_field(&ctx, size_m, vec![egui::Event::Text(c.to_string())]);
+                assert_eq!(*size_m, before);
+            }
             run_size_field(&ctx, size_m, vec![key(egui::Key::Enter)]);
         };
         let mut size_m = 0.001;
@@ -9083,6 +9227,22 @@ mod tests {
         // A force typed into a length field is refused, so the stored length does not change.
         type_and_commit(&mut size_m, "5 N");
         assert!((size_m - 0.0508).abs() < 1e-12, "5 N must be refused, stored {} m", size_m);
+        let original = 0.001_234_567_89;
+        size_m = original;
+        type_and_commit(&mut size_m, "");
+        run_size_field(&ctx, &mut size_m, Vec::new());
+        assert_eq!(size_m, original, "leaving an untouched mesh size must preserve its precision");
+
+        // A point in millimetres can require more than one row at full precision.
+        let mut through = [original, -original, 0.012_345_678_912_345];
+        let (_, texts) = body_frame(|ui, _| {
+            let width = ui.available_width();
+            assert!(!vec3_editor(ui, "Through", "mm", &mut through, 1e3, 1.0));
+            assert!(ui.min_rect().width() <= width + 0.5);
+        });
+        for value in through {
+            assert!(texts.contains(&(value * 1e3).to_string()), "{texts:?}");
+        }
     }
 
     #[test]
@@ -9259,7 +9419,10 @@ mod tests {
         s.execute("material.assign", &json!({"bodies": ["Bar"], "material": "Oak"})).unwrap();
         assert_eq!(apply(&mut s, StudyTemplate::DropOneMetre), [("Bar".to_owned(), "Structural Steel".to_owned())]);
         assert_eq!(template_notice(&[]), None);
-        assert_eq!(template_notice(&[("Bar".to_owned(), "Structural Steel".to_owned())]).as_deref(), Some("ui.fx_fea.template_material"));
+        assert_eq!(
+            template_notice(&[("Bar".to_owned(), "Structural Steel".to_owned())]).as_deref(),
+            Some("The template set the material, because data this study needs was missing: Bar: Structural Steel")
+        );
     }
 
     /// A part of the design's Aluminum, set up as a new study with the bracket template and solved: its tip
@@ -11111,11 +11274,11 @@ mod tests {
             "Custom",
             "Gerber",
             "SWT",
-            "ui.fx_fea.sn_curve_assumed",
-            "ui.fx_fea.sn_curve_add",
-            "ui.fx_fea.scatter",
-            "ui.fx_fea.notch",
-            "ui.fx_fea.notch_steel",
+            "S–N curve: assumed from S_ut and S_e",
+            "Add Point",
+            "Design curve",
+            "Small notches:",
+            "Steel",
             "S_ut:",
             "S_e:",
             "Design N:",
@@ -11212,6 +11375,10 @@ mod tests {
             self.frame(Vec::new()).1.into_iter().map(|(t, _)| t).collect()
         }
 
+        fn shows_line_starting_with(&mut self, prefix: &str) -> bool {
+            self.texts().iter().any(|t| t.starts_with(prefix))
+        }
+
         fn shows(&mut self, text: &str) -> bool {
             self.texts().iter().any(|t| t == text)
         }
@@ -11255,14 +11422,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_edited_curve_must_be_checked_after_a_material_change_and_undo_restores_the_warning() {
+        let mut p = FatiguePanel::without();
+        let material = |i| json!({"id": "fat", "material": preset_material(i), "use_cad_material": false});
+        p.session.execute("sim.study.update", &material(2)).unwrap();
+        p.click("Fatigue (S–N)");
+        assert_eq!(p.click("Enable").0, 1);
+        let mut typed = p.saved();
+        typed.endurance_pa = 280e6;
+        p.session.execute("sim.study.update", &json!({"id":"fat","fatigue": typed})).unwrap();
+        let original = p.study().fatigue_materials;
+        assert!(original.is_some());
+        let warning = "Check the S–N curve and surface finish for the current materials before using this life estimate.";
+        let confirm = "Confirm curve for current materials";
+        assert!(!p.shows(warning));
+        p.session.execute("sim.study.update", &material(1)).unwrap();
+        assert!(p.shows(warning) && p.shows(confirm) && p.shows("Use Values for aluminium 6061-T6"));
+        assert_eq!(p.click(confirm).0, 1);
+        assert_eq!(p.saved(), typed);
+        assert_ne!(p.study().fatigue_materials, original);
+        assert!(!p.shows(warning));
+        p.undo();
+        assert_eq!(p.study().fatigue_materials, original);
+        assert!(p.shows(warning));
+        assert_eq!(p.click("Use Values for aluminium 6061-T6").0, 1);
+        assert_eq!(p.saved().endurance_pa, 82e6);
+        assert!(!p.shows(warning));
+    }
+
     /// Enabling fatigue takes the strengths on record for the material, names their source, and is one
     /// step to undo. Other strengths than the material's, or guessed ones of an older version, are
     /// flagged, with a button for those on record.
     #[test]
     fn enabling_fatigue_takes_the_strengths_on_record_and_names_their_source() {
-        const SOURCE: &str = "ui.fx_fea.fatigue_source";
-        const USE_KNOWN: &str = "ui.fx_fea.fatigue_use_known";
-        const USED: &str = "ui.fx_fea.fatigue_surface_used";
+        const SOURCE: &str = "Filled in for ";
+        const USE_KNOWN: &str = "Use Values for aluminium 6061-T6";
+        const USED: &str = "S_e used: ";
         use {FatigueSurface as Surface, WireMeanStressCorrection as Mean};
         for (preset, strengths, surface, mean) in [
             (0, (400e6, 170e6, 1e6), Surface::HotRolled, Mean::Goodman),
@@ -11276,8 +11472,12 @@ mod tests {
             let cfg = p.saved();
             assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles), strengths);
             assert_eq!((cfg.surface, cfg.mean_stress), (Some(surface), mean));
-            assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy") && !p.shows(USE_KNOWN) && p.drafts.is_empty());
-            assert!(p.shows(USED) && !p.shows("ui.fx_fea.fatigue_surface_unsaid"));
+            let handbook = handbook_strengths(&preset_material(preset)).unwrap();
+            assert!(p.shows(&format!("Filled in for {}: {}.", handbook.alloy, handbook.source)));
+            assert!(
+                !p.shows_line_starting_with("The study is solved with ") && !p.shows_line_starting_with("Use Values for ") && p.drafts.is_empty()
+            );
+            assert!(p.shows_line_starting_with(USED) && !p.shows_line_starting_with("The surface is not chosen"));
             p.undo();
             assert!(p.study().fatigue.is_none() && p.drafts.is_empty());
         }
@@ -11287,20 +11487,26 @@ mod tests {
         p.click("Fatigue (S–N)");
         p.click("Enable");
         p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(1), "use_cad_material": false})).unwrap();
-        assert!(p.shows("ui.fx_fea.fatigue_other_alloy"));
+        assert!(p.shows("The study is solved with Aluminum 6061-T6. Enter its own strengths."));
         assert_eq!(p.click(USE_KNOWN).0, 1);
         assert_eq!((p.saved().ultimate_pa, p.saved().endurance_cycles), (310e6, 5e8));
         assert_eq!(p.saved().surface, Some(Surface::Machined), "the surface comes with the strengths");
-        assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_other_alloy"));
+        assert!(p.shows_line_starting_with(SOURCE) && !p.shows("The study is solved with Aluminum 6061-T6. Enter its own strengths."));
         // Typing over one ends the source and keeps the surface.
         assert_eq!(p.enter("82", 0, "80").0, 1);
-        assert!(!p.shows(SOURCE) && p.shows(USED) && p.saved().surface == Some(Surface::Machined));
+        assert!(!p.shows_line_starting_with(SOURCE) && p.shows_line_starting_with(USED) && p.saved().surface == Some(Surface::Machined));
         // An older version's guess for this material.
         let guess = json!({"ultimate_pa": 276e6 * 1.4, "endurance_pa": 276e6 * 1.4 * 0.5, "surface": null});
         p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": guess})).unwrap();
-        assert!(p.shows("ui.fx_fea.fatigue_old_guess") && !p.shows(SOURCE));
+        assert!(
+            p.shows("S_ut and S_e are a guess from an older version, not data. Enter handbook or measured values.")
+                && !p.shows_line_starting_with(SOURCE)
+        );
         assert_eq!(p.click(USE_KNOWN).0, 1);
-        assert!(p.shows(SOURCE) && !p.shows("ui.fx_fea.fatigue_old_guess"));
+        assert!(
+            p.shows_line_starting_with(SOURCE)
+                && !p.shows("S_ut and S_e are a guess from an older version, not data. Enter handbook or measured values.")
+        );
         // The cycles S_e holds for can be typed.
         assert_eq!(p.enter("5e8", 0, "1e8").0, 1);
         assert_eq!(p.saved().endurance_cycles, 1e8);
@@ -11310,39 +11516,40 @@ mod tests {
     /// curve is not lowered.
     #[test]
     fn the_surface_is_chosen_in_the_panel() {
-        const UNSAID: &str = "ui.fx_fea.fatigue_surface_unsaid";
-        const USED: &str = "ui.fx_fea.fatigue_surface_used";
-        const CURVE: &str = "ui.fx_fea.fatigue_surface_curve";
+        const UNSAID: &str = "The surface is not chosen, so S_e is used as entered. Machined would give 157 MPa, hot-rolled 133 MPa.";
+        const USED: &str = "S_e used: ";
+        const CURVE: &str = "The measured curve already includes the specimen finish. No extra surface correction applies.";
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": null}));
-        assert!(p.saved().surface.is_none() && p.shows(UNSAID) && !p.shows(USED));
+        assert!(p.saved().surface.is_none() && p.shows(UNSAID) && !p.shows_line_starting_with(USED));
         for (label, surface, share) in [
-            ("ui.fx_fea.fatigue_surface_rolled", FatigueSurface::HotRolled, 0.781),
-            ("ui.fx_fea.fatigue_surface_forged", FatigueSurface::Forged, 0.701),
-            ("ui.fx_fea.fatigue_surface_machined", FatigueSurface::Machined, 0.922),
-            ("ui.fx_fea.fatigue_surface_ground", FatigueSurface::Ground, 0.949),
+            ("Hot-rolled", FatigueSurface::HotRolled, 0.781),
+            ("Forged", FatigueSurface::Forged, 0.701),
+            ("Machined or cold-drawn", FatigueSurface::Machined, 0.922),
+            ("Ground", FatigueSurface::Ground, 0.949),
         ] {
             assert_eq!(p.click(label).0, 1);
             let cfg = p.saved();
             assert_eq!((cfg.surface, cfg.endurance_pa), (Some(surface), 170e6), "S_e stays as entered");
             assert!((used_endurance_pa(&cfg) / 170e6 - share).abs() < 1e-3);
-            assert!(p.shows(USED) && !p.shows(UNSAID));
+            let strength = 170.0 * share;
+            assert!(p.shows(&format!("S_e used: {strength:.0} MPa ({share:.2} of 170 MPa).")) && !p.shows(UNSAID));
         }
-        assert_eq!(p.click("ui.fx_fea.fatigue_surface_ground").0, 0, "it is chosen already");
+        assert_eq!(p.click("Ground").0, 0, "it is chosen already");
         p.undo();
         assert_eq!(p.saved().surface, Some(FatigueSurface::Machined), "one step");
-        assert_eq!(p.click("ui.fx_fea.fatigue_surface_polished").0, 1);
-        assert!(!p.shows(USED) && !p.shows(UNSAID) && used_endurance_pa(&p.saved()) == 170e6);
+        assert_eq!(p.click("Polished, or already in S_e").0, 1);
+        assert!(!p.shows_line_starting_with(USED) && !p.shows(UNSAID) && used_endurance_pa(&p.saved()) == 170e6);
 
         let curve = json!([{"cycles": 1e4, "amplitude_pa": 300e6}, {"cycles": 1e6, "amplitude_pa": 170e6}]);
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "hot_rolled", "sn_curve": curve}));
-        assert!(p.shows(CURVE) && !p.shows(USED) && used_endurance_pa(&p.saved()) == 170e6);
+        assert!(p.shows(CURVE) && !p.shows_line_starting_with(USED) && used_endurance_pa(&p.saved()) == 170e6);
     }
 
     /// Where more than one thing makes stress, each has a tick for staying constant. One of them must go on changing.
     #[test]
     fn the_loads_that_stay_constant_are_ticked_in_the_panel() {
-        const UNSAID: &str = "ui.fx_fea.fatigue_constant_unsaid";
-        const NONE: &str = "ui.fx_fea.fatigue_constant_none";
+        const UNSAID: &str = "Select the loads that stay constant or choose Cycle all. Cycling all loads can overestimate life.";
+        const CYCLE_ALL: &str = "Cycle all";
         let load = |name: &str| json!({"kind": "force_on_faces", "name": name, "face_names": ["F1:+x"], "force_n": [1000.0, 0.0, 0.0]});
         let set = |p: &mut FatiguePanel, params: Value| {
             let mut params = params;
@@ -11352,16 +11559,19 @@ mod tests {
         let constant = |p: &FatiguePanel| p.saved().constant.map(|c| c.loads);
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "machined"}));
         set(&mut p, json!({"loads": [load("Pull")]}));
-        assert!(!p.shows(NONE) && !p.shows(UNSAID), "one load alone rises and falls");
+        assert!(!p.shows(CYCLE_ALL) && !p.shows(UNSAID), "one load alone rises and falls");
+        assert!(p.shows("None"), "the mean stress correction has its own None option");
         set(&mut p, json!({"loads": [load("Pull"), load("Weight")]}));
-        assert!(p.shows(NONE) && p.shows("Pull") && p.shows("Weight") && p.shows(UNSAID));
+        assert!(p.shows(CYCLE_ALL) && p.shows("Pull") && p.shows("Weight") && p.shows(UNSAID));
 
         assert_eq!(p.click("Weight").0, 1);
         assert!(constant(&p) == Some(vec!["Weight".to_owned()]) && !p.shows(UNSAID));
         assert_eq!(p.click("Pull").0, 0, "nothing would change any more");
         p.undo();
         assert!(constant(&p).is_none() && p.shows(UNSAID), "one step");
-        assert_eq!(p.click(NONE).0, 1);
+        let mean = p.saved().mean_stress;
+        assert_eq!(p.click(CYCLE_ALL).0, 1);
+        assert_eq!(p.saved().mean_stress, mean);
         assert!(constant(&p) == Some(Vec::new()) && !p.shows(UNSAID));
         p.click("Weight");
         assert_eq!(p.click("Weight").0, 1);
@@ -11374,7 +11584,7 @@ mod tests {
         let before = p.saved();
         p.session.execute("sim.study.update", &kind_switch_params(&p.study(), StudyKind::Nonlinear)).unwrap();
         assert_eq!(p.saved(), WireFatigueConfig { constant: None, ..before });
-        assert!(!p.shows(NONE) && !p.shows(UNSAID));
+        assert!(!p.shows(CYCLE_ALL) && !p.shows(UNSAID));
 
         // Two loads of one name cannot be told apart.
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 400e6, "endurance_pa": 170e6, "surface": "machined"}));
@@ -11384,11 +11594,11 @@ mod tests {
         // A moved support and a temperature change make stress too.
         let jack = json!({"kind": "displacement", "name": "Jack", "face_names": ["F1:+x"], "values_m": [0.001, null, null]});
         set(&mut p, json!({"loads": [], "constraints": [named_bc(0, "F1:-x"), jack], "analysis": {"kind": "thermal_stress"}}));
-        assert_eq!(p.click("ui.fx_fea.fatigue_constant_support").0, 1);
+        assert_eq!(p.click("Jack (movement)").0, 1);
         assert_eq!(p.saved().constant.unwrap().supports, ["Jack"]);
-        assert_eq!(p.click("ui.fx_fea.fatigue_constant_temperature").0, 0, "the last one goes on changing");
-        p.click(NONE);
-        assert_eq!(p.click("ui.fx_fea.fatigue_constant_temperature").0, 1);
+        assert_eq!(p.click("Temperature change").0, 0, "the last one goes on changing");
+        p.click(CYCLE_ALL);
+        assert_eq!(p.click("Temperature change").0, 1);
         assert!(p.saved().constant.unwrap().temperature);
     }
 
@@ -11396,7 +11606,8 @@ mod tests {
     /// evaluation until they are typed, and then gets them in one step.
     #[test]
     fn a_material_without_strengths_on_record_waits_for_typed_ones() {
-        const ASKS: &str = "ui.fx_fea.fatigue_no_strengths";
+        const ASKS: &str = "Not evaluated yet. No fatigue strengths are on record for ABS Plastic. Enter S_ut and the smaller S_e of \
+            your material.";
         let abs = |p: &mut FatiguePanel| {
             p.session.execute("sim.study.update", &json!({"id": "fat", "material": preset_material(3), "use_cad_material": false})).unwrap();
         };
@@ -11415,7 +11626,7 @@ mod tests {
         let cfg = p.saved();
         assert_eq!((cfg.ultimate_pa, cfg.endurance_pa, cfg.endurance_cycles, cfg.load_ratio), (40e6, 12e6, 1e6, -1.0));
         assert_eq!(cfg.surface, Some(FatigueSurface::Machined), "tables hold polished bars, and few parts are polished");
-        assert!(!p.shows(ASKS) && !p.shows("ui.fx_fea.fatigue_source") && p.drafts.is_empty());
+        assert!(!p.shows(ASKS) && !p.shows_line_starting_with("Filled in for ") && p.drafts.is_empty());
         p.undo();
         assert_eq!(p.study(), before, "one step");
         assert!(!p.shows(ASKS) && p.drafts.is_empty(), "an undo does not bring the question back");
@@ -11435,19 +11646,29 @@ mod tests {
         let (_, texts) = body_frame(|ui, _| {
             show_new_fatigue(&mut DragDrafts::new(), "fat", blank_fatigue(), &two, ui);
         });
-        assert!(texts.iter().any(|t| t == "ui.fx_fea.fatigue_mixed_strengths"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t
+                == "Not evaluated yet. The bodies are of different materials (Aluminum 6061-T6, Structural Steel), and one \
+                    pair of strengths serves them all. Enter S_ut and the smaller S_e."),
+            "{texts:?}"
+        );
     }
 
     #[test]
     fn a_measured_curve_and_its_scatter_are_entered_in_the_panel() {
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 500e6, "endurance_pa": 100e6}));
-        let pending = |texts: &[String]| texts.iter().any(|t| t == "ui.fx_fea.sn_curve_pending");
+        let pending = |texts: &[String]| {
+            texts.iter().any(|t| {
+                t == "The last complete curve stays active. Enter at least two points between S_e and S_ut with more cycles at \
+                    each lower stress amplitude."
+            })
+        };
         let points = |curve: &[WireSnPoint]| curve.iter().map(|p| (p.cycles, p.amplitude_pa)).collect::<Vec<_>>();
 
         // New rows start empty and nothing reaches the study until two of them form a curve. The
         // rows may be typed in any order.
         for _ in 0..2 {
-            let (sent, texts) = p.click("ui.fx_fea.sn_curve_add");
+            let (sent, texts) = p.click("Add Point");
             assert!(sent == 0 && pending(&texts), "{texts:?}");
         }
         for text in ["2e6", "150", "1e4"] {
@@ -11458,7 +11679,7 @@ mod tests {
         assert!(p.saved().sn_curve.is_empty(), "an unfinished curve stays out of the study");
         assert_eq!(p.drafts["fat"].points.as_deref().map(points), Some(vec![(2e6, 150e6), (1e4, 0.0)]));
         // Another setting does not end the draft.
-        let (sent, texts) = p.click("ui.fx_fea.notch_steel");
+        let (sent, texts) = p.click("Steel");
         assert!(sent == 1 && pending(&texts), "{texts:?}");
         let (sent, texts) = p.enter("0", 0, "400");
         assert!(sent == 1 && !pending(&texts) && p.drafts.is_empty(), "{texts:?}");
@@ -11474,8 +11695,8 @@ mod tests {
         let (sent, texts) = p.click("×");
         assert!(sent == 0 && pending(&texts), "{texts:?}");
         assert_eq!((p.drafts["fat"].points.as_ref().map(Vec::len), p.saved().sn_curve.len()), (Some(1), 2));
-        let (sent, texts) = p.click("ui.fx_fea.sn_curve_remove");
-        assert!(sent == 1 && texts.iter().any(|t| t == "ui.fx_fea.sn_curve_assumed"), "{texts:?}");
+        let (sent, texts) = p.click("Remove");
+        assert!(sent == 1 && texts.iter().any(|t| t == "S–N curve: assumed from S_ut and S_e"), "{texts:?}");
         assert!(p.saved().sn_curve.is_empty() && p.drafts.is_empty());
 
         // The load ratio and the mean-stress correction do not answer to each other's clicks.
@@ -11494,9 +11715,10 @@ mod tests {
     fn the_design_curve_asks_for_its_number_of_tests() {
         let curve = json!([{"cycles": 1e4, "amplitude_pa": 400e6}, {"cycles": 2e6, "amplitude_pa": 150e6}]);
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 500e6, "endurance_pa": 100e6, "sn_curve": curve}));
-        const PENDING: &str = "ui.fx_fea.scatter_pending";
+        const PENDING: &str = "The previous settings stay active. Enter the number of failed specimens used to obtain the curve and \
+            scatter, at least 5.";
         assert!(!p.shows(PENDING));
-        assert_eq!(p.click("ui.fx_fea.scatter").0, 0);
+        assert_eq!(p.click("Design curve").0, 0);
         assert!(p.shows(PENDING));
         // Settings typed meanwhile are kept, and too few tests stay in the field with the reason.
         assert_eq!(p.enter("0.360", 0, "0.2").0, 0);
@@ -11508,19 +11730,25 @@ mod tests {
         // Too few tests on a design curve in use: it keeps its last ones.
         assert_eq!(p.enter("12", 0, "2").0, 0);
         assert!(p.shows(PENDING) && p.saved().scatter == Some(used));
-        p.click("ui.fx_fea.scatter");
+        p.click("Design curve");
         assert!(p.saved().scatter.is_none() && !p.shows(PENDING));
 
         // One saved without a number of tests stays in use, with a warning.
         let untested = WireFatigueScatter { tests: None, ..used };
         p.session.execute("sim.study.update", &json!({"id": "fat", "fatigue": WireFatigueConfig { scatter: Some(untested), ..p.saved() }})).unwrap();
-        assert!(p.shows("ui.fx_fea.scatter_untested"));
+        assert!(p.shows(
+            "Enter the number of specimens that failed. Without a count the design curve ignores uncertainty from \
+                sample size."
+        ));
         assert_eq!(p.enter("0.200", 0, "0.25").0, 1);
         assert_eq!(p.saved().scatter, Some(WireFatigueScatter { log_life_sd: 0.25, ..untested }));
         // On an assumed curve the panel says that the share of surviving parts does not hold.
-        assert!(!p.shows("ui.fx_fea.scatter_assumed"));
-        p.click("ui.fx_fea.sn_curve_remove");
-        assert!(p.saved().sn_curve.is_empty() && p.shows("ui.fx_fea.scatter_assumed"));
+        assert!(!p.shows("The S–N curve is assumed, so this share of surviving parts does not hold. Enter a measured curve."));
+        p.click("Remove");
+        assert!(
+            p.saved().sn_curve.is_empty()
+                && p.shows("The S–N curve is assumed, so this share of surviving parts does not hold. Enter a measured curve.")
+        );
     }
 
     /// Without its measured curve a design curve needs `S_e` below 0.9 `S_ut`: Remove says so and works
@@ -11530,10 +11758,17 @@ mod tests {
         let curve = json!([{"cycles": 1e4, "amplitude_pa": 490e6}, {"cycles": 2e6, "amplitude_pa": 470e6}]);
         let scatter = json!({"log_life_sd": 0.2, "survival_percent": 97.7, "tests": 12});
         let mut p = FatiguePanel::new(json!({"ultimate_pa": 500e6, "endurance_pa": 460e6, "sn_curve": curve, "scatter": scatter}));
-        assert_eq!(p.click("ui.fx_fea.sn_curve_remove").0, 0);
-        assert!(p.shows("ui.fx_fea.sn_curve_kept") && p.saved().sn_curve.len() == 2);
-        assert_eq!(p.click("ui.fx_fea.scatter").0, 1);
-        assert!(p.saved().sn_curve.is_empty() && p.saved().scatter.is_none() && !p.shows("ui.fx_fea.sn_curve_kept"));
+        assert_eq!(p.click("Remove").0, 0);
+        assert!(
+            p.shows("The current curve stays active. To remove it, lower S_e below 90% of S_ut or turn off the design curve.")
+                && p.saved().sn_curve.len() == 2
+        );
+        assert_eq!(p.click("Design curve").0, 1);
+        assert!(
+            p.saved().sn_curve.is_empty()
+                && p.saved().scatter.is_none()
+                && !p.shows("The current curve stays active. To remove it, lower S_e below 90% of S_ut or turn off the design curve.")
+        );
     }
 
     /// A draft belongs to the settings it was typed for: an undo ends it, so it never writes itself into
@@ -11545,14 +11780,17 @@ mod tests {
         assert_eq!(p.enter("500", 0, "420").0, 1);
         // 450 MPa is too much for S_ut = 420 MPa, and would be a curve again for 500 MPa.
         assert_eq!(p.enter("400", 0, "450").0, 0);
-        assert!(p.shows("ui.fx_fea.sn_curve_pending"));
+        assert!(p.shows(
+            "The last complete curve stays active. Enter at least two points between S_e and S_ut with more cycles at \
+                each lower stress amplitude."
+        ));
         p.undo();
         assert_eq!(p.frame(Vec::new()).0 + p.frame(Vec::new()).0, 0, "the draft wrote itself");
         assert!(p.drafts.is_empty() && p.saved().ultimate_pa == 500e6 && p.saved().sn_curve[0].amplitude_pa == 400e6);
         p.session.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(p.saved().ultimate_pa, 420e6);
 
-        p.click("ui.fx_fea.sn_curve_add");
+        p.click("Add Point");
         assert!(!p.drafts.is_empty());
         let mut st = State { open: true, fatigue_drafts: std::mem::take(&mut p.drafts), ..Default::default() };
         p.session.execute("sim.study.delete", &json!({"id": "fat"})).unwrap();
@@ -11584,6 +11822,7 @@ mod tests {
     #[test]
     fn fatigue_results_card_shows_life_damage_and_safety_factor() {
         let mut f = WireFatigueSummary {
+            cycle: None,
             load_ratio: -1.0,
             mean_stress: WireMeanStressCorrection::Goodman,
             min_life_cycles: 2.5e5,
@@ -11619,7 +11858,7 @@ mod tests {
             unaveraged_life_cycles: None,
             yield_relaxed_life_cycles: None,
         });
-        assert_eq!(fatigue_result_lines(&sensitive)[4], ("ui.fx_fea.fatigue_110".to_owned(), false));
+        assert_eq!(fatigue_result_lines(&sensitive)[4], ("With 10% more stress: 8.00e4 cycles".to_owned(), false));
         // With a design curve the median life follows the shortest one; the notch estimate is last
         // and never a verdict.
         sensitive.median_life_cycles = Some(9e5);
@@ -11631,9 +11870,9 @@ mod tests {
             notch_radius_m: Some(1e-3),
         });
         let design = fatigue_result_lines(&sensitive);
-        assert_eq!(design[0], ("ui.fx_fea.fatigue_design_life".to_owned(), true));
-        assert_eq!(design[1], ("ui.fx_fea.fatigue_median_life".to_owned(), false));
-        assert_eq!(design[6], ("ui.fx_fea.fatigue_notch_life".to_owned(), false));
+        assert_eq!(design[0], ("Shortest life on the design curve: 2.50e5 cycles".to_owned(), true));
+        assert_eq!(design[1], ("Shortest life on the median curve: 9.00e5 cycles".to_owned(), false));
+        assert_eq!(design[6], ("With an allowance for small notches: Infinite (≥10⁹). An estimate, not a safe life.".to_owned(), false));
         assert_eq!(design.len(), 7);
         let (actions, texts) = body_frame(|ui, _| show_fatigue_results(ui, &f, &[], Color32::WHITE));
         assert!(actions.is_empty());
@@ -11662,12 +11901,26 @@ mod tests {
         assert!(pass_lines.iter().all(|(_, warn)| !warn), "passing finite design life must not warn: {pass_lines:?}");
         assert_eq!(pass_lines[2].0, "Min Design-Life SF (at 1.00e4 cycles): 1.25");
         assert_eq!(pass_lines[3].0, "Endurance Limit SF (∞ life): 0.800");
+        let mut reversed = finite_pass.clone();
+        reversed.cycle =
+            Some(fx_fea_types::WireFatigueCycle { max_von_mises_pa: 260e6, exceeds_yield: true, reaches_ultimate: false, requires_review: true });
+        let lines = fatigue_result_lines(&reversed);
+        assert!(
+            lines[0].0 == "Cycle peak 260 MPa. Check warnings before using the life estimate." && lines.iter().all(|(_, warn)| *warn),
+            "{lines:?}"
+        );
         // A part that passes and may be welded says that its life is that of the plain metal. One that fails, or that
         // nobody welds, does not.
         let welds = [WELD_NOTE.to_owned()];
         for (summary, notes, says) in [(&finite_pass, &welds[..], true), (&finite_pass, &[], false), (&f, &welds, false)] {
             let (_, texts) = body_frame(|ui, _| show_fatigue_results(ui, summary, notes, Color32::WHITE));
-            assert_eq!(texts.iter().any(|t| t == "ui.fx_fea.fatigue_plain_metal"), says, "{texts:?}");
+            assert_eq!(
+                texts.iter().any(|t| t
+                    == "This is the life of the plain metal. A welded joint needs the curve of its weld class (BS 7608 or IIW) and \
+                        usually lasts far less."),
+                says,
+                "{texts:?}"
+            );
         }
 
         (f.min_life_cycles, f.max_damage, f.min_fatigue_sf, f.infinite_life, f.endurance_safety_factor) = (1e12, 0.0, 2.5, true, None);
@@ -11693,7 +11946,7 @@ mod tests {
         // The life at 10% more stress is shown only when it ends.
         for (at_110, shown) in [(3e8, true), (5e8, false)] {
             f.governing = Some(fx_fea_types::WireFatigueGoverning { life_at_110_percent_cycles: at_110, ..sensitive.governing.clone().unwrap() });
-            assert_eq!(fatigue_result_lines(&f).iter().any(|(t, _)| t == "ui.fx_fea.fatigue_110"), shown, "{at_110}");
+            assert_eq!(fatigue_result_lines(&f).iter().any(|(t, _)| t == &format!("With 10% more stress: {at_110:.2e} cycles")), shown, "{at_110}");
         }
     }
 
@@ -11727,16 +11980,22 @@ mod tests {
         assert!(lines[3].0.ends_with("filter auto"));
         // At the highest limit there are no more iterations to allow.
         stalled.iterations = fx_engine_fea::MAX_TOPOLOGY_ITERATIONS;
-        assert_eq!(topology_result_lines(&stalled)[2], ("ui.fx_fea.topo_unsettled".to_owned(), true));
+        assert_eq!(topology_result_lines(&stalled)[2], ("Stopped at 100 iterations before settling: judge it by the final shape".to_owned(), true));
 
         // The final shape's own figures come last; without a shape that holds together, a warning.
         let mut checked = topo.clone();
         checked.compliance_solid_j = Some(0.4e-3);
         checked.final_shape = Some(fx_fea_types::WireTopologyShape { compliance_j: 0.8e-3, max_displacement_m: 1e-4, volume_fraction: 0.4 });
         let lines = topology_result_lines(&checked);
-        assert_eq!(lines[5..], [("ui.fx_fea.topo_shape".to_owned(), false), ("ui.fx_fea.topo_shape_stiffness".to_owned(), false)]);
+        assert_eq!(
+            lines[5..],
+            [
+                ("Final shape alone: 40.0% of the volume, moves up to 0.1 mm".to_owned(), false),
+                ("Final shape: 50.0% of the stiffness of the whole part".to_owned(), false)
+            ]
+        );
         checked.final_shape = None;
-        assert_eq!(topology_result_lines(&checked)[5..], [("ui.fx_fea.topo_shape_missing".to_owned(), true)]);
+        assert_eq!(topology_result_lines(&checked)[5..], [("The final shape could not be checked: see the warnings".to_owned(), true)]);
 
         // The sparkline: left to right, the falling compliance downwards, inside the chart.
         let rect = Rect::from_min_size(pos2(0.0, 0.0), SPARKLINE_SIZE);
@@ -11825,7 +12084,7 @@ mod tests {
         let mut drafts = DragDrafts::new();
         let (actions, texts) = body_frame(|ui, actions| show_topology_settings(&mut drafts, &study, ui, actions));
         assert!(actions.is_empty(), "drawing alone sends nothing");
-        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "ui.fx_fea.topo_thickness"] {
+        for want in ["Keep:", "Penalty p:", "Iterations:", "Auto filter", "40%", "Crisp edges", "Thickness to aim for:"] {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         let mut st = State { open: true, selected_study_id: Some("t".into()), ..Default::default() };
@@ -12192,7 +12451,7 @@ mod tests {
         assert!(ready);
         let mut actions = TrustActions::default();
         let (_, texts) = body_frame(|ui, _| show_trust_section(&st, &study, ready, ui, &mut actions));
-        assert!(texts.iter().any(|t| t == tr!("ui.fx_fea.impact_study")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Mesh and time study (9 runs)"), "{texts:?}");
         assert!(!actions.converge);
         crate::converge_selected(&mut st, &session).unwrap();
         assert!(st.is_converging() && st.is_running());
@@ -12262,12 +12521,8 @@ mod tests {
             safety_factor_range: Some([1.08, 1.10]),
         };
         let (_, texts) = body_frame(|ui, _| show_impact_convergence(ui, &impact));
-        assert!(texts.iter().any(|t| t == tr!("ui.fx_fea.impact_undetermined")), "{texts:?}");
-        let expected: Vec<_> = impact
-            .runs
-            .iter()
-            .map(|run| tr!("ui.fx_fea.impact_steps", count = &run.increments.to_string(), step = &format!("{:.3e}", run.min_dt_s)))
-            .collect();
+        assert!(texts.iter().any(|t| t == "Yield threshold undetermined while refinement remains unresolved."), "{texts:?}");
+        let expected: Vec<_> = impact.runs.iter().map(|run| format!("{} steps · min Δt {:.3e} s", run.increments, run.min_dt_s)).collect();
         let painted: Vec<_> = texts.into_iter().filter(|t| expected.contains(t)).collect();
         assert_eq!(painted, expected);
     }
@@ -12282,7 +12537,7 @@ mod tests {
             [
                 "Peak Stress: 125 MPa at t = 1.5 ms",
                 "Peak Decel: 870 g",
-                &tr!("ui.fx_fea.impact_force", force = "5400"),
+                "Peak window-averaged contact force 5400 N",
                 "Peak Displacement: 0.4 mm",
                 "Energy Balance: 1.2%",
                 "Launch speed: 4.43 m/s",
@@ -12578,6 +12833,38 @@ mod tests {
     }
 
     #[test]
+    fn cfd_step_limit_feedback_uses_the_recorded_count_even_without_a_convergence_record() {
+        let mut c = crate::tests_support::sample_cfd_summary(false);
+        c.steady_converged = false;
+        let cap = u64::from(fx_engine_fea::CFD_STEPS_RANGE.1);
+        let more = "Increase Max Steps and check the results on a finer grid before using these forces.";
+        let at_cap = "The run reached the maximum step count. Check the inlet and outlet boundary conditions and compare forces \
+            and pressure drop on a finer grid.";
+        for (steps, tip) in [(cap - 1, more), (cap, at_cap), (u64::MAX, at_cap)] {
+            c.steps_run = steps;
+            assert_eq!(cfd_convergence_tip(&c), tip);
+        }
+        c.steps_run = cap;
+        c.convergence = Some(fx_fea_types::WireCfdConvergence {
+            stop_reason: fx_fea_types::WireCfdStopReason::StepLimit,
+            tolerance: 1e-3,
+            window_steps: 95,
+            averaged: true,
+            residuals: vec![fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: 0.017, window_steps: None }],
+        });
+        assert_eq!(cfd_convergence_tip(&c), at_cap);
+        let lines = cfd_result_lines(&c);
+        assert_eq!(lines[0], (format!("Time averages did not converge in {cap} steps"), true));
+        assert_eq!(lines[1], ("Largest Residual: 1.7e-2 in the time-averaged drag (tolerance 1e-3)".to_owned(), true));
+        c.steady_converged = true;
+        c.convergence.as_mut().unwrap().stop_reason = fx_fea_types::WireCfdStopReason::Steady;
+        c.convergence.as_mut().unwrap().residuals[0].value = 0.0001;
+        assert_eq!(cfd_convergence_tip(&c), "Time averages met the tolerance. The wake may still fluctuate.");
+        c.convergence = None;
+        assert_eq!(cfd_convergence_tip(&c), "The monitored quantities met the convergence tolerance.");
+    }
+
+    #[test]
     fn cfd_card_lines_show_forces_flow_grid_and_temperatures() {
         let c = crate::tests_support::sample_cfd_summary(true);
         let lines = cfd_result_lines(&c);
@@ -12586,38 +12873,42 @@ mod tests {
             texts,
             [
                 "Converged after 940 steps",
-                "Drag F_D: 0.01 N",
-                "Lift F_L: -4.00e-4 N",
+                "Drag F_D: 0.0123 N",
+                "Transverse force magnitude 4.000e-4 N",
+                "Force (X, Y, Z) (0.0123, -4.000e-4, 0) N",
                 "Pressure Drop ΔP: 0.71 Pa",
                 "Max Speed: 1.42 m/s",
                 "Reynolds Re: 660",
                 "Grid: 60 × 24 × 24 cells (5 mm, 33900 in the fluid)",
-                "Fluid T: 20 – 27.5 °C",
+                "Subgrid model use unrecorded",
+                "Fluid and solid 20 – 46 °C",
                 "Max Solid T: 46 °C",
             ]
         );
         assert!(lines.iter().all(|(_, warn)| !warn));
-        assert_eq!(cfd_steady_badge(&c), ("Steady", false), "a settled flow wears a quiet badge");
+        assert_eq!(cfd_steady_badge(&c), ("Converged", false), "an older record did not say how it converged");
         // A raised fluid conductivity makes the part temperature indicative only, as a warning.
+        let tiny = fx_fea_types::WireCfdSummary { drag_force_n: 4.34547555e-6, ..c.clone() };
+        assert_eq!(cfd_result_lines(&tiny)[1].0, "Drag F_D: 4.345e-6 N");
         let raised = fx_fea_types::WireCfdSummary { fluid_conductivity_factor: Some(31.5), ..c.clone() };
         let last = cfd_result_lines(&raised).last().cloned();
         assert_eq!(
             last,
             Some((
-                "Max Solid T: 46 °C (indicative only: the grid needed the air's conductivity raised 31.5×, so the part runs cooler than it would)"
+                "Max Solid T: 46 °C (indicative only: the grid needed the fluid's conductivity raised 31.5×, so the part runs cooler than it would)"
                     .to_owned(),
                 true
             ))
         );
         // Without conjugate heat transfer: no temperatures; an unsteady flow warns; NaN reads as a dash.
         let cold = crate::tests_support::sample_cfd_summary(false);
-        assert_eq!(cfd_result_lines(&cold).len(), 7);
+        assert_eq!(cfd_result_lines(&cold).len(), 9);
         let unsteady = fx_fea_types::WireCfdSummary { steady_converged: false, drag_force_n: f64::NAN, ..cold };
         assert_eq!(cfd_steady_badge(&unsteady), ("Not converged", true));
         let lines = cfd_result_lines(&unsteady);
-        assert_eq!(lines.first(), Some(&("Stopped at the step limit (940 steps): raise Max Steps or use a coarser cell".to_owned(), true)));
+        assert_eq!(lines.first(), Some(&("Stopped after 940 steps without converging".to_owned(), true)));
         assert!(lines.iter().any(|(t, _)| t == "Drag F_D: — N"));
-        assert_eq!(lines.len(), 7, "an older worker reports no residuals, so no residual line");
+        assert_eq!(lines.len(), 9, "an older worker reports no residuals, so no residual line");
 
         // The worker's convergence record adds the residual furthest from settling, a warning
         // while the flow has not settled.
@@ -12627,30 +12918,131 @@ mod tests {
             window_steps: 408,
             averaged,
             residuals: vec![
-                fx_fea_types::WireCfdResidual { quantity: "velocity".into(), value: 2.6e-3 },
-                fx_fea_types::WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2 },
-                fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: 9.0e-3 },
+                fx_fea_types::WireCfdResidual { quantity: "velocity".into(), value: 2.6e-3, window_steps: None },
+                fx_fea_types::WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2, window_steps: None },
+                fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: 9.0e-3, window_steps: None },
             ],
         };
         let stopped = fx_fea_types::WireCfdSummary { convergence: Some(record(fx_fea_types::WireCfdStopReason::StepLimit, true)), ..unsteady };
         let lines = cfd_result_lines(&stopped);
+        assert_eq!(lines[0], ("Time averages did not converge in 940 steps".to_owned(), true));
+        let means = fx_fea_types::WireCfdSummary {
+            steady_converged: true,
+            convergence: Some(record(fx_fea_types::WireCfdStopReason::Steady, true)),
+            smagorinsky_enabled: Some(true),
+            ..stopped.clone()
+        };
+        assert_eq!(cfd_steady_badge(&means), ("Mean converged", false));
+        let means = cfd_result_lines(&means);
+        assert_eq!(means[0], ("Time averages converged after 940 steps".to_owned(), false));
+        assert!(means.iter().any(|(text, warn)| text == "Subgrid model used — Smagorinsky (LES)" && !warn));
         assert_eq!(lines.get(1), Some(&("Largest Residual: 1.7e-2 in the time-averaged temperature (tolerance 1e-3)".to_owned(), true)));
+        assert!(lines.iter().all(|(text, _)| !text.starts_with("Each comparison interval spans ")));
+        let mut ringing = stopped.clone();
+        let r = ringing.convergence.as_mut().unwrap();
+        r.window_steps = 250;
+        r.residuals = vec![
+            fx_fea_types::WireCfdResidual { quantity: "velocity".into(), value: 0.0005, window_steps: None },
+            fx_fea_types::WireCfdResidual { quantity: "total force vector".into(), value: 0.002, window_steps: Some(750) },
+        ];
+        assert_eq!(r.force_interval_override(), Some(750));
+        assert!(
+            cfd_result_lines(&ringing).iter().any(|(text, _)| text == "Each comparison interval spans 750 steps for force and 250 for velocity.")
+        );
         let mut settled = fx_fea_types::WireCfdSummary {
             steady_converged: true,
             convergence: Some(record(fx_fea_types::WireCfdStopReason::Steady, false)),
+            smagorinsky_enabled: Some(false),
             ..stopped
         };
         if let Some(r) = settled.convergence.as_mut() {
-            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "wall force".into(), value: 4.4e-4 }];
+            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "wall force".into(), value: 4.4e-4, window_steps: None }];
         }
         let lines = cfd_result_lines(&settled);
         assert_eq!(lines.get(1), Some(&("Largest Residual: 4.4e-4 in the wall force (tolerance 1e-3)".to_owned(), false)));
         assert_eq!(cfd_steady_badge(&settled), ("Steady", false));
+        assert!(lines.iter().any(|(text, warn)| text == "No subgrid model used" && !warn));
         // A residual that is not a number reads as a dash, never "NaN".
         if let Some(r) = settled.convergence.as_mut() {
-            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: f64::NAN }];
+            r.residuals = vec![fx_fea_types::WireCfdResidual { quantity: "drag".into(), value: f64::NAN, window_steps: None }];
         }
         assert_eq!(cfd_result_lines(&settled).get(1).map(|(t, _)| t.as_str()), Some("Largest Residual: — in the drag (tolerance 1e-3)"));
+    }
+
+    #[test]
+    fn cfd_viscosity_keeps_small_values_visible_and_editable_in_pascal_seconds() {
+        let mut s = bar_session();
+        s.execute("sim.study.create", &json!({"id": "air", "name": "Air", "body": "Bar", "analysis": StudyKind::Cfd.default_analysis()})).unwrap();
+        let mut study = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        let mut drafts = DragDrafts::new();
+        for (viscosity, label) in [(MIN_PANEL_FLUID, "0.000000001"), (0.012345, "0.012345"), (1.002e-3, "0.001002"), (1.825e-5, "0.00001825")] {
+            let mut settings = CfdEdit::of(&study.analysis).unwrap();
+            settings.fluid[1] = viscosity;
+            study.analysis = fit_cfd(settings);
+            let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &study, &Picks::default(), ui, actions));
+            assert!(actions.is_empty());
+            assert!(texts.windows(3).any(|w| w == ["μ:", label, " Pa·s"]), "missing {label} Pa·s: {texts:?}");
+        }
+
+        let (during, release, after) = simulate_drag(
+            &egui::Context::default(),
+            |ctx, ev| run_panel_widget(ctx, ev, |ui, actions| show_cfd_settings(&mut drafts, &s, &study, &Picks::default(), ui, actions)),
+            |t| t == "0.00001825",
+            8.0,
+        );
+        assert!(during.is_empty() && after.is_empty() && drafts.is_empty());
+        assert_eq!(release.len(), 1, "{release:?}");
+        let (command, params) = &release[0];
+        assert_eq!(command, "sim.study.update");
+        let edited = params["analysis"]["fluid_viscosity_pa_s"].as_f64().unwrap();
+        assert!(edited > 1.825e-5 && edited < 1e-4, "{edited}");
+        s.execute(command, params).unwrap();
+        let saved = fx_engine_fea::load_studies(&s.doc).studies.remove(0);
+        assert_eq!(CfdEdit::of(&saved.analysis).unwrap().fluid[1], edited);
+    }
+
+    #[test]
+    fn small_settings_survive_focus_loss_and_accept_typed_units() {
+        let mut drafts = DragDrafts::new();
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        for (typed, finish, expected) in [
+            ("", egui::Key::Enter, None),
+            ("2 N", egui::Key::Enter, None),
+            ("0.025 mPa·s", egui::Key::Enter, Some(2.5e-5)),
+            ("0.125 cP", egui::Key::Tab, Some(1.25e-4)),
+            ("0.1", egui::Key::Escape, None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut edits = Vec::new();
+            let mut draw = |events| {
+                run_panel_widget(&ctx, events, |ui, _| {
+                    edits.extend(settings_value(&mut drafts, "air", "cfd:mu", ui, "μ:", "", 1.825e-5, 1e-6, MIN_PANEL_FLUID..=1e3, " Pa·s"));
+                });
+            };
+            draw(Vec::new());
+            draw(vec![key(egui::Key::Tab)]);
+            draw(Vec::new());
+            // Partial text such as "0.025" has the wrong scale until its unit arrives.
+            for c in typed.chars() {
+                draw(vec![egui::Event::Text(c.to_string())]);
+            }
+            draw(vec![key(finish)]);
+            draw(Vec::new());
+            assert_eq!(edits, expected.as_slice(), "{typed:?}");
+        }
+        // The wing example derives inlet speed from the requested Reynolds number.
+        // Clicking through this field must not change the study or invalidate a solve.
+        let ctx = egui::Context::default();
+        let speed = 0.075_789_036_544_850_5;
+        for events in [Vec::new(), vec![key(egui::Key::Tab)], Vec::new(), vec![key(egui::Key::Enter)], Vec::new()] {
+            run_panel_widget(&ctx, events, |ui, _| {
+                let edit = settings_value(&mut drafts, "wing", "cfd:inlet_vel", ui, "Inlet:", "", speed, 0.05, 0.001..=100.0, " m/s");
+                assert_eq!(edit, None);
+            });
+        }
+        let mut limit = Some(1e-6);
+        let (_, texts) = body_frame(|ui, _| limit_row(ui, "Limit", "", &mut limit, 1.0, " mm"));
+        assert!(texts.iter().any(|t| t == "0.000001"), "{texts:?}");
     }
 
     #[test]
@@ -12691,6 +13083,28 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "Inlet T:" || t == "Heat Power:" || t == "k:"), "heat settings only with coupling: {texts:?}");
+        for mode in [WireFlowMode::External, WireFlowMode::Internal] {
+            let mut water = cfd.clone();
+            let mut settings = CfdEdit::of(&water.analysis).unwrap();
+            settings.mode = mode;
+            settings.fluid = FLUID_PRESETS[1].2;
+            settings.inlet_velocity_m_s = 0.005_019_034_261_671_008;
+            water.analysis = fit_cfd(settings);
+            let (actions, texts) = run_panel_widget(&egui::Context::default(), Vec::new(), |ui, actions| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                show_cfd_settings(&mut drafts, &s, &water, &Picks::default(), ui, actions);
+            });
+            assert!(actions.is_empty());
+            let notice = texts.iter().find(|(t, _)| t == "Water covers the whole part. This study excludes waves, buoyancy and cavitation.");
+            assert_eq!(notice.is_some(), mode == WireFlowMode::External, "{texts:?}");
+            let outlet = texts.iter().position(|(t, _)| t == "Outlet:").unwrap();
+            let label = texts[outlet].1;
+            if let Some((_, rect)) = notice {
+                assert!(rect.height() > 1.5 * label.height(), "the whole water notice must wrap: {rect:?}");
+            }
+            assert_eq!(texts[outlet + 1].0, "0");
+            assert!((texts[outlet + 1].1.center().y - label.center().y).abs() < label.height(), "outlet label and value must stay together");
+        }
         let (actions, texts) = body_frame(|ui, actions| show_cfd_settings(&mut drafts, &s, &heated, &Picks::default(), ui, actions));
         assert!(actions.is_empty());
         for want in ["Inlet T:", "Heat Power:", "k:", "c_p:"] {
@@ -12731,7 +13145,7 @@ mod tests {
         let (actions, texts) = draw(&mut st);
         assert!(actions.is_empty());
         for want in
-            ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.01 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"]
+            ["CFD Airflow · External Wind Tunnel", "Drag F_D: 0.0123 N", "Max Solid T: 46 °C", "Streamlines", "Velocity", "Pressure", "Temperature"]
         {
             assert!(texts.iter().any(|t| t == want), "`{want}` shows: {texts:?}");
         }

@@ -251,3 +251,112 @@ The rest of this section is about the runs before that.
 **E6 rose late.** After 25 sizes of flow its rise stood at 18.7 K, which would have been within 5 % of the measurement; it settled at 20.9 K after 60. It is the settled value that counts. The solver's means start after 50.
 
 **Time.** A 20 mm cube with 1 W at the default 1 m/s took 374 s on two threads and 1090 MB, and 324 s and 1110 MB on the final code, where it took about 23 minutes and 1.9 GB before. The aim was 15 minutes.
+
+## Square bars on the revised automatic grid
+
+The 15% limit and both bar references above are unchanged. The
+[optional checks](../../scripts/fx-fea-replay/README.md) use 6 W and air at
+20 °C. Each run uses the maximum solid temperature for the rise. Width
+sets the Reynolds and Nusselt numbers here. The general flow summary
+uses the larger transverse extent of 155 mm for its Reynolds number.
+
+| Re on 17 mm | Wall cells across width | Nu | Reference | Difference | Verdict |
+|---:|---:|---:|---:|---:|---|
+| 2650 | 27.6, previous automatic grid | 16.43 | 19.4 | −15.3% | Miss |
+| 2650 | 28, trial rounded grid | 15.90 | 19.4 | −18.1% | Miss |
+| 3869 | 28, trial rounded grid | 19.72 | 24.2 | −18.5% | Miss |
+| 2650 | 40, revised automatic grid | 17.32 | 19.4 | −10.7% | Pass |
+| 3869 | 40, revised automatic grid | 21.57 | 24.2 | −10.9% | Pass |
+
+Rounding the old spacing to a whole number of cells did poorly. The
+revised planner spends the available work on resolution at the wall for
+heated studies. The 40-cell cases settled after 2,176 and 3,196 steps,
+with peak temperatures of 40.608 and 36.553 °C. They took about 59 and
+81 minutes on two threads. The earlier 27.6-cell case took 41 minutes.
+The Mac was shared with other jobs. These are individual run times.
+
+The automatic grid still falls short of the 47 wall cells requested at
+the higher speed. Neither run could add the estimated extra layer of
+thermal cells. Keep the resolution warnings and the earlier ring and
+cube comparisons. A settled average on one grid cannot show independence
+from cell size. The older 2.2 mm manual run at Re 3869 was cut short.
+Its numerical difference was within 15%, but it did not demonstrate
+convergence.
+
+The 50 × 50 × 2 mm plate in case C11 at 2 m/s settled after 3,744 steps
+at 69.752 °C with a 20 °C inlet and 6 W supplied. Nu was 43.45 on the
+streamwise length, 12.93% below the original 49.9 and 9.91% below the
+laminar flat-plate solution of 48.23. An extra level of thermal refinement
+did not fit. The result keeps the resolution warning.
+
+## Passage checks on generated parts
+
+The short `--limits` [CAD replay](../../scripts/fx-fea-replay/README.md#air-and-water-examples)
+asks for 6 W in air at 1 m/s. A 40 × 5 × 15 mm channel has a 2 mm
+base and two 1 mm fins with a 3 mm gap. On a manual 1 mm grid the gap
+meets the three-cell test, but the wall refinement supplies just 5.33
+cells across the fins. The estimate for this speed is 6.2 cells and the
+cutoff is 95% of that estimate. The worker refuses to give temperatures.
+
+The same refusal is required with two touching L-shaped halves and with
+a separate base and two touching fins. Before the fix those arrangements
+gave about 181 °C after 50 steps. That was a provisional value on a grid
+that should have failed inspection before the first step. The check uses
+opposing face contacts, including a connection through another part.
+It also checks shared volume. Moving both fin roots 0.1 mm inside the
+base used to bypass the wall check and give 193.14 °C after 50 steps.
+The same exterior must give the same refusal.
+A 0.04 mm clearance stays a gap even when the bounding boxes are close
+enough for the solver to group the bodies. Surface probes can miss a
+small contact patch. These checks do not establish fin temperature accuracy.
+
+## Additional check on a circular cylinder
+
+Before running this case, fix the acceptable error in the mean heat transfer
+coefficient at 15%. Use the same stopping checks and automatic grid as for
+the square bars. The [flow replay](../../scripts/fx-fea-replay/flow_examples.py)
+calls this case `heated-cylinder`.
+
+Use a 20 mm diameter, 180 mm long aluminium cylinder across the stream at
+3.05205480616 m/s with 6 W total power. Include both end faces in the area
+A = πD(L + D/2). Re on √A is 22,000, or 4,027 on D. Take the hottest solid
+temperature for the rise above the 20 °C inlet as in the bar comparison.
+
+For a uniform inlet, the reference on D is Nu = 35.17672 from
+[Refai Ahmed and Yovanovich, 1997, pp. 76–77](https://www.mhtlab.uwaterloo.ca/paperlib/papers/fconv/other/isothermaltoriods.pdf#page=7),
+equations 26, 27 and 28a. Use the input air's Pr = 0.71509 and convert Nu
+from √A to D by multiplying by D/√A. Their fit to measurements in the tunnel
+at 2.2% turbulence (equation 17) gives 30.87138 on D. Record that difference
+separately. The two fits are for different inlet conditions. This crossflow
+check does not establish the accuracy for a cube.
+
+The crossflow cylinder reached a settled mean after 2,240 steps. Its
+maximum temperature was 32.686 °C, giving Nu = 30.830. This is 12.36%
+below the fixed uniform-inlet reference, within the 15% limit. It was
+0.13% below the separate tunnel fit. The thermal grid could not take the
+estimated extra level. The film thickness spanned about 1.3 cells against
+the target of 1.5. The two-thread solve took about 55 minutes on a shared
+Mac. Keep the resolution warning.
+
+## Rechecking the ring geometry
+
+For the E1 replay use a **round annulus with a square cross section** as
+shown in [figure 1](https://www.mhtlab.uwaterloo.ca/paperlib/papers/fconv/other/isothermaltoriods.pdf#page=2).
+Revolve a 17 mm square from radius 17 to 34 mm about the flow axis. Use
+5 W total in aluminium with conductivity 167 W/(m·K), inlet temperature
+20 °C and air speed 3.34 m/s. The two flat annuli and the outer and inner
+cylindrical faces give 0.01089504 m². Re based on the square root of this
+area is 23,000. A frame with a square outline would give 25,953.
+
+Keep the original 15% criterion and the E1 reference of 165.2 from equation
+20 at 2.2% tunnel turbulence. The lower acceptance limit is 140.42. Record
+the uniform-flow fit from equation 31 separately (183.34). Use the
+maximum solid temperature for the rise above the inlet. The earlier E1
+misses stand.
+
+On Auto the worker now refuses the temperature before taking a step.
+Only 23.9 cells span the wall where the speed calls for 46.4. The estimated
+maximum manual spacing that could resolve it with local wall refinement,
+2.05 mm, needs 5,898,816 reporting cells against a limit of 4,000,000.
+The `--limits` replay checks both messages. Neither refusal counts as a
+pass on the heat transfer coefficient.

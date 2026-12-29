@@ -13,12 +13,14 @@ use crate::State;
 use solidcraft_viewport::ScalarPalette;
 
 use crate::overlay::{
-    BodyYields, FieldSample, FrameSel, INFINITE_LOG_LIFE, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, banded_rgb,
-    corner_value, frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
+    BodyYields, FieldSample, FrameSel, INFINITE_LOG_LIFE, ISO_CLIP_RGB, OVER_HIGHLIGHT_RGB, OverlayMesh, ResolvedScale, ResultQuantity, SectionCut,
+    banded_rgb, corner_value, frame_displacements, lerp3, magnitude3, palette_rgb, section_plane,
 };
 
 /// Pick radius of the probe, in screen points.
 pub const PROBE_RADIUS_PX: f32 = 20.0;
+const PRIMARY_PIN_RADIUS: f32 = 4.0;
+const SECONDARY_PIN_RADIUS: f32 = 3.0;
 
 /// World (display mm) to screen projection supplied by the host viewport.
 pub type ProjectFn<'a> = dyn Fn([f32; 3]) -> Option<Pos2> + 'a;
@@ -63,8 +65,11 @@ pub struct ProbeReadout {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeHit {
     pub vertex: u32,
-    /// The exact triangle corner when the probe snapped onto a `MAX` / `MIN` sample.
+    /// The selected corner of a per-corner field, or an explicit caller-supplied corner.
     pub corner: Option<(u32, u8)>,
+    /// A marker selects a corner only for its own field. A manually specified corner
+    /// (`None` here) identifies the actual face for every quantity.
+    marker_quantity: Option<ResultQuantity>,
     pub quantity: ResultQuantity,
     /// Value of the plotted quantity (display units), equal to the legend extreme when snapped.
     pub value: f32,
@@ -84,16 +89,24 @@ fn incident_corners(tris: &[[u32; 3]], v: u32) -> Vec<(usize, usize)> {
     out
 }
 
-/// Value of `quantity` at vertex `v`: the hinted corner when given, else the largest of the
-/// incident corners (identical for nodal fields; the conservative pick for element fields).
+/// An old pin can refer to a different vertex after the mesh changes.
+fn corner_matches(tris: &[[u32; 3]], v: u32, (ti, c): (u32, u8)) -> bool {
+    tris.get(ti as usize).and_then(|t| t.get(usize::from(c))) == Some(&v)
+}
+
+/// Read the picked corner or the critical incident value. Contact pressure belongs to a
+/// particular side of a contact pair, so a node alone can only report a unanimous pressure.
 fn value_at(sf: &WireSurfaceField, frame: FrameSel, quantity: ResultQuantity, corners: &[(usize, usize)], hint: Option<(u32, u8)>) -> Option<f32> {
     let tri_of = |ti: usize| sf.tri_indices.get(ti).copied();
-    if let Some((ti, c)) = hint
-        && let Some(t) = tri_of(ti as usize)
-    {
-        return corner_value(sf, frame, quantity, ti as usize, t, usize::from(c));
+    if let Some((ti, c)) = hint {
+        return corner_value(sf, frame, quantity, ti as usize, tri_of(ti as usize)?, usize::from(c));
     }
-    corners.iter().filter_map(|&(ti, c)| corner_value(sf, frame, quantity, ti, tri_of(ti)?, c)).reduce(f32::max)
+    let mut values = corners.iter().map(|&(ti, c)| corner_value(sf, frame, quantity, ti, tri_of(ti)?, c));
+    if quantity == ResultQuantity::ContactPressure {
+        let first = values.next()??;
+        return values.all(|p| p == Some(first)).then_some(first);
+    }
+    values.flatten().reduce(if critical_at_min(quantity) { f32::min } else { f32::max })
 }
 
 /// Resolve the owning body name at surface vertex `v` (or the hinted triangle corner) when
@@ -180,12 +193,25 @@ pub fn readout_in_frame(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Op
 /// resolving local safety factor from the owning solved face's material in `yields`.
 #[must_use]
 pub fn readout_in_frame_with(sf: &WireSurfaceField, frame: FrameSel, v: u32, hint: Option<(u32, u8)>, yields: &BodyYields) -> ProbeReadout {
+    readout_for_pick(sf, frame, v, hint, None, yields)
+}
+
+fn readout_for_pick(
+    sf: &WireSurfaceField,
+    frame: FrameSel,
+    v: u32,
+    hint: Option<(u32, u8)>,
+    marker_quantity: Option<ResultQuantity>,
+    yields: &BodyYields,
+) -> ProbeReadout {
     let corners = incident_corners(&sf.tri_indices, v);
-    let at = |q: ResultQuantity| value_at(sf, frame, q, &corners, hint);
+    let hint = hint.filter(|&h| corner_matches(&sf.tri_indices, v, h));
+    let hint_for = |q| hint.filter(|_| marker_quantity.is_none_or(|picked| picked == q));
+    let at = |q: ResultQuantity| value_at(sf, frame, q, &corners, hint_for(q));
     let von_mises_avg_mpa = at(ResultQuantity::VonMisesAvgMpa);
     let k = ResultQuantity::DisplacementXMm.scale_for(frame.is_mode);
     let disp_mm = frame_displacements(sf, frame.idx).get(v as usize).map(|u| [u[0] * k, u[1] * k, u[2] * k]);
-    let yield_mpa = probe_yield_mpa(sf, v, hint, yields);
+    let yield_mpa = probe_yield_mpa(sf, v, hint_for(ResultQuantity::SafetyFactor), yields);
     let safety_factor = match (yield_mpa, von_mises_avg_mpa) {
         (Some(y), Some(vm)) if y.is_finite() && y > 0.0 && vm > 0.0 => {
             let sf = y / vm;
@@ -232,25 +258,41 @@ fn effective_probe_yields(st: &State) -> Cow<'_, BodyYields> {
     Cow::Borrowed(&st.body_yields)
 }
 
-/// The probe result at surface vertex `vertex`, read at triangle corner `corner` when given
-/// (the exact `MAX` / `MIN` sample corner), else over the corners that meet at the vertex.
+/// Probe a vertex or an explicitly selected corner, which also identifies a contact side.
 #[must_use]
 pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Option<ProbeHit> {
+    probe_for_pick(st, vertex, corner, None)
+}
+
+/// A new frame, material or plot does not change which field's marker was originally picked.
+pub(crate) fn refresh_probe(st: &mut State) {
+    st.probe = st.probe.as_ref().and_then(|p| probe_for_pick(st, p.vertex, p.corner, p.marker_quantity));
+}
+
+fn probe_for_pick(st: &State, vertex: u32, corner: Option<(u32, u8)>, marker_quantity: Option<ResultQuantity>) -> Option<ProbeHit> {
     let overlay = st.cached_overlay.as_ref()?;
     let sf = st.last_result.as_ref()?.surface_field.as_ref()?;
+    sf.frame(overlay.frame.idx)?;
     if vertex as usize >= overlay.positions_mm.len() {
         return None;
     }
+    let corner = corner.filter(|&h| corner_matches(&overlay.tri_indices, vertex, h) && corner_matches(&sf.tri_indices, vertex, h));
     let yields = effective_probe_yields(st);
-    let mut readout = readout_in_frame_with(sf, overlay.frame, vertex, corner, &yields);
+    let mut readout = readout_for_pick(sf, overlay.frame, vertex, corner, marker_quantity, &yields);
     if !st.allows_strength_fields() {
         readout.safety_factor = None;
         readout.fatigue_log_life = None;
         readout.fatigue_damage = None;
         readout.fatigue_sf = None;
     }
-    let exact = corner.and_then(|(t, c)| overlay.tri_values.get(t as usize).and_then(|v| v.get(usize::from(c))).copied());
-    let value = if overlay.quantity == ResultQuantity::SafetyFactor && probe_yield_mpa(sf, vertex, corner, &yields).is_none() {
+    let selected = corner.filter(|_| marker_quantity.is_none_or(|picked| picked == overlay.quantity));
+    let exact = selected.and_then(|(t, c)| overlay.tri_values.get(t as usize).and_then(|v| v.get(usize::from(c))).copied());
+    let value = if !overlay.field_available {
+        // A bare shape's triangle buffers contain zeroes solely for drawing.
+        f32::NAN
+    } else if overlay.quantity == ResultQuantity::ContactPressure {
+        readout.contact_pressure_mpa.unwrap_or(f32::NAN)
+    } else if overlay.quantity == ResultQuantity::SafetyFactor && probe_yield_mpa(sf, vertex, selected, &yields).is_none() {
         f32::NAN
     } else {
         match exact {
@@ -262,46 +304,93 @@ pub fn probe_vertex(st: &State, vertex: u32, corner: Option<(u32, u8)>) -> Optio
                     .iter()
                     .filter_map(|&(ti, c)| overlay.tri_values.get(ti).and_then(|v| v.get(c)).copied().filter(|v| v.is_finite()))
                     .reduce(pick)
-                    .unwrap_or(if overlay.field_available { f32::NAN } else { 0.0 })
+                    .unwrap_or(f32::NAN)
             }
         }
     };
-    Some(ProbeHit { vertex, corner, quantity: overlay.quantity, value, readout })
+    Some(ProbeHit { vertex, corner, marker_quantity, quantity: overlay.quantity, value, readout })
 }
 
-/// Probe the nearest overlay node within [`PROBE_RADIUS_PX`] of `screen_pos`. A `MAX` / `MIN`
-/// pin at (or nearer than) the nearest node wins, so clicking the `MAX` pin reads the exact
-/// legend maximum.
+/// Picks and callouts share the same cut on the deformed mesh. Cutting a pin away hides
+/// its label without moving the global extreme or discarding the standing selection.
+pub(crate) fn section_projection<'a>(
+    overlay: &'a OverlayMesh,
+    cut: SectionCut,
+    project: &'a ProjectFn<'a>,
+) -> impl Fn([f32; 3]) -> Option<Pos2> + 'a {
+    let plane = section_plane(overlay, cut);
+    move |p| if plane.is_none_or(|pl| pl.keeps(p)) { project(p) } else { None }
+}
+
+/// Probe the nearest overlay node within [`PROBE_RADIUS_PX`] of `screen_pos`. Clicking the
+/// dot of a visible extreme pin selects its exact corner. Just being near that node cannot
+/// distinguish which incident face the user meant. In a contact result equally near
+/// projected nodes cannot establish a side of the contact without an explicit pin.
+/// The viewport supplies a projection returning `None` outside its clip and behind cards.
 #[must_use]
 pub fn probe_at_screen_pos(st: &State, screen_pos: Pos2, project: &ProjectFn<'_>) -> Option<ProbeHit> {
     let overlay = st.cached_overlay.as_ref()?;
     let r2 = PROBE_RADIUS_PX * PROBE_RADIUS_PX;
-    // Nodes the section plane cuts away are hidden, so they cannot be picked.
-    let plane = section_plane(overlay, st.section);
-    let shown = |p: [f32; 3]| plane.is_none_or(|pl| pl.keeps(p));
+    let project = section_projection(overlay, st.section, project);
     let mut best: Option<(u32, f32)> = None;
+    let mut tied = false;
     for (i, p) in overlay.positions_mm.iter().enumerate() {
-        if !shown(*p) {
-            continue;
-        }
         let Some(q) = project(*p) else { continue };
         let d2 = (q - screen_pos).length_sq();
         if d2 <= r2 && best.is_none_or(|(_, b)| d2 < b) {
             best = Some((i as u32, d2));
+            tied = false;
+        } else if best.is_some_and(|(_, b)| d2 == b) {
+            tied = true;
         }
     }
-    let pin_d2 = |s: &FieldSample| shown(s.pos_mm).then(|| project(s.pos_mm)).flatten().map(|q| (q - screen_pos).length_sq()).filter(|d2| *d2 <= r2);
     let mut snap: Option<(FieldSample, f32)> = None;
-    for s in [overlay.max_sample, overlay.min_sample].into_iter().flatten() {
-        if let Some(d2) = pin_d2(&s)
-            && snap.is_none_or(|(_, b)| d2 < b)
-        {
-            snap = Some((s, d2));
+    let mut tied_pins = false;
+    if st.show_minmax_pins {
+        for pin in extreme_pin_plan(overlay) {
+            let s = pin.sample;
+            let radius = if pin.primary { PRIMARY_PIN_RADIUS } else { SECONDARY_PIN_RADIUS };
+            if let Some(q) = project(s.pos_mm) {
+                let d2 = (q - screen_pos).length_sq();
+                if d2 <= radius * radius && snap.is_none_or(|(_, b)| d2 < b) {
+                    snap = Some((s, d2));
+                    tied_pins = false;
+                } else if d2 <= radius * radius && snap.is_some_and(|(_, b)| d2 == b) {
+                    tied_pins = true;
+                }
+            }
         }
     }
+    // Every plotted quantity includes pressure in its probe readout. A picked node
+    // also follows frame changes. Avoid choosing the opposing body by storage order.
+    let contact = (tied || tied_pins)
+        && (overlay.quantity == ResultQuantity::ContactPressure
+            || st
+                .last_result
+                .as_ref()
+                .and_then(|result| result.surface_field.as_ref())
+                .is_some_and(|field| field.frames.iter().any(|f| f.fields.iter().any(|v| v.name == fx_fea_types::FIELD_CONTACT_PRESSURE))));
+    if tied_pins && contact {
+        snap = None;
+    }
+    let at_pin = |s: FieldSample| {
+        // The overlay records the first incident triangle even for a nodal extreme. Only an
+        // actual corner field (or the per-face material used for safety) identifies a side.
+        let q = overlay.quantity;
+        let per_corner = q == ResultQuantity::SafetyFactor
+            || st
+                .last_result
+                .as_ref()?
+                .surface_field
+                .as_ref()?
+                .field(overlay.frame.idx, q.field_name())
+                .is_some_and(|f| f.location == fx_fea_types::FieldLocation::TriangleCorner);
+        probe_for_pick(st, s.vertex, per_corner.then_some((s.tri, s.corner)), Some(q))
+    };
     match (snap, best) {
-        (Some((s, sd)), Some((_, bd))) if sd <= bd + 0.25 => probe_vertex(st, s.vertex, Some((s.tri, s.corner))),
-        (Some((s, _)), None) => probe_vertex(st, s.vertex, Some((s.tri, s.corner))),
+        (Some((s, sd)), Some((_, bd))) if sd <= bd + 0.25 => at_pin(s),
+        (Some((s, _)), None) => at_pin(s),
+        (_, Some(_)) if tied && contact => None,
         (_, Some((v, _))) => probe_vertex(st, v, None),
         (None, None) => None,
     }
@@ -400,8 +489,8 @@ fn paint_callout(painter: &Painter, anchor: Pos2, offset: Vec2, rect: Rect, gall
     let t = Tokens::get();
     let end = anchor + offset;
     painter.line_segment([anchor, end], Stroke::new(1.5, accent));
-    painter.circle_filled(anchor, 4.0, accent);
-    painter.circle_stroke(anchor, 4.0, Stroke::new(1.0, t.overlay));
+    painter.circle_filled(anchor, PRIMARY_PIN_RADIUS, accent);
+    painter.circle_stroke(anchor, PRIMARY_PIN_RADIUS, Stroke::new(1.0, t.overlay));
     painter.rect_filled(rect, f32::from(t.radius_sm), t.overlay);
     painter.rect_stroke(rect, f32::from(t.radius_sm), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     let pad = vec2(t.space_6, t.space_3);
@@ -493,7 +582,7 @@ pub fn paint_extreme_pins(painter: &Painter, overlay: &OverlayMesh, palette: Sca
         } else {
             // The subtle tag: a thin muted leader, a small dot and a pill in dim text.
             painter.line_segment([p, p + offset], Stroke::new(1.0, accent.gamma_multiply(0.7)));
-            painter.circle_filled(p, 3.0, accent);
+            painter.circle_filled(p, SECONDARY_PIN_RADIUS, accent);
             painter.rect_filled(rect, f32::from(t.radius_sm), t.overlay.gamma_multiply(0.85));
             painter.rect_stroke(rect, f32::from(t.radius_sm), Stroke::new(1.0, accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
             let dim = painter.layout_no_wrap(pin.text.clone(), FontId::proportional(t.font_small), t.text_dim);
@@ -545,12 +634,18 @@ pub fn legend_ticks(scale: &ResolvedScale) -> [f32; 5] {
     [1.0, 0.75, 0.5, 0.25, 0.0].map(|f| scale.low + f * (scale.high - scale.low))
 }
 
-/// Draw the viewport colour bar: a translucent card at the bottom right of the canvas with the
+/// Draw the viewport colour bar: a translucent card at the bottom left of the canvas with the
 /// quantity, its unit, the palette as drawn on the part (top is the scale's high end), the
 /// over-scale and iso-clip swatches, five ticks and the scale's status tags. Returns the card's
 /// rectangle, or `None` when the viewport is too small.
 pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Option<f32>, spec: &LegendSpec<'_>) -> Option<Rect> {
     let card = legend_rect(viewport, panel_left)?;
+    paint_legend_at(painter, card, spec);
+    Some(card)
+}
+
+/// Paint the same rectangle that shields the model during hit testing.
+pub(crate) fn paint_legend_at(painter: &Painter, card: Rect, spec: &LegendSpec<'_>) {
     let t = Tokens::get();
     let painter = painter.with_clip_rect(card.intersect(painter.clip_rect()));
     painter.rect_filled(card, f32::from(t.radius_sm), t.overlay.gamma_multiply(0.9));
@@ -571,7 +666,7 @@ pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Optio
     y += unit_h + 4.0;
 
     if spec.diagnostic {
-        let note = solidcraft_ui_text_macros::tr!("ui.fx_fea.diagnostic");
+        let note = "Diagnostic";
         let text = painter.layout_no_wrap(note.to_owned(), small.clone(), t.warning);
         y += text.size().y;
         painter.galley(Pos2::new(card.left() + pad, y - text.size().y), text, t.warning);
@@ -584,7 +679,7 @@ pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Optio
     let bar_top = y + swatch_h + 3.0;
     let bar_bottom = card.bottom() - pad - tag_h - swatch_h - 3.0;
     if bar_bottom - bar_top < 40.0 {
-        return Some(card);
+        return;
     }
     let step = (bar_bottom - bar_top) / LEGEND_STEPS as f32;
     for i in 0..LEGEND_STEPS {
@@ -617,7 +712,6 @@ pub fn draw_viewport_legend(painter: &Painter, viewport: Rect, panel_left: Optio
         let text = tags.join(" · ");
         painter.text(Pos2::new(card.left() + pad, card.bottom() - pad), egui::Align2::LEFT_BOTTOM, text, small, t.warning);
     }
-    Some(card)
 }
 
 /// Paint the probe crosshair and its value pill.
@@ -656,23 +750,26 @@ pub struct PathSample {
     pub vertex: u32,
 }
 
-/// The plotted value at every overlay node: the conservative pick of the triangle corners that
-/// meet there (minimum for safety/life fields, maximum for stress/displacement), or `NaN` at a
-/// node with no triangles or any withheld (`NaN`) incident corner.
+/// The plotted value at every overlay node. Pick the minimum for safety/life fields and maximum
+/// for stress/displacement. Withhold nodes with missing corners or conflicting contact pressures.
 #[must_use]
 pub fn vertex_values(overlay: &OverlayMesh) -> Vec<f32> {
     let mut out = vec![f32::NAN; overlay.positions_mm.len()];
+    if !overlay.field_available {
+        return out;
+    }
     let mut missing = vec![false; overlay.positions_mm.len()];
     let pick = if critical_at_min(overlay.quantity) { f32::min } else { f32::max };
-    for (tri, vals) in overlay.tri_indices.iter().zip(&overlay.tri_values) {
+    let pressure = overlay.quantity == ResultQuantity::ContactPressure;
+    for (ti, tri) in overlay.tri_indices.iter().enumerate() {
+        let vals = overlay.tri_values.get(ti).unwrap_or(&[f32::NAN; 3]);
         for (&i, &v) in tri.iter().zip(vals) {
             let idx = i as usize;
-            if v.is_finite() {
-                if let Some(slot) = out.get_mut(idx) {
-                    *slot = pick(*slot, v);
-                }
-            } else if let Some(flag) = missing.get_mut(idx) {
+            let (Some(slot), Some(flag)) = (out.get_mut(idx), missing.get_mut(idx)) else { continue };
+            if !v.is_finite() || (pressure && slot.is_finite() && *slot != v) {
                 *flag = true;
+            } else {
+                *slot = pick(*slot, v);
             }
         }
     }
@@ -684,11 +781,60 @@ pub fn vertex_values(overlay: &OverlayMesh) -> Vec<f32> {
     out
 }
 
-/// The overlay node nearest `q` (squared distance; prefers `preferred` path endpoints on a tie,
-/// withholds ambiguous non-endpoint coincident seam nodes when one is `NaN`, else lowest index).
-fn nearest_node(points: &[[f32; 3]], values: &[f32], q: [f32; 3], preferred: [u32; 2]) -> Option<u32> {
+/// A path stores only vertex IDs, even when an endpoint was picked on a pin. Both ends must
+/// therefore identify the same single face. Only a secondary face can have positive corner
+/// pressure, but open nodes on that face still contribute their actual zero readings.
+fn pressure_path_nodes(overlay: &OverlayMesh, a: u32, b: u32) -> Option<(Vec<f32>, Vec<usize>)> {
+    let faces = &overlay.pressure_tri_face;
+    if faces.len() != overlay.tri_indices.len() || faces.len() != overlay.tri_values.len() {
+        return None;
+    }
+    let mut owner = None;
+    for (tri, &face) in overlay.tri_indices.iter().zip(faces) {
+        if tri.contains(&a) || tri.contains(&b) {
+            if owner.is_some_and(|id| id != face) {
+                return None;
+            }
+            owner = Some(face);
+        }
+    }
+    let owner = owner?;
+    let mut values = vec![f32::NAN; overlay.positions_mm.len()];
+    let mut nodes = Vec::new();
+    let mut loaded = false;
+    for ((tri, pressures), &face) in overlay.tri_indices.iter().zip(&overlay.tri_values).zip(faces) {
+        if face != owner {
+            continue;
+        }
+        for (&vertex, &pressure) in tri.iter().zip(pressures) {
+            let i = vertex as usize;
+            let slot = values.get_mut(i)?;
+            if !pressure.is_finite() || pressure < 0.0 || (slot.is_finite() && *slot != pressure) {
+                return None;
+            }
+            if slot.is_nan() {
+                nodes.push(i);
+                *slot = pressure;
+                loaded |= pressure > 0.0;
+            }
+        }
+    }
+    if !loaded || !values.get(a as usize)?.is_finite() || !values.get(b as usize)?.is_finite() {
+        return None;
+    }
+    // Keep the usual lowest-index tie break, independent of triangle order.
+    nodes.sort_unstable();
+    Some((values, nodes))
+}
+
+/// Nearest eligible overlay node. A spatial sample cannot distinguish coincident nodes with
+/// conflicting pressure even on the selected face.
+fn nearest_node(overlay: &OverlayMesh, values: &[f32], q: [f32; 3], preferred: [u32; 2], candidates: impl Iterator<Item = usize>) -> Option<u32> {
+    let points = &overlay.positions_mm;
     let mut best: Option<(u32, f32)> = None;
-    for (i, p) in points.iter().enumerate() {
+    let mut conflict = false;
+    for i in candidates {
+        let p = points.get(i)?;
         let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
         let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         if !d2.is_finite() {
@@ -697,14 +843,20 @@ fn nearest_node(points: &[[f32; 3]], values: &[f32], q: [f32; 3], preferred: [u3
         let idx = u32::try_from(i).ok()?;
         let better = match best {
             None => true,
-            Some((_, b)) if d2 < b => true,
+            Some((_, b)) if d2 < b => {
+                conflict = false;
+                true
+            }
             Some((bi, b)) if d2 == b => {
+                let coincident = points.get(bi as usize) == Some(p);
+                if overlay.quantity == ResultQuantity::ContactPressure && coincident && values.get(i) != values.get(bi as usize) {
+                    conflict = true;
+                }
                 if preferred.contains(&idx) && !preferred.contains(&bi) {
                     true
                 } else if preferred.contains(&bi) {
                     false
                 } else {
-                    let coincident = points.get(bi as usize).is_some_and(|bp| bp == p);
                     let cur_nan = values.get(i).is_some_and(|v| !v.is_finite());
                     let best_finite = values.get(bi as usize).is_some_and(|v| v.is_finite());
                     coincident && cur_nan && best_finite
@@ -716,35 +868,50 @@ fn nearest_node(points: &[[f32; 3]], values: &[f32], q: [f32; 3], preferred: [u3
             best = Some((idx, d2));
         }
     }
-    best.map(|(i, _)| i)
+    best.filter(|_| !conflict).map(|(i, _)| i)
 }
 
 /// [`PATH_SAMPLE_COUNT`] evenly spaced samples of the plotted field along the straight line from
 /// node `a` to node `b` of `overlay`: each reads the node nearest its point on the line (the ends
 /// read `a` and `b` themselves), at distance `s · |B − A|`. Empty when the field is not in the
-/// results or a node is out of range; samples at a node without a value are left out.
+/// results or a node is out of range. Contact pressure samples only the identified secondary
+/// face and requires a complete path. Other quantities omit missing samples.
 #[must_use]
 pub fn sample_path(overlay: &OverlayMesh, a: u32, b: u32) -> Vec<PathSample> {
     let (Some(&pa), Some(&pb)) = (overlay.positions_mm.get(a as usize), overlay.positions_mm.get(b as usize)) else { return Vec::new() };
     if !overlay.field_available {
         return Vec::new();
     }
-    let values = vertex_values(overlay);
+    let (values, face_nodes) = if overlay.quantity == ResultQuantity::ContactPressure {
+        let Some((values, nodes)) = pressure_path_nodes(overlay, a, b) else { return Vec::new() };
+        (values, Some(nodes))
+    } else {
+        (vertex_values(overlay), None)
+    };
     let len_mm = magnitude3([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]);
     let last = PATH_SAMPLE_COUNT - 1;
-    (0..PATH_SAMPLE_COUNT)
-        .filter_map(|i| {
-            let s = i as f32 / last as f32;
-            let vertex = match i {
-                0 => a,
-                _ if i == last => b,
-                _ => nearest_node(&overlay.positions_mm, &values, lerp3(pa, pb, s), [a, b])?,
-            };
-            let value = values.get(vertex as usize).copied().filter(|v| v.is_finite())?;
-            let pos_mm = *overlay.positions_mm.get(vertex as usize)?;
-            Some(PathSample { dist_mm: s * len_mm, value, pos_mm, vertex })
-        })
-        .collect()
+    let samples = (0..PATH_SAMPLE_COUNT).map(|i| {
+        let s = i as f32 / last as f32;
+        let vertex = match i {
+            0 => a,
+            _ if i == last => b,
+            _ => {
+                let q = lerp3(pa, pb, s);
+                match &face_nodes {
+                    Some(nodes) => nearest_node(overlay, &values, q, [a, b], nodes.iter().copied())?,
+                    None => nearest_node(overlay, &values, q, [a, b], 0..overlay.positions_mm.len())?,
+                }
+            }
+        };
+        let value = values.get(vertex as usize).copied().filter(|v| v.is_finite())?;
+        let pos_mm = *overlay.positions_mm.get(vertex as usize)?;
+        Some(PathSample { dist_mm: s * len_mm, value, pos_mm, vertex })
+    });
+    if overlay.quantity == ResultQuantity::ContactPressure {
+        samples.collect::<Option<Vec<_>>>().unwrap_or_default()
+    } else {
+        samples.flatten().collect()
+    }
 }
 
 /// Paint the path line from A to B with its end dots and `A` / `B` tags (on top of the model,
@@ -900,6 +1067,570 @@ mod tests {
         assert!(probe_at_screen_pos(&st, pos2(-500.0, -500.0), &ortho).is_none());
         // Nothing projects: no hit, no panic.
         assert!(probe_at_screen_pos(&st, pos2(50.0, 400.0), &|_| None).is_none());
+    }
+
+    #[test]
+    fn contact_pressure_tracks_the_picked_face_across_increments_and_rejects_stale_corners() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+        // A legacy nodal result has one pressure on both sides of the shared edge.
+        let sf = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field.as_mut().unwrap();
+        let field = sf.frames.last_mut().unwrap().fields.iter_mut().find(|f| f.name == fx_fea_types::FIELD_CONTACT_PRESSURE).unwrap();
+        field.location = fx_fea_types::FieldLocation::Node;
+        field.values = vec![0.0, 0.0, 30e6, 20e6];
+        st.set_quantity(ResultQuantity::ContactPressure);
+        let legacy = probe_vertex(&st, 2, None).unwrap();
+        assert_eq!((legacy.value, legacy.readout.contact_pressure_mpa), (30.0, Some(30.0)));
+        assert!(sample_path(st.cached_overlay.as_ref().unwrap(), 1, 2).is_empty(), "nodal maxima cannot establish a secondary face");
+
+        // Vertex 1 belongs to corners (0, 1) and (1, 0). The first triangle is free in the
+        // final frame and belongs to a different, lightly loaded pair in an earlier frame.
+        let sf = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field.as_mut().unwrap();
+        for (frame, low, high) in [(1, 4e6, 22.5e6), (2, 0.0, 30e6)] {
+            let p = sf.frames[frame].fields.iter_mut().find(|f| f.name == fx_fea_types::FIELD_CONTACT_PRESSURE).unwrap();
+            p.location = fx_fea_types::FieldLocation::TriangleCorner;
+            p.values = vec![low, low, low, high, 0.0, low];
+        }
+        st.rebuild_overlay();
+        let free = probe_vertex(&st, 1, Some((0, 1))).unwrap();
+        assert_eq!((free.value, free.readout.contact_pressure_mpa), (0.0, Some(0.0)));
+        let peak = probe_vertex(&st, 1, Some((1, 0))).unwrap();
+        assert_eq!((peak.value, peak.readout.contact_pressure_mpa), (30.0, Some(30.0)));
+        for hint in [None, Some((1, 1)), Some((0, 3)), Some((99, 0))] {
+            let hit = probe_vertex(&st, 1, hint).unwrap();
+            assert!(hit.value.is_nan() && hit.readout.contact_pressure_mpa.is_none() && hit.corner.is_none());
+            assert_eq!(fmt_quantity(hit.quantity, false, hit.value), "—");
+        }
+        let ov = st.cached_overlay.as_ref().unwrap();
+        let at = ortho(ov.positions_mm[1]).unwrap();
+        let pinned = probe_at_screen_pos(&st, at, &ortho).unwrap();
+        assert_eq!((pinned.vertex, pinned.corner, pinned.quantity, pinned.value), (peak.vertex, peak.corner, peak.quantity, peak.value));
+        assert_eq!(pinned.readout, peak.readout);
+        assert!(probe_at_screen_pos(&st, at + vec2(-8.0, 0.0), &ortho).unwrap().value.is_nan());
+        st.show_minmax_pins = false;
+        assert!(probe_at_screen_pos(&st, at, &ortho).unwrap().value.is_nan(), "an invisible pin cannot select a side");
+        st.probe = Some(free);
+        st.set_active_increment(1);
+        assert_eq!(st.probe.as_ref().unwrap().value, 4.0);
+        assert_eq!(probe_vertex(&st, 1, Some((1, 0))).unwrap().value, 22.5);
+        assert!(probe_vertex(&st, 1, None).unwrap().value.is_nan());
+        assert_eq!(probe_vertex(&st, 2, None).unwrap().value, 4.0, "matching corners still give a pressure");
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        let stress = probe_vertex(&st, 1, None).unwrap();
+        assert_eq!((stress.value, stress.readout.contact_pressure_mpa), (180.0, None));
+        assert_eq!(st.probe.as_ref().unwrap().readout.contact_pressure_mpa, Some(4.0));
+    }
+
+    #[test]
+    fn contact_pressure_from_stress_markers_is_independent_of_triangle_order_and_refreshes() {
+        use fx_fea_types::{FIELD_CONTACT_PRESSURE, FIELD_VON_MISES_UNAVG, FieldLocation, NamedScalarField};
+
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let click = |st: &State| {
+            let at = ortho(st.cached_overlay.as_ref().unwrap().positions_mm[1]).unwrap();
+            probe_at_screen_pos(st, at, &ortho).unwrap()
+        };
+        for reverse in [false, true] {
+            for agree in [false, true] {
+                let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+                let sf = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field.as_mut().unwrap();
+                if reverse {
+                    sf.tri_indices.reverse();
+                    sf.tri_face.reverse();
+                }
+                // At vertex 1 the nodal stress MAX, unaveraged stress MIN and pressure MAX
+                // coincide. The stress MIN is on the first physical face and pressure MAX
+                // on the second. A nodal MAX gets whichever corner was enumerated first.
+                for (frame, high) in sf.frames.iter_mut().zip([8e6, 16e6, 32e6]) {
+                    let p = frame.fields.iter_mut().find(|f| f.name == FIELD_CONTACT_PRESSURE).unwrap();
+                    p.location = FieldLocation::TriangleCorner;
+                    p.values = vec![0.0, if agree { high } else { 0.0 }, 0.0, high, 0.0, 0.0];
+                    p.max_val = high;
+                    frame.fields.push(NamedScalarField {
+                        name: FIELD_VON_MISES_UNAVG.into(),
+                        unit: "Pa".into(),
+                        location: FieldLocation::TriangleCorner,
+                        min_val: 3e6,
+                        max_val: 20e6,
+                        values: vec![5e6, 3e6, 6e6, 18e6, 20e6, 6e6],
+                    });
+                    if reverse {
+                        for field in frame.fields.iter_mut().filter(|f| f.location == FieldLocation::TriangleCorner) {
+                            field.values.rotate_left(3);
+                        }
+                    }
+                }
+                st.quantity = ResultQuantity::VonMisesAvgMpa;
+                st.rebuild_overlay();
+                let avg = click(&st);
+                assert_eq!((avg.vertex, avg.value), (1, 240.0));
+                assert_eq!(avg.readout.von_mises_unavg_mpa, Some(18.0), "a nodal marker does not choose an element");
+                assert_eq!(avg.readout.contact_pressure_mpa, agree.then_some(32.0));
+                st.probe = Some(avg);
+                st.refresh_yields(&session);
+                assert_eq!(st.probe.as_ref().unwrap().readout.contact_pressure_mpa, agree.then_some(32.0));
+                st.set_active_increment(1);
+                assert_eq!(st.probe.as_ref().unwrap().readout.contact_pressure_mpa, agree.then_some(16.0));
+                st.set_quantity(ResultQuantity::ContactPressure);
+                st.rebuild_overlay();
+                let pressure = st.probe.as_ref().unwrap();
+                assert_eq!(pressure.readout.contact_pressure_mpa, agree.then_some(16.0));
+                assert!(if agree { pressure.value == 16.0 } else { pressure.value.is_nan() });
+
+                st.set_quantity(ResultQuantity::VonMisesUnavgMpa);
+                assert_eq!(st.probe.as_ref().unwrap().value, 18.0, "switching plots must not adopt the average marker's corner");
+                let min = click(&st);
+                assert_eq!((min.value, min.readout.von_mises_unavg_mpa), (3.0, Some(3.0)));
+                assert_eq!(min.readout.contact_pressure_mpa, agree.then_some(16.0));
+                st.probe = Some(min);
+                let mut next = st.last_result.as_deref().unwrap().clone();
+                next.staleness.solve_hash = "changed-load".into();
+                // Now the pressure MAX falls on the lower-stress corner. The probe must
+                // still choose the higher element stress unless the stress MIN was picked.
+                for frame in &mut next.surface_field.as_mut().unwrap().frames {
+                    let p = frame.fields.iter_mut().find(|f| f.name == FIELD_CONTACT_PRESSURE).unwrap();
+                    let (left, right) = if reverse { (4, 0) } else { (1, 3) };
+                    p.values.swap(left, right);
+                }
+                st.adopt_display_defaults(&next, true);
+                st.last_result = Some(std::sync::Arc::new(next));
+                st.rebuild_overlay();
+                let refreshed = st.probe.as_ref().unwrap();
+                assert_eq!((refreshed.value, refreshed.readout.contact_pressure_mpa), (3.0, agree.then_some(32.0)));
+
+                // A genuine pressure marker keeps its side even while stress is plotted.
+                st.set_quantity(ResultQuantity::ContactPressure);
+                assert_eq!(st.probe.as_ref().unwrap().readout.von_mises_unavg_mpa, Some(3.0));
+                let peak = click(&st);
+                assert_eq!((peak.value, peak.readout.contact_pressure_mpa), (32.0, Some(32.0)));
+                assert_eq!(peak.readout.von_mises_unavg_mpa, Some(18.0));
+                st.probe = Some(peak);
+                st.set_quantity(ResultQuantity::VonMisesUnavgMpa);
+                assert_eq!(st.probe.as_ref().unwrap().value, 18.0);
+                st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+                st.set_active_increment(0);
+                assert_eq!(st.probe.as_ref().unwrap().readout.contact_pressure_mpa, Some(8.0));
+                st.set_quantity(ResultQuantity::ContactPressure);
+                assert_eq!(st.probe.as_ref().unwrap().value, 8.0);
+            }
+        }
+    }
+
+    fn viewport_callouts(st: &mut State, session: &solidcraft_engine::Session) -> Vec<String> {
+        viewport_click(st, session, Rect::EVERYTHING, Rect::EVERYTHING, &ortho, None)
+    }
+
+    fn viewport_click(
+        st: &mut State,
+        session: &solidcraft_engine::Session,
+        viewport: Rect,
+        clip: Rect,
+        project: &ProjectFn<'_>,
+        click: Option<Pos2>,
+    ) -> Vec<String> {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0));
+        let ctx = egui::Context::default();
+        let mut events = Vec::new();
+        if let Some(pos) = click {
+            let button =
+                |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
+        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+            let _ = crate::show(st, session, ui, screen.intersect(viewport), project, false);
+        });
+        fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) if matches!(t.galley.text().split_whitespace().next(), Some("MAX" | "MIN" | "PROBE" | "A" | "B")) => {
+                    labels.push(t.galley.text().to_owned());
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, labels)),
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut labels);
+        }
+        out.textures_delta.clear();
+        labels
+    }
+
+    #[test]
+    fn probe_and_path_cannot_snap_to_clipped_pins_or_nodes() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+        let edge = Rect::from_min_max(pos2(0.0, 100.0), pos2(1024.0, 768.0));
+        // The upper row projects to y=99, including the pressure MAX (vertex 2).
+        // Only the lower row at y=113.82 (vertices 0 and 1) remains visible.
+        let project = |p: [f32; 3]| Some(pos2(520.0 + p[0], 113.82 - 1.482 * p[1]));
+        let a = pos2(520.0, 101.0);
+        let b = pos2(620.0, 101.0);
+        for (viewport, clip) in [(edge, Rect::EVERYTHING), (Rect::EVERYTHING, edge)] {
+            let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+            st.open = false;
+            st.deform_scale = 0.0;
+            st.set_quantity(ResultQuantity::ContactPressure);
+            st.set_probe_mode(true);
+            let click = |st: &mut State, at| viewport_click(st, &session, viewport, clip, &project, Some(at));
+            let painted = click(&mut st, a);
+            assert!(!painted.iter().any(|s| s.starts_with("MAX ")), "{painted:?}");
+            let hit = st.probe.as_ref().unwrap();
+            assert_eq!((hit.vertex, hit.value), (0, 0.0), "hidden MAX in {viewport:?} clipped to {clip:?}");
+            assert!(painted.iter().any(|s| s.starts_with("PROBE 0 ")), "{painted:?}");
+            st.set_path_mode(true);
+            click(&mut st, a);
+            assert_eq!(st.path_start, Some(0));
+            let labels = click(&mut st, b);
+            assert_eq!(st.path_end, Some(1), "the hidden non-marker node must be excluded too");
+            assert!(["A", "B"].iter().all(|name| labels.iter().any(|s| s == name)), "{labels:?}");
+            st.set_probe_mode(true);
+            st.probe = None;
+            let outside = pos2(520.0, 99.0);
+            click(&mut st, outside);
+            assert!(st.probe.is_none(), "clicks outside the clip cannot pick a nearby visible point");
+            let full = viewport_click(&mut st, &session, Rect::EVERYTHING, Rect::EVERYTHING, &project, Some(a));
+            assert!(full.iter().any(|s| s.starts_with("MAX ")), "{full:?}");
+            let hit = st.probe.unwrap();
+            assert_eq!((hit.vertex, hit.value), (2, 30.0));
+        }
+    }
+
+    #[test]
+    fn probe_and_path_cannot_snap_under_the_current_legend() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+        st.open = false;
+        st.deform_scale = 0.0;
+        st.set_quantity(ResultQuantity::ContactPressure);
+        st.set_probe_mode(true);
+        // The legend ends at y=716. The nearer row at y=710 includes both the
+        // 30 MPa MAX and an ordinary 20 MPa node. Only the zero row is exposed.
+        let full = Rect::EVERYTHING;
+        let shorter = Rect::from_min_max(Pos2::ZERO, pos2(1024.0, 754.0));
+        let project = |p: [f32; 3]| Some(pos2(24.0 + p[0], 730.0 - 2.0 * p[1]));
+        let frame = |st: &mut State, viewport, click| viewport_click(st, &session, viewport, full, &project, click);
+        let a = pos2(24.0, 717.0);
+        let b = pos2(124.0, 717.0);
+        let labels = frame(&mut st, full, Some(b));
+        assert_eq!(st.legend_rect.unwrap().bottom(), 716.0);
+        let hit = st.probe.as_ref().unwrap();
+        assert_eq!((hit.vertex, hit.value), (1, 0.0));
+        assert!(labels.iter().any(|s| s.starts_with("MIN ")), "{labels:?}");
+        assert!(!labels.iter().any(|s| s.starts_with("MAX ")), "{labels:?}");
+        st.set_path_mode(true);
+        frame(&mut st, full, Some(a));
+        frame(&mut st, full, Some(b));
+        assert_eq!((st.path_start, st.path_end), (Some(0), Some(1)));
+
+        // Moving the legend above the row must make the former covered area
+        // pickable immediately, including the marker's exact corner.
+        let max = pos2(24.0, 710.0);
+        st.set_probe_mode(true);
+        frame(&mut st, shorter, Some(max));
+        let hit = st.probe.as_ref().unwrap();
+        assert_eq!((hit.vertex, hit.value), (2, 30.0));
+        st.set_path_mode(true);
+        frame(&mut st, shorter, Some(max));
+        frame(&mut st, shorter, Some(pos2(124.0, 710.0)));
+        assert_eq!((st.path_start, st.path_end), (Some(2), Some(3)));
+        // On the first frame back, a click through the legend must neither
+        // restart the path nor fall through to a nearby exposed node.
+        let covered = frame(&mut st, full, Some(max));
+        assert_eq!((st.path_start, st.path_end), (Some(2), Some(3)));
+        assert!(!covered.iter().any(|s| s == "A" || s == "B" || s.starts_with("PROBE ") || s.starts_with("MAX ")), "{covered:?}");
+        let restored = frame(&mut st, shorter, None);
+        for tag in ["A", "B", "PROBE 30", "MAX 30"] {
+            assert!(restored.iter().any(|s| s.starts_with(tag)), "{tag} in {restored:?}");
+        }
+
+        // Put each actual pin dot two points from the click, just under the edge.
+        st.set_probe_mode(true);
+        for (top, slope, hidden, expected) in [(730.0, -1.5, "MAX ", 0), (715.0, 1.5, "MIN ", 2)] {
+            let near = |p: [f32; 3]| Some(pos2(24.0 + p[0], top + slope * p[1]));
+            st.probe = None;
+            let labels = viewport_click(&mut st, &session, full, full, &near, Some(a));
+            assert_eq!(st.probe.as_ref().unwrap().vertex, expected, "hidden {hidden}");
+            assert!(!labels.iter().any(|s| s.starts_with(hidden)), "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn probe_and_path_use_the_current_simulation_card_on_open_resize_and_close() {
+        let mut session = solidcraft_engine_app::session();
+        session.execute("solid.box", &serde_json::json!({"length": 100, "width": 10, "height": 10, "body_name": "Bar"})).unwrap();
+        session.execute("sim.study.create", &serde_json::json!({"id": "joint", "name": "Joint", "body": "Bar"})).unwrap();
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+        st.solver_status = Some(crate::solver_status::SolverStatus::Ready { worker_path: "/w/fea-worker".into(), worker_version: "0.3.0".into() });
+        st.deform_scale = 0.0;
+        st.set_quantity(ResultQuantity::ContactPressure);
+        st.set_probe_mode(true);
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 768.0));
+        let left = crate::panel::card_left(narrow);
+        let project = |p: [f32; 3]| Some(pos2(left - 14.0 + 1.5 * p[1], 64.0 + p[0]));
+        let frame = |st: &mut State, viewport, click| viewport_click(st, &session, viewport, Rect::EVERYTHING, &project, Some(click));
+        let a = pos2(left - 1.0, 64.0);
+        let b = pos2(left - 1.0, 164.0);
+        let inside = pos2(left + 1.0, 64.0);
+        // Opening the panel immediately shields the MAX dot two points away.
+        let labels = frame(&mut st, narrow, a);
+        let card = st.panel_rect.unwrap();
+        assert!(card.contains(inside) && !card.contains(a), "{card:?}");
+        assert!(!labels.iter().any(|s| s.starts_with("MAX 30")), "{labels:?}");
+        assert_eq!(st.probe.as_ref().unwrap().vertex, 0);
+        st.set_path_mode(true);
+        frame(&mut st, narrow, a);
+        frame(&mut st, narrow, b);
+        assert_eq!((st.path_start, st.path_end), (Some(0), Some(1)));
+        st.set_probe_mode(true);
+        st.probe = None;
+        frame(&mut st, narrow, inside);
+        assert!(st.probe.is_none(), "a click on the card cannot pick the nearby MIN");
+        frame(&mut st, Rect::EVERYTHING, inside);
+        assert_eq!(st.probe.as_ref().unwrap().vertex, 2, "the card moved to the right");
+        frame(&mut st, narrow, b);
+        assert_eq!(st.probe.as_ref().unwrap().vertex, 1, "the card moved back over node 3");
+        st.open = false;
+        let labels = frame(&mut st, narrow, inside);
+        assert!(st.panel_rect.is_none());
+        assert_eq!(st.probe.as_ref().unwrap().vertex, 2);
+        assert!(labels.iter().any(|s| s.starts_with("MAX 30")), "{labels:?}");
+    }
+
+    #[test]
+    fn probe_and_extreme_pins_follow_the_same_deformed_section_as_picks() {
+        use crate::overlay::{SectionAxis, SectionCut};
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+        st.open = false;
+        let sf = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field.as_mut().unwrap();
+        sf.frames.last_mut().unwrap().displacements_m[2][1] = -0.009;
+        st.deform_scale = 0.0;
+        st.set_quantity(ResultQuantity::ContactPressure);
+        let peak = |st: &State| ortho(st.cached_overlay.as_ref().unwrap().positions_mm[2]).unwrap();
+        st.probe = probe_at_screen_pos(&st, peak(&st), &ortho);
+        assert_eq!(st.probe.as_ref().unwrap().vertex, 2);
+        st.pick_path_point(2);
+        st.pick_path_point(0);
+        let visible = |st: &mut State| {
+            let labels = viewport_callouts(st, &session);
+            let mut names: Vec<_> = labels.iter().filter_map(|label| label.split_whitespace().next()).map(str::to_owned).collect();
+            names.sort_unstable();
+            names
+        };
+        let all = ["A", "B", "MAX", "MIN", "PROBE"];
+        assert_eq!(visible(&mut st), all);
+        let cut = SectionCut { axis: SectionAxis::Y, fraction: 0.3, flip: false };
+        st.set_section(cut);
+        assert_ne!(probe_at_screen_pos(&st, peak(&st), &ortho).map(|p| p.vertex), Some(2));
+        assert_eq!(visible(&mut st), ["B", "MIN"]);
+        st.set_section(SectionCut { flip: true, ..cut });
+        assert_eq!(visible(&mut st), ["A", "MAX", "PROBE"]);
+        st.set_section(cut);
+        // Deformed MAX moves from y=10 to y=1 mm, onto the retained side of the y=3 mm cut.
+        st.deform_scale = 1.0;
+        st.rebuild_overlay();
+        assert_eq!(probe_at_screen_pos(&st, peak(&st), &ortho).unwrap().vertex, 2);
+        assert_eq!(visible(&mut st), all);
+        st.set_active_increment(0);
+        assert_eq!(visible(&mut st), ["B", "MIN"]);
+        st.set_section(SectionCut::default());
+        assert_eq!(visible(&mut st), all);
+    }
+
+    #[test]
+    fn probe_never_paints_missing_increment_stress_as_zero_or_reuses_the_last_value() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Bar");
+        st.open = false;
+        // Put MAX on vertex 3 so a separate MIN marker is shown on vertex 1.
+        let stress = fx_fea_types::NamedScalarField {
+            name: fx_fea_types::FIELD_VON_MISES_UNAVG.into(),
+            unit: "Pa".into(),
+            location: fx_fea_types::FieldLocation::TriangleCorner,
+            min_val: 3e6,
+            max_val: 20e6,
+            values: vec![5e6, 3e6, 6e6, 18e6, 20e6, 6e6],
+        };
+        let sf = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field.as_mut().unwrap();
+        sf.frames.last_mut().unwrap().fields.push(stress);
+        st.set_quantity(ResultQuantity::VonMisesUnavgMpa);
+        let at = ortho(st.cached_overlay.as_ref().unwrap().positions_mm[1]).unwrap();
+        st.probe = probe_at_screen_pos(&st, at, &ortho);
+        assert_eq!(st.probe.as_ref().unwrap().value, 3.0);
+        for idx in [0, 1] {
+            st.set_active_increment(idx);
+            assert!(!st.cached_overlay.as_ref().unwrap().field_available);
+            let hit = st.probe.as_ref().unwrap();
+            assert!(hit.value.is_nan() && hit.readout.von_mises_unavg_mpa.is_none());
+            assert!(probe_vertex(&st, 1, None).unwrap().value.is_nan());
+            assert_eq!(viewport_callouts(&mut st, &session), ["PROBE —"]);
+        }
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        assert_eq!(st.probe.as_ref().unwrap().value, 180.0);
+        st.set_quantity(ResultQuantity::VonMisesUnavgMpa);
+        assert!(st.probe.as_ref().unwrap().value.is_nan());
+        st.set_active_increment(2);
+        assert_eq!(st.probe.as_ref().unwrap().value, 3.0);
+    }
+
+    #[test]
+    fn contact_pressure_paths_never_join_across_ambiguous_samples() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let mut st = armed_state(&session, "joint", "Bar");
+        st.set_quantity(ResultQuantity::VonMisesUnavgMpa);
+        let mut ov = st.cached_overlay.as_deref().unwrap().clone();
+        assert_eq!(probe_vertex(&st, 1, None).unwrap().value, 13.0, "unaveraged stress keeps its conservative peak");
+        assert_eq!(vertex_values(&ov)[1], 13.0);
+        ov.quantity = ResultQuantity::ContactPressure;
+        ov.pressure_tri_face = vec![0, 0];
+        ov.positions_mm = vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 20.0, 0.0], [100.0, 0.0, 0.0]];
+        ov.tri_values = vec![[0.0; 3], [30.0, 20.0, 0.0]];
+        let v = vertex_values(&ov);
+        assert!(v[1].is_nan());
+        assert_eq!((v[0], v[2], v[3]), (0.0, 0.0, 20.0));
+        assert!(sample_path(&ov, 0, 1).is_empty(), "ambiguous endpoint");
+        assert!(sample_path(&ov, 0, 3).is_empty(), "the interior crosses vertex 1");
+        ov.tri_values[1][0] = 0.0;
+        assert_eq!(sample_path(&ov, 0, 3).len(), PATH_SAMPLE_COUNT);
+        // Separate nodes at the same point also need a side to choose between two pressures.
+        ov.positions_mm[2] = ov.positions_mm[1];
+        ov.tri_values[0][2] = 8.0;
+        ov.tri_values[1][2] = 8.0;
+        assert!(sample_path(&ov, 0, 3).is_empty());
+    }
+
+    /// The pad's underside has three nodes on the A→B line. The opposing plate has five,
+    /// including one under each pad node. A free side shares the pad's middle node.
+    fn pad_on_plate(gap: f32) -> WireSurfaceField {
+        let mut sf = crate::tests_support::sample_nonlinear_field();
+        sf.positions_m = vec![
+            [0.0, 0.0, 0.0],
+            [0.005, 0.0, 0.0],
+            [0.010, 0.0, 0.0],
+            [0.005, 0.004, 0.0],
+            [0.005, 0.0, 0.003],
+            [0.0, 0.0, -gap],
+            [0.0025, 0.0, -gap],
+            [0.005, 0.0, -gap],
+            [0.0075, 0.0, -gap],
+            [0.010, 0.0, -gap],
+            [0.005, 0.004, -gap],
+            [0.0075, 0.0, 0.003],
+        ];
+        sf.tri_indices = vec![[0, 1, 3], [1, 2, 3], [1, 4, 11], [5, 10, 6], [6, 10, 7], [7, 10, 8], [8, 10, 9]];
+        sf.tri_face = vec![0, 0, 1, 2, 2, 2, 2];
+        sf.face_names = vec!["Pad::Seat".into(), "Pad::Side".into(), "Plate::Seat".into()];
+        sf.element_edges.clear();
+        sf.frames.truncate(1);
+        let frame = &mut sf.frames[0];
+        frame.displacements_m = vec![[0.0; 3]; sf.positions_m.len()];
+        frame.fields.retain(|f| f.name == fx_fea_types::FIELD_CONTACT_PRESSURE);
+        let pressure = &mut frame.fields[0];
+        pressure.location = fx_fea_types::FieldLocation::TriangleCorner;
+        pressure.values = vec![8e6, 10e6, 6e6, 10e6, 12e6, 6e6];
+        pressure.values.resize(3 * sf.tri_indices.len(), 0.0);
+        pressure.max_val = 12e6;
+        sf
+    }
+
+    fn pressure_overlay(sf: &WireSurfaceField) -> OverlayMesh {
+        build_overlay(vec!["Pad".into(), "Plate".into()], sf, ResultQuantity::ContactPressure, 0.0, None)
+    }
+
+    #[test]
+    fn contact_pressure_click_needs_a_visible_pin_to_break_a_projected_tie() {
+        let session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Joint"));
+        let mut st = crate::tests_support::armed_nonlinear_state(&session, "joint", "Pad");
+        let result = std::sync::Arc::make_mut(st.last_result.as_mut().unwrap());
+        result.surface_field = Some(pad_on_plate(0.0));
+        result.bodies = vec!["Pad".into(), "Plate".into()];
+        st.set_quantity(ResultQuantity::ContactPressure);
+        let at = ortho(st.cached_overlay.as_ref().unwrap().positions_mm[2]).unwrap();
+        st.show_minmax_pins = false;
+        assert!(probe_at_screen_pos(&st, at, &ortho).is_none(), "touching nodes cannot be chosen by array order");
+        st.show_minmax_pins = true;
+        let hit = probe_at_screen_pos(&st, at, &ortho).unwrap();
+        assert_eq!((hit.vertex, hit.corner, hit.value), (2, Some((1, 1)), 12.0));
+        assert!(probe_at_screen_pos(&st, at, &|_| Some(at)).is_none(), "overlapping MIN and MAX dots do not identify a corner");
+
+        // The default stress probe also reports pressure. These two vertices have
+        // distinct depths but project to the same pixel on the contact plane.
+        let mut sf = pad_on_plate(0.00001);
+        let mut stress = sf.frames[0].fields[0].clone();
+        stress.name = fx_fea_types::FIELD_VON_MISES_AVG.into();
+        stress.location = fx_fea_types::FieldLocation::Node;
+        stress.values = vec![4e6; sf.positions_m.len()];
+        stress.values[2] = 12e6;
+        stress.values[9] = 1e6;
+        stress.min_val = 1e6;
+        sf.frames[0].fields.push(stress);
+        std::sync::Arc::make_mut(st.last_result.as_mut().unwrap()).surface_field = Some(sf);
+        st.set_quantity(ResultQuantity::VonMisesAvgMpa);
+        assert_eq!(probe_vertex(&st, 2, None).unwrap().readout.contact_pressure_mpa, Some(12.0));
+        assert_eq!(probe_vertex(&st, 9, None).unwrap().readout.contact_pressure_mpa, Some(0.0));
+        st.show_minmax_pins = false;
+        assert!(probe_at_screen_pos(&st, at, &ortho).is_none(), "the stress probe must not guess the contact side");
+        st.show_minmax_pins = true;
+        assert!(probe_at_screen_pos(&st, at, &ortho).is_none(), "two superimposed stress markers cannot identify a side");
+        let separate = |p: [f32; 3]| Some(pos2(p[0] * 2.0 + 50.0, 400.0 - p[2] * 2000.0));
+        let hit = probe_at_screen_pos(&st, at, &separate).unwrap();
+        assert_eq!((hit.vertex, hit.value, hit.readout.contact_pressure_mpa), (2, 12.0, Some(12.0)));
+    }
+
+    #[test]
+    fn contact_pressure_paths_stay_on_the_named_face_over_a_denser_or_touching_plate() {
+        for gap in [0.00001, 0.0] {
+            let mut sf = pad_on_plate(gap);
+            let ov = pressure_overlay(&sf);
+            assert!(vertex_values(&ov)[1].is_nan(), "the side and seat disagree at the middle node");
+            let samples = sample_path(&ov, 0, 2);
+            assert_eq!(samples.len(), PATH_SAMPLE_COUNT);
+            assert!(samples.iter().all(|s| [8.0, 10.0, 12.0].get(s.vertex as usize) == Some(&s.value)));
+            assert_eq!(samples.iter().map(|s| s.value).sum::<f32>() / PATH_SAMPLE_COUNT as f32, 10.0);
+            assert!(sample_path(&ov, 1, 2).is_empty(), "a boundary endpoint does not identify a side");
+            assert!(sample_path(&ov, 5, 9).is_empty(), "the main face's zeros cannot establish secondary ownership");
+
+            // Another loaded face opposite the pad must neither lend its values to the pad nor
+            // allow a path to cross between bodies. Zero pressure inside the pad is a real sample.
+            let p = &mut sf.frames[0].fields[0].values;
+            p[9..].fill(18e6);
+            p[1] = 0.0;
+            p[3] = 0.0;
+            let ov = pressure_overlay(&sf);
+            assert!(sample_path(&ov, 0, 9).is_empty());
+            let samples = sample_path(&ov, 0, 2);
+            assert_eq!(samples.len(), PATH_SAMPLE_COUNT);
+            assert!(samples.iter().any(|s| s.vertex == 1 && s.value == 0.0));
+            assert!(samples.iter().all(|s| s.vertex <= 2));
+            let plate = sample_path(&ov, 5, 9);
+            assert_eq!(plate.len(), PATH_SAMPLE_COUNT);
+            assert!(plate.iter().all(|s| s.vertex >= 5 && s.value == 18.0));
+        }
+    }
+
+    #[test]
+    fn contact_pressure_paths_require_complete_corner_data_and_unambiguous_face_tags() {
+        let unavailable = |sf: &WireSurfaceField| assert!(sample_path(&pressure_overlay(sf), 0, 2).is_empty());
+        let mut sf = pad_on_plate(0.0);
+        sf.frames[0].fields[0].values[1] = f32::NAN;
+        unavailable(&sf);
+        sf.frames[0].fields[0].values.clear();
+        unavailable(&sf);
+        let mut sf = pad_on_plate(0.0);
+        sf.frames[0].fields[0].location = fx_fea_types::FieldLocation::Node;
+        sf.frames[0].fields[0].values = vec![10e6; sf.positions_m.len()];
+        unavailable(&sf);
+        for name in ["", "Seat", "Missing::Seat", "Pad::Side"] {
+            let mut sf = pad_on_plate(0.0);
+            sf.face_names[0] = name.to_owned();
+            unavailable(&sf);
+        }
+        let mut sf = pad_on_plate(0.0);
+        sf.tri_face[0] = 99;
+        unavailable(&sf);
+        sf.tri_face.clear();
+        unavailable(&sf);
     }
 
     #[test]
